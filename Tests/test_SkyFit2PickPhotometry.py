@@ -291,14 +291,15 @@ def test_saved_pixels_match_the_ecsv_picks(openTool, meteorDir, capsys):
     picks = ascii.read(ecsv_path, format='ecsv')
     pixels = ascii.read(pixels_path, format='ecsv')
 
-    assert pixels.colnames == ['datetime', 'frame', 'x_image', 'y_image', 'ra', 'dec', 'azimuth', 'altitude',
-                               'intensity_raw', 'background', 'intensity_nobg']
+    assert pixels.colnames == ['datetime', 'frame', 'fragment', 'x_image', 'y_image', 'ra', 'dec', 'azimuth',
+                               'altitude', 'intensity_raw', 'background', 'intensity_nobg']
     assert pixels['x_image'].dtype.kind == 'i'
     assert str(pixels['ra'].unit) == 'deg'
     assert pixels.meta['ecsv_file'] == os.path.basename(ecsv_path)
 
     assert sorted(zip(pixels['x_image'], pixels['y_image'])) == sorted(PIXELS)
     assert set(pixels['frame']) == {PICK_FRAME + 1}
+    assert set(pixels['fragment']) == {0}
     assert set(pixels['datetime']) == {picks['datetime'][1]}
 
     at_pick, = pixels[(pixels['x_image'] == 302) & (pixels['y_image'] == 201)]
