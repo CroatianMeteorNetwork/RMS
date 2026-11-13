@@ -2,6 +2,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import concurrent.futures
 import os
 import numpy as np
 
@@ -146,6 +147,105 @@ def readFrame(st, fid, metadata_only=False):
 
 
     return img
+
+
+# Most reads of readFrames in flight together
+READ_PARALLEL = 8
+
+# The fields of the frame header in the order readFrame reads them, so that the headers of many frames can be
+#   taken from one read of the file
+HEADER_DTYPE = np.dtype([('magic', '<u4'), ('seqlen', '<u4'), ('headlen', '<u4'), ('flags', '<u4'),
+                         ('seq', '<u4'), ('ts', '<i4'), ('tu', '<i4'), ('station_id', '<i2'), ('wid', '<i2'),
+                         ('ht', '<i2'), ('depth', '<i2'), ('hx', '<u2'), ('hy', '<u2'), ('str_num', '<u2'),
+                         ('reserved0', '<u2'), ('exposure', '<u4'), ('reserved2', '<u4'), ('text', 'S64')])
+
+
+def readPart(fd, buffer, offset):
+    """ Read the given part of a file into a buffer, with as many reads as it takes.
+
+    Arguments:
+        fd: [int] File descriptor.
+        buffer: [memoryview] Where the part goes, as long as the part.
+        offset: [int] Position of the part in the file.
+
+    Return:
+        [int] The number of bytes read, fewer than the buffer at the end of the file.
+    """
+
+    done = 0
+    while done < len(buffer):
+        n = os.preadv(fd, [buffer[done:]], offset + done)
+        if n == 0:
+            break
+        done += n
+
+    return done
+
+
+def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL):
+    """ Read consecutive frames from the current position of the file, with a few large reads at once. The
+        frames and their headers are those readFrame gives one frame at a time, but every read of a file on a busy
+        disk (e.g. the network file system of a recorder) waits in its queue, so a few large reads in flight
+        together take a fraction of the time of the many small reads, one after another, of readFrame.
+
+    Arguments:
+        fid: [file handle] File handle to the vid file, open in the 'rb' mode.
+        seqlen: [int] Size of one frame in bytes (from the header of the first frame).
+        n_frames: [int] Number of frames to read.
+
+    Keyword arguments:
+        parallel: [int] Most reads in flight together. READ_PARALLEL by default.
+
+    Return:
+        headers, frames: [ndarray] The headers (HEADER_DTYPE) and the frames (uint16, ht x wid each, with the
+            first row set to 0 as by readFrame) of the whole frames read, fewer than n_frames at the end of the
+            file. The file is left after them.
+    """
+
+    # The frames are read straight into the array, in parts of whole frames read at once
+    raw = np.empty((n_frames, seqlen//2), dtype=np.uint16)
+    start = fid.tell()
+    bounds = np.linspace(0, n_frames, min(parallel, n_frames) + 1).astype(np.int64)
+    parts = [(memoryview(raw[a:b]).cast('B'), start + int(a)*seqlen) for a, b in zip(bounds[:-1], bounds[1:])
+             if b > a]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(parts)) as executor:
+        sizes = list(executor.map(lambda part: readPart(fid.fileno(), *part), parts))
+
+    # Only the whole frames up to the first part which ended short (the end of the file) are kept
+    n_bytes = 0
+    for (buffer, _), size in zip(parts, sizes):
+        n_bytes += size
+        if size < len(buffer):
+            break
+    n_read = n_bytes//seqlen
+    fid.seek(start + n_read*seqlen)
+    if n_read == 0:
+        return np.zeros(0, dtype=HEADER_DTYPE), np.zeros((0, 0, 0), dtype=np.uint16)
+    raw = raw[:n_read]
+
+    # The headers are at the beginning of every frame (copied, as the first rows are cleared below)
+    headers = raw.view(np.uint8)[:, :HEADER_DTYPE.itemsize].copy().view(HEADER_DTYPE).ravel()
+
+    # The frames, with the first row (which holds the header) set to 0, as readFrame does
+    ht, wid = int(headers['ht'][0]), int(headers['wid'][0])
+    raw[:, :ht] = 0
+
+    return headers, raw.reshape(n_read, ht, wid)
+
+
+def setHeader(st, header):
+    """ Put the fields of one header read by readFrames into the given structure, as readFrame does.
+
+    Arguments:
+        st: [Vid structure]
+        header: [np.void] One header (HEADER_DTYPE).
+    """
+
+    for name in HEADER_DTYPE.names:
+        if name == 'text':
+            st.text = header['text'].decode("ascii").replace('\0', '')
+        else:
+            setattr(st, name, int(header[name]))
 
 
 

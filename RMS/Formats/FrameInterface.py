@@ -28,6 +28,8 @@ from RMS.Formats.FFfile import validFFName, filenameToDatetime
 from RMS.Formats.FFfile import getMiddleTimeFF, selectFFFrames
 from RMS.Formats.FRbin import read as readFR, validFRName
 from RMS.Formats.Vid import readFrame as readVidFrame
+from RMS.Formats.Vid import readFrames as readVidFrames
+from RMS.Formats.Vid import setHeader as setVidHeader
 from RMS.Formats.Vid import VidStruct
 from RMS.Formats.Vid import frameTimeModel as vidFrameTimeModel
 from RMS.Formats.Vid import repairFrameTime as repairVidFrameTime
@@ -1306,10 +1308,22 @@ class InputTypeUWOVid(InputType):
         file_pos = self.vid_file.tell()
         frame = readVidFrame(self.vid, self.vid_file, metadata_only=metadata_only)
         header_read = (frame is not None) or (metadata_only and (self.vid_file.tell() > file_pos))
+        self.correctFrameTime(header_read)
 
-        # A seconds field off by whole seconds is corrected from the frame counter (see Vid.frameTimeModel),
-        #   before frame_time_offset
-        if header_read:
+        return frame
+
+
+    def correctFrameTime(self, frame_read=True):
+        """ Correct the timestamp of the frame in self.vid: a seconds field off by whole seconds from the frame
+            counter (see Vid.frameTimeModel), then frame_time_offset.
+
+        Keyword arguments:
+            frame_read: [bool] Whether a frame (or its header) was read (at the end of the file only the offset
+                is applied). True by default.
+        """
+
+        # A seconds field off by whole seconds is corrected from the frame counter, before frame_time_offset
+        if frame_read:
             if repairVidFrameTime(self.vid, self.vid_time_model) != 0:
                 if not self.vid_repaired_frames:
                     log.info('Frames of {:s} with the seconds field of the timestamp off, corrected from the '
@@ -1318,7 +1332,48 @@ class InputTypeUWOVid(InputType):
 
         self.vid.ts, self.vid.tu = self.offsetUnixTime(self.vid.ts, self.vid.tu)
 
-        return frame
+
+    def loadFrameBlock(self, first_frame, n_frames):
+        """ Load consecutive frames with one read of the file. The frames and their times are those of loadFrame
+            and currentFrameTime one frame at a time, but the one large read is much faster where every read waits
+            on a busy disk (e.g. the network file system of a recorder which is also writing or being read).
+
+        Arguments:
+            first_frame: [int] First frame to load.
+            n_frames: [int] Number of frames to load.
+
+        Return:
+            frames, times: [list of ndarray], [list of datetime] The frames and their times, fewer than n_frames
+                at the end of the file.
+        """
+
+        self.vid_file.seek(first_frame*self.vidinfo.seqlen)
+        headers, raw_frames = readVidFrames(self.vid_file, self.vidinfo.seqlen, n_frames)
+
+        frames, times = [], []
+        for k in range(len(raw_frames)):
+
+            # The header and the time of the frame, as readNextFrame gives them
+            setVidHeader(self.vid, headers[k])
+            self.correctFrameTime()
+
+            # The frame as loadFrame gives it: binned, then flipped
+            frame = raw_frames[k]
+            if self.detection and (self.config.detection_binning_factor > 1):
+                frame = Image.binImage(frame, self.config.detection_binning_factor,
+                                       self.config.detection_binning_method)
+            if self.flipud:
+                frame = np.flipud(frame)
+
+            # The frame is the current one, and its time is kept for currentFrameTime
+            self.current_frame = first_frame + k
+            self.current_frame_time = unixTime2Date(self.vid.ts, self.vid.tu, dt_obj=True)
+            self.utime_frame_dict[self.current_frame] = (self.vid.ts, self.vid.tu)
+
+            frames.append(frame)
+            times.append(self.current_frame_time)
+
+        return frames, times
 
 
     def __init__(self, file_path, config, detection=False, chunk_frames=128, flipud=False):
