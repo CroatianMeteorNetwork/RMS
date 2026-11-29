@@ -47,7 +47,7 @@ import json
 from RMS.Misc import obfuscatePassword
 from RMS.Routines.GstreamerCapture import GstVideoFile, getStructureValue
 from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict
-from RMS.RawFrameSave import RawFrameSaver
+from RMS.RawFrameSave import RawFrameSaver, FrameSlots, slotCount
 from RMS.FrameStack import FrameStacker
 from RMS.FrameMetadata import NFIELDS as FRAME_META_FIELDS, fillRow as fillFrameMetaRow
 from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, runWithTimeout, AtomicFlag
@@ -329,36 +329,16 @@ class BufferedCapture(Process):
 
         # Raw-frame infrastructure: always create, even if save_frames=False
         self.raw_frame_saver = None    # avoids AttributeError in releaseRawArrays
-        self.shared_raw_array = None   # primary raw-frame buffer
-        self.shared_raw_array2 = None  # secondary raw-frame buffer
+        self.frame_slots = None        # the frames on their way to the saver (RMS.RawFrameSave.FrameSlots)
 
         # Saved frame = mean of this many consecutive frames centred on each save tick (RMS.FrameStack).
         # 1 = the single tick frame, as before
         self.frame_stack = max(1, int(getattr(self.config, 'frame_stack', 1)))
 
-        if self.config.save_frames:
-
-            # Frame saving block size - these many raw frames are written to buffer before saving to disk.
-            # Stacked frames are uint16 sums, so half as many keep the buffer the same size
-            self.num_raw_frames = 10 if self.frame_stack == 1 else 5
-
-            self.start_raw_time1 = Value('d', 0.0, lock=False)
-            self.start_raw_time2 = Value('d', 0.0, lock=False)
-            self.shared_timestamps_base = Array(ctypes.c_double, self.num_raw_frames)
-            self.shared_timestamps_base2 = Array(ctypes.c_double, self.num_raw_frames)
-
-            # Per-frame exposure record (RMSP SEI) of each buffered raw frame, for the
-            # metadata embedded in saved frames (RMS.FrameMetadata, config.save_frame_metadata)
-            self.shared_meta_base = Array(ctypes.c_double, self.num_raw_frames*FRAME_META_FIELDS)
-            self.shared_meta_base2 = Array(ctypes.c_double, self.num_raw_frames*FRAME_META_FIELDS)
-
-            # Stacked frames: how many frames each buffered sum holds, and the times of its first and
-            # last frame (None when frames are not stacked)
-            self.shared_stack_base = None
-            self.shared_stack_base2 = None
-            if self.frame_stack > 1:
-                self.shared_stack_base = Array(ctypes.c_double, self.num_raw_frames*3)
-                self.shared_stack_base2 = Array(ctypes.c_double, self.num_raw_frames*3)
+        # Saved frames go to the saver process one at a time, through a few shared slots that are
+        # made once the frame shape is known (initRawFrameArrays). Frames the saver was too far
+        # behind to take:
+        self.raw_frames_not_saved = 0
 
         # Initialize shared counter for dropped frames
         # lock=False: the capture child is the only writer (increments), the
@@ -2293,17 +2273,12 @@ class BufferedCapture(Process):
 
         # Clean up array resources
         self.current_raw_frame_shape = None
-        self.shared_raw_array = None
-        
-        # Safely delete shared memory arrays
-        for name in ("shared_raw_array_base", "shared_raw_array", "shared_raw_array_base2", "shared_raw_array2"):
-            if hasattr(self, name):
-                delattr(self, name)
+        self.frame_slots = None
 
 
     def initRawFrameArrays(self, frame_shape):
-        """Initialize raw frame arrays based on current frame shape.
-        
+        """Make the slots that carry saved frames to the saver, for the current frame shape.
+
         Arguments:
             frame_shape: tuple of frame dimensions
         """
@@ -2311,29 +2286,17 @@ class BufferedCapture(Process):
             # Clean up any existing arrays first
             self.releaseRawArrays()
 
-            # Calculate buffer size based on actual dimensions
-            if len(frame_shape) == 3:
-                buffer_size = self.num_raw_frames * frame_shape[0] * frame_shape[1] * frame_shape[2]
-                array_shape = (self.num_raw_frames, frame_shape[0], frame_shape[1], frame_shape[2])
-            else:
-                buffer_size = self.num_raw_frames * frame_shape[0] * frame_shape[1]
-                array_shape = (self.num_raw_frames, frame_shape[0], frame_shape[1])
+            # A few slots of one frame each (uint16 sums when frames are stacked)
+            n_slots = slotCount(getattr(self.config, 'frame_save_aligned_interval', None))
+            self.frame_slots = FrameSlots(n_slots, frame_shape,
+                                          dtype=np.uint8 if self.frame_stack == 1 else np.uint16,
+                                          stacked=self.frame_stack > 1)
 
-            log.debug("Creating shared arrays with shape: {}".format(array_shape))
-
-            # Initialize shared memory arrays (uint16 sums when frames are stacked)
-            ctype = ctypes.c_uint8 if self.frame_stack == 1 else ctypes.c_uint16
-            self.shared_raw_array_base = Array(ctype, buffer_size)
-            self.shared_raw_array = np.ctypeslib.as_array(self.shared_raw_array_base.get_obj())
-            self.shared_raw_array = self.shared_raw_array.reshape(array_shape)
-
-            self.shared_raw_array_base2 = Array(ctype, buffer_size)
-            self.shared_raw_array2 = np.ctypeslib.as_array(self.shared_raw_array_base2.get_obj())
-            self.shared_raw_array2 = self.shared_raw_array2.reshape(array_shape)
+            log.debug("Raw frame slots: {:d} of shape {}, {:.0f} MB".format(n_slots, tuple(frame_shape),
+                                                                           self.frame_slots.nbytes/1e6))
 
             # Store current array configuration
             self.current_raw_frame_shape = frame_shape
-            self.raw_array_shape = array_shape
             self.current_mode = self.daytime_mode.value if self.daytime_mode is not None else False
 
             return True
@@ -2416,31 +2379,18 @@ class BufferedCapture(Process):
 
             # Initialize raw frame handling if enabled
             if self.config.save_frames:
-                self.raw_frame_count = 0
-                
-                # Convert shared timestamp arrays to numpy arrays
-                self.sharedTimestamps = np.ctypeslib.as_array(self.shared_timestamps_base.get_obj())
-                self.sharedTimestamps2 = np.ctypeslib.as_array(self.shared_timestamps_base2.get_obj())
-                self.sharedMeta = np.ctypeslib.as_array(self.shared_meta_base.get_obj()).reshape(
-                    self.num_raw_frames, FRAME_META_FIELDS)
-                self.sharedMeta2 = np.ctypeslib.as_array(self.shared_meta_base2.get_obj()).reshape(
-                    self.num_raw_frames, FRAME_META_FIELDS)
 
                 # Burst stacking of the saved frames
                 self.frame_stacker = None
                 if self.frame_stack > 1:
-                    self.sharedStack = np.ctypeslib.as_array(self.shared_stack_base.get_obj()).reshape(self.num_raw_frames, 3)
-                    self.sharedStack2 = np.ctypeslib.as_array(self.shared_stack_base2.get_obj()).reshape(self.num_raw_frames, 3)
                     self.frame_stacker = FrameStacker(self.frame_stack, self.config.frame_save_aligned_interval,
                                                       self.config.fps, ref=self.sync_tick_reference)
                     log.info("Saved frames: mean of {:d} frames per tick, 16-bit PNG".format(self.frame_stack))
 
-                # Raw frame arrays will be initialized after we know the frame shape
-                self.shared_raw_array_base = None
-                self.shared_raw_array = None
-                self.shared_raw_array_base2 = None
-                self.shared_raw_array2 = None
+                # The frame slots will be made once we know the frame shape
+                self.frame_slots = None
                 self.raw_frame_saver = None
+                self.raw_frames_not_saved = 0
 
             # Initialize timestamp array for ft file buffer
             if self.config.save_frame_times:
@@ -2518,11 +2468,6 @@ class BufferedCapture(Process):
         sei_warmup = True
 
         last_frame_timestamp = False
-
-        # Setup additional timing variables for memory share with RawFrameSaver
-        if self.config.save_frames:
-            raw_buffer_one = True
-            first_raw_frame_timestamp = False
 
 
         # Run until stopped from the outside
@@ -2744,17 +2689,12 @@ class BufferedCapture(Process):
                     # Check if frame shape (color or grayscale) or capture mode changed (day or night)
                     if (save_frame.shape != self.current_raw_frame_shape) or \
                         (self.current_mode != (self.daytime_mode.value if self.daytime_mode is not None else False)) or \
-                        (self.shared_raw_array is None):
+                        (self.frame_slots is None):
 
                         log.info("Frame shape/mode changed, reinitializing arrays...")
 
-                        # First signal the raw frame saver to finish saving current block
-                        if raw_buffer_one:
-                            self.start_raw_time1.value = first_raw_frame_timestamp
-                        else:
-                            self.start_raw_time2.value = first_raw_frame_timestamp
-
-                        # Clean up existing frame saver before creating a new one
+                        # Stop the existing frame saver before creating a new one: the frames it
+                        # has not saved yet are saved on the way (RawFrameSaver.stop)
                         if hasattr(self, 'raw_frame_saver') and self.raw_frame_saver:
                             log.info("Cleaning up existing raw frame saver before mode change")
                             self.releaseRawArrays()
@@ -2764,77 +2704,30 @@ class BufferedCapture(Process):
 
                         else:
                             # Initialize new frame saver
-                            # Pass the multiprocessing.Array base objects (not numpy views), so the
-                            # saver rebuilds its own views over the same shared memory under
-                            # forkserver/spawn (a view would pickle by value and disconnect it).
-                            self.raw_frame_saver = RawFrameSaver(
-                                self.saved_frames_dir,
-                                self.shared_raw_array_base, self.start_raw_time1,
-                                self.shared_raw_array_base2, self.start_raw_time2,
-                                self.shared_timestamps_base, self.shared_timestamps_base2,
-                                self.daytime_mode.value,
-                                self.config,
-                                self.raw_array_shape,
-                                metaArray1=self.shared_meta_base, metaArray2=self.shared_meta_base2,
-                                stackArray1=self.shared_stack_base, stackArray2=self.shared_stack_base2
-                            )
+                            self.raw_frame_saver = RawFrameSaver(self.saved_frames_dir, self.frame_slots,
+                                                                 self.daytime_mode.value, self.config)
                             self.raw_frame_saver.start()
-                            self.raw_frame_count = 0
                             log.info("Successfully reinitialized raw frame handling")
 
 
-                    # reset start time values everytime the buffers are switched
-                    if self.raw_frame_count == 0:
+                    # Hand the frame to the saver, with its exposure record and, for a stack, how
+                    # many frames it holds and their time span. It is copied into a free slot and
+                    # saved right away; with every slot still waiting (a saver stuck on the disk
+                    # for the whole backlog) the frame is dropped rather than capture held up
+                    if self.frame_slots is not None:
 
-                        if raw_buffer_one:
-                            self.start_raw_time1.value = 0
-                        else:
-                            self.start_raw_time2.value = 0
+                        taken = self.frame_slots.put(
+                            save_frame, save_ts,
+                            fill_meta=lambda row, meta=save_meta: fillFrameMetaRow(row, meta),
+                            stack=None if save_stack is None else (save_stack.count, save_stack.t_first,
+                                                                   save_stack.t_last))
 
-                        # Always set first raw frame timestamp in the beginning of the block
-                        first_raw_frame_timestamp = save_ts
-
-
-                    # Write raw frame and timestamp to one of the two corresponding buffers
-                    # Use appropriate indexing based on frame dimensions
-                    if len(save_frame.shape) == 3:
-                        # Color frame - use 4D indexing
-                        if raw_buffer_one:
-                            self.shared_raw_array[self.raw_frame_count, :, :, :] = save_frame
-                            self.sharedTimestamps[self.raw_frame_count] = save_ts
-                        else:
-                            self.shared_raw_array2[self.raw_frame_count, :, :, :] = save_frame
-                            self.sharedTimestamps2[self.raw_frame_count] = save_ts
-                    else:
-                        # Grayscale frame - use 3D indexing
-                        if raw_buffer_one:
-                            self.shared_raw_array[self.raw_frame_count, :, :] = save_frame
-                            self.sharedTimestamps[self.raw_frame_count] = save_ts
-                        else:
-                            self.shared_raw_array2[self.raw_frame_count, :, :] = save_frame
-                            self.sharedTimestamps2[self.raw_frame_count] = save_ts
-
-                    # ...and this frame's exposure record (empty row when there is none)
-                    fillFrameMetaRow((self.sharedMeta if raw_buffer_one else self.sharedMeta2)[self.raw_frame_count],
-                                     save_meta)
-
-                    # ...and for a stack, how many frames it holds and their time span
-                    if save_stack is not None:
-                        (self.sharedStack if raw_buffer_one else self.sharedStack2)[self.raw_frame_count] = \
-                            (save_stack.count, save_stack.t_first, save_stack.t_last)
-
-                    self.raw_frame_count += 1
-
-                    # switch buffers arrays every (self.num_raw_frames) frames
-                    if self.raw_frame_count == self.num_raw_frames:
-
-                        if raw_buffer_one:
-                            self.start_raw_time1.value = first_raw_frame_timestamp
-                        else:
-                            self.start_raw_time2.value = first_raw_frame_timestamp
-                        
-                        self.raw_frame_count = 0
-                        raw_buffer_one = not raw_buffer_one
+                        if not taken:
+                            self.raw_frames_not_saved += 1
+                            n = self.raw_frames_not_saved
+                            if (n <= 3) or (n % 100 == 0):
+                                log.warning("Raw frame not saved, the frame saver is behind by all {:d} slots "
+                                            "({:d} frames not saved so far)".format(self.frame_slots.n_slots, n))
 
 
                 # If the end of the video file was reached, stop the capture

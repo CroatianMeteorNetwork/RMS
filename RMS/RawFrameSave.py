@@ -18,84 +18,249 @@ from __future__ import print_function, division, absolute_import
 
 import os
 import sys
+import ctypes
 import traceback
 import time
 import multiprocessing
-from math import floor
+from math import ceil, floor
 
 import cv2
 import numpy as np
 
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
-from RMS.Misc import mkdirP, setParentDeathSignal, AtomicFlag, stableDoubleRead
+from RMS.Misc import mkdirP, setParentDeathSignal, AtomicFlag
 from RMS.HighlightRebuild import rebuildGreen, rebuildGreenInvert
-from RMS.FrameMetadata import NFIELDS as META_FIELDS, rowToDict, writeImage, greenCeiling
+from RMS.FrameMetadata import NFIELDS as META_FIELDS, fillRow, rowToDict, writeImage, greenCeiling
 from RMS.FrameStack import STACK_SCALE, stackToImage
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
 
 
+# A saved frame is handed from the capture process to the saver process as soon as it is taken.
+# The slots between them only have to outlast a pause of the saver (a disk or writeback stall):
+# this many seconds of frames, within the slot count limits. One 1080p colour frame is 6 MB
+# (12 MB as a 16-bit stack), so the default 5 s interval holds 4 slots, 25-50 MB.
+SLOT_BACKLOG_S = 20.0
+SLOTS_MIN, SLOTS_MAX = 2, 8
+
+# The saver looks for a new frame this often (seconds): what a frame waits before it is encoded
+SLOT_POLL_S = 0.05
+
+# The saver's summary line in the log, every this many seconds
+SUMMARY_EVERY_S = 300.0
+
+# stop() waits this long for the saver process to finish the frame it is writing
+STOP_WAIT_S = 4.0
+
+
+def slotCount(interval):
+    """ How many frame slots to keep for frames saved every `interval` seconds. """
+
+    try:
+        interval = float(interval)
+    except (TypeError, ValueError):
+        interval = 0.0
+
+    if not interval > 0:
+        return SLOTS_MAX
+
+    return int(min(SLOTS_MAX, max(SLOTS_MIN, ceil(SLOT_BACKLOG_S/interval))))
+
+
+class FrameSlots(object):
+    """ The frames on their way from the capture process to the saver process: a few slots in
+        shared memory, each holding one frame with its timestamp, exposure record and stack row.
+
+        One writer (capture: put) and one reader (the saver: take, done), without locks: a
+        process killed mid-way cannot leave one held (see RMS.Misc.AtomicFlag). Each slot has a
+        state, a double: 0 free, t > 0 a frame of time t waiting to be saved, -t that frame being
+        saved. The writer fills a free slot and stores its state last; the reader only looks at
+        slots whose state it read twice the same (a torn 32-bit read cannot repeat), and frees a
+        slot once its file is written. So a slot is touched by one side at a time.
+
+        When no slot is free the frame is not taken (put returns False): the saver has been stuck
+        for the whole backlog, and capture must not wait for it.
+    """
+
+    def __init__(self, n_slots, frame_shape, dtype=np.uint8, stacked=False):
+        """
+        Arguments:
+            n_slots: [int] Number of slots (slotCount).
+            frame_shape: [tuple] Shape of one frame, (h, w) or (h, w, channels).
+
+        Keyword arguments:
+            dtype: numpy.uint8, or numpy.uint16 for stacks (sums of frames, RMS.FrameStack).
+            stacked: [bool] Frames are stacks: each slot also carries (frame count, first frame
+                time, last frame time).
+        """
+
+        self.n_slots = int(n_slots)
+        self.frame_shape = tuple(int(x) for x in frame_shape)
+        self.dtype = np.dtype(dtype)
+        ctype = ctypes.c_uint16 if self.dtype == np.uint16 else ctypes.c_uint8
+
+        # multiprocessing.Array BASE objects: they reach the saver process by inheritance under
+        # fork, spawn and forkserver alike. The numpy views are built per process (_views)
+        self.state_base = multiprocessing.Array(ctypes.c_double, self.n_slots, lock=False)
+        self.frames_base = multiprocessing.Array(ctype, self.n_slots*int(np.prod(self.frame_shape)), lock=False)
+        self.meta_base = multiprocessing.Array(ctypes.c_double, self.n_slots*META_FIELDS, lock=False)
+        self.stack_base = multiprocessing.Array(ctypes.c_double, self.n_slots*3, lock=False) if stacked else None
+
+        self._v = None
+        self._next = 0
+
+
+    def __getstate__(self):
+        # A numpy view pickles by value and would disconnect from the shared memory
+        d = dict(self.__dict__)
+        d['_v'] = None
+        return d
+
+
+    def _views(self):
+        if self._v is None:
+            state = np.ctypeslib.as_array(self.state_base)
+            frames = np.ctypeslib.as_array(self.frames_base).reshape((self.n_slots,) + self.frame_shape)
+            meta = np.ctypeslib.as_array(self.meta_base).reshape(self.n_slots, META_FIELDS)
+            stack = None if self.stack_base is None else np.ctypeslib.as_array(self.stack_base).reshape(self.n_slots, 3)
+            self._v = (state, frames, meta, stack)
+        return self._v
+
+
+    @property
+    def nbytes(self):
+        """ Size of the frame slots in bytes. """
+        return self.n_slots*int(np.prod(self.frame_shape))*self.dtype.itemsize
+
+
+    def _state(self, i):
+        """ A slot's state, read until two reads agree. """
+        state = self._views()[0]
+        v2 = float(state[i])
+        for _ in range(3):
+            v1 = float(state[i])
+            v2 = float(state[i])
+            if v1 == v2:
+                break
+        return v2
+
+
+    def put(self, frame, timestamp, fill_meta=None, stack=None):
+        """ Capture side: hand over one frame. The frame is copied into a free slot.
+
+        Arguments:
+            frame: [ndarray] The frame (or the stack's sum), of the slots' shape and dtype.
+            timestamp: [float] Its time, > 0.
+
+        Keyword arguments:
+            fill_meta: function(row) that writes the frame's exposure record into the slot's
+                row (RMS.FrameMetadata.fillRow), or None for a frame without one.
+            stack: (frame count, first frame time, last frame time) of a stack, or None.
+
+        Return:
+            [bool] False when every slot is still waiting for the saver: the frame is not taken.
+        """
+
+        state, frames, meta, stack_rows = self._views()
+
+        for k in range(self.n_slots):
+            i = (self._next + k) % self.n_slots
+            if state[i] == 0:
+                break
+        else:
+            return False
+
+        frames[i] = frame
+        if fill_meta is not None:
+            fill_meta(meta[i])
+        else:
+            fillRow(meta[i], None)
+        if stack_rows is not None:
+            stack_rows[i] = stack if stack is not None else (0, 0, 0)
+
+        # Stored last: from here the slot is the saver's
+        state[i] = float(timestamp)
+        self._next = (i + 1) % self.n_slots
+
+        return True
+
+
+    def take(self):
+        """ Saver side: the waiting frame with the earliest time, marked as being saved.
+
+        Return:
+            [int] Its slot, or None when no frame is waiting.
+        """
+
+        best, best_t = None, 0.0
+        for i in range(self.n_slots):
+            t = self._state(i)
+            if t > 0 and (best is None or t < best_t):
+                best, best_t = i, t
+
+        if best is not None:
+            self._views()[0][best] = -best_t
+
+        return best
+
+
+    def item(self, i):
+        """ (frame, timestamp, meta row, stack row or None) of a slot, as saveFramesToDisk takes
+            them. The frame is a view of the slot; the rows are copies. """
+
+        state, frames, meta, stack_rows = self._views()
+
+        return (frames[i], abs(self._state(i)), meta[i].copy(), None if stack_rows is None else stack_rows[i].copy())
+
+
+    def done(self, i):
+        """ Saver side: the slot's frame is on disk, the slot is free again. """
+        self._views()[0][i] = 0.0
+
+
+    def waiting(self):
+        """ The slots holding a frame not yet taken by the saver, earliest first. """
+        t = [(self._state(i), i) for i in range(self.n_slots)]
+        return [i for ti, i in sorted(t) if ti > 0]
+
+
+    def inProgress(self):
+        """ The slots whose frame the saver has taken and not finished. """
+        return [i for i in range(self.n_slots) if self._state(i) < 0]
+
+
 class RawFrameSaver(multiprocessing.Process):
-    """Save list of numpy arrays (raw video frames).
+    """ Saves the frames the capture process hands over (FrameSlots) as image files, each as soon
+        as it arrives. The encoding takes a few tenths of a second per frame, which is why it is
+        not done in the capture loop.
     """
 
     running = False
-    
-    def __init__(self, saved_frames_dir, array1, start_time1, array2, start_time2, tsArray1, tsArray2, daytime_mode, config, raw_array_shape,
-                 metaArray1=None, metaArray2=None, stackArray1=None, stackArray2=None):
+
+    def __init__(self, saved_frames_dir, slots, daytime_mode, config):
         """
 
         Arguments:
             saved_frames_dir: directory to save raw frames to
-            array1: multiprocessing.Array base for the first raw-frame buffer (shared memory)
-            start_time1: float in shared memory that holds time of first raw frame in array1
-            array2: multiprocessing.Array base for the second raw-frame buffer
-            start_time1: float in shared memory that holds time of first raw frame in array2
-            tsArray1: multiprocessing.Array base for the first timestamp buffer
-            tsArray2: multiprocessing.Array base for the second timestamp buffer
-            config: configuration class
+            slots: [FrameSlots] The shared slots the capture process puts the frames into. Uint16
+                slots hold stacks (config.frame_stack), saved as 16-bit PNG means (RMS.FrameStack).
+                The exposure record carried with each frame (RMS.FrameMetadata rows) is embedded
+                in the saved image when config.save_frame_metadata is on.
             daytime_mode: [bool] True if the camera is in daytime mode, False if in nightime mode
-            raw_array_shape: [tuple] Shape of the raw-frame buffer, used to rebuild the numpy view.
-
-        Keyword arguments:
-            metaArray1, metaArray2: multiprocessing.Array bases of the per-frame exposure records
-                (RMS.FrameMetadata rows), or None. Embedded in the saved images when
-                config.save_frame_metadata is on.
-            stackArray1, stackArray2: multiprocessing.Array bases of (frame count, first frame time,
-                last frame time) per buffered frame when the frames are stacks (config.frame_stack):
-                the buffers then hold uint16 sums, saved as 16-bit PNG means (RMS.FrameStack). None
-                for single frames.
+            config: configuration class
 
         """
 
         super(RawFrameSaver, self).__init__()
 
         self.saved_frames_dir = saved_frames_dir
-        # array1/array2 and the timestamp arrays are multiprocessing.Array BASE objects (picklable
-        # across forkserver/spawn). The numpy views over them are rebuilt in run() so they stay
-        # backed by the same shared memory the capture process writes into.
-        self.array1_base = array1
-        self.array2_base = array2
-        self.timeStamps1_base = tsArray1
-        self.timeStamps2_base = tsArray2
-        self.raw_array_shape = raw_array_shape
-        self.array1 = None
-        self.array2 = None
-        self.timeStamps1 = None
-        self.timeStamps2 = None
-        self.meta1_base = metaArray1
-        self.meta2_base = metaArray2
-        self.meta1 = None
-        self.meta2 = None
-        self.stack1_base = stackArray1
-        self.stack2_base = stackArray2
-        self.stack1 = None
-        self.stack2 = None
-        self.start_time1 = start_time1
-        self.start_time2 = start_time2
+        self.slots = slots
         self.daytime_mode = daytime_mode
         self.config = config
+
+        # What the summary line reports (see saveFramesToDisk and run)
+        self._stats = None
 
         self.total_saved_frames = 0
         self.day_of_year = time.strftime("%j", time.gmtime())
@@ -118,8 +283,8 @@ class RawFrameSaver(multiprocessing.Process):
         self.parent_pid = os.getpid()
 
 
-    def saveFramesToDisk(self, frametimes, daytime_mode=False):
-        """Saves a block of raw image frames to disk with timestamp-based filenames.
+    def saveFramesToDisk(self, frametimes, daytime_mode=False, summarize=True):
+        """Saves raw image frames to disk with timestamp-based filenames.
 
         This method calculates each filename using station ID, the UTC date
         and time from the timestamp, and the milliseconds part of the timestamp
@@ -133,14 +298,19 @@ class RawFrameSaver(multiprocessing.Process):
 
         Arguments
         ---------
-            frametimes : [List] list of (frame, timestamp) pairs of corresponding frames and timestamps
+            frametimes : [List] list of (frame, timestamp, meta row or None, stack row or None)
+
+        Keyword arguments
+        -----------------
+            summarize : [bool] Log what was saved and rebuilt in this call (True by default). The
+                saver process saves one frame per call and passes False: the figures are then
+                added to its running totals, logged every SUMMARY_EVERY_S (logSummary).
         """
 
-        # Log block-level summary with day/night mode
         frame_count = sum(1 for item in frametimes if item[1] != 0)
-        if frame_count > 0:
+        if summarize and frame_count > 0:
             mode_str = "day" if daytime_mode else "night"
-            log.info("Saving block of %d raw frames to disk (%s mode)", frame_count, mode_str)
+            log.info("Saving %d raw frames to disk (%s mode)", frame_count, mode_str)
 
         # Daytime highlight rebuild (config.day_highlight_rebuild, off by default): frames whose
         # green sits on a clip plateau below full scale (WB gains scaled down by podcontrol's WB
@@ -282,164 +452,153 @@ class RawFrameSaver(multiprocessing.Process):
 
             self.total_saved_frames += 1
 
+        if not summarize:
+            st = self._stats
+            if st is not None:
+                st["frames"] += frame_count
+                st["meta"] += n_meta
+                st["rebuilt"] += len(rebuilt)
+                if rebuilt:
+                    st["last_rebuilt"] = rebuilt[-1]
+                    st["clipped"] = max([st["clipped"]] + [r["clipped"] for r in rebuilt])
+            return
+
         if embed and frame_count > 0 and n_meta < frame_count:
             log.debug("Frame metadata embedded in %d of %d frames (no exposure record for the rest)", n_meta, frame_count)
 
         if rebuilt:
-            last = rebuilt[-1]
-            if last.get("method") == "invert":
-                detail = "plane G = %.2f R + %.2f B, record ceiling %d" % (last["k_r"], last["k_b"], last["ceiling"])
-            else:
-                detail = "ratios %s kR %.2f kB %.2f" % (last["ratios"], last["k_r"], last["k_b"])
-            log.info("Highlight rebuild (%s): %d of %d frames (green plateau %d, %.1f%% clipped max, %s)",
-                     last.get("method", "chroma"), len(rebuilt), frame_count, last["plateau"],
-                     100*max(r["clipped"] for r in rebuilt), detail)
+            self._logRebuilt(rebuilt[-1], len(rebuilt), frame_count, max(r["clipped"] for r in rebuilt))
 
 
     @staticmethod
-    def _block(frames, timestamps, meta, stack=None):
-        """ [(frame, timestamp, meta row or None, stack row or None)] of one buffer. The meta and
-            stack rows are copied (the capture process reuses them), the frames are views as before. """
-        n = len(timestamps)
-        meta = [None]*n if meta is None else [m.copy() for m in meta]
-        stack = [None]*n if stack is None else [r.copy() for r in stack]
-        return [(f, ts, m, r) for f, ts, m, r in zip(frames, timestamps, meta, stack)]
+    def _logRebuilt(last, n_rebuilt, frame_count, clipped):
+        if last.get("method") == "invert":
+            detail = "plane G = %.2f R + %.2f B, record ceiling %d" % (last["k_r"], last["k_b"], last["ceiling"])
+        else:
+            detail = "ratios %s kR %.2f kB %.2f" % (last["ratios"], last["k_r"], last["k_b"])
+        log.info("Highlight rebuild (%s): %d of %d frames (green plateau %d, %.1f%% clipped max, %s)",
+                 last.get("method", "chroma"), n_rebuilt, frame_count, last["plateau"], 100*clipped, detail)
 
-    def ensureViews(self):
-        """ Build numpy views over the shared multiprocessing.Array bases if not already built.
 
-        Both the capture process (which calls stop() to flush tail-end frames) and this saver
-        process (run()) need a view backed by the same shared memory. Under forkserver/spawn a
-        numpy view cannot be inherited or pickled, so each process builds its own view from the
-        shared base here. Idempotent.
-        """
-        if self.array1 is None:
-            self.array1 = np.ctypeslib.as_array(self.array1_base.get_obj()).reshape(self.raw_array_shape)
-            self.array2 = np.ctypeslib.as_array(self.array2_base.get_obj()).reshape(self.raw_array_shape)
-            self.timeStamps1 = np.ctypeslib.as_array(self.timeStamps1_base.get_obj())
-            self.timeStamps2 = np.ctypeslib.as_array(self.timeStamps2_base.get_obj())
-            n = self.raw_array_shape[0]
-            if self.meta1_base is not None and self.meta2_base is not None:
-                self.meta1 = np.ctypeslib.as_array(self.meta1_base.get_obj()).reshape(n, META_FIELDS)
-                self.meta2 = np.ctypeslib.as_array(self.meta2_base.get_obj()).reshape(n, META_FIELDS)
-            if self.stack1_base is not None and self.stack2_base is not None:
-                self.stack1 = np.ctypeslib.as_array(self.stack1_base.get_obj()).reshape(n, 3)
-                self.stack2 = np.ctypeslib.as_array(self.stack2_base.get_obj()).reshape(n, 3)
+    def _resetStats(self):
+        self._stats = {"since": time.time(), "frames": 0, "meta": 0, "rebuilt": 0, "last_rebuilt": None,
+                       "clipped": 0.0, "save_s": 0.0, "save_max_s": 0.0, "wait_max_s": 0.0}
+
+
+    def logSummary(self):
+        """ One line for the frames saved since the last one: how many, how long a save took, how
+            long a frame waited for the saver, and the highlight rebuilds. """
+
+        st = self._stats
+        if st is None or not st["frames"]:
+            self._resetStats()
+            return
+
+        log.info("Saved %d raw frames in %.0f s (%s mode): %.2f s per frame, %.2f s the longest; "
+                 "a frame waited %.2f s at most", st["frames"], time.time() - st["since"],
+                 "day" if self.daytime_mode else "night", st["save_s"]/st["frames"], st["save_max_s"],
+                 st["wait_max_s"])
+
+        if getattr(self.config, 'save_frame_metadata', False) and st["meta"] < st["frames"]:
+            log.debug("Frame metadata embedded in %d of %d frames (no exposure record for the rest)",
+                      st["meta"], st["frames"])
+
+        if st["rebuilt"]:
+            self._logRebuilt(st["last_rebuilt"], st["rebuilt"], st["frames"], st["clipped"])
+
+        self._resetStats()
 
 
     def stop(self):
-        """ Stop saving frames.
+        """ Stop saving frames. Called in the capture process, on shutdown and on every day/night
+            mode switch: the saver process finishes the frame it is writing and exits, and the
+            frames still waiting in the slots are saved here.
         """
 
         self.exit.set()
         log.debug('Raw frame saver exit flag set')
 
-        # Build views over the shared buffers in this (capture) process so the tail-end flush
-        # reads the same shared memory the saver process wrote into. ensureViews() rebuilds
-        # from the persistent mp.Array bases, so the views are non-None here even after a
-        # previous stop() nulled them (idempotent across the twice-daily mode switches).
-        self.ensureViews()
+        slots = getattr(self, 'slots', None)
+        if slots is None:
+            log.debug('Raw frame saver slots already released - nothing to flush')
+            return
 
-        # Flush any frames whose TS array still has data.
-        #
-        # Defensive read: BufferedCapture.releaseRawArrays() calls stop() both on shutdown AND
-        # on every day/night mode switch. Guard against a released/None buffer so a teardown
-        # path can never zip None ("TypeError: 'NoneType' object is not iterable"), which RMS
-        # would otherwise log as a traceback on a perfectly healthy station (twice a day, per
-        # camera). There is nothing to flush in that case.
-        array1 = getattr(self, 'array1', None)
-        array2 = getattr(self, 'array2', None)
-        timestamps1 = getattr(self, 'timeStamps1', None)
-        timestamps2 = getattr(self, 'timeStamps2', None)
+        # Let the saver process finish its frame, so that the flush below is the only one taking
+        # frames from the slots. A process that was never started, or has died, is not waited for
+        t_beg = time.monotonic()
+        while (not self.run_exited.is_set()) and (time.monotonic() - t_beg < STOP_WAIT_S):
+            try:
+                if (self.pid is None) or (not self.is_alive()):
+                    break
+            except (AssertionError, ValueError):
+                break                           # not this process's child: nothing to tell from
+            time.sleep(0.05)
 
-        if array1 is None and array2 is None:
-            log.debug('Raw frame saver buffers already released - '
-                      'nothing to flush')
+        busy = slots.inProgress()
+        if busy:
+            # Still being written by a saver stuck on the disk, or lost with a saver that died
+            log.warning("%d raw frame(s) taken by the frame saver were not finished", len(busy))
 
         leftovers = []
-        if (array1 is not None) and (timestamps1 is not None):
-            for frame, ts, meta, stack in self._block(array1, timestamps1, getattr(self, 'meta1', None),
-                                                      getattr(self, 'stack1', None)):
-                if ts: leftovers.append((frame.copy(), float(ts), meta, stack))
-        if (array2 is not None) and (timestamps2 is not None):
-            for frame, ts, meta, stack in self._block(array2, timestamps2, getattr(self, 'meta2', None),
-                                                      getattr(self, 'stack2', None)):
-                if ts: leftovers.append((frame.copy(), float(ts), meta, stack))
+        for i in slots.waiting():
+            frame, ts, meta, stack = slots.item(i)
+            leftovers.append((i, (frame.copy(), ts, meta, stack)))
+
         if leftovers:
             log.info("Flushing %d tail-end raw frames before shutdown", len(leftovers))
-            self.saveFramesToDisk(leftovers, self.daytime_mode)
+            self.saveFramesToDisk([item for _, item in leftovers], self.daytime_mode)
 
-            # mark buffers consumed so run() won’t resave them
-            if timestamps1 is not None:
-                timestamps1.fill(0)
-            if timestamps2 is not None:
-                timestamps2.fill(0)
-            self.start_time1.value = 0
-            self.start_time2.value = 0
+            # Free the slots so that nothing saves them again
+            for i, _ in leftovers:
+                slots.done(i)
 
-        # Free shared memory after the raw frame saver is done
-        try:
-            log.debug('Freeing frame buffers in raw frame saver...')
-            self.array1 = None
-            self.array2 = None
-            self.timeStamps1 = None
-            self.timeStamps2 = None
+        # Drop this process's reference to the shared memory
+        self.slots = None
 
-        except Exception as e:
-            log.debug('Freeing raw frame buffers failed with error:' + repr(e))
-            log.debug(repr(traceback.format_exception(*sys.exc_info())))
-    
 
     def start(self):
         """ Start raw frame saving.
         """
-        
+
         super(RawFrameSaver, self).start()
-    
+
 
     def run(self):
-        """ Retrieve raw frames from shared array and save them.
+        """ Save each frame the capture process hands over, as it arrives.
         """
 
         # Die if our parent BufferedCapture dies (e.g. watchdog force-kill). Without this
-        # the orphaned saver loops forever on a shared exit Event that is never set,
-        # leaking its inherited ~450 MB buffer; hundreds accumulate and OOM the box.
+        # the orphaned saver loops forever on a shared exit flag that is never set,
+        # holding its frame slots; hundreds accumulated and ran the box out of memory.
         # Set as early as possible. Note that under forkserver this fires on the wrong
-        # parent's death, which is why the os.kill() liveness probe in the wait loop below
+        # parent's death, which is why the os.kill() liveness probe in the loop below
         # complements it.
         setParentDeathSignal()
 
         # Re-establish logging and signal handling in the child (no-op under 'fork')
         initChildProcess(self.logging_queue, self.config)
 
-        # Rebuild numpy views over the shared raw-frame and timestamp buffers in this process.
-        # Under forkserver/spawn the views cannot be inherited, so build them here from the
-        # shared multiprocessing.Array base objects (same memory the capture process writes).
-        self.ensureViews()
+        slots = self.slots
+        self._resetStats()
+        last_probe = time.monotonic()
 
         try:
-            # Repeat until the raw frame saver is killed from the outside
+            # Repeat until the raw frame saver is stopped from the outside
             while not self.exit.is_set():
 
-                # Block until the raw frames are available
-                while (self.start_time1.value == 0) and (self.start_time2.value == 0):
+                i = slots.take()
 
-                    # Exit function if process was stopped from the outside
-                    if self.exit.is_set():
-
-                        log.debug('Raw frame saver run exit')
-                        self.run_exited.set()
-
-                        return None
+                if i is None:
 
                     # Forkserver-safe orphan guard: if the logical parent (BufferedCapture)
-                    # is gone, our exit Event will never be set, so self-terminate instead
-                    # of spinning here forever holding the frame buffer. Complements
+                    # is gone, our exit flag will never be set, so self-terminate instead
+                    # of spinning here forever holding the frame slots. Complements
                     # PR_SET_PDEATHSIG (which doesn't fire correctly under forkserver).
                     # POSIX only: on Windows signal 0 is CTRL_C_EVENT, so os.kill(pid, 0)
                     # is not a liveness probe there. ProcessLookupError (ESRCH) rather than
                     # OSError, so an EPERM on a live parent isn't mistaken for death.
-                    if os.name == 'posix':
+                    if (os.name == 'posix') and (time.monotonic() - last_probe >= 0.1):
+                        last_probe = time.monotonic()
                         try:
                             os.kill(self.parent_pid, 0)
                         except ProcessLookupError:
@@ -448,63 +607,35 @@ class RawFrameSaver(multiprocessing.Process):
                             self.run_exited.set()
                             return None
 
-                    time.sleep(0.1)
+                    if time.time() - self._stats["since"] >= SUMMARY_EVERY_S:
+                        self.logSummary()
 
-                raw_buffer_one = True
-
-                # Stable reads - see Compression: torn 32-bit reads of the
-                # 0 -> t transition must not be accepted as timestamps
-                start_time1_val = stableDoubleRead(self.start_time1)
-                start_time2_val = stableDoubleRead(self.start_time2)
-
-                if start_time1_val > 0:
-
-                    # Retrieve time of first frame
-                    startTime = float(start_time1_val)
-
-                    # Copy raw (frames, timestamps)
-                    # Clear out the timestamp array so it can be used by 
-                    # saveFramesToDisk to halt
-                    frametimes = self._block(self.array1, self.timeStamps1, self.meta1, self.stack1)
-                    self.timeStamps1.fill(0)
-                    raw_buffer_one = True
-
-                elif start_time2_val > 0:
-
-                    # Retrieve time of first frame
-                    startTime = float(start_time2_val)
-
-                    # Copy raw (frames, timestamps)
-                    # Clear out the timestamp array so it can be used by 
-                    # saveFramesToDisk to halt
-                    frametimes = self._block(self.array2, self.timeStamps2, self.meta2, self.stack2)
-                    self.timeStamps2.fill(0)
-                    raw_buffer_one = False
-
-                else:
-
-                    # Wait until data is available
-                    log.debug("Raw frame saver waiting for frames...")
-                    time.sleep(0.1)
+                    time.sleep(SLOT_POLL_S)
                     continue
-                
-                log.debug("Saving raw frame block with start time at: {:s}".format(str(startTime)))
 
+                item = slots.item(i)
                 t = time.time()
 
-                # Run the frame block save
-                self.saveFramesToDisk(frametimes, self.daytime_mode)
+                self.saveFramesToDisk([item], self.daytime_mode, summarize=False)
 
-                # Once the frame saving is done, tell the capture thread to keep filling the buffer
-                if raw_buffer_one:
-                    self.start_time1.value = 0
-                else:
-                    self.start_time2.value = 0
+                # The frame is on disk: the slot is the capture process's again
+                slots.done(i)
 
-                log.debug("Raw frame block saving time: {:.3f} s".format(time.time() - t))
+                dt = time.time() - t
+                st = self._stats
+                st["save_s"] += dt
+                st["save_max_s"] = max(st["save_max_s"], dt)
 
+                # How long the frame waited: from when the capture process had it to when the saver
+                # took it. (For a single frame that is its own time; a stack is handed over after
+                # its last frame.) Only meaningful with the clock the frames are stamped with
+                t_ready = item[3][2] if (item[3] is not None and item[3][0] > 0) else item[1]
+                st["wait_max_s"] = max(st["wait_max_s"], t - float(t_ready))
+
+                log.debug("Raw frame saving time: {:.3f} s".format(dt))
+
+            self.logSummary()
             log.debug('Raw frame saver run exit')
-            time.sleep(1.0)
             self.run_exited.set()
 
         except KeyboardInterrupt:

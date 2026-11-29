@@ -179,37 +179,26 @@ def testSaverRebuildsSixteenBitHighlightsThroughEightBit(tmp_path):
 
 def testSaverProcessOnSharedStackBuffers(tmp_path):
     """ The capture -> saver path over shared memory, laid out as BufferedCapture lays it out for stacks. """
-    import ctypes
-    from multiprocessing import Array, Value
     from RMS.ConfigReader import Config
-    from RMS.FrameMetadata import NFIELDS, fillRow
+    from RMS.RawFrameSave import FrameSlots
 
     n, shape = 5, (12, 16, 3)
     config = Config()
     config.stationID, config.frame_file_type, config.save_frame_metadata = "XX0001", "jpg", False
-    bases = [Array(ctypes.c_uint16, n*int(np.prod(shape))) for _ in range(2)]
-    stamps = [Array(ctypes.c_double, n) for _ in range(2)]
-    metas = [Array(ctypes.c_double, n*NFIELDS) for _ in range(2)]
-    stacks = [Array(ctypes.c_double, n*3) for _ in range(2)]
-    starts = [Value('d', 0.0, lock=False) for _ in range(2)]
-    saver = RawFrameSaver(str(tmp_path), bases[0], starts[0], bases[1], starts[1], stamps[0], stamps[1], False, config,
-                          (n,) + shape, metaArray1=metas[0], metaArray2=metas[1], stackArray1=stacks[0], stackArray2=stacks[1])
+    slots = FrameSlots(2, shape, dtype=np.uint16, stacked=True)
+    saver = RawFrameSaver(str(tmp_path), slots, False, config)
     saver.start()
     try:
-        frames = np.ctypeslib.as_array(bases[0].get_obj()).reshape((n,) + shape)
-        ts = np.ctypeslib.as_array(stamps[0].get_obj())
-        meta = np.ctypeslib.as_array(metas[0].get_obj()).reshape(n, NFIELDS)
-        stack = np.ctypeslib.as_array(stacks[0].get_obj()).reshape(n, 3)
         for k in range(n):
-            frames[k] = 8*(10 + k)
-            ts[k] = 1.7e9 + 5*k
-            fillRow(meta[k], None)
-            stack[k] = (8, ts[k] - 0.16, ts[k] + 0.12)
-        starts[0].value = ts[0]
+            ts = 1.7e9 + 5*k
+            t0 = time.time()
+            while not slots.put(np.full(shape, 8*(10 + k), np.uint16), ts, stack=(8, ts - 0.16, ts + 0.12)):
+                assert time.time() - t0 < 30
+                time.sleep(0.01)
         t0 = time.time()
-        while starts[0].value != 0 and time.time() - t0 < 30:
+        while (slots.waiting() or slots.inProgress()) and time.time() - t0 < 30:
             time.sleep(0.05)
-        assert starts[0].value == 0
+        assert not slots.waiting() and not slots.inProgress()
     finally:
         saver.stop()
         saver.join(10)
