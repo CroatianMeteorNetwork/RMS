@@ -1811,6 +1811,48 @@ def plateRefractionScale(platepar):
     return 0.0
 
 
+def refractionMeta(platepar, measurement_platepar=None):
+    """ ECSV header entries saying how the calibration refracted the stars and which refraction was taken out of
+        the measured directions (xyToRaDecPP with measurement=True). Nothing else in the file says it, and RMS
+        has changed it (#991): the two are the same model only if the platepar was fitted with the astrometric
+        model of the code which converts the measurements.
+        - calib_refraction: whether the stars were refracted in the fit of the platepar (Platepar.refraction).
+        - calib_astrometry_model: the astrometric model its distortion was fitted with (Platepar.astrometryModel,
+            see ASTROMETRY_MODEL: 1 refracts without a scale for the station height, 2 with it).
+        - astrometry_model: the astrometric model of the code which converts the measurements (ASTROMETRY_MODEL).
+        - refraction_corrected: whether the refraction was taken out of the measurements, by the plate fitted
+            with refraction or by the correction of the measurements (measurement_apparent_to_true_refraction).
+            If not, the directions are those the plate maps to: a plate fitted to the stars without refraction
+            has absorbed theirs.
+        - refraction_target: whose refraction, 'star': that of an infinitely distant source. A meteor is bent
+            only by the air below it, by refractionTargetFraction() of that.
+        - refraction_model: the formula, 'bennett' (see bennettRefraction).
+        - refraction_scale: its scale for the station height (refractionScale), relative to sea level.
+
+    Arguments:
+        platepar: [Platepar structure] The platepar as fitted.
+
+    Keyword arguments:
+        measurement_platepar: [Platepar structure] The platepar the measurements are converted with, if it is
+            not the same (e.g. switched to ground picks). None by default.
+
+    Return:
+        [dict] The header entries, the last three only if the refraction was taken out of the measurements.
+    """
+
+    meas = platepar if (measurement_platepar is None) else measurement_platepar
+    meta = {'calib_refraction': bool(platepar.refraction), 'calib_astrometry_model': platepar.astrometryModel(), \
+        'astrometry_model': RMS.Formats.Platepar.ASTROMETRY_MODEL, \
+        'refraction_corrected': bool(meas.refraction \
+            or getattr(meas, 'measurement_apparent_to_true_refraction', False))}
+
+    if meta['refraction_corrected']:
+        meta.update(refraction_target='star', refraction_model='bennett', \
+            refraction_scale=float(refractionScale(meas.elev)))
+
+    return meta
+
+
 def xyToPlateAltAz(X_data, Y_data, platepar):
     """ Direction the light seen at image coordinates arrives from, as azimuth and elevation at the reference time
         of the platepar, in the frame of the Earth.
