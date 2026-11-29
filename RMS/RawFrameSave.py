@@ -47,8 +47,9 @@ SLOTS_MIN, SLOTS_MAX = 2, 8
 # The saver looks for a new frame this often (seconds): what a frame waits before it is encoded
 SLOT_POLL_S = 0.05
 
-# The saver's summary line in the log, every this many seconds
-SUMMARY_EVERY_S = 300.0
+# The saver's line in the log, every this many seconds: often enough to show in the terminal that
+# frames are being saved (the blocks it replaced logged a line every 25-50 s)
+SUMMARY_EVERY_S = 30.0
 
 # stop() waits this long for the saver process to finish the frame it is writing
 STOP_WAIT_S = 4.0
