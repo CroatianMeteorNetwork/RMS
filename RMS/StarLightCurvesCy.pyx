@@ -121,3 +121,52 @@ def boxPhotometry(const unsigned char[:, :, ::1] frames, const float[::1] lut,
                 bg[n, s] = <float>median8(rv)
 
     return flux_arr, bg_arr, nsat_arr
+
+
+def annulusSums(const unsigned char[:, :, ::1] frames, const float[::1] lut,
+                const Py_ssize_t[:, ::1] yy, const Py_ssize_t[:, ::1] xx,
+                const unsigned char[:, ::1] keep, const Py_ssize_t[::1] sub_of, Py_ssize_t n_sub):
+    """ Sums of the linear values of each position's kept annulus pixels over the frames of each
+    sub-window of a block.
+
+    Arguments:
+        frames: [3D ndarray uint8] (N, H, W) frame block.
+        lut: [ndarray float32] (256,) decode table (code -> linear).
+        yy, xx: [ndarray intp] (S, A) annulus pixels of each position, inside the frame.
+        keep: [ndarray uint8] (S, A) non-zero for the pixels that count.
+        sub_of: [ndarray intp] (N,) sub-window of each frame, 0..n_sub - 1.
+        n_sub: [int] Number of sub-windows.
+
+    Return:
+        [ndarray float64] (n_sub, S) sums over the kept pixels and the sub-window's frames.
+    """
+
+    cdef Py_ssize_t n_frames = frames.shape[0]
+    cdef Py_ssize_t n_stars = yy.shape[0]
+    cdef Py_ssize_t n_pix = yy.shape[1]
+    cdef Py_ssize_t n, s, a, m
+    cdef double acc
+
+    if (xx.shape[0] != n_stars) or (xx.shape[1] != n_pix) or (keep.shape[0] != n_stars) \
+            or (keep.shape[1] != n_pix):
+        raise ValueError("yy, xx and keep must have the same shape")
+    if sub_of.shape[0] != n_frames:
+        raise ValueError("sub_of must have one entry per frame")
+    for n in range(n_frames):
+        if (sub_of[n] < 0) or (sub_of[n] >= n_sub):
+            raise ValueError("sub_of out of range")
+
+    sums_arr = np.zeros((n_sub, n_stars), dtype=np.float64)
+    cdef double[:, ::1] sums = sums_arr
+
+    with nogil:
+        for n in range(n_frames):
+            m = sub_of[n]
+            for s in range(n_stars):
+                acc = 0.0
+                for a in range(n_pix):
+                    if keep[s, a]:
+                        acc += lut[frames[n, yy[s, a], xx[s, a]]]
+                sums[m, s] += acc
+
+    return sums_arr

@@ -9,6 +9,11 @@ before the capture buffer is released:
   16 mm lenses). One block offset, fitted to the bright stars centroided on the block's average
   image, moves all stars, so a faint or occluded star never chases noise. When too few bright
   stars centroid (cloud), the previous block's offset is kept.
+- Background within the block: the sky under a star can change over the 10.24 s (moonlit cloud
+  moved it by 0.34 codes/px within a block on US05E1, 2026-11-23, against a mag 4.5 star's 12 codes
+  in the whole aperture), so a window shorter than the block needs its own background. The pixels
+  the block's annulus kept are averaged again over each SUB_FRAMES frames (bg_sub). A window is any
+  run of sub-windows, also across two blocks.
 - Photometry: the frames are linearised with the decode table the compressor uses
   (ResponseCurve.decodeLUT, or the power law of config.gamma). Aperture and background ring are
   those of RMS.PatchPhotometry: a 5x5 px aperture, here centred on the star's fractional
@@ -32,10 +37,10 @@ from RMS.Astrometry.Conversions import raDec2AltAz
 from RMS.Formats import StarCatalog
 from RMS.PatchPhotometry import APERTURE_HALF, EDGE_MARGIN, RING_OFFSETS
 from RMS.Routines.Response import responseOf
-from RMS.StarLightCurvesCy import boxPhotometry
+from RMS.StarLightCurvesCy import annulusSums, boxPhotometry
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 APERTURE_SIZE = 2*APERTURE_HALF + 1
 APERTURE_AREA = float(APERTURE_SIZE**2)
@@ -76,6 +81,11 @@ _dy, _dx = np.mgrid[-int(ANNULUS_OUT):int(ANNULUS_OUT) + 1, -int(ANNULUS_OUT):in
 _in_annulus = (np.hypot(_dy, _dx) >= ANNULUS_IN) & (np.hypot(_dy, _dx) <= ANNULUS_OUT)
 ANNULUS_DY = _dy[_in_annulus].astype(np.intp)
 ANNULUS_DX = _dx[_in_annulus].astype(np.intp)
+
+# Background within the block: the annulus pixels the block kept, averaged over each SUB_FRAMES
+# frames (0.64 s at 25 fps; a 1080p annulus keeps ~270 px, so a sub-window's mean is ~4300 pixel
+# values against the 8 of a frame's ring)
+SUB_FRAMES = 16
 
 
 def unixToJD(t):
@@ -203,13 +213,18 @@ def ringBackground(img, x, y):
     return np.median(ring, axis=-1)
 
 
-def annulusBackground(img, x, y):
+def annulusBackground(img, x, y, return_pixels=False):
     """ Clipped mean per pixel of the annulus ANNULUS_IN..ANNULUS_OUT px around the rounded
     positions (1D x, y): one pass dropping the pixels further than ANNULUS_CLIP sigma (1.4826 MAD)
     from the median, then the mean of the rest. Pixels outside the image do not count.
 
+    Keyword arguments:
+        return_pixels: [bool] Also return the annulus pixels and which of them were kept.
+
     Return:
-        [ndarray] float64, nan where no pixel is kept.
+        [ndarray] float64, nan where no pixel is kept; with return_pixels (bg, yy, xx, keep):
+            yy, xx [S, A] intp the annulus pixels (clipped to the image), keep [S, A] bool those
+            inside the image and within the clip.
     """
 
     h, w = img.shape
@@ -236,7 +251,56 @@ def annulusBackground(img, x, y):
         dev = np.abs(v - med[:, None])
         keep = dev <= ANNULUS_CLIP*1.4826*rowMedian(dev)[:, None]
         n = keep.sum(axis=1)
-        return np.where(n > 0, np.where(keep, v, 0.0).sum(axis=1)/np.maximum(n, 1), np.nan)
+        bg = np.where(n > 0, np.where(keep, v, 0.0).sum(axis=1)/np.maximum(n, 1), np.nan)
+
+    if return_pixels:
+        return bg, np.clip(yy, 0, h - 1), np.clip(xx, 0, w - 1), keep
+
+    return bg
+
+
+def subWindows(n_frames):
+    """ The sub-windows of a block of n_frames frames: runs of SUB_FRAMES frames from the first
+    frame, the last one shorter when n_frames is not a multiple.
+
+    Return:
+        (sub_first, sub_of): sub_first [M] intp the first frame of each sub-window, sub_of [N] intp
+            the sub-window of each frame.
+    """
+
+    sub_of = (np.arange(n_frames)//SUB_FRAMES).astype(np.intp)
+
+    return np.arange(0, n_frames, SUB_FRAMES, dtype=np.intp), sub_of
+
+
+def subBackground(frames, lut, yy, xx, keep, sub_of, n_sub):
+    """ Mean linear value per pixel of each position's kept annulus pixels (annulusBackground with
+    return_pixels) over the frames of each sub-window.
+
+    Unlike the block's annulus background, which decodes the block's average code, this is the mean
+    of the decoded frames, as the aperture sums are. With a convex decode table the block's value
+    is the smaller of the two, by an amount that grows with the pixel noise; a block's probes
+    measure what is left of either against their apertures.
+
+    Return:
+        [ndarray float32] (n_sub, S), nan where no pixel is kept.
+    """
+
+    # Measured in row order, which keeps the frame accesses local, and returned in the caller's
+    order = np.argsort(yy[:, 0], kind='stable') if len(yy) else np.zeros(0, dtype=np.intp)
+    sums = annulusSums(frames, lut, np.ascontiguousarray(yy[order], dtype=np.intp),
+        np.ascontiguousarray(xx[order], dtype=np.intp),
+        np.ascontiguousarray(keep[order], dtype=np.uint8), np.ascontiguousarray(sub_of, dtype=np.intp),
+        int(n_sub))
+
+    inv = np.empty_like(order)
+    inv[order] = np.arange(len(order), dtype=order.dtype)
+    n_pix = keep.sum(axis=1).astype(np.float64)
+    n_fr = np.bincount(sub_of, minlength=n_sub).astype(np.float64)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        bg = sums[:, inv]/(n_fr[:, None]*n_pix[None, :])
+
+    return np.where(n_pix[None, :] > 0, bg, np.nan).astype(np.float32)
 
 
 def linearAverage(lut, ave16):
@@ -431,6 +495,8 @@ class StarLightCurves(object):
                 'aperture': '5x5 box at the fractional position', 'ring': 'median of 8 px at +/-7 px',
                 'annulus': 'mean of {:g}-{:g} px on the average image, clipped at {:g} sigma'.format(
                     ANNULUS_IN, ANNULUS_OUT, ANNULUS_CLIP),
+                'sub': 'mean of the decoded frames over the annulus pixels kept, per {:d} frames'.format(
+                    SUB_FRAMES),
                 'offset': offset, 't_row_ns': int(t_row_ns), 'exp_s': float(exp_s),
                 'seq_first': int(seq_first), 'seq_last': int(seq_last)}
 
@@ -536,7 +602,12 @@ class StarLightCurves(object):
         # frame's ring)
         x_mid, y_mid = 0.5*(xa.astype(np.float64) + xb), 0.5*(ya.astype(np.float64) + yb)
         bg_ave = ringBackground(ave_lin, x_mid, y_mid).astype(np.float32)
-        bg_ann = annulusBackground(ave_lin, x_mid, y_mid).astype(np.float32)
+        bg_ann, yy, xx, keep = annulusBackground(ave_lin, x_mid, y_mid, return_pixels=True)
+        bg_ann = bg_ann.astype(np.float32)
+
+        # The same pixels over each sub-window of the block
+        sub_first, sub_of = subWindows(n_frames)
+        bg_sub = subBackground(frames, self.lut, yy, xx, keep, sub_of, len(sub_first))
 
         hot = hotPixelFlags(xa, xb, ya, yb, self.hot_pixels)
 
@@ -552,14 +623,17 @@ class StarLightCurves(object):
         px, py = px.astype(np.float32), py.astype(np.float32)
         p_flux, p_bg, _ = self.photometry(frames, px, px, py, py, frac)
         p_bg_ave = ringBackground(ave_lin, px.astype(np.float64), py.astype(np.float64)).astype(np.float32)
-        p_bg_ann = annulusBackground(ave_lin, px, py).astype(np.float32)
+        p_bg_ann, yy, xx, keep = annulusBackground(ave_lin, px, py, return_pixels=True)
+        p_bg_ann = p_bg_ann.astype(np.float32)
+        p_bg_sub = subBackground(frames, self.lut, yy, xx, keep, sub_of, len(sub_first))
 
         return {'sel': sel, 'oid': self.field.oid[sel], 'ra': self.field.ra[sel],
                 'dec': self.field.dec[sel], 'mag': self.field.mag[sel],
                 'x_first': xa, 'y_first': ya, 'x_last': xb, 'y_last': yb,
-                'flux': flux, 'bg': bg, 'bg_ave': bg_ave, 'bg_ann': bg_ann, 'n_sat': nsat, 'hot': hot,
+                'flux': flux, 'bg': bg, 'bg_ave': bg_ave, 'bg_ann': bg_ann, 'bg_sub': bg_sub,
+                'sub_first': sub_first, 'n_sat': nsat, 'hot': hot,
                 'offset': off, 'probe_x': px, 'probe_y': py, 'probe_flux': p_flux, 'probe_bg': p_bg,
-                'probe_bg_ave': p_bg_ave, 'probe_bg_ann': p_bg_ann}
+                'probe_bg_ave': p_bg_ave, 'probe_bg_ann': p_bg_ann, 'probe_bg_sub': p_bg_sub}
 
 
     def photometry(self, frames, x_first, x_last, y_first, y_last, frac):
@@ -600,11 +674,15 @@ def saveBlock(path, res, t_frames, header, frame_seq=None):
         bg_ave [S] float32 ring median per pixel on the block's average image.
         bg_ann [S] float32 annulus clipped mean per pixel on the block's average image
             (annulusBackground).
+        sub_first [M] int32 first frame (row of flux) of each sub-window of the block.
+        bg_sub [M, S] float32 mean per pixel of the decoded frames of each sub-window over the
+            annulus pixels bg_ann kept (subBackground).
         flux [N, S] float32 aperture sum (linear codes); bg [N, S] float32 ring median per pixel.
         probe_x, probe_y [P] float32 sky-probe positions (static over the block).
         probe_flux, probe_bg [N, P] float32 the probes' aperture sums and ring medians.
         probe_bg_ave [P] float32 the probes' ring medians on the block's average image.
         probe_bg_ann [P] float32 the probes' annulus clipped means on the block's average image.
+        probe_bg_sub [M, P] float32 the probes' annulus means per sub-window.
         t [N] float64 unix start of integration of row 0.
         frame_seq [N] int64 camera frame number (replayed blocks only; live capture records the
             block's first and last in the header).
@@ -617,6 +695,8 @@ def saveBlock(path, res, t_frames, header, frame_seq=None):
               'bg_ann': res['bg_ann'], 'flux': res['flux'], 'bg': res['bg'], 'probe_x': res['probe_x'],
               'probe_y': res['probe_y'], 'probe_flux': res['probe_flux'], 'probe_bg': res['probe_bg'],
               'probe_bg_ave': res['probe_bg_ave'], 'probe_bg_ann': res['probe_bg_ann'],
+              'sub_first': np.asarray(res['sub_first'], dtype=np.int32), 'bg_sub': res['bg_sub'],
+              'probe_bg_sub': res['probe_bg_sub'],
               't': np.asarray(t_frames, dtype=np.float64)}
     if frame_seq is not None:
         arrays['frame_seq'] = np.asarray(frame_seq, dtype=np.int64)
