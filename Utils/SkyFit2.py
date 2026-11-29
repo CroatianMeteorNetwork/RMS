@@ -458,7 +458,8 @@ from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP, \
     rotationWrtHorizon, rotationWrtHorizonToPosAngle, computeFOVSize, photomLine, photometryFit, \
     rotationWrtStandard, rotationWrtStandardToPosAngle, correctVignetting, \
     extinctionCorrectionTrueToApparent, applyAstrometryFTPdetectinfo, getFOVSelectionRadius, \
-    limitingMagnitude, screenNudgeToAzAltDelta, fovCentreZenithDirection, targetRaDecToPlateRaDec
+    limitingMagnitude, screenNudgeToAzAltDelta, fovCentreZenithDirection, targetRaDecToPlateRaDec, \
+    refractionMeta
 from RMS.Astrometry.AtmosphericExtinction import atmosphericExtinctionCorrection
 from RMS.Astrometry.StarClasses import CatalogStar, GeoPoint, PlanetPoint, PairedStars
 from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars
@@ -18250,6 +18251,12 @@ class PlateTool(QtWidgets.QMainWindow):
             'fov_horiz': fov_horiz,                                   # Horizontal extent of the field of view, decimal degrees
             'fov_vert': fov_vert,                                     # Vertical extent of the field of view, decimal degrees
            }
+
+        # The refraction of the stars and of the picks, the latter with the platepar they are converted with below
+        pp_meta = copy.deepcopy(self.platepar)
+        if self.meas_ground_points:
+            pp_meta.switchToGroundPicks()
+        meta_dict.update(refractionMeta(self.platepar, measurement_platepar=pp_meta))
 
 
         # Write the header
