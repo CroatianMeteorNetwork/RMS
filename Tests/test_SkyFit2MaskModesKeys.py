@@ -9,6 +9,7 @@
   other mode.
 - Opening the Help (Help menu, SHIFT + F1, the help buttons) set the tab directly without the tab change logic, so
   from the Mask tab the brush mode and the panning lock stayed on.
+- Changing the image on the Mask tab replaced the flat shown as the background of the mask editing with the image.
 - CTRL + Z on the Mask tab with no brush stroke to undo went on to the SkyFit shortcut and fitted the plate.
 - The arrow keys were taken from a focused slider, combo box or list (e.g. an open combo box popup) for the image
   navigation and the scale; only the spin boxes kept them.
@@ -358,6 +359,24 @@ def testHelpFromMaskTabLeavesBrush(plateTool):
     assert not pt.mask_brush_mode
     assert not pt.brush_cursor.isVisible()
     assert pt.img_frame.panning_enabled
+
+
+def testNextImageKeepsMaskFlatBackground(plateTool):
+    """ Changing the image on the Mask tab keeps the flat shown as the background of the mask editing. """
+
+    pt = plateTool
+
+    # A flat of the image size, shown as the background on the Mask tab (the image data is indexed as (x, y))
+    img_width, img_height = pt.img.data.shape[:2]
+    pt.flat_image_data = np.full((img_height, img_width), 77, dtype=np.uint8)
+    pt.mask_use_flat_background = True
+    openMaskTab(pt)
+    assert np.all(pt.img.image == 77)
+
+    # Next image
+    pt.nextImg(n=1)
+
+    assert np.all(pt.img.image == 77)
 
 
 ###################################################################################################
