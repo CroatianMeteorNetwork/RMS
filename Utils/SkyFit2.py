@@ -76,12 +76,13 @@ def planetPhaseGeometry(body_xyz, sun_xyz):
     return r, delta, alpha
 
 
-def planetMagnitude(body_name, r, delta, alpha, saturn_ring_tilt=0.0):
+def planetMagnitude(body_name, r, delta, alpha, sub_lat_observer=0.0, sub_lat_sun=0.0):
     """ Apparent V magnitude of a planet or the Moon from its distances and phase angle.
 
         The planets follow Mallama & Hilton (2018), "Computing apparent planetary magnitudes for The
-        Astronomical Almanac", Astronomy and Computing 25, 10-24 (the secondary terms for the Mars
-        longitude and the Uranus sub-latitude, below 0.1 mag, are left out). The Moon uses
+        Astronomical Almanac", Astronomy and Computing 25, 10-24, which the JPL Horizons magnitudes also use
+        (the tabulated secondary terms of Mars for its orbital longitude and rotation, up to ~0.13 mag, are
+        left out). The Moon uses
         V = -12.73 + 0.026*alpha + 4e-9*alpha^4 at the mean distance (Allen's Astrophysical Quantities),
         which absorbs the opposition surge into the zero-phase constant.
 
@@ -92,7 +93,10 @@ def planetMagnitude(body_name, r, delta, alpha, saturn_ring_tilt=0.0):
         alpha: [float] Phase angle (deg).
 
     Keyword arguments:
-        saturn_ring_tilt: [float] Saturn only, the ring tilt towards the observer (deg). 0 by default.
+        sub_lat_observer: [float] Saturn and Uranus only, the planetocentric latitude of the observer seen
+            from the planet (deg), i.e. the ring tilt for Saturn. 0 by default.
+        sub_lat_sun: [float] Saturn and Uranus only, the planetocentric latitude of the Sun seen from the
+            planet (deg). 0 by default.
 
     Return:
         mag: [float] Apparent V magnitude, None for an unknown body.
@@ -137,15 +141,30 @@ def planetMagnitude(body_name, r, delta, alpha, saturn_ring_tilt=0.0):
 
     elif body_name == 'saturn':
 
-        # Globe and rings, valid for the phase angles and ring tilts seen from the Earth
-        sin_tilt = np.sin(np.radians(abs(saturn_ring_tilt)))
+        # Globe and rings, valid for the phase angles and ring tilts seen from the Earth. The rings add light
+        #   only where the observer sees their sunlit face: the tilt is the geometric mean of the latitudes
+        #   of the observer and the Sun, and 0 when they are on opposite sides of the ring plane
+        if sub_lat_observer*sub_lat_sun > 0:
+            tilt = np.sqrt(sub_lat_observer*sub_lat_sun)
+        else:
+            tilt = 0.0
+        sin_tilt = np.sin(np.radians(tilt))
         v = -8.914 - 1.825*sin_tilt + 0.026*a - 0.378*sin_tilt*np.exp(-2.25*a)
 
     elif body_name == 'uranus':
-        v = -7.110 + 6.587e-3*a + 1.045e-4*a**2
+
+        # Brighter when seen nearer a pole (mean of the latitudes of the observer and the Sun). The phase
+        #   terms only apply beyond 3.1 deg, a phase angle never seen from the Earth
+        v = -7.110 - 8.4e-4*(abs(sub_lat_observer) + abs(sub_lat_sun))/2.0
+        if a > 3.1:
+            v += 6.587e-3*a + 1.045e-4*a**2
 
     elif body_name == 'neptune':
-        v = -7.00 + 7.944e-3*a + 9.617e-5*a**2
+
+        # The phase terms only apply beyond 1.9 deg, a phase angle never seen from the Earth
+        v = -7.00
+        if a > 1.9:
+            v += 7.944e-3*a + 9.617e-5*a**2
 
     else:
         return None
@@ -153,30 +172,46 @@ def planetMagnitude(body_name, r, delta, alpha, saturn_ring_tilt=0.0):
     return v + distance_term
 
 
-# Direction of Saturn's north pole (IAU, ICRS), for the ring tilt
-SATURN_POLE_RA_DEG = 40.589
-SATURN_POLE_DEC_DEG = 83.537
+# Directions of the north poles of Saturn and Uranus (IAU, RA and Dec in ICRS, deg), for the latitudes of
+#   the observer and the Sun seen from the planet
+PLANET_POLES = {
+    'saturn': (40.589, 83.537),
+    'uranus': (257.311, -15.175),
+}
 
 
-def saturnRingTilt(ra_deg, dec_deg):
-    """ Ring tilt of Saturn (the latitude of the observer seen from Saturn).
+def planetSubLatitudes(body_name, body_xyz, sun_xyz):
+    """ Planetocentric latitudes of the observer and of the Sun seen from a planet.
 
     Arguments:
-        ra_deg: [float] Right ascension of Saturn seen by the observer (deg).
-        dec_deg: [float] Declination of Saturn seen by the observer (deg).
+        body_name: [str] Name of the planet ('saturn' or 'uranus').
+        body_xyz: [ndarray] Cartesian position of the planet relative to the observer (AU), in an equatorial
+            frame aligned with ICRS.
+        sun_xyz: [ndarray] Cartesian position of the Sun relative to the observer (AU), in the same frame.
 
     Return:
-        tilt: [float] Ring tilt (deg).
+        (lat_observer, lat_sun): [tuple] Latitudes (deg), 0 for a planet without a pole here.
     """
 
-    ra, dec = np.radians(ra_deg), np.radians(dec_deg)
-    pra, pdec = np.radians(SATURN_POLE_RA_DEG), np.radians(SATURN_POLE_DEC_DEG)
+    if body_name not in PLANET_POLES:
+        return 0.0, 0.0
 
-    # Saturn -> observer is the opposite of the observed direction
-    to_observer = -np.array([np.cos(dec)*np.cos(ra), np.cos(dec)*np.sin(ra), np.sin(dec)])
-    pole = np.array([np.cos(pdec)*np.cos(pra), np.cos(pdec)*np.sin(pra), np.sin(pdec)])
+    pole_ra, pole_dec = np.radians(PLANET_POLES[body_name])
+    pole = np.array([np.cos(pole_dec)*np.cos(pole_ra), np.cos(pole_dec)*np.sin(pole_ra), np.sin(pole_dec)])
 
-    return np.degrees(np.arcsin(np.clip(np.dot(pole, to_observer), -1.0, 1.0)))
+    body_xyz = np.asarray(body_xyz, dtype=np.float64)
+    sun_xyz = np.asarray(sun_xyz, dtype=np.float64)
+
+    # Unit vectors from the planet to the observer and to the Sun
+    lats = []
+    for vect in (-body_xyz, sun_xyz - body_xyz):
+        norm = np.linalg.norm(vect)
+        if norm <= 0.0:
+            lats.append(0.0)
+            continue
+        lats.append(np.degrees(np.arcsin(np.clip(np.dot(pole, vect/norm), -1.0, 1.0))))
+
+    return lats[0], lats[1]
 
 
 def computeSolarSystemMagnitude(body_name, body, sun, time):
@@ -208,11 +243,10 @@ def computeSolarSystemMagnitude(body_name, body, sun, time):
 
     r, delta, alpha = planetPhaseGeometry(body_xyz, sun_xyz)
 
-    tilt = 0.0
-    if body_name == 'saturn':
-        tilt = saturnRingTilt(body.ra.deg, body.dec.deg)
+    # Latitudes of the observer and the Sun seen from the planet (Saturn's rings, Uranus' poles)
+    lat_observer, lat_sun = planetSubLatitudes(body_name, body_xyz, sun_xyz)
 
-    mag = planetMagnitude(body_name, r, delta, alpha, saturn_ring_tilt=tilt)
+    mag = planetMagnitude(body_name, r, delta, alpha, sub_lat_observer=lat_observer, sub_lat_sun=lat_sun)
 
     # Unknown body
     if mag is None:
