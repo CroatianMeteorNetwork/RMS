@@ -32,22 +32,56 @@ def testCoordinateFilterAcceptsListAndArrayInput():
     assert np.allclose(filtered_list, filtered_arr)
 
 
-def testPlateparWriteNarrowsComputeFOVExceptions(tmp_path, monkeypatch):
-    """ Platepar.write keeps old FOV on expected math/value errors but propagates unexpected errors. """
+def testPlateparWriteKeepsFOVAndLogsWhenComputeFOVFails(tmp_path, monkeypatch):
+    """ Platepar.write keeps the old FOV and still writes the file when the FOV size can't be computed, whatever
+        the error, and logs a warning. """
 
+    import logging
     import RMS.Astrometry.ApplyAstrometry as aa
 
-    pp = Platepar()
-    pp.fov_h, pp.fov_v = 55.0, 31.0
+    def _raise(exc):
+        def _fn(p):
+            raise exc
+        return _fn
 
-    # Expected ValueError: keeps existing FOV and succeeds
-    monkeypatch.setattr(aa, "computeFOVSize", lambda p: (_ for _ in ()).throw(ValueError("uncalibrated")))
-    out_ok = str(tmp_path/"ok.cal")
-    pp.write(out_ok)
-    assert pp.fov_h == pytest.approx(55.0)
-    assert pp.fov_v == pytest.approx(31.0)
+    # Collect the log records on the RMS logger itself (it may not propagate to the root logger once the RMS
+    #   logging has been initialized by another test)
+    class _ListHandler(logging.Handler):
+        def __init__(self):
+            logging.Handler.__init__(self, level=logging.WARNING)
+            self.messages = []
 
-    # Unexpected RuntimeError: must not be silently swallowed
-    monkeypatch.setattr(aa, "computeFOVSize", lambda p: (_ for _ in ()).throw(RuntimeError("boom")))
-    with pytest.raises(RuntimeError, match="boom"):
-        pp.write(str(tmp_path/"fail.cal"))
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    rms_logger = logging.getLogger('rmslogger')
+    handler = _ListHandler()
+    rms_logger.addHandler(handler)
+    old_level = rms_logger.level
+    rms_logger.setLevel(logging.DEBUG)
+
+    try:
+        _checkWriteWithFailingFOV(tmp_path, monkeypatch, aa, _raise, handler)
+    finally:
+        rms_logger.removeHandler(handler)
+        rms_logger.setLevel(old_level)
+
+
+def _checkWriteWithFailingFOV(tmp_path, monkeypatch, aa, _raise, handler):
+    """ Write a platepar with computeFOVSize raising each kind of error, check the file, FOV and log. """
+
+    for exc in (ValueError("uncalibrated"), IndexError("index"), RuntimeError("boom")):
+
+        pp = Platepar()
+        pp.fov_h, pp.fov_v = 55.0, 31.0
+        monkeypatch.setattr(aa, "computeFOVSize", _raise(exc))
+
+        out_path = tmp_path/"pp_{:s}.cal".format(type(exc).__name__)
+        handler.messages = []
+        pp.write(str(out_path))
+
+        # The file is written, the FOV kept, and the failure logged
+        assert out_path.exists()
+        assert pp.fov_h == pytest.approx(55.0)
+        assert pp.fov_v == pytest.approx(31.0)
+        assert any("FOV size could not be computed" in msg for msg in handler.messages)
