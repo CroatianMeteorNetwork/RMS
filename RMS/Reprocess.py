@@ -1197,7 +1197,9 @@ def processFramesFiles(config):
     archive_paths = archiveFrameTimelapse(
         frame_dir,
         timelapse_results,
-        remove_source=(config.frame_cleanup == "delete")
+        remove_source=(config.frame_cleanup == "delete"),
+        station_id=config.stationID,
+        podsky_state_dir=config.podsky_state_dir
     )
 
     # The stills sidecar uploads alongside the frame archives (the night's own

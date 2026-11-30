@@ -1289,7 +1289,8 @@ def _portableCommonpath(paths):
         return prefix or os.path.dirname(paths[0])
 
 
-def tarWithProgress(source_dir, tar_path, compression='bz2', remove_source=False, file_list=None):
+def tarWithProgress(source_dir, tar_path, compression='bz2', remove_source=False, file_list=None,
+        arcnames=None):
     """Create a tar archive with progress feedback, verify it, and (optionally) delete the sources.
 
     Arguments:
@@ -1299,7 +1300,7 @@ def tarWithProgress(source_dir, tar_path, compression='bz2', remove_source=False
             will be written.
 
     Keyword arguments:
-        compression: [str] Compression algorithm: 'bz2' or 'gz'.
+        compression: [str | None] Compression algorithm: 'bz2' or 'gz', or None for a plain tar.
             'bz2' by default.
         remove_source: [bool] If *True* and *file_list* is *None*, delete
             *source_dir* after the archive verifies correctly. False by
@@ -1308,6 +1309,9 @@ def tarWithProgress(source_dir, tar_path, compression='bz2', remove_source=False
             archive. When given, the directory walk is skipped and each
             file is stored relative to their deepest common parent
             directory. None by default.
+        arcnames: [dict | None] {path: name} for the files of *file_list* that come from elsewhere: each
+            is stored under that name inside the archive's top directory (forward slashes), and is left
+            out of the common parent directory. None by default.
 
     Return:
         success: [bool] True if the archive was created **and** verified
@@ -1320,12 +1324,14 @@ def tarWithProgress(source_dir, tar_path, compression='bz2', remove_source=False
             if not files_to_archive:
                 log.error("No files given in file_list - nothing to archive")
                 return False
-            base_dir = _portableCommonpath(files_to_archive)
+            arcnames = arcnames or {}
+            base_dir = _portableCommonpath([f for f in files_to_archive if f not in arcnames])
         else:
             files_to_archive = [os.path.join(r, f)
                                 for r, _, fs in os.walk(source_dir)
                                 for f in fs]
             base_dir = source_dir
+            arcnames = {}
 
         total_files = len(files_to_archive)
         if not total_files:
@@ -1335,11 +1341,18 @@ def tarWithProgress(source_dir, tar_path, compression='bz2', remove_source=False
         log.info("Found {:d} files to archive".format(total_files))
                 
         # 2. Create tarball -----------------------------------------------------
-        mode = 'w:bz2' if compression == 'bz2' else 'w:gz'
+        mode = {'bz2': 'w:bz2', None: 'w'}.get(compression, 'w:gz')
         with tarfile.open(tar_path, mode) as tar:
             processed = 0
             last_pct = 0
             for fpath in files_to_archive:
+
+                # A file from elsewhere, under the name given for it
+                if fpath in arcnames:
+                    tar.add(fpath, arcname=os.path.basename(base_dir) + "/" + arcnames[fpath])
+                    processed += 1
+                    continue
+
                 rel = os.path.relpath(fpath, base_dir)
                 
                 # Check if the file is outside the base directory

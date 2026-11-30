@@ -11,6 +11,7 @@ from RMS.Formats.FFfile import validFFName
 from RMS.Formats.FFfile import read as readFF
 from RMS.Logger import getLogger
 from RMS.Misc import archiveDir, tarWithProgress
+from RMS import PodskyFiles
 from RMS.Routines import MaskImage
 from Utils.GenerateThumbnails import generateThumbnails, ThumbnailMosaic
 from Utils.GenerateTimelapse import TimelapseWriter, frameMetaPath
@@ -392,9 +393,14 @@ def archiveDetections(captured_path, archived_path, ff_detected, config, extra_f
 
 def archiveFrameTimelapse(frames_root,
                           video_json_pairs,
-                          remove_source=False):
+                          remove_source=False,
+                          station_id=None,
+                          podsky_state_dir=None):
     """Tar-up each (mp4, json) pair **without compression**, plus the per-frame metadata sidecar
-    (Utils.GenerateTimelapse.frameMetaPath) when the timelapse has one.
+    (Utils.GenerateTimelapse.frameMetaPath) when the timelapse has one, plus podsky's files of the
+    camera's day when the station runs podsky (RMS.PodskyFiles): the files its manifest lists that are
+    there and whole, under podsky/<day>/, and a note (..._podsky.json) of what was put in and what was not.
+    The archive never waits for podsky: what is missing is left out and the note says so.
 
     Arguments:
         frames_root: [str] Directory where the archives will be placed.
@@ -405,6 +411,9 @@ def archiveFrameTimelapse(frames_root,
     Keyword arguments:
         remove_source: [bool] If True, delete the mp4 and json after a verified
             archive is created. False by default.
+        station_id: [str] The camera's station ID, to find its podsky files. None by default.
+        podsky_state_dir: [str] podsky's state directory (config.podsky_state_dir). None by default;
+            without it, or where the directory does not exist, the archive holds no podsky files and no note.
 
     Return:
         archive_paths: [list[str]] Paths of archives successfully created.
@@ -431,6 +440,25 @@ def archiveFrameTimelapse(frames_root,
         if os.path.isfile(meta_path):
             files.append(meta_path)
 
+        # podsky's files of the day, checked against its manifest, and the note about them
+        arcnames = {}
+        try:
+            podsky_files, podsky_note = PodskyFiles.podskyFilesForTimelapse(podsky_state_dir, station_id,
+                                                                            mp4_path) \
+                if (podsky_state_dir and station_id) else (None, None)
+
+            if podsky_note is not None:
+                files.append(PodskyFiles.writeNote(podsky_note, mp4_path))
+                for path, name in podsky_files:
+                    files.append(path)
+                    arcnames[path] = name
+                log.info("%s", PodskyFiles.describe(podsky_note))
+
+        except Exception as exc:
+            log.error("podsky files not added to the archive of %s: %s", os.path.basename(mp4_path), exc)
+            files = [f for f in files if f not in arcnames]
+            arcnames = {}
+
         log.info("Archiving %s to %s",
                  ", ".join(os.path.basename(p) for p in files),
                  os.path.basename(archive_path))
@@ -441,7 +469,8 @@ def archiveFrameTimelapse(frames_root,
                 tmp_archive,
                 None,                  # None = no gzip/bz2 compression for mp4
                 remove_source,
-                file_list=files
+                file_list=files,
+                arcnames=arcnames
             )
 
             if success:

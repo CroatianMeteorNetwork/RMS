@@ -444,6 +444,10 @@ class Config:
         # Set whether to delete, archive, or leave saved frames after making timelapse ('delete', 'tar', 'none')
         self.frame_cleanup = 'delete'
 
+        # State directory of podsky (the pod's sky-loss maps). Where it exists, the frames timelapse archive
+        #   takes in podsky's files of the camera's day (RMS.PodskyFiles); where it does not, nothing changes
+        self.podsky_state_dir = os.path.join("~", ".local", "state", "podsky")
+
         # Enable/disable showing a slideshow of last night's meteor detections on the screen during the day
         self.slideshow_enable = False
 
@@ -1480,6 +1484,10 @@ def parseCapture(config, parser):
     # Set whether to delete, archive, or leave saved frames after making timelapse ('delete', 'tar', 'none')
     if parser.has_option(section, "frame_cleanup"):
         config.frame_cleanup = parser.get(section, "frame_cleanup").strip().lower()
+
+    # State directory of podsky, whose files of the day go into the frames timelapse archive
+    if parser.has_option(section, "podsky_state_dir"):
+        config.podsky_state_dir = parser.get(section, "podsky_state_dir").strip()
 
     # Enable/disable showing a slideshow of last night's meteor detections on the screen during the day
     if parser.has_option(section, "slideshow_enable"):

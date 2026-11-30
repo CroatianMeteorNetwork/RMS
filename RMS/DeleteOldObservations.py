@@ -505,6 +505,7 @@ def getRawItems(dir_path, in_video_dir=False, unique=False):
         suffix = [
             '_frametimes.json',
             '_framemeta.json',
+            '_podsky.json',
             '_frames_timelapse.mp4',
             '_frames_timelapse.tar',
             '_frames_timelapse.tar.gz',
