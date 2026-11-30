@@ -2176,8 +2176,8 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
     def _targetFileName(self, ftype, target_dir):
         """ Name the platepar or the mask is saved under in a folder.
 
-            In a station folder it is the name in that folder's own .config (the one the capture there
-            reads), otherwise the name in the loaded config.
+            In a station folder it is the name the capture there reads: the one in that folder's own .config,
+            or the RMS default if its .config doesn't set one. Elsewhere it is the name in the loaded config.
 
         Arguments:
             ftype: [str] "Platepar" or "Mask".
@@ -2188,23 +2188,29 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
         """
 
         if ftype == "Platepar":
-            option, default = ("Calibration", "platepar_name"), self.plate_tool.config.platepar_name
+            option, default_attr = ("Calibration", "platepar_name"), "platepar_name"
+            loaded_name = self.plate_tool.config.platepar_name
         else:
-            option, default = ("Capture", "mask"), self._maskFileName()
+            option, default_attr = ("Capture", "mask"), "mask_file"
+            loaded_name = self._maskFileName()
 
         config_path = os.path.join(target_dir, ".config")
-        if self._isStationFolder(target_dir) and os.path.isfile(config_path):
-            try:
-                cp = configparser.RawConfigParser(inline_comment_prefixes=(';',), strict=False)
-                cp.read(config_path)
-                if cp.has_option(*option):
-                    name = os.path.basename(cp.get(*option).strip())
-                    if name:
-                        return name
-            except (configparser.Error, OSError, UnicodeDecodeError):
-                pass
+        if not (self._isStationFolder(target_dir) and os.path.isfile(config_path)):
+            return loaded_name
 
-        return default
+        # A station's .config that doesn't name the file leaves the RMS default, not the loaded config's name
+        name = os.path.basename(getattr(cr.Config(), default_attr))
+        try:
+            cp = configparser.RawConfigParser(inline_comment_prefixes=(';',), strict=False)
+            cp.read(config_path)
+            if cp.has_option(*option):
+                config_name = os.path.basename(cp.get(*option).strip())
+                if config_name:
+                    name = config_name
+        except (configparser.Error, OSError, UnicodeDecodeError):
+            pass
+
+        return name
 
     def _isStationFolder(self, path):
         """ Check whether a folder is a station folder, i.e. one the capture reads its files from.

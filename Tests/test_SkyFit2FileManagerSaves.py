@@ -136,10 +136,10 @@ def testFileManagerAsksBeforeInstallingIntoStationFolder(skyfit2, monkeypatch, t
     assert "next capture" in message
     assert "station folder" in message
 
-    # Save goes ahead; the mask uses the config's mask name
+    # Save goes ahead; the station's .config names no mask, so the mask there is the RMS default mask.bmp
     answer = [True]
     assert dlg._confirmInstall("Mask", [str(station)])
-    assert "mask_station.bmp" in asked[-1][1]
+    assert "<b>mask.bmp</b>" in asked[-1][1]
     assert _shown(str(station)) in asked[-1][1]
 
     # Other file types are not asked about here
@@ -349,3 +349,25 @@ def testCtrlShiftSInstallsPlatepar(skyfit2):
         else inspect.getsource(skyfit2.PlateTool)
     assert "self.install_platepar_action.setShortcut('Ctrl+Shift+S')" in src
     assert "self.install_platepar_action.triggered.connect(self.installPlateparIntoStation)" in src
+
+
+def testInstallUsesRMSDefaultsWhenStationConfigOmitsNames(skyfit2, monkeypatch, tmp_path):
+    """ A station .config without platepar_name or mask gets the RMS default names (what its capture reads),
+        not the custom names of the loaded config. """
+
+    home, station, rms_dir, data_dir, night = _makeInstallTree(tmp_path)
+    (station/".config").write_text("[System]\nstationID: XX0001\n")
+
+    dlg = _installStub(skyfit2, monkeypatch, home, data_dir, night, config_file_path=night)
+    dlg.plate_tool.config.platepar_name = "platepar_custom.cal"
+    dlg.plate_tool.config.mask_file = "mask_custom.bmp"
+
+    import RMS.ConfigReader as cr
+    defaults = cr.Config()
+
+    assert dlg._targetFileName("Platepar", str(station)) == defaults.platepar_name
+    assert dlg._targetFileName("Mask", str(station)) == defaults.mask_file
+
+    # Outside a station folder the loaded config's names stay
+    assert dlg._targetFileName("Platepar", str(night)) == "platepar_custom.cal"
+    assert dlg._targetFileName("Mask", str(night)) == "mask_custom.bmp"
