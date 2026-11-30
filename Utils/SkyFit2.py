@@ -2201,8 +2201,12 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
         # A station's .config that doesn't name the file leaves the RMS default, not the loaded config's name
         name = os.path.basename(getattr(cr.Config(), default_attr))
         try:
+
+            # Read the option the way the config reader does (cr.parse), comments after ';' removed
             cp = configparser.RawConfigParser(inline_comment_prefixes=(';',), strict=False)
-            cp.read(config_path)
+            cp.read(config_path, encoding='utf-8')
+            cr.removeInlineComments(cp, ';')
+
             if cp.has_option(*option):
                 config_name = os.path.basename(cp.get(*option).strip())
                 if config_name:

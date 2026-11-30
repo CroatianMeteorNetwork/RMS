@@ -371,3 +371,20 @@ def testInstallUsesRMSDefaultsWhenStationConfigOmitsNames(skyfit2, monkeypatch, 
     # Outside a station folder the loaded config's names stay
     assert dlg._targetFileName("Platepar", str(night)) == "platepar_custom.cal"
     assert dlg._targetFileName("Mask", str(night)) == "mask_custom.bmp"
+
+
+def testInstallNamesMatchConfigReaderWithInlineComments(skyfit2, monkeypatch, tmp_path):
+    """ Inline comments after ';' (also without a space before them) are removed from the station's file names,
+        as the config reader does, so the install writes the files the capture reads. """
+
+    home, station, rms_dir, data_dir, night = _makeInstallTree(tmp_path)
+    (station/".config").write_text("[System]\nstationID: XX0001\n\n[Capture]\nmask: mask_a.bmp;the mask\n\n"
+                                   "[Calibration]\nplatepar_name: custom.cal;station calibration\n")
+
+    dlg = _installStub(skyfit2, monkeypatch, home, data_dir, night, config_file_path=night)
+
+    import RMS.ConfigReader as cr
+    config = cr.parse(str(station/".config"), strict=False)
+
+    assert dlg._targetFileName("Platepar", str(station)) == config.platepar_name == "custom.cal"
+    assert dlg._targetFileName("Mask", str(station)) == config.mask_file == "mask_a.bmp"
