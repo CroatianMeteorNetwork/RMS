@@ -10503,10 +10503,60 @@ class PlateTool(QtWidgets.QMainWindow):
 
         """
 
+        # Leave the mask editing modes of this session before their flags are replaced by the loaded ones
+        if hasattr(self, 'central'):
+            if getattr(self, 'mask_brush_mode', False):
+                self._exitBrushMode()
+            if getattr(self, 'mask_draw_mode', False):
+                self.mask_draw_mode = False
+                self.tab.mask.setDrawMode(False)
+            self.spectral_type_text_list.setInteractionEnabled(True)
+
         variables = loadPickle(dir_path, state_name)
         for k, v in variables.items():
             setattr(self, k, v)
-        
+
+        # The config saved in the state has no value for the options added since it was saved, use their defaults
+        for k, v in vars(cr.Config()).items():
+            if not hasattr(self.config, k):
+                setattr(self.config, k, v)
+
+        # Defaults of the attributes set in __init__ which state files saved by older versions (e.g. master) do not
+        #   have, but which are read later (setupUI, the File Manager, the star detection). A state loaded at
+        #   startup has no other source for them, as __init__ is not run. The star detection overrides start at
+        #   the config values, as on a normal start
+        config = self.config
+        state_defaults = {
+            'platepar_modified': False,
+            '_show_calibration_dialog_on_start': False,
+            '_show_file_manager_on_start': False,
+            '_file_manager_custom_locations': [],
+            '_original_catalog_file': getattr(config, 'star_catalog_file', None),
+            '_original_band_ratios': getattr(config, 'star_catalog_band_ratios', None),
+            '_original_config_gamma': None,
+            'camera_fps': getattr(config, 'fps', None),
+            'closest_planet_indx': None,
+            'last_mask_dir': None,
+            'mask_source_path': None,
+            'flat_source_path': None,
+            'dark_source_path': None,
+            'flat_image_data': None,
+            'mask_use_flat_background': False,
+            'startup_mask': mask,
+            'star_detection_override_enabled': False,
+            'star_detection_override_data': {},
+            'override_intensity_threshold': getattr(config, 'intensity_threshold', 18),
+            'override_neighborhood_size': getattr(config, 'neighborhood_size', 10),
+            'override_max_stars': getattr(config, 'max_stars', 200),
+            'override_gamma': getattr(config, 'gamma', 1.0),
+            'override_segment_radius': getattr(config, 'segment_radius', 4),
+            'override_max_feature_ratio': getattr(config, 'max_feature_ratio', 0.8),
+            'override_roundness_threshold': getattr(config, 'roundness_threshold', 0.5),
+        }
+        for k, v in state_defaults.items():
+            if not hasattr(self, k):
+                setattr(self, k, v)
+
         # Init matplotlib figure references (stripped from saved state, not picklable)
         if not hasattr(self, 'fig_astrometry'):
             self.fig_astrometry = None
@@ -10862,30 +10912,28 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
         # Add the missing mask drawing/brush state variables (old states predate them)
-        if not hasattr(self, "mask_draw_mode"):
-            self.mask_draw_mode = False
-        if not hasattr(self, "mask_current_polygon"):
-            self.mask_current_polygon = []
         if not hasattr(self, "mask_polygons"):
             self.mask_polygons = []
-        if not hasattr(self, "mask_dragging_vertex"):
-            self.mask_dragging_vertex = None
-        if not hasattr(self, "mask_brush_mode"):
-            self.mask_brush_mode = False
         if not hasattr(self, "mask_brush_radius"):
             self.mask_brush_radius = 20
-        if not hasattr(self, "mask_brush_painting"):
-            self.mask_brush_painting = False
-        if not hasattr(self, "mask_brush_erasing"):
-            self.mask_brush_erasing = False
-        if not hasattr(self, "mask_brush_last_pos"):
-            self.mask_brush_last_pos = None
         if not hasattr(self, "mask_paint_layer"):
             self.mask_paint_layer = None
         if not hasattr(self, "mask_brush_stroke_history"):
             self.mask_brush_stroke_history = []
         if not hasattr(self, "mask_brush_max_undo"):
             self.mask_brush_max_undo = 50
+
+        # The mask editing modes and the mouse and key flags describe what was going on when the state was
+        #   saved (a brush stroke, a vertex drag, a polygon being drawn, keys held down). The buttons and the
+        #   cursor they belong to are not saved, so always start idle
+        self.mask_draw_mode = False
+        self.mask_current_polygon = []
+        self.mask_dragging_vertex = None
+        self.mask_brush_mode = False
+        self.mask_brush_painting = False
+        self.mask_brush_erasing = False
+        self.mask_brush_last_pos = None
+        self.keys_pressed = []
 
         # If setupUI hasn't already been called, call it
         if not hasattr(self, 'central'):
@@ -10918,6 +10966,12 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.debruijn.updateTable()
             self.tab.settings.updateGeoMarkerScale()
             self.changeMode(self.mode)
+
+            # The mask editing modes were left above, sync the brush cursor, the panning lock and the mask
+            #   overlay with them
+            self.brush_cursor.hide()
+            self.updatePanningEnabled()
+            self.updateMaskDisplay()
 
             self.updateLeftLabels()
 
