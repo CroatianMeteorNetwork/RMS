@@ -997,3 +997,24 @@ def test_skyfit2_rolling_shutter_delay_with_a_readout(tmp_path, given_fps):
     for frame in PICK_FRAMES:
         delay = (skyfit2.PlateTool.pickTime(pt, frame, pt.pick_list[frame]) - captureTimes()[frame]).total_seconds()
         assert delay == pytest.approx(0.02*PICK_Y/48, abs=1e-6)
+
+
+def test_table_timed_inputs_take_the_table_export():
+    """ An input with accurate frame times is exported with its measured frame rate, unless it has a table of frame
+        times: then the table export (camera frame rate for the rolling shutter offsets) is used. """
+
+    from types import SimpleNamespace
+    from RMS.Detection import encodesAccurateTimes, rollingShutterFPS
+
+    config = SimpleNamespace(fps=25.0)
+    accurate = SimpleNamespace(hasAccurateTime=lambda: True, frame_time_table=None, fps=0.2)
+    accurate_table = SimpleNamespace(hasAccurateTime=lambda: True, frame_time_table=object(), fps=0.2)
+    plain = SimpleNamespace(hasAccurateTime=lambda: False, frame_time_table=None, fps=25.0)
+
+    assert encodesAccurateTimes(accurate)
+    assert not encodesAccurateTimes(accurate_table)
+    assert not encodesAccurateTimes(plain)
+
+    # With a table, the rolling shutter offsets are fractions of a camera frame, not of the image spacing
+    assert rollingShutterFPS(accurate_table, config) == 25.0
+    assert rollingShutterFPS(accurate, config) == 0.2

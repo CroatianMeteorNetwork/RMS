@@ -4535,6 +4535,22 @@ def rollingShutterFPS(img_handle, config):
     return getattr(img_handle, 'fps', None)
 
 
+def encodesAccurateTimes(img_handle):
+    """ Whether the frame numbers of a detection in FTPdetectinfo are set from the accurate times of its frames with
+        the measured frame rate of the input (UWO vid/PNG, FRIPON/FITS). An input with a table of frame times (e.g.
+        --frametimes) is not: its frame numbers are set from the table (ftpCentroidFrames), as its rolling shutter
+        offsets are fractions of a frame period of the camera, not of the spacing of its images (rollingShutterFPS).
+
+    Arguments:
+        img_handle: [InputType] The input of the detection.
+
+    Return:
+        [bool] True if the frame numbers are set from the accurate times with the measured frame rate.
+    """
+
+    return img_handle.hasAccurateTime() and (getattr(img_handle, 'frame_time_table', None) is None)
+
+
 def ftpCentroidFrames(img_handle, centroids, ff_name, fps):
     """ The centroids of a detection on an input whose frames have their own times (e.g. a timelapse, frames timed
         from FT files, see RMS.Formats.FrameTimes), with the frame numbers which give the times of the centroids
@@ -4881,7 +4897,9 @@ if __name__ == "__main__":
             #   frame times into the (reference time, frame number) + measured fps representation so it
             #   round-trips to the true timestamp: frame = (actual_time - ref_time)*fps_measured, and a
             #   reader recovers actual_time = ref_time + frame/fps_measured.
-            elif img_handle.hasAccurateTime():
+            #   Inputs with a table of frame times (e.g. --frametimes) are encoded from the table below instead, as
+            #   their rolling shutter offsets are in frames of the camera, not of the image spacing (rollingShutterFPS)
+            elif encodesAccurateTimes(img_handle):
 
                 # Round the measured fps to the precision actually stored in the FTPdetectinfo header
                 #   (2 decimals). The fps is only a scaling constant for the frame axis, so the per-frame
