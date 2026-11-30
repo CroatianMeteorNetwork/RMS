@@ -2,6 +2,8 @@
 
 - A radial model fitted to fewer stars than its distortion needs changed nothing, and SkyFit2 did not say that only
   the pointing could be fitted.
+- The band ratio fit left out all saturated and variable stars without the fallback of the photometry fit, so with
+  fewer than 3 stars left it reported the initial ratio with "Fit stddev: inf".
 
 The tests run offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A, and are skipped when Qt is
 not available.
@@ -158,3 +160,49 @@ def testFitWithTooFewStarsForDistortionSaysSo(skyfit2, plateTool):
     pt.fitPickedStars()
 
     assert "Only the pointing was fitted" in pt.status_bar.currentMessage()
+
+
+###################################################################################################
+# PHOTOMETRY
+###################################################################################################
+
+def testPhotometryExcludeListFallback(skyfit2):
+    """ The exclusions are relaxed step by step until at least 3 stars remain. """
+
+    # Enough stars left without the saturated and the variable ones
+    saturated = [True, False, False, False, False, False]
+    variable = [False, True, False, False, False, False]
+    assert skyfit2.photometryExcludeList(saturated, variable) == [True, True, False, False, False, False]
+
+    # The variable star has to be used
+    saturated = [True, True, False, False, False]
+    variable = [False, False, True, False, False]
+    assert skyfit2.photometryExcludeList(saturated, variable) == [True, True, False, False, False]
+
+    # The saturated stars have to be used as well
+    saturated = [True, True, True, False]
+    assert skyfit2.photometryExcludeList(saturated, [False]*4) == [False]*4
+
+
+def testBandRatioFitWithSaturatedStars(skyfit2, plateTool, monkeypatch, capsys):
+    """ The band ratio fit falls back to the saturated stars like the photometry fit, instead of reporting a
+        ratio fitted to no stars. """
+
+    import matplotlib.pyplot as plt
+
+    pt = plateTool
+    if getattr(pt, 'catalog_stars_bp', None) is None:
+        pytest.skip("The example catalog has no BP/RP magnitudes")
+
+    # No plot windows
+    monkeypatch.setattr(plt, "show", lambda *args, **kwargs: None)
+
+    # Only saturated stars paired
+    pairBrightestStars(skyfit2, pt, 8, saturated=True)
+    capsys.readouterr()
+
+    pt.fitBandRatio()
+
+    out = capsys.readouterr().out
+    assert "Fit stddev:" in out
+    assert "Fit stddev: inf" not in out

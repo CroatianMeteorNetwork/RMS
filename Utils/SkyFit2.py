@@ -383,6 +383,39 @@ def migrateStatePlanetPairs(paired_stars, cache_time, platepar):
     return len(old_bodies)
 
 
+def photometryExcludeList(saturation_list, variable_star_list, min_stars=3):
+    """ Choose the stars to leave out of a photometry fit.
+
+        The saturated and the highly variable stars are left out, as long as at least min_stars remain. Otherwise
+        only the saturated stars are left out, and if even that leaves too few, no star is.
+
+    Arguments:
+        saturation_list: [list] Per star, True if saturated.
+        variable_star_list: [list] Per star, True if highly variable.
+
+    Keyword arguments:
+        min_stars: [int] Minimum number of stars the fit needs. 3 by default.
+
+    Return:
+        exclude_list: [list] Per star, True to leave it out of the fit.
+    """
+
+    total_stars = len(saturation_list)
+
+    # Leave out both the saturated and the variable stars if enough stars remain
+    exclude_both = [bool(sat or var) for sat, var in zip(saturation_list, variable_star_list)]
+    if total_stars - sum(exclude_both) >= min_stars:
+        return exclude_both
+
+    # Use the variable stars, but still leave out the saturated ones
+    exclude_saturated = [bool(sat) for sat in saturation_list]
+    if total_stars - sum(exclude_saturated) >= min_stars:
+        return exclude_saturated
+
+    # Still not enough, use all stars so the fit works
+    return [False]*total_stars
+
+
 def _configSectionName(line):
     r""" Return the section name of a config file section header line, the way configparser reads it.
 
@@ -8595,25 +8628,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Set the fit weights so that everyting with SNR > 10 is weighted the maximum value
         weights = np.clip(snr_list, 0, 10)/10.0
 
-        # We need at least 3 stars for a robust photometry fit.
-        # Preferably, saturated and highly variable stars are excluded from the fit.
-        # First, let's compute the total number of stars and how many remain if we exclude both.
-        total_stars = len(saturation_list)
-        exclude_both = [sat or var for sat, var in zip(saturation_list, variable_star_list)]
-        good_stars_count = total_stars - sum(exclude_both)
-        
-        if good_stars_count >= 3:
-            # We have enough stars, exclude both saturated and variable stars
-            exclude_list = exclude_both
-        else:
-            # Not enough stars. Check if we have enough by only excluding saturated stars
-            non_saturated_count = total_stars - sum(saturation_list)
-            if non_saturated_count >= 3:
-                # Include variable stars in the fit, but still exclude saturated stars
-                exclude_list = saturation_list
-            else:
-                # Still not enough. We have to include all stars to ensure the fit works
-                exclude_list = [False] * total_stars
+        # We need at least 3 stars for a robust photometry fit. Preferably, saturated and highly variable stars
+        #   are excluded from the fit, as far as enough stars remain
+        exclude_list = photometryExcludeList(saturation_list, variable_star_list)
 
         # Fit the photometric offset (disable vignetting fit if a flat is used)
         # The fit is going to be weighted by the signal to noise ratio to reduce the influence of
@@ -9171,7 +9188,9 @@ class PlateTool(QtWidgets.QMainWindow):
             fixed_vignetting = self.platepar.vignetting_coeff
 
         weights = np.clip(snr_list, 0, 10) / 10.0
-        exclude_list = [sat or var for sat, var in zip(saturation_list, variable_star_list)]
+
+        # Exclude the saturated and the variable stars as far as enough stars remain, the same as photometry()
+        exclude_list = photometryExcludeList(saturation_list, variable_star_list)
 
         jd = date2JD(*self.img_handle.currentTime())
 
@@ -9215,6 +9234,11 @@ class PlateTool(QtWidgets.QMainWindow):
                         best_rg, best_rbp, best_rrp = rg, rbp, rrp
                 except Exception:
                     pass
+
+        # No ratio gave a usable fit, so there is no ratio to report
+        if not np.isfinite(best_stddev):
+            print("Band ratio fit failed: no band ratio gave a valid photometry fit.")
+            return
 
         # Compute the full photometry fit with the best ratio
         best_total_flux = best_rg * g_flux + best_rbp * bp_flux + best_rrp * rp_flux
@@ -9374,7 +9398,8 @@ class PlateTool(QtWidgets.QMainWindow):
             catalog_ra_bvri = [catalog_ra[j] for j in bvri_idx]
             catalog_dec_bvri = [catalog_dec[j] for j in bvri_idx]
             weights_bvri = np.array([weights[j] for j in bvri_idx])
-            exclude_list_bvri = [exclude_list[j] for j in bvri_idx]
+            exclude_list_bvri = photometryExcludeList([saturation_list[j] for j in bvri_idx],
+                [variable_star_list[j] for j in bvri_idx])
 
             def bvri_objective(params):
                 rB, rV, rR = params
@@ -9594,7 +9619,7 @@ class PlateTool(QtWidgets.QMainWindow):
             bvri_idx = np.array(bvri_indices)
             bvri_px_arr = np.array([px_intens_list[j] for j in bvri_idx])
             bvri_radius_arr = np.array([radius_list[j] for j in bvri_idx])
-            bvri_exclude_arr = np.array([exclude_list[j] for j in bvri_idx], dtype=bool)
+            bvri_exclude_arr = np.array(exclude_list_bvri, dtype=bool)
             bvri_mags_ext_arr = np.array(bvri_mags_ext)
 
             bvri_lsp_raw = np.log10(bvri_px_arr)
