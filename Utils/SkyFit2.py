@@ -10311,7 +10311,13 @@ class PlateTool(QtWidgets.QMainWindow):
         # Save the FF file name if the input type is FF
         if self.img_handle.input_type == 'ff':
             dic['ff_file'] = self.img_handle.name()
-            
+
+            # The images which only exist in memory (the best frame placeholder) are not on disk, so they are
+            #   saved with the state
+            memory_ffs = getattr(self.img_handle, 'memory_ffs', None)
+            if memory_ffs:
+                dic['memory_ffs'] = dict(memory_ffs)
+
         savePickle(dic, self.dir_path, 'skyFitMR_latest.state')
         print("Saved state to file")
 
@@ -10502,6 +10508,42 @@ class PlateTool(QtWidgets.QMainWindow):
                     "(File → Load matched pairs)".format(len(entry['pairs'])))
         except Exception:
             pass
+
+
+    def _restoreStateImage(self, variables):
+        """ Make the image a state was saved on the current image of the image handle made for the state.
+
+            The images which only exist in memory (the best frame placeholder) are saved with the state and are
+            added to the image handle first, as they are not on disk.
+
+        Arguments:
+            variables: [dict] The loaded state.
+
+        Return:
+            [bool] True if the current image was changed.
+        """
+
+        # The images saved with the state belong to the image handle, not to the plate tool
+        self.__dict__.pop('memory_ffs', None)
+
+        # Only the FF input remembers its image
+        handle = getattr(self, 'img_handle', None)
+        if (handle is None) or (getattr(handle, 'input_type', None) != 'ff'):
+            return False
+
+        # Add the images which only exist in memory back to the image handle
+        if hasattr(handle, 'addMemoryFF'):
+            for ff_name, ff in (variables.get('memory_ffs') or {}).items():
+                handle.addMemoryFF(ff_name, ff)
+
+        # Go to the image of the state, if it is available and not already the current one
+        ff_file = variables.get('ff_file')
+        if (ff_file is None) or (ff_file not in handle.ff_list) or (ff_file == handle.name()):
+            return False
+
+        handle.setCurrentFF(ff_file)
+
+        return True
 
 
     def findLoadState(self):
@@ -10924,10 +10966,23 @@ class PlateTool(QtWidgets.QMainWindow):
 
             self.setupUI(loaded_file=True)
 
+            # Go to the image the state was saved on, and show it
+            if self._restoreStateImage(variables):
+                self.img.changeHandle(self.img_handle)
+                self.img_zoom.changeHandle(self.img_handle)
+                self.updateCalstars()
+                self.updateStars()
+                self.updateLeftLabels()
+                self.updateImageNavigationDisplay()
+
         else:
             
             # Get and set the new img_handle
             self.detectInputType(load=True)  
+
+            # Go to the image the state was saved on
+            self._restoreStateImage(variables)
+
             self.img.changeHandle(self.img_handle)
             self.img_zoom.changeHandle(self.img_handle)
 

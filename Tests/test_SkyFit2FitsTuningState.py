@@ -9,6 +9,8 @@
 - The catalogs read at another limiting magnitude for a moment (the deep catalog of the tuning, the probes of the
   catalog LM search and of the LM balancing, the tuned catalog of the NN fits) replaced the loaded catalog and the
   names and band magnitudes of its stars.
+- A state reopened on the first image, not on the image it was saved on (the image handle is not saved with the
+  state), and the best frame placeholder, which only exists in memory, was lost.
 
 The tests run offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A, and are skipped when Qt is
 not available.
@@ -276,3 +278,54 @@ def testOptimalCatalogLMSearchKeepsLoadedCatalog(plateTool):
 
     assert pt.catalog_stars is catalog
     assert pt.catalog_stars_common_names is names
+
+
+###################################################################################################
+# STATE FILES
+###################################################################################################
+
+@pytest.mark.parametrize("at_startup", [pytest.param(False, id="mid-session"), pytest.param(True, id="startup")])
+def testStateOnPlaceholderReopensOnPlaceholder(skyfit2, plateTool, stationDir, qapp, at_startup):
+    """ A state saved while the best frame placeholder (in memory only) is shown reopens on it, at its time,
+        both when it is loaded at startup and in a running session. """
+
+    import RMS.ConfigReader as cr
+
+    pt = plateTool
+
+    # Add a placeholder image, with the stars of the image, and go to it
+    placeholder_name = "FF_AU000A_20250817_200000_000_0600000_placeholder.png"
+    pt.calstars[placeholder_name] = pt.calstars[pt.img_handle.name()]
+    img_width, img_height = pt.img.data.shape[:2]
+    index = pt.img_handle.addMemoryFF(placeholder_name,
+        skyfit2.ffStructFromImage(np.full((img_height, img_width), 24, dtype=np.uint8)))
+    pt.nextImg(n=index - pt.img_handle.current_ff_index)
+    saved_time = pt.img_handle.currentTime()
+    assert pt.img_handle.name() == placeholder_name
+
+    pt.saveState()
+
+    # Load the state the way SkyFit2 does it for a state given on the command line (without __init__), or in
+    #   another running session
+    if at_startup:
+        pt2 = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
+        super(skyfit2.PlateTool, pt2).__init__()
+    else:
+        config = cr.loadConfigFromDirectory('.config', stationDir)
+        pt2 = skyfit2.PlateTool(stationDir, config)
+
+    try:
+        pt2.loadState(stationDir, 'skyFitMR_latest.state')
+        qapp.processEvents()
+
+        # On the placeholder, at its time, with its image, and nothing written to the data directory
+        assert pt2.img_handle.name() == placeholder_name
+        assert pt2.img_handle.currentTime() == saved_time
+        assert np.all(pt2.img_handle.loadChunk().avepixel == 24)
+        assert not any("_placeholder" in file_name for file_name in os.listdir(stationDir))
+        assert 'memory_ffs' not in vars(pt2)
+
+    finally:
+        pt2.close()
+        pt2.deleteLater()
+        qapp.processEvents()
