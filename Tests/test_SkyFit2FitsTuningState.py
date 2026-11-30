@@ -4,6 +4,8 @@
   the pointing could be fitted.
 - The band ratio fit left out all saturated and variable stars without the fallback of the photometry fit, so with
   fewer than 3 stars left it reported the initial ratio with "Fit stddev: inf".
+- An aborted star detection tuning left the values of its last probe in the config (intensity threshold, segment
+  radius, max feature ratio, roundness threshold), and even a successful one left the last two.
 
 The tests run offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A, and are skipped when Qt is
 not available.
@@ -206,3 +208,26 @@ def testBandRatioFitWithSaturatedStars(skyfit2, plateTool, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Fit stddev:" in out
     assert "Fit stddev: inf" not in out
+
+
+###################################################################################################
+# STAR DETECTION TUNING
+###################################################################################################
+
+def testAbortedTuningRestoresConfig(plateTool):
+    """ An aborted star detection tuning leaves the detection parameters of the config as they were loaded. """
+
+    pt = plateTool
+    names = ["max_stars", "intensity_threshold", "segment_radius", "max_feature_ratio", "roundness_threshold"]
+
+    # Overrides which differ from the config, which the probes patch into the config
+    pt.override_max_feature_ratio = pt.config.max_feature_ratio + 0.1
+    pt.override_roundness_threshold = pt.config.roundness_threshold + 0.1
+    before = {name: getattr(pt.config, name) for name in names}
+
+    # Abort at the last step, after all the detection probes ran
+    pt._findOptimalCatalogLM = lambda *args, **kwargs: None
+
+    pt.tuneStarDetection()
+
+    assert {name: getattr(pt.config, name) for name in names} == before
