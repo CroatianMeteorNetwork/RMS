@@ -7,6 +7,8 @@
 - A mode switch reopened the old tab index, which is another tab after the tabs of the mode were rebuilt, without
   the tab change logic: from the Mask tab the brush mode, the brush cursor and the panning lock stayed on in the
   other mode.
+- Opening the Help (Help menu, SHIFT + F1, the help buttons) set the tab directly without the tab change logic, so
+  from the Mask tab the brush mode and the panning lock stayed on.
 
 The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI. The other tests run offscreen
 on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -305,4 +307,24 @@ def testModeSwitchFromSkyFitOnlyTabUnlocksPanning(plateTool):
 
     assert pt.tab.currentWidget() is not pt.tab.mask
     assert pt.tab.index == pt.tab.currentIndex()
+    assert pt.img_frame.panning_enabled
+
+
+def testHelpFromMaskTabLeavesBrush(plateTool):
+    """ Opening the Help from the Mask tab runs the tab change logic, which leaves the brush mode. """
+
+    pt = plateTool
+
+    # Brush on, on the Mask tab
+    openMaskTab(pt)
+    startBrush(pt)
+    assert pt.mask_brush_mode and (not pt.img_frame.panning_enabled)
+
+    # Help menu
+    pt.openHelp()
+
+    assert pt.tab.currentWidget() is pt.tab.help
+    assert pt.tab.index == pt.tab.currentIndex()
+    assert not pt.mask_brush_mode
+    assert not pt.brush_cursor.isVisible()
     assert pt.img_frame.panning_enabled

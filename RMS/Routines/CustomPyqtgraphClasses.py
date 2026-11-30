@@ -1418,15 +1418,33 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         else:
             self.setFixedWidth(self.minimizedWidth())
 
-    def onTabBarClicked(self, index):
+    def showTab(self, index):
+        """ Open the tab at the given index, maximized, and run the tab change logic of the GUI (e.g. leaving the
+        Mask tab) through sigTabChanged. Unlike a click on the open tab, this never collapses the panel.
+
+        Arguments:
+            index: [int] Index of the tab to open.
+        """
+
         old_index = self.index
-        if index != self.index:
-            self.index = index
-            self.maximized = True
-            # Wider for Help, normal for everything else
-            self.applyTabWidth()
-            # Emit signal for tab change
+
+        # Open the tab maximized, and keep the index of the open tab in sync
+        self.setCurrentIndex(index)
+        self.index = index
+        self.maximized = True
+
+        # Wider for Help, normal for everything else
+        self.applyTabWidth()
+
+        # Emit signal for tab change
+        if index != old_index:
             self.sigTabChanged.emit(old_index, index)
+
+    def onTabBarClicked(self, index):
+
+        # Clicking another tab opens it, clicking the open tab collapses or expands the panel
+        if index != self.index:
+            self.showTab(index)
         else:
             self.maximized = not self.maximized
             self.applyTabWidth()
