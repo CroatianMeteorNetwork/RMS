@@ -10,6 +10,8 @@
 - Opening the Help (Help menu, SHIFT + F1, the help buttons) set the tab directly without the tab change logic, so
   from the Mask tab the brush mode and the panning lock stayed on.
 - CTRL + Z on the Mask tab with no brush stroke to undo went on to the SkyFit shortcut and fitted the plate.
+- The arrow keys were taken from a focused slider, combo box or list (e.g. an open combo box popup) for the image
+  navigation and the scale; only the spin boxes kept them.
 
 The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI. The other tests run offscreen
 on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -385,3 +387,31 @@ def testCtrlZOnMaskTabNeverFits(plateTool, monkeypatch):
     pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier)
 
     assert fits == [1]
+
+
+def testArrowKeysLeftToSlidersAndCombos(plateTool):
+    """ The arrow keys are left to focused sliders, combo boxes and lists, and elsewhere still go to the
+        image navigation. """
+
+    QtCore = pytest.importorskip("pyqtgraph").Qt.QtCore
+    QtGui = pytest.importorskip("pyqtgraph").Qt.QtGui
+
+    pt = plateTool
+
+    # Note the image changes instead of running them
+    steps = []
+    pt.nextImg = lambda n=1: steps.append(n)
+
+    right = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Right,
+        QtCore.Qt.KeyboardModifier.NoModifier)
+
+    # A Star Detection slider, the distortion type combo box and its popup list keep the arrow keys
+    combo = pt.tab.param_manager.distortion_type
+    for widget in (pt.tab.star_detection.max_stars_slider, combo, combo.view()):
+        assert pt.eventFilter(widget, right) is False
+
+    assert steps == []
+
+    # Elsewhere (e.g. the Levels tab) the arrow keys change the image
+    assert pt.eventFilter(pt.tab.hist, right) is True
+    assert steps == [1]
