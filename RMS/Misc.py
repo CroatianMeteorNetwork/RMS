@@ -39,7 +39,7 @@ from matplotlib import scale as mscale
 from matplotlib import transforms as mtransforms
 from matplotlib.ticker import FixedLocator
 
-from RMS.Logger import getLogger
+from RMS.Logger import getLogger, flushChildLogging
 
 # Map FileNotFoundError to IOError in Python 2 as it does not exist
 if sys.version_info[0] < 3:
@@ -256,14 +256,15 @@ def setParentDeathSignal(sig=9):
     NOTE: per prctl(2), PR_SET_PDEATHSIG fires when the parent *thread* that created this
     process terminates - not when the whole parent process exits. Only call this from
     children spawned by the parent's main thread (RawFrameSaver is spawned from
-    BufferedCapture.run()); a child spawned from a short-lived helper thread would be
-    killed as soon as that thread exits.
+    BufferedCapture.run(); BufferedCapture, Compressor, UploadManager and EventMonitor from
+    the main thread of StartCapture); a child spawned from a short-lived helper thread would
+    be killed as soon as that thread exits.
 
     NOTE: under the multiprocessing 'forkserver' start method (Python 3.14's new default
     on Linux) the OS parent is the fork-server, not the logical parent, so this fires on
     the wrong death. Callers that must survive forkserver should ALSO use an explicit
-    parent-PID liveness check (see RawFrameSaver). This remains a fast, exact fast-path
-    under 'fork' (3.6-3.13 default) and 'spawn'.
+    parent-PID liveness check (see RawFrameSaver and startParentWatch). This remains a
+    fast, exact fast-path under 'fork' (3.6-3.13 default) and 'spawn'.
 
     Prevents a worker forked by another worker from being orphaned and living forever when
     its parent is force-killed. Without this, a BufferedCapture that the watchdog SIGKILLs
@@ -280,6 +281,9 @@ def setParentDeathSignal(sig=9):
     Arguments:
         sig: [int] Signal to receive on parent death. Default 9 (SIGKILL; numeric because
             signal.SIGKILL does not exist on Windows).
+
+    Return:
+        [bool] True if the death signal was armed, False if it is not available here.
     """
     try:
         import ctypes
@@ -292,17 +296,136 @@ def setParentDeathSignal(sig=9):
         if libc.prctl(1, int(sig), 0, 0, 0) != 0:  # 1 == PR_SET_PDEATHSIG
             log.debug("setParentDeathSignal: prctl failed (errno %d), orphan protection "
                       "unavailable", ctypes.get_errno())
-            return
+            return False
 
         # If the parent already exited before we armed the signal we were reparented to
         # init (ppid == 1): exit now rather than linger as an orphan.
         if os.getppid() == 1:
             os._exit(0)
 
+        return True
+
     except Exception as e:
         # Non-Linux or no usable prctl: protection is simply unavailable. Log at debug
         # so a station silently losing this guard is at least visible.
         log.debug("setParentDeathSignal: unavailable (%s)", e)
+
+        return False
+
+
+def _processExists(pid):
+    """ Tell whether a process with the given PID exists.
+
+    POSIX only: on Windows signal 0 is CTRL_C_EVENT, so os.kill(pid, 0) is not a probe there.
+
+    Arguments:
+        pid: [int] Process ID.
+
+    Return:
+        [bool] False only if no process has this PID.
+    """
+
+    # Only ESRCH means that the process is gone, EPERM comes from a live process of another user
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+    return True
+
+
+def exitIfParentGone(parent_pid, name):
+    """ Exit this child process at once if its logical parent process is gone.
+
+    The death signal (setParentDeathSignal) only comes for a parent which dies after it was armed, and its
+    getppid() == 1 check misses a parent which died before that when the orphan goes to a subreaper, or
+    when the OS parent is the fork server. This check of the PID recorded in the child's __init__ (which
+    runs in the parent) covers that window. Call it at the top of run(), right after
+    setParentDeathSignal() and initChildProcess(). POSIX only, a no-op elsewhere.
+
+    Arguments:
+        parent_pid: [int] PID of the logical parent, or None to skip the check.
+        name: [str] Name of the child process for the log message.
+    """
+
+    # The probe needs POSIX and a recorded parent
+    if (os.name != 'posix') or (parent_pid is None):
+        return
+
+    # Nobody is left to stop this child, so exit now, after pushing the log record out
+    if not _processExists(parent_pid):
+        log.warning("{:s}: parent process {:d} is gone, exiting".format(name, parent_pid))
+        flushChildLogging(timeout=1.0)
+        os._exit(0)
+
+
+def startParentWatch(parent_pid, name, exit_flag, death_signal=False, grace=15.0, interval=1.0):
+    """ Stop this child process when its logical parent is gone and the death signal does not see it.
+
+    The death signal (setParentDeathSignal) comes when the OS parent dies. Under the 'fork' start method
+    that is the logical parent, but under 'forkserver' (the default on Linux from Python 3.14) it is the
+    fork server, which keeps running while any of its children runs. When StartCapture is killed, its
+    capture, compression and upload processes would then keep running next to the ones of the restarted
+    instance. In that case, and where the death signal is not available, a daemon thread probes the parent
+    every interval seconds (this also works while the child's main thread is blocked in I/O or a long
+    wait). Once the parent is gone, the thread sets the child's exit flag, so the child stops through its
+    normal exit path, and exits the child after the grace period if it is still running then.
+
+    Under 'fork' with the death signal armed, no thread is started: the signal is enough, and a thread
+    would make the processes this child forks (the raw frame saver, the extractor) start from a
+    multi-threaded process.
+
+    POSIX only (os.kill(pid, 0) is not a probe on Windows), a no-op elsewhere.
+
+    Arguments:
+        parent_pid: [int] PID of the logical parent recorded in the child's __init__, or None to not watch.
+        name: [str] Name of the child process for the log messages.
+        exit_flag: [AtomicFlag] The child's exit flag, set when the parent is gone.
+
+    Keyword arguments:
+        death_signal: [bool] True if setParentDeathSignal() armed the death signal in this process. False by
+            default.
+        grace: [float] Seconds the child has to leave through its normal exit path before it is exited. 15 by
+            default.
+        interval: [float] Seconds between two probes of the parent. 1 by default.
+
+    Return:
+        [Thread] The watching thread, None if none was started.
+    """
+
+    # The probe needs POSIX and a recorded parent
+    if (os.name != 'posix') or (parent_pid is None):
+        return None
+
+    # The death signal already covers a logical parent which is also the OS parent
+    if death_signal and (os.getppid() == parent_pid):
+        return None
+
+    def _watch():
+        """ Probe the parent until it is gone, then stop this process. """
+
+        # Wait for the parent to disappear
+        while _processExists(parent_pid):
+            time.sleep(interval)
+
+        # Ask the child to stop through its normal exit path
+        log.warning("{:s}: parent process {:d} is gone, stopping".format(name, parent_pid))
+        exit_flag.set()
+
+        # Exit if the normal exit path did not finish in time (e.g. blocked in device I/O)
+        time.sleep(grace)
+        log.warning("{:s}: still running {:.0f} s after its parent was gone, exiting".format(name, grace))
+        flushChildLogging(timeout=1.0)
+        os._exit(0)
+
+    # Watch from a daemon thread, which the process exit leaves behind
+    watcher = threading.Thread(target=_watch, name='rms-parent-watch')
+    watcher.daemon = True
+    watcher.start()
+
+    return watcher
 
 
 def interruptibleWait(seconds):
@@ -379,10 +502,15 @@ def runWithTimeout(func, args=(), kwargs=None, timeout=60, on_late_completion=No
     if kwargs is None:
         kwargs = {}
 
+    # Results are shared with the worker thread through mutable containers. The lock makes "the
+    # function completed" and "the caller gave up" mutually exclusive decisions: without it the
+    # worker could finish between the caller's check and the caller setting timed_out, so neither
+    # side ran on_late_completion while the caller reported a timeout (leaking e.g. an SSH client)
     result = [None]
     exception = [None]
     timed_out = [False]
     completed = threading.Event()
+    state_lock = threading.Lock()
 
     def target():
         try:
@@ -390,8 +518,14 @@ def runWithTimeout(func, args=(), kwargs=None, timeout=60, on_late_completion=No
         except Exception as e:
             exception[0] = e
         finally:
-            completed.set()
-            if timed_out[0] and on_late_completion is not None:
+
+            # Mark the completion and read the caller's decision in one step
+            with state_lock:
+                completed.set()
+                late = timed_out[0]
+
+            # The caller has already given up - run the late cleanup here
+            if late and (on_late_completion is not None):
                 log.debug("runWithTimeout: function completed after caller timed out; running late cleanup")
                 try:
                     on_late_completion()
@@ -405,13 +539,18 @@ def runWithTimeout(func, args=(), kwargs=None, timeout=60, on_late_completion=No
     # Wait for completion or timeout
     completed.wait(timeout)
 
-    if completed.is_set():
+    # Decide under the lock, so a function finishing right now either counts as completed or sees
+    # the timeout flag and runs its late cleanup
+    with state_lock:
+
         # Function completed (possibly with exception)
-        return (True, result[0], exception[0])
-    else:
-        # Timed out — flag thread so on_late_completion fires if it finishes later
+        if completed.is_set():
+            return (True, result[0], exception[0])
+
+        # Timed out - flag the thread so on_late_completion fires if it finishes later
         timed_out[0] = True
-        return (False, None, None)
+
+    return (False, None, None)
 
 
 ### Safe git invocation ###
@@ -697,12 +836,18 @@ def hostReachable(host, port=443, timeout=GIT_REACHABILITY_TIMEOUT):
         This is a cheap pre-check which fails fast on a DNS failure, a dead link or a blackholed
         route, so that a slow network operation is not even attempted.
 
+        The whole attempt, including the name lookup, runs under a hard deadline. The socket timeout
+        alone is not enough, as create_connection() resolves the host with a blocking getaddrinfo()
+        before that timeout applies, so a stalled DNS resolver during an outage would hold the
+        caller here for as long as the resolver library waits (minutes with long resolver timeouts
+        or several name servers), or for good if the lookup itself hangs.
+
     Arguments:
         host: [str] Host name or IP address.
 
     Keyword arguments:
         port: [int] TCP port. 443 by default.
-        timeout: [float] Connection timeout in seconds.
+        timeout: [float] Deadline for the name lookup and the connection together, in seconds.
 
     Return:
         [bool] True if the connection succeeded.
@@ -712,28 +857,47 @@ def hostReachable(host, port=443, timeout=GIT_REACHABILITY_TIMEOUT):
     if host is None:
         return False
 
-    sock = None
+    # The socket is kept in a list so that the late cleanup below can reach it
+    sock_holder = [None]
 
-    try:
 
-        # Open a connection and drop it straight away, only reachability matters here
-        sock = socket.create_connection((host, port), timeout=timeout)
-        return True
+    def _closeSocket():
+        """ Release the socket, if one was opened. """
 
-    except Exception as e:
+        if sock_holder[0] is not None:
+            try:
+                sock_holder[0].close()
 
-        # A refused connection, a DNS failure and a timeout are all treated the same way
-        log.debug("Host {:s}:{:d} is not reachable: {:s}".format(str(host), int(port), repr(e)))
+            # Nothing more can be done with a socket which cannot be closed
+            except Exception as e:
+                log.debug("Could not close the socket to {:s}: {:s}".format(str(host), repr(e)))
+
+
+    def _connect():
+        """ Open a connection and keep the socket, only reachability matters here. """
+
+        sock_holder[0] = socket.create_connection((host, port), timeout=timeout)
+
+
+    # Run the lookup and the connection in a daemon thread with a hard deadline. A connection which
+    # comes through after the deadline is closed by the late cleanup.
+    completed, _, exception = runWithTimeout(_connect, timeout=timeout, on_late_completion=_closeSocket)
+
+    # The DNS lookup or the connection did not finish in time
+    if not completed:
+        log.debug("Host {:s}:{:d} is not reachable: no answer within {:.1f} s".format(str(host), int(port),
+            float(timeout)))
         return False
 
-    finally:
+    # Always release the socket, even when the connection failed halfway through
+    _closeSocket()
 
-        # Always release the socket, even when the connection failed halfway through
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
+    # A refused connection, a DNS failure and a socket timeout are all treated the same way
+    if exception is not None:
+        log.debug("Host {:s}:{:d} is not reachable: {:s}".format(str(host), int(port), repr(exception)))
+        return False
+
+    return True
 
 
 def killProcessGroup(proc):

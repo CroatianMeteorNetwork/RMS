@@ -2782,8 +2782,9 @@ def thresholdAndCorrectGammaFF(img_handle, config, mask, mask_ave_bright=True):
     img_thres = thresholdFF(img_handle.ff, config.k1_det, config.j1_det, mask=mask, mask_ave_bright=mask_ave_bright, border=config.detection_border)
 
 
-    # Gamma correct image files (white point scaled to the image bit depth)
-    gamma_wp = 2**config.bit_depth - 1
+    # Gamma correct image files (white point scaled to the bit depth of the image data, which may be lower
+    #   than the configured one, e.g. 8-bit FF files from live capture)
+    gamma_wp = 2**Image.effectiveBitDepth(img_handle.ff.maxpixel, config.bit_depth) - 1
     maxpixel_gamma_corr = Image.gammaCorrectionImage(img_handle.ff.maxpixel, config.gamma, wp=gamma_wp,
                                                      out_type=np.float32)
     avepixel_gamma_corr = Image.gammaCorrectionImage(img_handle.ff.avepixel, config.gamma, wp=gamma_wp,
@@ -3205,9 +3206,6 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
     t1 = time()
     t_all = time()
 
-
-    # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
-    saturation_threshold_report = int(round(0.98*(2**config.bit_depth - 1)))
 
     # Set up an object for filtering centroids too close to the edge or the mask
     edge_filter = CoordinateFilter((config.height, config.width), mask, config.detection_border)
@@ -3764,11 +3762,19 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             
             
             avepixel_img = img_handle.ff.avepixel
+
+            # Get the bit depth of the image data, which may be lower than the configured one (e.g. 8-bit FF
+            #   files from live capture), and scale the gamma white point and saturation level to it
+            bit_depth = Image.effectiveBitDepth(img_handle.ff.maxpixel, config.bit_depth)
+            gamma_wp = 2**bit_depth - 1
+
+            # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
+            saturation_threshold_report = int(round(0.98*gamma_wp))
             
             # Apply the gamma correction to the average pixel image if needed
             if config.gamma != 1.0:
                 avepixel_img = Image.gammaCorrectionImage(avepixel_img, config.gamma,
-                    wp=(2**config.bit_depth - 1), out_type=np.float32)
+                    wp=gamma_wp, out_type=np.float32)
 
             # If no per-frame calibration is needed, centroid photometry can operate only on stripe pixels.
             # This avoids gamma-correcting and subtracting the whole frame for every centroided frame.
@@ -3966,7 +3972,8 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                         bin_factor = config.detection_binning_factor if (img_handle.input_type != 'ff') else 1
                         frame_no = RollingShutterCorrection.correctFrameTime(frame_no,
                             y_centroid*bin_factor + (bin_factor - 1)/2.0,
-                            img_handle.ff.maxpixel.shape[0]*bin_factor, config, fps=getattr(img_handle, 'fps', None),
+                            img_handle.ff.maxpixel.shape[0]*bin_factor, config,
+                            fps=rollingShutterFPS(img_handle, config),
                             cropped=RollingShutterCorrection.croppedInput(img_handle.input_type))
 
 
@@ -3990,7 +3997,7 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                             stripe_values = fr_img[stripe_y, stripe_x]
                             if config.gamma != 1.0:
                                 stripe_values = Image.gammaCorrectionImage(
-                                    stripe_values, config.gamma, out_type=np.float32)
+                                    stripe_values, config.gamma, wp=gamma_wp, out_type=np.float32)
                             else:
                                 stripe_values = stripe_values.astype(np.float32)
 
@@ -4049,7 +4056,8 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                                     fit_patch = fr_img[mg_y_min:mg_y_max + 1, mg_x_min:mg_x_max + 1]
                                     if config.gamma != 1.0:
                                         fit_patch = Image.gammaCorrectionImage(
-                                            fit_patch.astype(np.float32), config.gamma, out_type=np.float32)
+                                            fit_patch.astype(np.float32), config.gamma, wp=gamma_wp,
+                                            out_type=np.float32)
                                     else:
                                         fit_patch = fit_patch.astype(np.float32)
                                     fit_patch = fit_patch \
@@ -4075,7 +4083,8 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                                     fit_patch = fr_img[y_fit_min:y_fit_max + 1, x_fit_min:x_fit_max + 1]
                                     if config.gamma != 1.0:
                                         fit_patch = Image.gammaCorrectionImage(
-                                            fit_patch.astype(np.float32), config.gamma, out_type=np.float32)
+                                            fit_patch.astype(np.float32), config.gamma, wp=gamma_wp,
+                                            out_type=np.float32)
                                     else:
                                         fit_patch = fit_patch.astype(np.float32)
                                     fit_patch = fit_patch - avepixel_img[y_fit_min:y_fit_max + 1,
@@ -4108,7 +4117,7 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                             # Apply gamma correction
                             if config.gamma != 1.0:
                                 fr_img = Image.gammaCorrectionImage(fr_img, config.gamma,
-                                    wp=(2**config.bit_depth - 1), out_type=np.float32)
+                                    wp=gamma_wp, out_type=np.float32)
 
                             # Subtract average
                             max_avg_corrected = Image.applyDark(fr_img, avepixel_img)
@@ -4505,6 +4514,71 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
 
 
 
+def rollingShutterFPS(img_handle, config):
+    """ The frame rate in which the rolling shutter correction of a centroid is expressed (as the fractional part
+        of its frame): the frame rate of the input, or the frame rate of the camera (config.fps) when the frames have
+        their own times. Those frames are not evenly spaced (e.g. a timelapse, single frames of the camera seconds
+        apart), and the readout of the rows takes a part of a frame period of the camera, not of their spacing (see
+        ftpCentroidFrames).
+
+    Arguments:
+        img_handle: [InputType] The input of the detection.
+        config: [Config] The configuration (fps is the frame rate of the camera).
+
+    Return:
+        [float] The frame rate.
+    """
+
+    if getattr(img_handle, 'frame_time_table', None) is not None:
+        return config.fps
+
+    return getattr(img_handle, 'fps', None)
+
+
+def encodesAccurateTimes(img_handle):
+    """ Whether the frame numbers of a detection in FTPdetectinfo are set from the accurate times of its frames with
+        the measured frame rate of the input (UWO vid/PNG, FRIPON/FITS). An input with a table of frame times (e.g.
+        --frametimes) is not: its frame numbers are set from the table (ftpCentroidFrames), as its rolling shutter
+        offsets are fractions of a frame period of the camera, not of the spacing of its images (rollingShutterFPS).
+
+    Arguments:
+        img_handle: [InputType] The input of the detection.
+
+    Return:
+        [bool] True if the frame numbers are set from the accurate times with the measured frame rate.
+    """
+
+    return img_handle.hasAccurateTime() and (getattr(img_handle, 'frame_time_table', None) is None)
+
+
+def ftpCentroidFrames(img_handle, centroids, ff_name, fps):
+    """ The centroids of a detection on an input whose frames have their own times (e.g. a timelapse, frames timed
+        from FT files, see RMS.Formats.FrameTimes), with the frame numbers which give the times of the centroids
+        when the FTPdetectinfo file is read back (the time in the FF name plus the frame number over the frame
+        rate of the file). The frames are not evenly spaced, so the frame index over the frame rate is not the time.
+
+    Arguments:
+        img_handle: [InputType] The input of the detection.
+        centroids: [ndarray] The centroids, the frame (with the rolling shutter correction as its fractional part,
+            a fraction of a frame period of the camera, see rollingShutterFPS) in the first column.
+        ff_name: [str] The FF name of the detection in the file.
+        fps: [float] The frame rate given to writeFTPdetectinfo (the frame rate of the camera).
+
+    Return:
+        [ndarray] A copy of the centroids with the frame numbers of the file.
+    """
+
+    # The time of every centroid: the time of its frame plus the fractional part of a frame of the camera
+    centroid_times = [img_handle.currentFrameTime(frame_no=int(fr), dt_obj=True)
+                      + datetime.timedelta(seconds=(fr - int(fr))/fps) for fr in centroids[:, 0]]
+
+    # The frame numbers which give these times when read back
+    centroids = centroids.astype(np.float64)
+    centroids[:, 0] = FTPdetectinfo.timesToFrames(centroid_times, ff_name, fps)
+
+    return centroids
+
+
 if __name__ == "__main__":
 
 
@@ -4528,6 +4602,9 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('-f', '--fps', metavar='FPS', type=float, \
         help="Frames per second when images are used. If not given, it will be read from the config file. Not needed for FF or vid files.")
+
+    arg_parser.add_argument('--frametimes', metavar='FRAME_TIMES_PATH', type=str, \
+        help="File with the time of every frame of a single input (a video, an image folder or FF files), for frames which are not evenly spaced: a JSON file ({frame index: time} or a list of times, as YYYYMMDD_HHMMSS_mmm, ISO 8601 or Unix seconds), or the FT files of the capture for a video of the capture or FF files (an FT_*.bin file, a folder of them or an *_FT.tar.bz2 archive). The *_frametimes.json next to a timelapse is used without it.")
 
     arg_parser.add_argument('-g', '--gamma', metavar='CAMERA_GAMMA', type=float, \
         help="Camera gamma value. Science grade cameras have 1.0, consumer grade cameras have 0.45. Adjusting this is essential for good photometry, and doing star photometry through SkyFit can reveal the real camera gamma.")
@@ -4634,6 +4711,10 @@ if __name__ == "__main__":
     # Check if a list of files is given
     if len(cml_args.dir_path) > 1:
 
+        # A file of frame times belongs to a single input
+        if cml_args.frametimes is not None:
+            print("The frame times file is only used with a single input, it is ignored")
+
         img_handle_list = []
 
         # If it is, load files individually as separate image handles
@@ -4668,7 +4749,8 @@ if __name__ == "__main__":
 
         # Detect the input file format
         img_handle_main = detectInputType(dir_path_input, config, beginning_time=beginning_time, \
-            fps=cml_args.fps, detection=True, preload_video=cml_args.preloadvid)
+            fps=cml_args.fps, detection=True, preload_video=cml_args.preloadvid,
+            frame_times=cml_args.frametimes)
 
         img_handle_list = []
 
@@ -4680,7 +4762,7 @@ if __name__ == "__main__":
                 for file_name in img_handle_main.ff_list:
 
                     img_handle = detectInputType(os.path.join(dir_path_input, file_name), config, \
-                        skip_ff_dir=True, detection=True)
+                        skip_ff_dir=True, detection=True, frame_times=cml_args.frametimes)
 
                     img_handle_list.append(img_handle)
 
@@ -4815,7 +4897,9 @@ if __name__ == "__main__":
             #   frame times into the (reference time, frame number) + measured fps representation so it
             #   round-trips to the true timestamp: frame = (actual_time - ref_time)*fps_measured, and a
             #   reader recovers actual_time = ref_time + frame/fps_measured.
-            elif img_handle.hasAccurateTime():
+            #   Inputs with a table of frame times (e.g. --frametimes) are encoded from the table below instead, as
+            #   their rolling shutter offsets are in frames of the camera, not of the image spacing (rollingShutterFPS)
+            elif encodesAccurateTimes(img_handle):
 
                 # Round the measured fps to the precision actually stored in the FTPdetectinfo header
                 #   (2 decimals). The fps is only a scaling constant for the frame axis, so the per-frame
@@ -4851,10 +4935,19 @@ if __name__ == "__main__":
                 # Construct the FF file name from the time of the first pick
                 ff_file_name = FFfile.constructFFName(config.stationID, first_pick_time)
 
-                # Reset the frame numbers so that the first pick is at frame 0
-                # frame[i] - int(frame[0]) to preserve the rolling shutter correction encoded as the
+                # Reset the frame numbers so that the first pick is at frame 0 (not with the times of the frames,
+                #   see below)
+                # frame[i] - int(frame[0]) to preserve the rolling shutter correction encoded as the 
                 #   fractional part of the frame number
-                centroids[:,0] -= int(centroids[0,0])
+                if getattr(img_handle, 'frame_time_table', None) is None:
+                    centroids[:,0] -= int(centroids[0,0])
+
+            # With the times of the frames (e.g. a timelapse, frames timed from FT files), the frame numbers in the
+            #   file give the times of the centroids (a copy, the frames are still used below for the event files).
+            #   Not for an input with accurate frame times, whose frame numbers were already set from the times
+            #   above (with the measured frame rate)
+            if (meteor_fps is None) and (getattr(img_handle, 'frame_time_table', None) is not None):
+                centroids = ftpCentroidFrames(img_handle, centroids, ff_file_name, config.fps)
 
 
             # Append to the results list (carry the measured fps when available so the FTPdetectinfo

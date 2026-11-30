@@ -894,7 +894,7 @@ def _topic_shortcuts_skyfit(gui):
         (c + " + SHIFT + B", "Fit spectral bands <span class=\"tip\">(experimental)</span>"),
         (c + " + N", "New platepar"),
         (c + " + S", "Save platepar &amp; state"),
-        (c + " + SHIFT + S", "Save platepar to data folder"),
+        (c + " + SHIFT + S", "Install platepar into station folder"),
     ])
     body = ("<h3>Navigation</h3>" + nav + "<h3>Pointing &amp; distortion</h3>" + pointing
             + "<h3>Display</h3>" + display + "<h3>Fitting &amp; files</h3>" + actions)
