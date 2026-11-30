@@ -12,7 +12,8 @@ import matplotlib.pyplot as plt
 
 from RMS.Astrometry.ApplyAstrometry import computeFOVSize, xyToRaDecPP, raDecToXYPP, \
     photometryFitRobust, correctVignetting, photomLine, rotationWrtHorizon, \
-    extinctionCorrectionTrueToApparent, getFOVSelectionRadius, limitingMagnitude
+    extinctionCorrectionTrueToApparent, getFOVSelectionRadius, limitingMagnitude, \
+    limitingMagnitudeExcludeMask
 from RMS.Astrometry.CheckFit import matchStarsResiduals
 from RMS.Astrometry.Conversions import date2JD, jd2Date, raDec2AltAz
 from RMS.Formats.CALSTARS import readCALSTARS
@@ -510,7 +511,12 @@ def generateCalibrationReport(config, night_dir_path, match_radius=2.0, platepar
         lm_intens = image_stars[:, 2]
         lm_radius = np.hypot(image_stars[:, 0] - img_h/2, image_stars[:, 1] - img_w/2)
         lm_pred_mags = photomLine((lm_intens, lm_radius), photom_offset, platepar.vignetting_coeff)
-        lm_info = limitingMagnitude(lm_pred_mags, image_stars[:, 6], snr_targets=(5, 10))
+
+        # Leave out the stars at the S/N cap of the CALSTARS file and the saturated ones (number of saturated
+        #   pixels in column 7), as SkyFit2 does
+        lm_saturated = image_stars[:, 7] if image_stars.shape[1] > 7 else None
+        lm_info = limitingMagnitude(lm_pred_mags, image_stars[:, 6], snr_targets=(5, 10),
+            exclude_mask=limitingMagnitudeExcludeMask(image_stars[:, 6], saturated=lm_saturated))
 
         ### ###
 

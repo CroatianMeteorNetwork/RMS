@@ -260,6 +260,40 @@ def photomLineMinimize(params, px_sum, radius, catalog_mags, fixed_vignetting, w
 
 
 
+# The S/N saved in the CALSTARS and FTPdetectinfo files is capped at this value
+CALSTARS_SNR_CAP = 99.99
+
+
+def limitingMagnitudeExcludeMask(snr_arr, saturated=None):
+    """ Flag the stars whose S/N does not follow their flux, to leave them out of the limiting magnitude fit.
+
+        The S/N saved in the CALSTARS files is capped at CALSTARS_SNR_CAP, so the brightest stars all have the
+        same S/N, and the flux of saturated stars is clipped. Both flatten the log10(S/N) vs magnitude line at
+        the bright end. SkyFit2 and the calibration report use the same exclusion, so they report the same
+        limiting magnitude for the same stars.
+
+    Arguments:
+        snr_arr: [ndarray] Signal-to-noise ratio per star.
+
+    Keyword arguments:
+        saturated: [ndarray] Per star, a flag or the number of saturated pixels (saturated if > 0; the CALSTARS
+            files without that column give -1). None (default) if unknown.
+
+    Return:
+        exclude_mask: [ndarray of bool] True for the stars to leave out of the fit.
+    """
+
+    # Stars at the S/N cap
+    exclude_mask = np.array(snr_arr, dtype=np.float64) >= CALSTARS_SNR_CAP
+
+    # Saturated stars
+    if saturated is not None:
+        exclude_mask |= np.array(saturated, dtype=np.float64) > 0
+
+    return exclude_mask
+
+
+
 def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
     """ Fit log10(S/N) = a*mag + b and return limiting magnitudes at given S/N targets.
 
@@ -272,7 +306,8 @@ def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
 
     Keyword arguments:
         snr_targets: [tuple] S/N values at which to report the limiting magnitude.
-        exclude_mask: [ndarray of bool] True = exclude star from the fit (e.g. saturated).
+        exclude_mask: [ndarray of bool] True = exclude star from the fit (e.g. saturated, see
+            limitingMagnitudeExcludeMask).
 
     Return:
         [dict] or None if the fit cannot be performed. Keys:

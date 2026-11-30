@@ -589,7 +589,8 @@ from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP, \
     rotationWrtHorizon, rotationWrtHorizonToPosAngle, computeFOVSize, photomLine, photometryFit, \
     rotationWrtStandard, rotationWrtStandardToPosAngle, correctVignetting, \
     extinctionCorrectionTrueToApparent, applyAstrometryFTPdetectinfo, getFOVSelectionRadius, \
-    limitingMagnitude, screenNudgeToAzAltDelta, fovCentreZenithDirection, targetRaDecToPlateRaDec
+    limitingMagnitude, limitingMagnitudeExcludeMask, screenNudgeToAzAltDelta, fovCentreZenithDirection, \
+    targetRaDecToPlateRaDec
 from RMS.Astrometry.AtmosphericExtinction import atmosphericExtinctionCorrection
 from RMS.Astrometry.StarClasses import CatalogStar, GeoPoint, PlanetPoint, PairedStars
 from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars
@@ -8632,11 +8633,12 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Fit the limiting magnitude model: log10(S/N) vs the calibrated (vignetting + extinction
         # corrected) apparent magnitude. The predicted magnitude per star equals the catalog
-        # magnitude minus the fit residual. Saturated stars are excluded (their flux is capped).
+        # magnitude minus the fit residual. The stars at the S/N cap of the CALSTARS files and the
+        # saturated ones are excluded (their S/N does not follow the flux), as in the calibration report
         predicted_mags = np.array(catalog_mags) - np.array(self.photom_fit_resids)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, np.array(snr_list), snr_targets=(5, 10),
-            exclude_mask=np.array(saturation_list))
+            exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list))
 
         # Update the values in the platepar tab in the GUI
         self.tab.param_manager.updatePlatepar()
