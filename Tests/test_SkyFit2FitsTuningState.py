@@ -6,6 +6,9 @@
   fewer than 3 stars left it reported the initial ratio with "Fit stddev: inf".
 - An aborted star detection tuning left the values of its last probe in the config (intensity threshold, segment
   radius, max feature ratio, roundness threshold), and even a successful one left the last two.
+- The catalogs read at another limiting magnitude for a moment (the deep catalog of the tuning, the probes of the
+  catalog LM search and of the LM balancing, the tuned catalog of the NN fits) replaced the loaded catalog and the
+  names and band magnitudes of its stars.
 
 The tests run offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A, and are skipped when Qt is
 not available.
@@ -231,3 +234,45 @@ def testAbortedTuningRestoresConfig(plateTool):
     pt.tuneStarDetection()
 
     assert {name: getattr(pt.config, name) for name in names} == before
+
+
+###################################################################################################
+# CATALOG
+###################################################################################################
+
+def testCatalogProbeKeepsLoadedCatalog(plateTool):
+    """ A temporary catalog read at another limiting magnitude leaves the loaded catalog and the data of its
+        stars alone. """
+
+    pt = plateTool
+    catalog = pt.catalog_stars
+    names = pt.catalog_stars_common_names
+    n_stars = len(catalog)
+
+    # A deeper catalog
+    deep = pt.readCatalogStars(pt.cat_lim_mag + 2.0)
+
+    assert len(deep) > n_stars
+    assert pt.catalog_stars is catalog
+    assert pt.catalog_stars_common_names is names
+    assert (names is None) or (len(names) == n_stars)
+
+
+def testOptimalCatalogLMSearchKeepsLoadedCatalog(plateTool):
+    """ The catalog LM search of the tuning probes other limiting magnitudes without replacing the loaded
+        catalog. """
+
+    from RMS.Astrometry.Conversions import date2JD
+
+    pt = plateTool
+    catalog = pt.catalog_stars
+    names = pt.catalog_stars_common_names
+
+    # The detected stars of the image, (y, x, ...) in the CALSTARS order
+    stars = np.array(pt.calstars[pt.img_handle.name()])
+    jd = date2JD(*pt.img_handle.currentTime())
+
+    pt._findOptimalCatalogLM(jd, stars[:, 1], stars[:, 0], target_matches=len(stars)//2)
+
+    assert pt.catalog_stars is catalog
+    assert pt.catalog_stars_common_names is names
