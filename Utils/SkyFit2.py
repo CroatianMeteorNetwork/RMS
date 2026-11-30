@@ -23,7 +23,6 @@ import configparser
 import cv2
 import numpy as np
 import zlib
-from PIL import Image
 
 import matplotlib.pyplot as plt
 
@@ -43,86 +42,217 @@ except ImportError:
     ASTROPY_AVAILABLE = False
 
 
-def computeSolarSystemMagnitude(body_name, body, sun, time):
-    """Compute apparent magnitude of a solar system body.
+def planetPhaseGeometry(body_xyz, sun_xyz):
+    """ Compute the heliocentric distance, the observer distance and the phase angle of a solar system
+        body.
 
     Arguments:
-        body_name: [str] Name of the body ('sun', 'moon', 'jupiter', etc.)
-        body: [SkyCoord] Body position from get_body()
-        sun: [SkyCoord] Sun position from get_sun()
-        time: [Time] Observation time
+        body_xyz: [ndarray] Cartesian position of the body relative to the observer (AU).
+        sun_xyz: [ndarray] Cartesian position of the Sun relative to the observer (AU), in the same frame.
 
     Return:
-        [float] Apparent visual magnitude
+        (r, delta, alpha): [tuple]
+            r: [float] Sun-body distance (AU).
+            delta: [float] Observer-body distance (AU).
+            alpha: [float] Phase angle, Sun-body-observer (deg).
     """
+
+    body_xyz = np.asarray(body_xyz, dtype=np.float64)
+    sun_xyz = np.asarray(sun_xyz, dtype=np.float64)
+
+    # Vectors from the body to the observer and to the Sun
+    to_observer = -body_xyz
+    to_sun = sun_xyz - body_xyz
+
+    delta = np.linalg.norm(to_observer)
+    r = np.linalg.norm(to_sun)
+
+    if (delta <= 0.0) or (r <= 0.0):
+        return r, delta, 0.0
+
+    cos_alpha = np.dot(to_observer, to_sun)/(delta*r)
+    alpha = np.degrees(np.arccos(np.clip(cos_alpha, -1.0, 1.0)))
+
+    return r, delta, alpha
+
+
+def planetMagnitude(body_name, r, delta, alpha, sub_lat_observer=0.0, sub_lat_sun=0.0):
+    """ Apparent V magnitude of a planet or the Moon from its distances and phase angle.
+
+        The planets follow Mallama & Hilton (2018), "Computing apparent planetary magnitudes for The
+        Astronomical Almanac", Astronomy and Computing 25, 10-24, which the JPL Horizons magnitudes also use
+        (the tabulated secondary terms of Mars for its orbital longitude and rotation, up to ~0.13 mag, are
+        left out). The Moon uses
+        V = -12.73 + 0.026*alpha + 4e-9*alpha^4 at the mean distance (Allen's Astrophysical Quantities),
+        which absorbs the opposition surge into the zero-phase constant.
+
+    Arguments:
+        body_name: [str] 'moon', 'mercury', 'venus', 'mars', 'jupiter', 'saturn', 'uranus' or 'neptune'.
+        r: [float] Sun-body distance (AU).
+        delta: [float] Observer-body distance (AU).
+        alpha: [float] Phase angle (deg).
+
+    Keyword arguments:
+        sub_lat_observer: [float] Saturn and Uranus only, the planetocentric latitude of the observer seen
+            from the planet (deg), i.e. the ring tilt for Saturn. 0 by default.
+        sub_lat_sun: [float] Saturn and Uranus only, the planetocentric latitude of the Sun seen from the
+            planet (deg). 0 by default.
+
+    Return:
+        mag: [float] Apparent V magnitude, None for an unknown body.
+    """
+
+    if (r <= 0.0) or (delta <= 0.0):
+        return None
+
+    body_name = body_name.lower()
+    a = abs(alpha)
+
+    if body_name == 'moon':
+
+        # Scaled from the mean Earth-Moon distance (384400 km) and 1 AU from the Sun
+        mean_distance_au = 384400.0/149597870.7
+        return -12.73 + 0.026*a + 4e-9*a**4 + 5*np.log10(r*delta/mean_distance_au)
+
+    distance_term = 5*np.log10(r*delta)
+
+    if body_name == 'mercury':
+        v = -0.613 + 6.3280e-02*a - 1.6336e-03*a**2 + 3.3644e-05*a**3 - 3.4265e-07*a**4 \
+            + 1.6893e-09*a**5 - 3.0334e-12*a**6
+
+    elif body_name == 'venus':
+        if a <= 163.7:
+            v = -4.384 - 1.044e-03*a + 3.687e-04*a**2 - 2.814e-06*a**3 + 8.938e-09*a**4
+        else:
+            v = 236.05828 - 2.81914*a + 8.39034e-03*a**2
+
+    elif body_name == 'mars':
+        if a <= 50.0:
+            v = -1.601 + 2.267e-02*a - 1.302e-04*a**2
+        else:
+            v = -0.367 - 0.02573*a + 0.0003445*a**2
+
+    elif body_name == 'jupiter':
+        if a <= 12.0:
+            v = -9.395 - 3.7e-04*a + 6.16e-04*a**2
+        else:
+            x = a/180.0
+            v = -9.428 - 2.5*np.log10(1.0 - 1.507*x - 0.363*x**2 - 0.062*x**3 + 2.809*x**4 - 1.876*x**5)
+
+    elif body_name == 'saturn':
+
+        # Globe and rings, valid for the phase angles and ring tilts seen from the Earth. The rings add light
+        #   only where the observer sees their sunlit face: the tilt is the geometric mean of the latitudes
+        #   of the observer and the Sun, and 0 when they are on opposite sides of the ring plane
+        if sub_lat_observer*sub_lat_sun > 0:
+            tilt = np.sqrt(sub_lat_observer*sub_lat_sun)
+        else:
+            tilt = 0.0
+        sin_tilt = np.sin(np.radians(tilt))
+        v = -8.914 - 1.825*sin_tilt + 0.026*a - 0.378*sin_tilt*np.exp(-2.25*a)
+
+    elif body_name == 'uranus':
+
+        # Brighter when seen nearer a pole (mean of the latitudes of the observer and the Sun). The phase
+        #   terms only apply beyond 3.1 deg, a phase angle never seen from the Earth
+        v = -7.110 - 8.4e-4*(abs(sub_lat_observer) + abs(sub_lat_sun))/2.0
+        if a > 3.1:
+            v += 6.587e-3*a + 1.045e-4*a**2
+
+    elif body_name == 'neptune':
+
+        # The phase terms only apply beyond 1.9 deg, a phase angle never seen from the Earth
+        v = -7.00
+        if a > 1.9:
+            v += 7.944e-3*a + 9.617e-5*a**2
+
+    else:
+        return None
+
+    return v + distance_term
+
+
+# Directions of the north poles of Saturn and Uranus (IAU, RA and Dec in ICRS, deg), for the latitudes of
+#   the observer and the Sun seen from the planet
+PLANET_POLES = {
+    'saturn': (40.589, 83.537),
+    'uranus': (257.311, -15.175),
+}
+
+
+def planetSubLatitudes(body_name, body_xyz, sun_xyz):
+    """ Planetocentric latitudes of the observer and of the Sun seen from a planet.
+
+    Arguments:
+        body_name: [str] Name of the planet ('saturn' or 'uranus').
+        body_xyz: [ndarray] Cartesian position of the planet relative to the observer (AU), in an equatorial
+            frame aligned with ICRS.
+        sun_xyz: [ndarray] Cartesian position of the Sun relative to the observer (AU), in the same frame.
+
+    Return:
+        (lat_observer, lat_sun): [tuple] Latitudes (deg), 0 for a planet without a pole here.
+    """
+
+    if body_name not in PLANET_POLES:
+        return 0.0, 0.0
+
+    pole_ra, pole_dec = np.radians(PLANET_POLES[body_name])
+    pole = np.array([np.cos(pole_dec)*np.cos(pole_ra), np.cos(pole_dec)*np.sin(pole_ra), np.sin(pole_dec)])
+
+    body_xyz = np.asarray(body_xyz, dtype=np.float64)
+    sun_xyz = np.asarray(sun_xyz, dtype=np.float64)
+
+    # Unit vectors from the planet to the observer and to the Sun
+    lats = []
+    for vect in (-body_xyz, sun_xyz - body_xyz):
+        norm = np.linalg.norm(vect)
+        if norm <= 0.0:
+            lats.append(0.0)
+            continue
+        lats.append(np.degrees(np.arcsin(np.clip(np.dot(pole, vect/norm), -1.0, 1.0))))
+
+    return lats[0], lats[1]
+
+
+def computeSolarSystemMagnitude(body_name, body, sun, time):
+    """ Compute the apparent magnitude of a solar system body.
+
+        The heliocentric distance and the phase angle are computed from the positions of the body and the
+        Sun, and the magnitude from planetMagnitude.
+
+    Arguments:
+        body_name: [str] Name of the body ('sun', 'moon', 'jupiter', etc.).
+        body: [SkyCoord] Body position from get_body().
+        sun: [SkyCoord] Sun position from get_sun().
+        time: [Time] Observation time.
+
+    Return:
+        [float] Apparent visual magnitude.
+    """
+
+    body_name = body_name.lower()
 
     # Sun - essentially constant
     if body_name == 'sun':
         return -26.74
 
-    # Distance from Earth in AU
-    delta = body.distance.to(u.AU).value
+    # Cartesian positions in AU. The body is topocentric, the Sun geocentric - the difference of an Earth
+    #   radius is negligible for the distances and the phase angle
+    body_xyz = body.cartesian.xyz.to(u.AU).value
+    sun_xyz = sun.cartesian.xyz.to(u.AU).value
 
-    # Moon - varies with phase
-    if body_name == 'moon':
-        # Compute phase angle (Sun-Moon-Earth angle)
-        # Elongation is the angle between Moon and Sun as seen from Earth
-        elongation = body.separation(sun).deg
-        # Phase angle is approximately 180 - elongation for the Moon
-        phase_angle = 180 - elongation
-        # Moon's magnitude formula (simplified)
-        # Full moon is about -12.7, varies with phase
-        phase_fraction = (1 + np.cos(np.radians(phase_angle))) / 2
-        if phase_fraction > 0.001:
-            mag = -12.7 + 2.5 * np.log10(1.0 / phase_fraction)
-        else:
-            mag = 0  # New moon, essentially not visible
-        return mag
+    r, delta, alpha = planetPhaseGeometry(body_xyz, sun_xyz)
 
-    # Planets - use standard formula: V = V(1,0) + 5*log10(r*delta) + phase_correction
-    # V(1,0) values and phase coefficients from Astronomical Almanac
+    # Latitudes of the observer and the Sun seen from the planet (Saturn's rings, Uranus' poles)
+    lat_observer, lat_sun = planetSubLatitudes(body_name, body_xyz, sun_xyz)
 
-    # Planet parameters: (V(1,0), phase_coeff1, phase_coeff2)
-    # V(1,0) is absolute magnitude at 1 AU from Sun and Earth at 0 phase
-    planet_params = {
-        'mercury': (-0.60, 0.0380, 0.000273),
-        'venus':   (-4.47, 0.0103, 0.000057),
-        'mars':    (-1.52, 0.0160, 0.0),
-        'jupiter': (-9.40, 0.0050, 0.0),
-        'saturn':  (-8.88, 0.0440, 0.0),
-        'uranus':  (-7.19, 0.0028, 0.0),
-        'neptune': (-6.87, 0.0, 0.0),
-    }
+    mag = planetMagnitude(body_name, r, delta, alpha, sub_lat_observer=lat_observer, sub_lat_sun=lat_sun)
 
-    if body_name not in planet_params:
+    # Unknown body
+    if mag is None:
         return 0.0
 
-    v_1_0, c1, c2 = planet_params[body_name]
-
-    # Average heliocentric distances in AU
-    avg_helio_dist = {
-        'mercury': 0.387,
-        'venus':   0.723,
-        'mars':    1.524,
-        'jupiter': 5.203,
-        'saturn':  9.537,
-        'uranus':  19.19,
-        'neptune': 30.07,
-    }
-
-    r = avg_helio_dist.get(body_name, 1.0)  # Heliocentric distance in AU
-
-    # Compute phase angle (Sun-Body-Earth angle)
-    elongation = body.separation(sun).deg
-    # Use law of cosines: cos(phase) = (r^2 + delta^2 - 1) / (2*r*delta)
-    cos_phase = (r**2 + delta**2 - 1) / (2 * r * delta)
-    cos_phase = np.clip(cos_phase, -1, 1)
-    phase_angle = np.degrees(np.arccos(cos_phase))
-
-    # Compute magnitude: V = V(1,0) + 5*log10(r*delta) + c1*phase + c2*phase^2
-    mag = v_1_0 + 5 * np.log10(r * delta) + c1 * phase_angle + c2 * phase_angle**2
-
-    return mag
+    return float(mag)
 
 
 def solarSystemBodiesRaDec(obs_time, lat, lon, elev):
@@ -253,6 +383,159 @@ def migrateStatePlanetPairs(paired_stars, cache_time, platepar):
     return len(old_bodies)
 
 
+def _configSectionName(line):
+    r""" Return the section name of a config file section header line, the way configparser reads it.
+
+        configparser matches the line, stripped of comments and spaces, against \[(?P<header>.+)\] and does
+        not strip the name itself, so '[ StarExtraction ]' is a section called ' StarExtraction '.
+
+    Arguments:
+        line: [str] Config file line.
+
+    Return:
+        [str] Section name, or None if the line is not a section header.
+    """
+
+    # Comment lines are never headers, and an inline comment after a header is not part of it
+    stripped = line.strip()
+    if stripped.startswith((';', '#')):
+        return None
+    stripped = re.sub(r'\s+;.*$', '', stripped)
+
+    # The header pattern of configparser
+    section_match = re.match(r'\[(.+)\]', stripped)
+    if section_match is None:
+        return None
+
+    return section_match.group(1)
+
+
+def updateConfigLines(lines, updates):
+    """ Set the given keys in the lines of an RMS .config file, keeping everything else as it is.
+
+        A key line is recognised whatever the spelling configparser accepts ('key: value', 'key:value',
+        'key=value', 'key = value'), and the key name is compared case-insensitively like configparser
+        does. The original key spelling, delimiter, spacing, line ending (LF or CRLF) and any ';' inline
+        comment are kept. Keys that are not in the file are added at the end of their section, and
+        missing sections are appended, with the line ending the file uses.
+
+    Arguments:
+        lines: [list] Lines of the config file, with their line endings.
+        updates: [dict] {section: {key: value_str}} of the values to write.
+
+    Return:
+        new_lines: [list] Updated lines.
+    """
+
+    # A key line with its delimiter, an optional ';' inline comment and the line ending. Only spaces and
+    #   tabs are matched around the delimiter, so an empty value never swallows the line ending
+    key_re = re.compile(r'^([ \t]*)([^:=\s;#\[][^:=\r\n]*?)([ \t]*[:=][ \t]*)(.*?)([ \t]+;.*?)?(\r?\n)?$')
+
+    # The line ending of the file, for the lines that are added
+    eol_default = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+
+    # The keys written so far, and the keys to write by their lower-case name, as configparser compares them
+    applied = {section: {k: False for k in keys} for section, keys in updates.items()}
+    wanted = {section: {k.lower(): k for k in keys} for section, keys in updates.items()}
+    current_section = None
+
+    # Indentation of the last key line. A line indented deeper than it is a continuation of that key's
+    #   value for configparser, not a key of its own. The continuation of a replaced value is dropped
+    last_key_indent = None
+    last_key_replaced = False
+
+    # Replace the values of the keys that already exist
+    new_lines = []
+    for line in lines:
+
+        # A section header starts a new section, and a value never continues past it
+        section_name = _configSectionName(line)
+        if section_name is not None:
+            current_section = section_name
+            last_key_indent = None
+            new_lines.append(line)
+            continue
+
+        # Blank and comment lines neither start nor end a value
+        if (not line.strip()) or line.strip().startswith((';', '#')):
+            new_lines.append(line)
+            continue
+
+        # Keep or drop a continuation line together with the value it continues
+        indent_level = len(line) - len(line.lstrip())
+        if (last_key_indent is not None) and (indent_level > last_key_indent):
+            if not last_key_replaced:
+                new_lines.append(line)
+            continue
+
+        # Any key line sets the indentation that later continuation lines are compared to
+        key_match = key_re.match(line)
+        if key_match is not None:
+            last_key_indent = indent_level
+            last_key_replaced = False
+
+        # Only the keys of the sections to update are changed
+        if current_section not in updates:
+            key_match = None
+
+        # Replace the value of a wanted key, keeping the rest of the line
+        if key_match is not None:
+
+            indent, key, delim, _, comment, eol = key_match.groups()
+            key_name = wanted[current_section].get(key.strip().lower())
+
+            # Keep the indentation, key spelling, delimiter, inline comment and line ending
+            if key_name is not None:
+                new_lines.append(indent + key + delim + updates[current_section][key_name]
+                                 + (comment or "") + (eol or eol_default))
+                applied[current_section][key_name] = True
+                last_key_replaced = True
+                continue
+
+        # Any other line is kept as it is
+        new_lines.append(line)
+
+    # Add any missing keys, at the end of their section or in a new section
+    for section, keys in updates.items():
+
+        missing_keys = [k for k, was_applied in applied[section].items() if not was_applied]
+        if not missing_keys:
+            continue
+
+        # Find the last non-comment line of the section
+        insert_idx = None
+        in_section = False
+        for i, line in enumerate(new_lines):
+
+            section_name = _configSectionName(line)
+            if section_name is not None:
+                if in_section:
+                    break
+                in_section = (section_name == section)
+                if in_section:
+                    insert_idx = i + 1
+
+            elif in_section and line.strip() and not line.strip().startswith((';', '#')):
+                insert_idx = i + 1
+
+        # Append a whole new section if it does not exist
+        if insert_idx is None:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += eol_default
+            new_lines.append("{:s}[{:s}]{:s}".format(eol_default, section, eol_default))
+            for key in missing_keys:
+                new_lines.append("{:s}: {:s}{:s}".format(key, updates[section][key], eol_default))
+
+        # Insert the keys after the last line of the existing section
+        else:
+            if not new_lines[insert_idx - 1].endswith("\n"):
+                new_lines[insert_idx - 1] += eol_default
+            for key in reversed(missing_keys):
+                new_lines.insert(insert_idx, "{:s}: {:s}{:s}".format(key, updates[section][key], eol_default))
+
+    return new_lines
+
+
 import matplotlib.gridspec as gridspec
 import matplotlib.ticker as ticker
 import scipy.optimize
@@ -312,7 +595,7 @@ from RMS.Astrometry.StarClasses import CatalogStar, GeoPoint, PlanetPoint, Paire
 from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars
 from RMS.Astrometry.Conversions import date2JD, JD2HourAngle, trueRaDec2ApparentAltAz, \
     trueOfDateRaDec2ApparentAltAz, apparentAltAz2TrueOfDateRaDec, \
-    jd2Date, datetime2JD, JD2LST, geo2Cartesian, vector2RaDec, raDec2Vector
+    jd2Date, datetime2JD, JD2LST, geo2Cartesian, vector2RaDec, raDec2Vector, raDec2AltAz
 from RMS.Astrometry.AstrometryNet import astrometryNetSolve
 from RMS.Astrometry.ApplyRecalibrate import recalibrateFF
 from RMS.Astrometry.AutoPlatepar import selectBestFrame, autoFitPlatepar, plateparModel, applyPlateparModel
@@ -321,9 +604,12 @@ import RMS.ConfigReader as cr
 from RMS.ExtractStars import extractStarsAndSave, extractStarsFF
 import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.Platepar import Platepar, getCatalogStarsImagePositions
-from RMS.Formats.FFfile import convertFRNameToFF, constructFFName
-from RMS.Formats.FrameInterface import detectInputTypeFolder, detectInputTypeFile
-from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo
+from RMS.Formats.FFfile import convertFRNameToFF, constructFFName, ffStructFromImage, filenameToDatetime, \
+    validFFName
+from RMS.Formats.FRbin import validFRName
+from RMS.Formats.FrameInterface import detectInputTypeFolder, detectInputTypeFile, messagebox
+from RMS.Formats.FrameTimes import findCaptureTimeSources, parseCaptureVideoName, readCaptureTimes
+from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo, timesToFrames, writtenFPS
 from RMS.Formats import StarCatalog
 from RMS.Pickling import loadPickle, savePickle
 from RMS.Math import angularSeparation, RMSD, vectNorm
@@ -1817,8 +2103,10 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
         result = None
 
         if ftype == "Platepar":
+
+            # A folder holds the platepar under the name Save writes there
             if os.path.isdir(path):
-                path = os.path.join(path, pt.config.platepar_name)
+                path = os.path.join(path, self._targetFileName("Platepar", path))
             if os.path.isfile(path):
                 try:
                     # update=True only if UI is set up
@@ -1853,12 +2141,16 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                 result = "Config not found: " + path
 
         elif ftype == "Mask":
+
+            # A folder holds the mask under the name Save writes there
             if os.path.isdir(path):
-                path = os.path.join(path, "mask.bmp")
+                path = os.path.join(path, self._targetFileName("Mask", path))
             if os.path.isfile(path):
                 try:
-                    pt.loadMaskFromFile(path)
-                    result = "Mask loaded from: " + path
+                    if pt.loadMaskFromFile(path):
+                        result = "Mask loaded from: " + path
+                    else:
+                        result = "Mask load failed: could not read " + path
                 except Exception as e:
                     result = "Mask load failed: " + repr(e)
             else:
@@ -2003,9 +2295,236 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
 
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             paths = [cb.property("path") for cb in checkboxes if cb.isChecked()]
-            if paths:
+            if paths and self._confirmInstall(ftype, paths):
                 save_lm = (lm_checkbox is not None) and lm_checkbox.isChecked()
                 self._saveFile(ftype, paths, save_lm=save_lm)
+
+    def _maskFileName(self):
+        """ Name of the mask file the capture and the processing read (config mask_file). """
+
+        mask_file = getattr(getattr(self.plate_tool, 'config', None), 'mask_file', None)
+        if not mask_file:
+            return "mask.bmp"
+
+        return os.path.basename(mask_file)
+
+    def _targetFileName(self, ftype, target_dir):
+        """ Name the platepar or the mask is saved under in a folder.
+
+            In a station folder it is the name the capture there reads: the one in that folder's own .config,
+            or the RMS default if its .config doesn't set one. Elsewhere it is the name in the loaded config.
+
+        Arguments:
+            ftype: [str] "Platepar" or "Mask".
+            target_dir: [str] Target folder.
+
+        Return:
+            [str] File name.
+        """
+
+        if ftype == "Platepar":
+            option, default_attr = ("Calibration", "platepar_name"), "platepar_name"
+            loaded_name = self.plate_tool.config.platepar_name
+        else:
+            option, default_attr = ("Capture", "mask"), "mask_file"
+            loaded_name = self._maskFileName()
+
+        config_path = os.path.join(target_dir, ".config")
+        if not (self._isStationFolder(target_dir) and os.path.isfile(config_path)):
+            return loaded_name
+
+        # A station's .config that doesn't name the file leaves the RMS default, not the loaded config's name
+        name = os.path.basename(getattr(cr.Config(), default_attr))
+        try:
+
+            # Read the option the way the config reader does (cr.parse), comments after ';' removed
+            cp = configparser.RawConfigParser(inline_comment_prefixes=(';',), strict=False)
+            cp.read(config_path, encoding='utf-8')
+            cr.removeInlineComments(cp, ';')
+
+            if cp.has_option(*option):
+                config_name = os.path.basename(cp.get(*option).strip())
+                if config_name:
+                    name = config_name
+        except (configparser.Error, OSError, UnicodeDecodeError):
+            pass
+
+        return name
+
+    def _isStationFolder(self, path):
+        """ Check whether a folder is a station folder, i.e. one the capture reads its files from.
+
+            A station folder holds the station's .config. A night folder also holds a copy of it, so the
+            data folder and anything under the RMS data directory don't count.
+
+        Arguments:
+            path: [str] Folder path.
+
+        Return:
+            [bool] True for a station folder.
+        """
+
+        pt = self.plate_tool
+        resolved = os.path.realpath(path)
+
+        if not os.path.isfile(os.path.join(resolved, ".config")):
+            return False
+
+        # The data folder (a night folder) is not a station folder
+        if pt.hasData() and (resolved == os.path.realpath(pt.dir_path)):
+            return False
+
+        # Nor is anything in the RMS data directory (captured and archived nights)
+        data_dir = getattr(pt.config, 'data_dir', None)
+        if data_dir:
+            data_dir = os.path.realpath(os.path.expanduser(data_dir))
+            if (resolved == data_dir) or resolved.startswith(data_dir + os.sep):
+                return False
+
+        return True
+
+    def _confirmInstall(self, ftype, paths, always=False):
+        """ Ask before a platepar or a mask is written into a station folder, as the capture uses it from then on.
+
+        Arguments:
+            ftype: [str] File type ("Platepar", "Mask", ...).
+            paths: [list] Target folders.
+
+        Keyword arguments:
+            always: [bool] Ask also if none of the folders is a station folder (an install into a folder the
+                user picked as the station folder). False by default.
+
+        Return:
+            [bool] True to go ahead with the save.
+        """
+
+        if ftype == "Platepar":
+            what = "platepar"
+        elif ftype == "Mask":
+            what = "mask"
+        else:
+            return True
+
+        station_paths = [path for path in paths if self._isStationFolder(path)]
+        if always:
+            station_paths = list(paths)
+        if not station_paths:
+            return True
+
+        # The file name in each folder (a station folder's own .config can name it differently)
+        names = [self._targetFileName(ftype, path) for path in paths]
+        same_name = (len(set(names)) == 1)
+
+        # List every folder to be written into (one per line, not wrapped) and say which ones the capture uses
+        lines = []
+        for path, name in zip(paths, names):
+            entry = "<b>{:s}</b>".format(html.escape(self._shortenPath(path))) if path in station_paths \
+                else html.escape(self._shortenPath(path))
+            if not same_name:
+                entry += " as <b>{:s}</b>".format(html.escape(name))
+            if path in station_paths:
+                entry += " (station folder)"
+            lines.append("<li style=\"white-space:pre\">{:s}</li>".format(entry))
+
+        if same_name:
+            header = "The {:s} will be saved as <b>{:s}</b> into:".format(what, html.escape(names[0]))
+        else:
+            header = "The {:s} will be saved into:".format(what)
+
+        message = (
+            "<p>{header}</p><ul>{files}</ul>"
+            "<p>The capture and the processing use the {what} in the station folder: from the next capture "
+            "run on, all new data will be processed with this {what}. The {what} there now will be "
+            "replaced.</p><p>Save the {what}?</p>").format(header=header, what=what, files="".join(lines))
+
+        return self._askInstall("Install {:s} into the station folder".format(what), message)
+
+    def _stationFolderForInstall(self):
+        """ Find the station folder the capture reads the platepar and mask from.
+
+            In order: ~/source/Stations/<stationID>/ (a multi-camera station), the folder of the loaded config,
+            ~/source/RMS/ and the RMS root folder, the first that is a station folder of this station.
+
+        Return:
+            [str] Folder path, or None if none was found.
+        """
+
+        pt = self.plate_tool
+        current_id = getattr(pt.config, 'stationID', None)
+        home = os.path.expanduser("~")
+
+        # In order: the multi-camera station folder, the folder of the loaded config (the one the processing
+        #   reads, e.g. when the config was given with -c), then the single-camera RMS folder and the RMS root
+        candidates = []
+        if current_id:
+            candidates.append(os.path.join(home, "source", "Stations", current_id))
+        candidates.append(getattr(pt.config, 'config_file_path', None))
+        candidates.append(os.path.join(home, "source", "RMS"))
+        candidates.append(getattr(pt.config, 'rms_root_dir', None))
+
+        for path in candidates:
+            if not path:
+                continue
+            if self._isStationFolder(path) and (self._readStationId(os.path.realpath(path)) == current_id):
+                return os.path.realpath(path)
+
+        return None
+
+    def installIntoStationFolder(self, ftype):
+        """ Save the platepar or the mask into the station folder, after asking (see _confirmInstall).
+
+            If no station folder of this station is found, the user picks the folder.
+
+        Arguments:
+            ftype: [str] "Platepar" or "Mask".
+
+        Return:
+            [str] The folder the file was saved into, or None if nothing was saved.
+        """
+
+        target = self._stationFolderForInstall()
+
+        # No station folder found: let the user pick one, starting from the config folder
+        if target is None:
+            start_dir = getattr(self.plate_tool.config, 'config_file_path', None) or self.plate_tool.dir_path
+            target = QtWidgets.QFileDialog.getExistingDirectory(
+                self, "Select the station folder to install the {:s} into".format(ftype.lower()), start_dir)
+            if not target:
+                return None
+            target = os.path.realpath(target)
+
+        # A picked folder without the station's .config is not asked about by _confirmInstall, so always ask
+        if not self._confirmInstall(ftype, [target], always=True):
+            return None
+
+        self._saveFile(ftype, [target])
+
+        return target
+
+    def _askInstall(self, title, message):
+        """ Show the question of _confirmInstall, wide enough for the file paths, with Cancel as the default.
+
+        Arguments:
+            title: [str] Window title.
+            message: [str] Question (rich text).
+
+        Return:
+            [bool] True if Save was pressed.
+        """
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle(title)
+        box.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        box.setText(message)
+        box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Save
+                               | QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+
+        # A message box is narrow by default, which would cut the paths
+        box.setStyleSheet("QLabel#qt_msgbox_label{min-width: 600px;}")
+
+        return box.exec() == QtWidgets.QMessageBox.StandardButton.Save
 
 
     def _addConfigPreview(self, layout):
@@ -2112,10 +2631,22 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
         pt = self.plate_tool
         results = []
 
+        # Generate the mask image once before saving to one or more target folders
+        mask_img = None
+        last_mask_dest = None
+        if ftype == "Mask":
+            try:
+                mask_img = pt.generateMaskImage()
+            except Exception as e:
+                results.append("Mask generation failed: {}".format(repr(e)))
+                target_dirs = []
+
         for target_dir in target_dirs:
             if ftype == "Platepar":
                 try:
-                    dest = os.path.join(target_dir, pt.config.platepar_name)
+                    # Always saved under the name in the config, the one the capture and the processing
+                    #   read (saving back into a loaded file of another name is what Save platepar does)
+                    dest = os.path.join(target_dir, self._targetFileName("Platepar", target_dir))
                     pt.platepar.write(dest, fmt=pt.platepar_fmt, fov=computeFOVSize(pt.platepar))
                     pt.platepar_modified = False
                     results.append("Platepar saved to: " + dest)
@@ -2130,36 +2661,44 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                     # Only write the catalog LM if it was tuned and the user kept it checked
                     catalog_lm = pt.tuned_cat_lim_mag if save_lm else None
 
-                    if os.path.realpath(src) != os.path.realpath(dest):
-                        # Copy the config to the target, then write overrides into the copy
-                        shutil.copy2(src, dest)
+                    # Is the target the loaded config file itself
+                    is_loaded_config = (os.path.realpath(src) == os.path.realpath(dest))
+
+                    # A config that already exists at the target belongs to that station (its ID,
+                    #   coordinates, camera and upload settings). Only patch the star detection keys in it,
+                    #   after backing it up. A new target starts as a copy of the loaded config, which needs
+                    #   no backup. A failed write raises and is reported below, not as saved
+                    if os.path.exists(dest):
                         pt._writeStarDetectionConfig(dest, catalog_mag_limit=catalog_lm)
                     else:
-                        # Same file — write overrides in-place (backup handled by _writeStarDetectionConfig)
-                        pt._writeStarDetectionConfig(dest, catalog_mag_limit=catalog_lm)
-                    # Sync in-memory config attrs so modified state is cleared
-                    pt.config.intensity_threshold = pt.override_intensity_threshold
-                    pt.config.neighborhood_size = pt.override_neighborhood_size
-                    pt.config.max_stars = pt.configMaxStars()
-                    pt.config.segment_radius = pt.override_segment_radius
-                    pt.config.max_feature_ratio = pt.override_max_feature_ratio
-                    pt.config.roundness_threshold = pt.override_roundness_threshold
-                    if catalog_lm is not None:
-                        # Match the one decimal the file holds
-                        pt.config.catalog_mag_limit = round(catalog_lm, 1)
-                    pt._updateConfigSaveButtonState()
+                        shutil.copy2(src, dest)
+                        pt._writeStarDetectionConfig(dest, catalog_mag_limit=catalog_lm, backup=False)
+
+                    # Sync the in-memory config only when the loaded config file itself was written, so
+                    #   the modified state still shows while the loaded file holds the old values
+                    if is_loaded_config:
+                        pt.config.intensity_threshold = pt.override_intensity_threshold
+                        pt.config.neighborhood_size = pt.override_neighborhood_size
+                        pt.config.max_stars = pt.configMaxStars()
+                        pt.config.segment_radius = pt.override_segment_radius
+                        pt.config.max_feature_ratio = pt.override_max_feature_ratio
+                        pt.config.roundness_threshold = pt.override_roundness_threshold
+                        if catalog_lm is not None:
+                            # Match the one decimal the file holds
+                            pt.config.catalog_mag_limit = round(catalog_lm, 1)
+                        pt._updateConfigSaveButtonState()
+
+                    # Only reached when the write succeeded
                     results.append("Config saved to: " + dest)
                 except Exception as e:
                     results.append("Config save to {} failed: {}".format(target_dir, repr(e)))
 
             elif ftype == "Mask":
                 try:
-                    dest = os.path.join(target_dir, "mask.bmp")
-                    mask_img = pt.generateMaskImage()
-                    cv2.imwrite(dest, mask_img)
-                    pt.mask_source_path = dest
-                    if hasattr(pt, 'tab') and hasattr(pt.tab, 'mask'):
-                        pt.tab.mask.setUnsaved(False)
+                    dest = os.path.join(target_dir, self._targetFileName("Mask", target_dir))
+                    if not cv2.imwrite(dest, mask_img):
+                        raise IOError("the image could not be written")
+                    last_mask_dest = dest
                     results.append("Mask saved to: " + dest)
                 except Exception as e:
                     results.append("Mask save to {} failed: {}".format(target_dir, repr(e)))
@@ -2191,6 +2730,15 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                         results.append("Dark save to {} failed: {}".format(target_dir, repr(e)))
                 else:
                     results.append("Dark: no source file to copy.")
+
+        # Once at least one mask file succeeded, update the active detection mask and catalog stars once
+        if last_mask_dest is not None:
+            pt.mask_source_path = last_mask_dest
+            pt.mask = MaskStructure(mask_img)
+            if hasattr(pt, 'updateStars'):
+                pt.updateStars(only_update_catalog=True)
+            if hasattr(pt, 'tab') and hasattr(pt.tab, 'mask'):
+                pt.tab.mask.setUnsaved(False)
 
         if results:
             msg = "\n".join(results)
@@ -2467,7 +3015,8 @@ class GeoPoints(object):
 class PlateTool(QtWidgets.QMainWindow):
     def __init__(self, input_path=None, config=None, beginning_time=None, fps=None, gamma=None,
         use_fr_files=False, geo_points_input=None, startUI=True, mask=None, nobg=False, peribg=False,
-        flipud=False, flatbiassub=False, exposure_ratio=1.0, show_sattracks=False, tle_file=None):
+        flipud=False, flatbiassub=False, exposure_ratio=1.0, show_sattracks=False, tle_file=None,
+        frame_times=None):
         """ SkyFit interactive window.
 
         Arguments:
@@ -2479,6 +3028,9 @@ class PlateTool(QtWidgets.QMainWindow):
             beginning_time: [datetime] Datetime of the video beginning. Optional, only can be given for
                 video input formats.
             fps: [float] Frames per second, used only when images in a folder are used.
+            frame_times: [str] Path to a file with the time of every frame of a video or an image folder (a JSON
+                file, an FT file, a folder of FT files or an FT archive, see RMS.Formats.FrameTimes). None by
+                default (the frametimes file next to a timelapse is still used).
             gamma: [float] Camera gamma. None by default, then it will be used from the platepar file or
                 config.
             use_fr_files: [bool] Include FR files together with FF files. False by default.
@@ -2537,6 +3089,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Store forced time of first frame
         self.beginning_time = beginning_time
 
+        # Store the path to the file with the times of the frames (kept in the state file)
+        self.frame_times_path = os.path.abspath(frame_times) if frame_times is not None else None
+
         # Store the background subtraction flag
         self.no_background_subtraction = nobg
 
@@ -2559,6 +3114,10 @@ class PlateTool(QtWidgets.QMainWindow):
         # If camera gamma was given, change the value in config
         if gamma is not None:
             config.gamma = gamma
+
+        # The frame rate of the camera, before a given FPS replaces it (the rolling shutter delay of a pick on a
+        #   frame of a timelapse is within one frame period of the camera, see pickTime)
+        self.camera_fps = config.fps
 
         # If the FPS was given, change the FPS in the config file
         self.fps = fps
@@ -2625,6 +3184,11 @@ class PlateTool(QtWidgets.QMainWindow):
         # Store the mask
         self.mask = mask
 
+        # Mask given at startup (--mask, or found in the RMS root or the working directory). The mask editor
+        #   edits it when the data directory has no mask.bmp of its own, instead of replacing it with an empty
+        #   mask. It is only used by the first initialization of the editor, a station change clears the mask
+        self.startup_mask = mask
+
         # Last directory used for loading masks (for file dialog)
         self.last_mask_dir = None
 
@@ -2687,10 +3251,6 @@ class PlateTool(QtWidgets.QMainWindow):
         self.auto_compute_sattracks = show_sattracks  # Enable auto-compute if satellite tracks requested
         self.tle_file = tle_file
         self.satellite_tracks = []
-        
-        # Cache for FOV polygon to avoid recomputation
-        self.fov_poly_cache = None
-        self.fov_poly_jd = None
 
         self.sat_track_curves = []
         self.sat_track_labels = []
@@ -2897,7 +3457,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Force FPS for videos if needed
         if (self.fps is not None) and (self.img_handle is not None):
-            if self.img_handle.input_type == "video":
+
+            # The frames are timed from the times of the frames, the given FPS would not change their times
+            if self.perFrameTimes():
+                print("The frames are timed from {:s}, the given FPS is not used"\
+                    .format(self.img_handle.frame_times_source))
+
+            elif self.img_handle.input_type == "video":
                 self.img_handle.fps = self.fps
                 print("Forcing video FPS to:", self.fps)
 
@@ -2936,9 +3502,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self.calibration_files_action = QAction("File Manager...")
         self.calibration_files_action.triggered.connect(self.showCalibrationFilesDialog)
 
-        self.quick_save_platepar_action = QAction("Save platepar to data folder")
-        self.quick_save_platepar_action.setShortcut('Ctrl+Shift+S')
-        self.quick_save_platepar_action.triggered.connect(self.savePlatepar)
+        self.install_platepar_action = QAction("Install platepar into station folder...")
+        self.install_platepar_action.setShortcut('Ctrl+Shift+S')
+        self.install_platepar_action.triggered.connect(self.installPlateparIntoStation)
 
         self.save_state_platepar_action = QAction("Save state and platepar")
         self.save_state_platepar_action.triggered.connect(lambda: [self.saveState(), self.savePlatepar()])
@@ -2991,6 +3557,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self.frames = np.zeros(self.n)
         self.profile = cProfile.Profile()
         self.keys_pressed = []  # keeps track of all the keys pressed
+
+        # True while runInBackground is executing a long operation
+        self._background_busy = False
 
         ###################################################################################################
         # STATUS BAR ON BOTTOM
@@ -3739,11 +4308,11 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.hasData():
             self.updateLeftLabels()
             self.updateImageNavigationDisplay()
+            self.initMaskFromFile()
             self.updateStars()
             self.updateDistortion()
             self.tab.param_manager.updatePlatepar()
             self.initStarDetectionOverrides()
-            self.initMaskFromFile()
             self.updateFindBestFrameButton()
             self.changeMode(self.mode)
 
@@ -3808,6 +4377,8 @@ class PlateTool(QtWidgets.QMainWindow):
             self.cursor.hide()
             self.cursor2.hide()
             self.fr_box.hide()
+            self.distortion_center_marker.show()
+            self.distortion_center_marker2.show()
 
             if not first_time and self.img.img_handle.input_type != 'dfn':
                 self.img_zoom.loadImage(self.mode, self.img_type_flag)
@@ -3821,7 +4392,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             self.file_menu.addActions([self.new_platepar_action,
                                        self.save_state_platepar_action,
-                                       self.quick_save_platepar_action,
+                                       self.install_platepar_action,
                                        self.load_state_action])
             self.file_menu.addSeparator()
             self.file_menu.addActions([self.save_pairs_action, self.load_pairs_action])
@@ -3847,9 +4418,12 @@ class PlateTool(QtWidgets.QMainWindow):
             self.skyfit_button.setDisabled(False)
             self.manualreduction_button.setDisabled(True)
 
-            # The pointing indicator is only relevant in skyfit mode
+            # The pointing indicator and the optical axis cross under it are only relevant in skyfit mode, and
+            #   the cross looks like a pick
             if hasattr(self, 'pointing_indicator'):
                 self.pointing_indicator.hide()
+                self.distortion_center_marker.hide()
+                self.distortion_center_marker2.hide()
 
             self.img_type_flag = 'avepixel'
             self.tab.settings.updateMaxAvePixel()
@@ -3920,23 +4494,57 @@ class PlateTool(QtWidgets.QMainWindow):
         if os.path.isfile(dir_path):
             dir_path = os.path.dirname(dir_path)
 
+        # Load the config of the new station without touching the current one yet - use the override if
+        #   provided, otherwise auto-detect it from the dir
+        try:
+            if config_override is not None:
+                new_config = cr.loadConfigFromDirectory(config_override, dir_path)
+            else:
+                new_config = cr.loadConfigFromDirectory('.', dir_path)
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            qmessagebox(title="Change Station Failed",
+                         message="Could not load the config from:\n{}\n\nError: {}".format(dir_path, repr(e)),
+                         message_type="error")
+            return False
+
+        # Ask for the platepar before anything is changed, so cancelling leaves the current station
+        #   fully loaded
+        platepar_path = self._findPlatepar(dir_path, platepar_name=new_config.platepar_name)
+
+        if platepar_path is None:
+            return False
+
         prev_input_path = self.input_path
         prev_dir_path = self.dir_path
         prev_config = self.config
         prev_img_handle = self.img_handle if self.hasData() else None
+        prev_frame_times_path = getattr(self, 'frame_times_path', None)
+        prev_camera_fps = getattr(self, 'camera_fps', None)
+        prev_station_state = self._stationStateSnapshot()
+        handles_switched = False
+        mask_cleared = False
 
         try:
             self.input_path = dir_path
             self.dir_path = dir_path
 
-            # Load config - use override if provided, otherwise auto-detect from dir
-            if config_override is not None:
-                self.config = cr.loadConfigFromDirectory(config_override, self.dir_path)
-            else:
-                self.config = cr.loadConfigFromDirectory('.', self.dir_path)
+            # A file with the times of the frames belongs to the previous input (if there was one)
+            if prev_img_handle is not None:
+                self.frame_times_path = None
+
+            self.config = new_config
+
+            # The frame rate of the camera of the new station
+            self.camera_fps = self.config.fps
 
             # Force the CV2 backend
             self.config.media_backend = 'cv2'
+
+            # Forget the calibration state that belonged to the previous station
+            self._resetStationState()
 
             # Update original catalog file and band ratios for the new station
             self._original_catalog_file = self.config.star_catalog_file
@@ -3955,6 +4563,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Update ImageItems with new handle before loading platepar (which triggers drawing)
             self.img.changeHandle(self.img_handle)
             self.img_zoom.changeHandle(self.img_handle)
+            handles_switched = True
             if not self.tab.hist.auto_levels:
                 self.tab.hist.setLevels(0, 2**(8*self.img.data.itemsize) - 1)
 
@@ -3965,6 +4574,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Now that the new image dimensions are available, load this station's mask (or clear a
             #   previous station's mask if this one has none), then render the overlay
+            mask_cleared = True
             self.initMaskFromFile()
             self.updateMaskOverlayImage()
 
@@ -3972,11 +4582,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.cat_lim_mag = self.config.catalog_mag_limit
             self.loadCalstars()
 
-            # Search for platepar files in the new directory, prompt if ambiguous
-            platepar_path = self._findPlatepar()
-            if platepar_path is None:
-                # User cancelled — abort folder change
-                return False
+            # Load the chosen platepar, or a blank one
             if platepar_path:
                 self.loadPlatepar(update=True, platepar_file=platepar_path)
             else:
@@ -4016,6 +4622,9 @@ class PlateTool(QtWidgets.QMainWindow):
             # Populate menus with mode-specific actions (including F1 shortcut)
             self.changeMode(self.mode)
 
+            # Offer the new station's flat.bmp as the mask editing background
+            self.checkAndSetupFlatForMask()
+
             # Load UWO flat/dark if applicable
             if self.usingUWOData():
                 flat_file, self.flat_struct = self.loadFlat()
@@ -4047,12 +4656,148 @@ class PlateTool(QtWidgets.QMainWindow):
             self.input_path = prev_input_path
             self.dir_path = prev_dir_path
             self.config = prev_config
+            self.frame_times_path = prev_frame_times_path
+            self.camera_fps = prev_camera_fps
             if prev_img_handle is not None:
                 self.img_handle = prev_img_handle
+
+            # Put back the calibration state of the current station, which was reset for the new one
+            self._restoreStationState(prev_station_state)
+
+            # Restore the saturation overlay before reloading the previous image handle, because
+            #   changeHandle() reloads the image immediately and indexes saturation_mask with its shape
+            if hasattr(self, 'saturation_mask_img') and (self.saturation_mask_img is not None):
+                if getattr(self, 'saturation_mask', None) is not None:
+                    self.saturation_mask.setImage(self.saturation_mask_img)
+
+            if handles_switched and (prev_img_handle is not None):
+                self.img.changeHandle(prev_img_handle)
+                self.img_zoom.changeHandle(prev_img_handle)
+
+            if mask_cleared:
+                self.updateMaskOverlayImage()
+
             qmessagebox(title="Change Station Failed",
                          message="Could not load station from:\n{}\n\nError: {}".format(dir_path, repr(e)),
                          message_type="error")
             return False
+
+
+    # Attributes reset by _resetStationState, and restored by changeStation if the new station fails
+    STATION_STATE_ATTRIBUTES = (
+        'catalog_lm_tuned', 'tuned_cat_lim_mag', 'star_detection_override_enabled',
+        'star_detection_override_data', '_original_config_gamma', 'first_platepar_fit',
+        'flat_struct', 'flat_source_path', 'dark', 'dark_source_path',
+        'flat_image_data', 'mask_use_flat_background', 'mask_source_path',
+        'astrometry_solution_info', 'unsuitable_stars'
+    )
+
+    # Additional per-station attributes mutated later in changeStation and restored on failure
+    STATION_ROLLBACK_ATTRIBUTES = (
+        '_original_catalog_file', '_original_band_ratios', 'saturation_mask_img',
+        'mask', 'mask_polygons', 'mask_current_polygon', 'mask_paint_layer',
+        'mask_brush_stroke_history', 'startup_mask',
+        'catalog_stars', 'cat_lim_mag', 'calstars',
+        'platepar', 'platepar_file', 'platepar_fmt', 'platepar_modified',
+        'paired_stars', 'pick_list', 'residuals'
+    )
+
+
+    def _stationStateSnapshot(self):
+        """ Snapshot the per-station state that changeStation resets or replaces.
+
+        Return:
+            snapshot: [dict] Attribute values (missing attributes are omitted), and the flat and dark of
+                the image items.
+        """
+
+        all_attrs = self.STATION_STATE_ATTRIBUTES + self.STATION_ROLLBACK_ATTRIBUTES
+        snapshot = {k: getattr(self, k) for k in all_attrs if hasattr(self, k)}
+
+        snapshot['_image_items'] = [
+            (item, item.flat_struct, item.dark)
+            for item in (getattr(self, 'img', None), getattr(self, 'img_zoom', None))
+            if item is not None
+        ]
+
+        if hasattr(self, 'tab') and hasattr(self.tab, 'mask'):
+            snapshot['_mask_unsaved'] = getattr(self.tab.mask, 'unsaved', False)
+
+        return snapshot
+
+
+    def _restoreStationState(self, snapshot):
+        """ Restore the per-station state from a _stationStateSnapshot snapshot.
+
+        Arguments:
+            snapshot: [dict] The snapshot.
+        """
+
+        for k in self.STATION_STATE_ATTRIBUTES + self.STATION_ROLLBACK_ATTRIBUTES:
+            if k in snapshot:
+                setattr(self, k, snapshot[k])
+            elif hasattr(self, k):
+                delattr(self, k)
+
+        for item, flat_struct, dark in snapshot.get('_image_items', []):
+            item.flat_struct = flat_struct
+            item.dark = dark
+
+        if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
+            self.tab.star_detection.use_override_checkbox.setChecked(self.star_detection_override_enabled)
+            self.tab.star_detection.updateStatus(self.star_detection_override_enabled)
+
+        if hasattr(self, 'tab') and hasattr(self.tab, 'mask'):
+            if '_mask_unsaved' in snapshot:
+                self.tab.mask.setUnsaved(snapshot['_mask_unsaved'])
+            if hasattr(self.tab.mask, 'setUndoEnabled'):
+                self.tab.mask.setUndoEnabled(bool(getattr(self, 'mask_brush_stroke_history', [])))
+
+
+    def _resetStationState(self):
+        """ Reset the state that belongs to the loaded station before another station is loaded.
+
+            Covers the tuned catalog LM, star detection overrides and their gamma, the first-fit flag,
+            flat and dark with their sources, the mask editing flat and mask source path, cached
+            astrometry.net solution info, and unsuitable stars. Picks, pairs, mask, catalog, and platepar
+            are replaced by changeStation itself.
+        """
+
+        # Catalog LM found by the tuner of the previous station
+        self.catalog_lm_tuned = False
+        if hasattr(self, 'tuned_cat_lim_mag'):
+            del self.tuned_cat_lim_mag
+
+        # Star detection overrides (re-detected stars per FF file and the gamma they were made with)
+        self.star_detection_override_enabled = False
+        self.star_detection_override_data = {}
+        self._original_config_gamma = None
+        if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
+            self.tab.star_detection.use_override_checkbox.setChecked(False)
+            self.tab.star_detection.updateStatus(False)
+
+        # The first fit on the new station has to start from scratch
+        self.first_platepar_fit = True
+
+        # Flat and dark of the previous station
+        self.flat_struct = None
+        self.flat_source_path = None
+        self.dark = None
+        self.dark_source_path = None
+        for img_item in (getattr(self, 'img', None), getattr(self, 'img_zoom', None)):
+            if img_item is not None:
+                img_item.flat_struct = None
+                img_item.dark = None
+
+        # Flat used as the mask editing background and previous mask source path
+        self.flat_image_data = None
+        self.mask_use_flat_background = False
+        self.mask_source_path = None
+        if hasattr(self, 'tab') and hasattr(self.tab, 'mask'):
+            self.tab.mask.setUnsaved(False)
+
+        self.astrometry_solution_info = None
+        self.unsuitable_stars = PairedStars()
 
     def onRefractionChanged(self):
 
@@ -4541,8 +5286,7 @@ class PlateTool(QtWidgets.QMainWindow):
             for orig_idx, star_xy, star_radec, star_spec, star_name, common_name in iterator:
 
                 # Make sure that the dimensions of the mask match the image dimensions
-                if (self.mask.img.shape[0] == self.img.data.shape[0]) or \
-                   (self.mask.img.shape[1] == self.img.data.shape[1]):
+                if self.mask.checkResolution(self.platepar.X_res, self.platepar.Y_res):
 
                     # Check if the star is inside the mask
                     if self.mask.img[int(star_xy[1]), int(star_xy[0])] != 0:
@@ -4835,6 +5579,14 @@ class PlateTool(QtWidgets.QMainWindow):
             if ang_sep > fov_radius:
                 continue
 
+            # Skip bodies below the horizon, with the same -5 deg limit subsetCatalog uses for the stars.
+            #   On an all-sky camera the image corners lie off the sky, so the selection radius comes out
+            #   close to 180 deg and the gate above lets everything through - the Sun at night would then
+            #   be folded into the image by the extrapolated distortion
+            _, elev = raDec2AltAz(ra_deg, dec_deg, ff_jd, self.platepar.lat, self.platepar.lon)
+            if elev < -5:
+                continue
+
             # Convert RA/Dec to image coordinates
             body_radec = np.array([[ra_deg, dec_deg, mag]])
             x_arr, y_arr, _ = getCatalogStarsImagePositions(body_radec, ff_jd, self.platepar)
@@ -4902,18 +5654,33 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.param_manager.updatePairedStars(min_fit_stars=self.getMinFitStars())
 
 
+    def getDetectedStars(self):
+        """ Return the stars detected on the current image, in the CALSTARS column order
+            Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7).
+
+        The stars re-detected in the Star Detection tab take precedence over CALSTARS while the override is
+        enabled. Every consumer reads the detections through this method, so they all see the same list.
+
+        Return:
+            star_data: [ndarray] The detected stars, or None if neither source has an entry for the image.
+        """
+
+        # FR files are looked up under the name of their FF file
+        ff_name = convertFRNameToFF(self.img_handle.name())
+
+        if self.star_detection_override_enabled and (ff_name in self.star_detection_override_data):
+            return np.array(self.star_detection_override_data[ff_name])
+
+        if ff_name in self.calstars:
+            return np.array(self.calstars[ff_name])
+
+        return None
+
+
     def updateCalstars(self):
         """ Draw extracted stars on the current image. """
 
-        # Handle using FR files
-        ff_name_c = convertFRNameToFF(self.img_handle.name())
-
-        # Choose data source: override detections or original CALSTARS
-        star_data = None
-        if self.star_detection_override_enabled and ff_name_c in self.star_detection_override_data:
-            star_data = np.array(self.star_detection_override_data[ff_name_c])
-        elif ff_name_c in self.calstars:
-            star_data = np.array(self.calstars[ff_name_c])
+        star_data = self.getDetectedStars()
 
         if star_data is not None and len(star_data) > 0:
             # Get star coordinates
@@ -4951,8 +5718,9 @@ class PlateTool(QtWidgets.QMainWindow):
         if hasattr(self.config, 'roundness_threshold'):
             self.override_roundness_threshold = self.config.roundness_threshold
 
-        # Update UI sliders
+        # Update UI sliders (without emitting their change signals)
         self.tab.star_detection.loadFromConfig(self.config)
+        self._updateConfigSaveButtonState()
 
 
     def updateIntensityThreshold(self, value):
@@ -5110,6 +5878,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Ensure unsaved mask polygons are applied to the detection
         self.mask = MaskStructure(self.generateMaskImage())
+        self.updateStars(only_update_catalog=True)
 
         # Call extractStarsFF with override parameters
         try:
@@ -5287,6 +6056,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Ensure unsaved mask polygons are applied to the detection
         self.mask = MaskStructure(self.generateMaskImage())
+        self.updateStars(only_update_catalog=True)
 
         # Get list of all FF files that exist on disk, excluding placeholders
         ff_files = [f for f in self.calstars.keys()
@@ -6357,11 +7127,12 @@ class PlateTool(QtWidgets.QMainWindow):
         return final_lm
 
 
-    def _writeStarDetectionConfig(self, config_path, catalog_mag_limit=None):
-        """Write star detection parameters to the specified config file.
+    def _writeStarDetectionConfig(self, config_path, catalog_mag_limit=None, backup=True):
+        """ Write the star detection override parameters to the given config file, backing it up first.
 
-        Preserves comments and formatting by doing surgical line updates.
-        Uses ': ' separator like the RMS config format.
+            Preserves comments and formatting by doing surgical line updates (see updateConfigLines).
+            Missing keys and sections are appended. Errors are not caught: the caller must report them
+            and must not treat the settings as saved.
 
         Arguments:
             config_path: [str] Path to the config file to update.
@@ -6369,12 +7140,27 @@ class PlateTool(QtWidgets.QMainWindow):
         Keyword arguments:
             catalog_mag_limit: [float] Catalog limiting magnitude to write. None (default) leaves
                 the one in the config alone.
+            backup: [bool] Copy an existing file to a timestamped backup before changing it. True by
+                default.
+
+        Return:
+            backup_path: [str] Path of the backup, None if no backup was made.
         """
-        import re
+
         from datetime import datetime
 
-        # Backup existing config before overwriting
-        if os.path.exists(config_path):
+        # The file that is really written: replacing a symlinked config by name would swap the link itself
+        #   for a regular file and leave the file it points to unchanged
+        real_config_path = os.path.realpath(config_path)
+
+        # Refuse a config that is not writable. The atomic replace below would otherwise succeed in a
+        #   writable folder and silently replace a config the user made read-only
+        if os.path.exists(real_config_path) and (not os.access(real_config_path, os.W_OK)):
+            raise PermissionError("The config file is not writable: {:s}".format(real_config_path))
+
+        # Backup existing config before overwriting. A failed backup aborts the write
+        backup_path = None
+        if backup and os.path.exists(config_path):
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             base, ext = os.path.splitext(config_path)
             backup_path = "{}.bak.{}{}".format(base, timestamp, ext)
@@ -6398,90 +7184,48 @@ class PlateTool(QtWidgets.QMainWindow):
         if catalog_mag_limit is not None:
             updates["Calibration"] = {"catalog_mag_limit": "{:.1f}".format(catalog_mag_limit)}
 
+        # Read the existing file. newline='' keeps the line endings (CRLF stays CRLF), and the encoding
+        #   is the one RMS reads the config with
+        if os.path.exists(config_path):
+            with open(config_path, 'r', newline='', encoding='utf-8') as f:
+                lines = f.readlines()
+        else:
+            lines = []
+
+        # Set the new values in the lines
+        new_lines = updateConfigLines(lines, updates)
+
+        # Write back through a temporary file next to the real file, so a failed write never leaves a
+        #   truncated config behind
+        tmp_path = real_config_path + ".tmp"
         try:
-            # Read existing file
-            if os.path.exists(config_path):
-                with open(config_path, 'r') as f:
-                    lines = f.readlines()
-            else:
-                lines = []
-
-            # Track which updates were applied
-            applied = {section: {k: False for k in keys} for section, keys in updates.items()}
-            current_section = None
-
-            # Update existing lines
-            new_lines = []
-            for line in lines:
-                stripped = line.strip()
-
-                # Track current section
-                section_match = re.match(r'\s*\[([^\]]+)\]', stripped)
-                if section_match:
-                    current_section = section_match.group(1)
-                    new_lines.append(line)
-                    continue
-
-                # Check if this line is a key we want to update
-                updated = False
-                if current_section and ': ' in stripped and not stripped.startswith((';', '#')):
-                    key = stripped.split(': ')[0].strip()
-                    if current_section in updates and key in updates[current_section]:
-                        value = updates[current_section][key]
-                        new_lines.append(f"{key}: {value}\n")
-                        applied[current_section][key] = True
-                        updated = True
-
-                if not updated:
-                    new_lines.append(line)
-
-            # Add any missing sections/keys at the end
-            for section, keys in updates.items():
-                missing_keys = [k for k, was_applied in applied[section].items() if not was_applied]
-                if not missing_keys:
-                    continue
-
-                # Check if section exists
-                section_exists = any(f'[{section}]' in line for line in new_lines)
-                if not section_exists:
-                    new_lines.append(f"\n[{section}]\n")
-                    for key in missing_keys:
-                        new_lines.append(f"{key}: {updates[section][key]}\n")
-                else:
-                    # Find section end and insert keys
-                    insert_idx = None
-                    in_section = False
-                    for i, line in enumerate(new_lines):
-                        if f'[{section}]' in line:
-                            in_section = True
-                            insert_idx = i + 1
-                        elif in_section:
-                            if line.strip().startswith('['):
-                                break
-                            if line.strip() and not line.strip().startswith(';'):
-                                insert_idx = i + 1
-
-                    if insert_idx is not None:
-                        for key in reversed(missing_keys):
-                            new_lines.insert(insert_idx, f"{key}: {updates[section][key]}\n")
-
-            # Write back
-            with open(config_path, 'w') as f:
+            with open(tmp_path, 'w', newline='', encoding='utf-8') as f:
                 f.writelines(new_lines)
 
-            print(f"Saved star detection settings to: {config_path}")
-            print(f"  intensity_threshold: {self.override_intensity_threshold}")
-            print(f"  segment_radius: {self.override_segment_radius}")
-            print(f"  max_stars: {self.configMaxStars()}")
-            if catalog_mag_limit is not None:
-                print(f"  catalog_mag_limit: {catalog_mag_limit:.1f}")
+            # Keep the permissions of the config
+            if os.path.exists(real_config_path):
+                shutil.copymode(real_config_path, tmp_path)
 
-            qmessagebox(message=f"Star detection settings saved to:\n{config_path}",
-                       title="Settings Saved", message_type="info")
+            # Replace the config only once the new content is complete
+            os.replace(tmp_path, real_config_path)
 
-        except Exception as e:
-            qmessagebox(message=f"Error saving config:\n{str(e)}",
-                       title="Save Error", message_type="warning")
+        # Never leave the temporary file behind
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        # Report the saved values
+        print(f"Saved star detection settings to: {config_path}")
+        print(f"  intensity_threshold: {self.override_intensity_threshold}")
+        print(f"  segment_radius: {self.override_segment_radius}")
+        print(f"  max_stars: {self.configMaxStars()}")
+        if catalog_mag_limit is not None:
+            print(f"  catalog_mag_limit: {catalog_mag_limit:.1f}")
+
+        qmessagebox(message=f"Star detection settings saved to:\n{config_path}",
+                   title="Settings Saved", message_type="info")
+
+        return backup_path
 
 
     ###################################################################################################
@@ -6492,8 +7236,13 @@ class PlateTool(QtWidgets.QMainWindow):
         """Auto-load mask.bmp if present, else clear any mask carried over from a previous station.
 
         Must be called after the new station's image handle is in place, since the mask is rendered
-        against the current image dimensions.
+        against the current image dimensions. On the first call, a mask given at startup is edited
+        instead of being cleared when the data directory has no mask.bmp.
         """
+
+        # The startup mask is only a fallback for the first initialization, later calls are station changes
+        startup_mask = getattr(self, 'startup_mask', None)
+        self.startup_mask = None
 
         # Reset ALL mask state - critical when switching stations/directories. Clearing only the
         #   paint layer (not the polygons or the rendered overlay) left the previous station's mask
@@ -6507,11 +7256,14 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.setUndoEnabled(False)
 
         mask_path = os.path.join(self.dir_path, "mask.bmp")
-        if os.path.exists(mask_path):
-            self.loadMaskFromFile(mask_path)
-        else:
-            # No mask for this station - clear any leftover overlay/outlines from the previous one
-            self.updateMaskDisplay()
+        mask_loaded = os.path.exists(mask_path) and self.loadMaskFromFile(mask_path)
+        if not mask_loaded:
+            # No valid mask.bmp in the data directory, but a mask of the image size was given at startup
+            if self.maskFitsImage(startup_mask):
+                self.loadMaskImage(np.array(startup_mask.img, dtype=np.uint8))
+            else:
+                # No mask for this station - clear any leftover overlay/outlines from the previous one
+                self.updateMaskDisplay()
 
         # Sync the detection mask to the loaded-or-cleared state so it doesn't leak across stations
         if self.img.data is not None:
@@ -6573,6 +7325,18 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.setBrushMode(False)
         self.updatePanningEnabled()
 
+    def isMaskTabCurrent(self):
+        """ Check whether the Mask tab is the currently open tab.
+
+        Return:
+            [bool] True if the Mask tab exists and is open.
+        """
+
+        if not (hasattr(self, 'tab') and hasattr(self.tab, 'mask')):
+            return False
+
+        return self.tab.currentIndex() == self.tab.indexOf(self.tab.mask)
+
     def updatePanningEnabled(self):
         """ Enable or disable panning the image frame with a mouse drag.
 
@@ -6587,9 +7351,8 @@ class PlateTool(QtWidgets.QMainWindow):
         block_panning = False
 
         # Block panning while the mask tab is open, as drags are used for polygon and brush editing
-        if hasattr(self, 'tab') and hasattr(self.tab, 'mask'):
-            if self.tab.currentIndex() == self.tab.indexOf(self.tab.mask):
-                block_panning = True
+        if self.isMaskTabCurrent():
+            block_panning = True
 
         # Block panning while the mask brush is active
         if getattr(self, 'mask_brush_mode', False):
@@ -7271,6 +8034,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Update self.mask so star detection uses the new mask
             self.mask = MaskStructure(mask_img)
+            self.updateStars(only_update_catalog=True)
             print("Mask updated for star detection")
 
             # Mark as saved
@@ -7289,25 +8053,64 @@ class PlateTool(QtWidgets.QMainWindow):
             # Remember the directory for next time
             self.last_mask_dir = os.path.dirname(file_path)
             self.loadMaskFromFile(file_path)
+            self.updateStars(only_update_catalog=True)
 
     def loadMaskFromFile(self, mask_path):
-        """Load mask.bmp and convert masked regions to editable polygons.
+        """ Read a mask file and make it the edited mask (see loadMaskImage).
 
-        Pixels that cannot be represented as clean polygon contours (e.g. prior
-        brush strokes, or boundary pixels lost to approxPolyDP simplification)
-        are captured in the paint layer so the full mask survives a round-trip
-        through save → load without any pixel loss.
+        Arguments:
+            mask_path: [str] Path to the mask image (0 = masked, 255 = unmasked).
+
+        Return:
+            [bool] True if the mask was read and loaded, False if the file is missing or unreadable (the
+                current mask is then kept).
         """
         if not os.path.exists(mask_path):
             print(f"Mask file not found: {mask_path}")
-            return
-
-        self.mask_source_path = mask_path
+            return False
 
         mask_img = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
         if mask_img is None:
             print(f"Failed to load mask: {mask_path}")
-            return
+            return False
+
+        # Only a mask that was actually read becomes the source of the loaded mask
+        self.mask_source_path = mask_path
+
+        self.loadMaskImage(mask_img)
+
+        return True
+
+
+    def maskFitsImage(self, mask):
+        """ Check that the given mask has an image and the size of the current image.
+
+        Arguments:
+            mask: [MaskStructure] Mask to check, may be None.
+
+        Return:
+            [bool] True if the mask can be used on the current image.
+        """
+
+        if (mask is None) or (getattr(mask, 'img', None) is None) or (self.img.data is None):
+            return False
+
+        # The image data is indexed as (x, y), the mask image as (y, x)
+        img_width, img_height = self.img.data.shape[:2]
+
+        return mask.img.shape[:2] == (img_height, img_width)
+
+
+    def loadMaskImage(self, mask_img):
+        """ Make the given mask image the edited mask, with the masked regions converted to editable polygons.
+
+        Pixels that cannot be represented as clean polygon contours (e.g. prior brush strokes, or boundary
+        pixels lost to approxPolyDP simplification) are captured in the paint layer, so the full mask survives
+        a round trip through save and load without any pixel loss.
+
+        Arguments:
+            mask_img: [ndarray] Grayscale mask image (0 = masked, 255 = unmasked).
+        """
 
         self.mask_polygons = []
         self.mask_current_polygon = []
@@ -7342,9 +8145,10 @@ class PlateTool(QtWidgets.QMainWindow):
         # Pixels unmasked in file but inside a polygon → erase (value=2)
         paint_layer[(mask_img == 255) & (polygon_mask == 0)] = 2
 
+        # The undo history belongs to the previous mask, so it is always cleared on load
+        self.mask_brush_stroke_history = []
         if np.any(paint_layer != 0):
             self.mask_paint_layer = paint_layer
-            self.mask_brush_stroke_history = []
             print(f"Loaded {len(self.mask_polygons)} polygon(s) + raster residuals from mask")
         else:
             self.mask_paint_layer = None
@@ -9078,15 +9882,9 @@ class PlateTool(QtWidgets.QMainWindow):
         Returns:
             bool: True if balancing was performed, False otherwise.
         """
-        # Get current FF file name
-        ff_name_c = convertFRNameToFF(self.img_handle.name())
-
         # Get detected stars count
-        n_detected = 0
-        if self.star_detection_override_enabled and ff_name_c in self.star_detection_override_data:
-            n_detected = len(self.star_detection_override_data[ff_name_c])
-        elif ff_name_c in self.calstars:
-            n_detected = len(self.calstars[ff_name_c])
+        star_data = self.getDetectedStars()
+        n_detected = 0 if star_data is None else len(star_data)
 
         if n_detected < 10:
             return False
@@ -9193,6 +9991,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         dist_type = self.platepar.distortion_type_list[self.dist_type_index]
         self.platepar.setDistortionType(dist_type)
+        self.resetCoeffStash()
         self.updateDistortion()
 
         # Indicate that the platepar has been reset
@@ -9201,10 +10000,21 @@ class PlateTool(QtWidgets.QMainWindow):
         print("Distortion model changed to: {:s}".format(dist_type))
 
 
+    def resetCoeffStash(self):
+        """ Forget the coefficients stashed by the Fit Parameters tab. Called whenever the distortion is
+            reset or refitted from scratch, so old coefficients are not put back into the new model by a
+            later flag or distortion type change.
+        """
+
+        if hasattr(self, 'tab') and hasattr(self.tab, 'param_manager'):
+            self.tab.param_manager.resetCoeffStash()
+
+
     def resetDistortion(self):
         """ Reset distortion parameters to default values. """
 
         self.platepar.resetDistortionParameters()
+        self.resetCoeffStash()
         self.onFitParametersChanged()
         self.updateFitResiduals()
         self.tab.param_manager.updatePlatepar()
@@ -9735,7 +10545,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.loadState(os.path.dirname(file_), os.path.basename(file_))
 
 
-    def loadState(self, dir_path, state_name, beginning_time=None, mask=None):
+    def loadState(self, dir_path, state_name, beginning_time=None, mask=None, frame_times=None):
         """ Loads state with path to file dir_path and file name state_name. Works mid-program and at the start of
         the program (if done properly).
 
@@ -9750,6 +10560,9 @@ class PlateTool(QtWidgets.QMainWindow):
         Keyword arguments:
             beginning_time: [datetime] Datetime of the video beginning. Optional, only can be given for
                 video input formats.
+            mask: [MaskStructure] The mask, if the state has none. None by default.
+            frame_times: [str] Path to a file with the times of the frames, used instead of the one in the state.
+                None by default.
 
         """
 
@@ -9973,6 +10786,14 @@ class PlateTool(QtWidgets.QMainWindow):
         if (self.beginning_time is None) and (beginning_time is not None):
             self.beginning_time = beginning_time
 
+        # The file with the times of the frames: the given one, or the one in the state (states saved before it
+        #   was introduced have none)
+        if frame_times is not None:
+            self.frame_times_path = os.path.abspath(frame_times)
+
+        elif not hasattr(self, "frame_times_path"):
+            self.frame_times_path = None
+
 
         if not hasattr(self, "pick_list"):
             self.pick_list = {}
@@ -10050,10 +10871,6 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tle_file = None
         if not hasattr(self, "satellite_tracks"):
             self.satellite_tracks = []
-        if not hasattr(self, "fov_poly_cache"):
-            self.fov_poly_cache = None
-        if not hasattr(self, "fov_poly_jd"):
-            self.fov_poly_jd = None
         if not hasattr(self, "sat_track_curves"):
             self.sat_track_curves = []
         if not hasattr(self, "sat_track_labels"):
@@ -10350,15 +11167,7 @@ class PlateTool(QtWidgets.QMainWindow):
                         calstars_centroid = False
                         if self.img_handle is not None:
 
-                            # Handle using FR files too
-                            ff_name_c = convertFRNameToFF(self.img_handle.name())
-
-                            # Use override data if enabled, otherwise CALSTARS
-                            star_data = None
-                            if self.star_detection_override_enabled and ff_name_c in self.star_detection_override_data:
-                                star_data = np.array(self.star_detection_override_data[ff_name_c])
-                            elif ff_name_c in self.calstars:
-                                star_data = np.array(self.calstars[ff_name_c])
+                            star_data = self.getDetectedStars()
 
                             if star_data is not None:
 
@@ -10625,6 +11434,11 @@ class PlateTool(QtWidgets.QMainWindow):
         self.press_button = event.button()
         self.press_modifiers = modifiers
 
+        # The mask is only edited on the Mask tab; elsewhere a click near a mask vertex is meant for
+        #   another action (e.g. a right click to unpair a star near the horizon)
+        if not self.isMaskTabCurrent():
+            return
+
         # Handle brush painting
         if self.mask_brush_mode:
             pos = event.scenePos()
@@ -10696,8 +11510,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Handle brush undo - Ctrl+Z when on mask tab
         if event.key() == QtCore.Qt.Key.Key_Z and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-            mask_tab_index = self.tab.indexOf(self.tab.mask)
-            if self.tab.currentIndex() == mask_tab_index and self.mask_brush_stroke_history:
+            if self.isMaskTabCurrent() and self.mask_brush_stroke_history:
                 self.undoBrushStroke()
                 return
 
@@ -11001,6 +11814,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 if modifiers == (QtCore.Qt.KeyboardModifier.ControlModifier | QtCore.Qt.KeyboardModifier.ShiftModifier):
                     print("Resetting the distortion coeffs and refitting...")
                     self.platepar.resetDistortionParameters()
+                    self.resetCoeffStash()
                     self.first_platepar_fit = True
 
                 self.fitPickedStars()
@@ -11978,6 +12792,10 @@ class PlateTool(QtWidgets.QMainWindow):
         # Temp bool to extract header line
         first_bool = False
 
+        # The line above the first row of data holds the column names (the commented header of the ev files).
+        #   A file without a line above its data has no column names, which the column check reports
+        temp_line = ''
+
         # Wrap in try except for uncaught errors
         try:
             # Opens and parses pick file
@@ -11988,7 +12806,7 @@ class PlateTool(QtWidgets.QMainWindow):
                         # Clean the line
                         line = [part.strip() for part in line.split() if part]
 
-                        # Unpack the header
+                        # Unpack the header at the first row of data, from the line above it
                         if first_bool == False:
                             first_bool = True
 
@@ -12006,23 +12824,22 @@ class PlateTool(QtWidgets.QMainWindow):
                                             message="TXT file must contain 'fr', 'cx', and 'cy' columns.",
                                             message_type="error")
                                 return None
-                        
-                        else:
-                            # Unpack the pick
-                            frame_number = int(line[frame_number_idx])
-                            cx, cy = float(line[x_centroid_idx]), float(line[y_centroid_idx])
 
-                            picks.append({
-                                'x_centroid': cx,
-                                'y_centroid': cy,
-                                'mode' : 1,
-                                'intensity_sum' : 1,
-                                'photometry_pixels' : None,
-                                'background_intensity' : 0,
-                                'snr' : 1,
-                                'saturated' : False,
-                            })
-                            pick_frame_indices.append(frame_number)
+                        # Unpack the pick (the first row of data is a pick too)
+                        frame_number = int(line[frame_number_idx])
+                        cx, cy = float(line[x_centroid_idx]), float(line[y_centroid_idx])
+
+                        picks.append({
+                            'x_centroid': cx,
+                            'y_centroid': cy,
+                            'mode' : 1,
+                            'intensity_sum' : 1,
+                            'photometry_pixels' : None,
+                            'background_intensity' : 0,
+                            'snr' : 1,
+                            'saturated' : False,
+                        })
+                        pick_frame_indices.append(frame_number)
 
                     # Store a temp line to hit previous for col names
                     temp_line = line
@@ -12110,7 +12927,7 @@ class PlateTool(QtWidgets.QMainWindow):
                         # Populate arrays
                         cx, cy = float(line[x_ind]), float(line[y_ind])
                         background = float(line[background_ind]) if background_ind is not None else 0
-                        saturated = bool(line[sat_ind]) if sat_ind is not None else False
+                        saturated = (line[sat_ind].lower() == 'true') if sat_ind is not None else False
                         snr = float(line[snr_ind]) if snr_ind is not None else 1
                         pick_frame_times.append(datetime.datetime.strptime(line[pick_frame_times_idx], 
                                                                            '%Y-%m-%dT%H:%M:%S.%f'))
@@ -12459,6 +13276,49 @@ class PlateTool(QtWidgets.QMainWindow):
         self.img_zoom.setLevels(self.tab.hist.getLevels())
         self.updateLeftLabels()
 
+    def computeFOVPolygon(self, jd):
+        """ Compute the FOV polygon on the sky by sampling the image edges with the current platepar.
+
+        The polygon is not cached because it changes with the platepar as well as with the time, and it
+        only takes a few milliseconds to compute.
+
+        Arguments:
+            jd: [float] Julian date.
+
+        Return:
+            fov_poly: [list] List of (RA, Dec) tuples of the polygon vertices, in degrees.
+        """
+
+        w = self.platepar.X_res
+        h = self.platepar.Y_res
+
+        # Define edges: (x1, y1) -> (x2, y2)
+        edges = [
+            ((0, 0), (w, 0)),   # Top
+            ((w, 0), (w, h)),   # Right
+            ((w, h), (0, h)),   # Bottom
+            ((0, h), (0, 0))    # Left
+        ]
+
+        samples_per_side = 10
+
+        fov_poly = []
+        for (x_start, y_start), (x_end, y_end) in edges:
+            xs = np.linspace(x_start, x_end, samples_per_side, endpoint=False)
+            ys = np.linspace(y_start, y_end, samples_per_side, endpoint=False)
+
+            # Prepare inputs
+            n = len(xs)
+            jd_arr = [jd]*n
+            level_arr = [1]*n
+
+            _, r_arr, d_arr, _ = xyToRaDecPP(jd_arr, xs, ys, level_arr, self.platepar, jd_time=True, extinction_correction=False)
+
+            for r, d in zip(r_arr, d_arr):
+                fov_poly.append((r, d))
+
+        return fov_poly
+
     def updateConstellations(self):
         """ Projects and draws constellation lines. """
 
@@ -12475,43 +13335,12 @@ class PlateTool(QtWidgets.QMainWindow):
         # 0. Generate FOV polygon
         w = self.platepar.X_res
         h = self.platepar.Y_res
-        fov_poly = []
 
-        if self.fov_poly_cache is not None and self.fov_poly_jd == jd:
-            fov_poly = self.fov_poly_cache
-        else:
-            # Define edges: (x1, y1) -> (x2, y2)
-            edges = [
-                ((0, 0), (w, 0)),   # Top
-                ((w, 0), (w, h)),   # Right
-                ((w, h), (0, h)),   # Bottom
-                ((0, h), (0, 0))    # Left
-            ]
-            
-            samples_per_side = 10
-            
-            try:
-                for (x_start, y_start), (x_end, y_end) in edges:
-                    xs = np.linspace(x_start, x_end, samples_per_side, endpoint=False)
-                    ys = np.linspace(y_start, y_end, samples_per_side, endpoint=False)
-                    
-                    # Prepare inputs
-                    n = len(xs)
-                    jd_arr = [jd]*n
-                    level_arr = [1]*n
-                    
-                    _, r_arr, d_arr, _ = xyToRaDecPP(jd_arr, xs, ys, level_arr, self.platepar, jd_time=True, extinction_correction=False)
-                    
-                    for r, d in zip(r_arr, d_arr):
-                        fov_poly.append((r, d))
-                        
-                # Update cache
-                self.fov_poly_cache = fov_poly
-                self.fov_poly_jd = jd
-                
-            except Exception as e:
-                print(f"Error computing FOV polygon for constellations: {e}")
-                return
+        try:
+            fov_poly = self.computeFOVPolygon(jd)
+        except Exception as e:
+            print(f"Error computing FOV polygon for constellations: {e}")
+            return
 
         # 1. Filter using sphericalPolygonCheck
         # Check start and end points
@@ -12933,11 +13762,54 @@ class PlateTool(QtWidgets.QMainWindow):
         return filtered_indices, filtered_catalog_stars
 
 
+    def _restorePlateparInPlace(self, platepar_obj, saved_platepar):
+        """ Put the values of a saved platepar copy back into the given platepar object and make it the
+            current platepar. Keeping the same object keeps external references (such as the Fit Parameters
+            stash and the distortion dialog) valid.
+
+        Arguments:
+            platepar_obj: [Platepar] The platepar object to restore into.
+            saved_platepar: [Platepar] Deep copy with the values to restore.
+        """
+
+        platepar_obj.__dict__.clear()
+        platepar_obj.__dict__.update(saved_platepar.__dict__)
+        self.platepar = platepar_obj
+
+
+    @staticmethod
+    def _plateparHasDistortion(platepar):
+        """ Check whether a platepar has any non-zero distortion terms beyond its centre/offset slots.
+
+        Arguments:
+            platepar: [Platepar] The platepar to inspect.
+
+        Return:
+            [bool] True if any fitted distortion term is non-zero.
+        """
+
+        if platepar.distortion_type.startswith("radial"):
+            coeffs = platepar.extractRadialCoeffs(platepar.x_poly_fwd)
+            if coeffs is None:
+                return False
+            return any(coeffs.get(k, 0.0) != 0.0 for k in (
+                'xy', 'a1', 'a2', 'k1', 'k2', 'k3', 'k4', 'p1', 'p2', 'p3', 'p4'
+            ))
+
+        return any(
+            np.any(np.asarray(getattr(platepar, name))[1:] != 0.0)
+            for name in ('x_poly_fwd', 'y_poly_fwd')
+        )
+
+
     def tryQuickAlignment(self, pointing_only=False):
         """ Try to align platepar using existing pointing as starting point.
 
         Uses alignPlatepar() to refine pointing, then checks if the fit is good enough
         by counting matched stars. If successful, performs NN-based astrometry fit.
+        If any step fails, the platepar, fit flags and catalog LM are restored to their
+        state before the call and False is returned so the caller can fall back to
+        astrometry.net.
 
         Arguments:
             pointing_only: [bool] If True, skip NN RANSAC distortion fitting and only refine
@@ -12946,24 +13818,50 @@ class PlateTool(QtWidgets.QMainWindow):
         Returns:
             success: [bool] True if quick alignment succeeded and we can skip astrometry.net
         """
+
+        # Snapshot everything a failed attempt could change (the fit forces its own distortion model
+        #   and flags on the platepar before it knows whether it will succeed)
+        platepar_obj = self.platepar
+        saved_platepar = copy.deepcopy(self.platepar)
+        saved_fit_only_pointing = self.fit_only_pointing
+        saved_cat_lim_mag = self.cat_lim_mag
+
+        success = False
+        try:
+            success = self._runQuickAlignment(pointing_only=pointing_only)
+        finally:
+            # Put the user's platepar and settings back after a failure or error, into the same object
+            #   so references held by the Fit Parameters stash and distortion dialog stay valid
+            if not success:
+                self._restorePlateparInPlace(platepar_obj, saved_platepar)
+                self.fit_only_pointing = saved_fit_only_pointing
+
+                if self.cat_lim_mag != saved_cat_lim_mag:
+                    self.cat_lim_mag = saved_cat_lim_mag
+                    self.catalog_stars = self.loadCatalogStars(self.cat_lim_mag)
+
+        return success
+
+
+    def _runQuickAlignment(self, pointing_only=False):
+        """ Run the quick alignment steps for tryQuickAlignment, which restores the state on failure.
+
+        Keyword arguments:
+            pointing_only: [bool] See tryQuickAlignment.
+
+        Return:
+            success: [bool] True if the quick alignment succeeded.
+        """
         print()
         print("Trying quick alignment with existing platepar...")
         self.status_bar.showMessage("Trying quick alignment...")
         QtWidgets.QApplication.processEvents()
 
-        # Get current FF file name
-        ff_name_c = convertFRNameToFF(self.img_handle.name())
-
-        # Use override data if enabled and available, otherwise use original CALSTARS
-        if self.star_detection_override_enabled and ff_name_c in self.star_detection_override_data:
-            detected_stars = np.array(self.star_detection_override_data[ff_name_c])
-        elif ff_name_c in self.calstars:
-            detected_stars = np.array(self.calstars[ff_name_c])
-        else:
+        detected_stars = self.getDetectedStars()
+        if detected_stars is None:
             print("  No detected stars available - falling back to astrometry.net")
             return False
 
-        detected_stars = np.array(detected_stars)
         if len(detected_stars) < 10:
             print("  Less than 10 detected stars - falling back to astrometry.net")
             return False
@@ -13188,6 +14086,12 @@ class PlateTool(QtWidgets.QMainWindow):
                 print("  NN fit failed: {} - falling back to astrometry.net".format(str(e)))
                 return False
 
+            # fitAstrometry returns None when it rejects the NN fit (too few stars, no RANSAC fit, RMSD
+            #   too large); that is a failure, not a successful alignment with zero stars
+            if ransac_result is None:
+                print("  NN fit rejected - falling back to astrometry.net")
+                return False
+
             # Populate paired_stars directly from RANSAC matched pairs
             self.paired_stars = PairedStars()
 
@@ -13291,14 +14195,7 @@ class PlateTool(QtWidgets.QMainWindow):
         print("  BEFORE: RA={:.4f} Dec={:.4f} Rot={:.4f}".format(orig_ra, orig_dec, orig_rot), flush=True)
 
         # Get detected stars from current image (same as tryQuickAlignment)
-        ff_name_c = self.img_handle.current_ff_file if hasattr(self.img_handle, 'current_ff_file') else None
-
-        # Use override data if enabled and available, otherwise use original CALSTARS
-        detected_stars = None
-        if self.star_detection_override_enabled and ff_name_c in self.star_detection_override_data:
-            detected_stars = np.array(self.star_detection_override_data[ff_name_c])
-        elif ff_name_c is not None and ff_name_c in self.calstars:
-            detected_stars = np.array(self.calstars[ff_name_c])
+        detected_stars = self.getDetectedStars()
 
         if detected_stars is None or len(detected_stars) < 5:
             print("  Not enough detected stars ({})".format(
@@ -13493,7 +14390,8 @@ class PlateTool(QtWidgets.QMainWindow):
                 f"Best with image:  {best_available_ff}  ({n_stars_available} stars)"
             )
 
-            auto_fit_label = "Auto Fit (placeholder)" if not best_ff_available else "Auto Fit"
+            # Without the image of the best frame, the fit runs on a generated placeholder image
+            auto_fit_label = "Auto Fit" if best_ff_available else "Auto Fit on placeholder image"
             auto_fit_btn = msg_box.addButton(auto_fit_label, QtWidgets.QMessageBox.ButtonRole.ActionRole)
             navigate_btn = msg_box.addButton("Go to Best Image", QtWidgets.QMessageBox.ButtonRole.ActionRole)
             msg_box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
@@ -13535,35 +14433,30 @@ class PlateTool(QtWidgets.QMainWindow):
                             valid = (x_coords >= 0) & (x_coords < width)
                             placeholder[y_coords[valid], x_coords[valid]] = 40
 
+                    # The placeholder is named after the best FF file, so the image handle takes the frame
+                    #   time from its name. It only exists in memory: a file in the data folder would be left
+                    #   behind and taken for an image by other tools
                     base_name = os.path.splitext(best_ff)[0]
                     placeholder_name = f"{base_name}_placeholder.png"
-                    placeholder_path = os.path.join(self.dir_path, placeholder_name)
 
-                    img_pil = Image.fromarray(placeholder)
-                    img_pil.save(placeholder_path)
-                    print(f"Created placeholder image: {placeholder_path}")
+                    # Carry the detected stars (and the re-detected ones) over to the placeholder image, so
+                    #   getDetectedStars chooses between them as it does for the best frame
+                    star_sources = [self.calstars]
+                    if has_overrides:
+                        star_sources.append(self.star_detection_override_data)
 
-                    if best_ff in self.calstars:
-                        self.calstars[placeholder_name] = self.calstars[best_ff]
+                    for stars in star_sources:
+                        if best_ff in stars:
+                            stars[placeholder_name] = stars[best_ff]
 
-                    # Refresh file list and navigate to placeholder
-                    self.img_handle = detectInputTypeFolder(
-                        self.dir_path, self.config,
-                        beginning_time=None, fps=self.fps
-                    )
-                    self.img.changeHandle(self.img_handle)
+                    # Add the placeholder to the image list and navigate to it
+                    target_index = self.img_handle.addMemoryFF(placeholder_name,
+                                                               ffStructFromImage(placeholder))
+                    print(f"Created placeholder image: {placeholder_name}")
 
-                    target_index = None
-                    for i, ff_path in enumerate(self.img_handle.ff_list):
-                        if os.path.basename(ff_path) == placeholder_name:
-                            target_index = i
-                            break
-
-                    if target_index is not None:
-                        current_index = self.img_handle.current_ff_index
-                        delta = target_index - current_index
-                        if delta != 0:
-                            self.nextImg(n=delta)
+                    delta = target_index - self.img_handle.current_ff_index
+                    if delta != 0:
+                        self.nextImg(n=delta)
 
                     # Use the same auto-fit path as the fit parameters panel
                     self.autoFitAstrometryNet()
@@ -13653,26 +14546,15 @@ class PlateTool(QtWidgets.QMainWindow):
             # Tight search range based on config (0.75x to 1.5x)
             fov_w_range = [0.75*self.config.fov_w, 1.5*self.config.fov_w]
 
-        # Handle using FR files too
-        ff_name_c = convertFRNameToFF(self.img_handle.name())
-
         # Find and load a mask file if there is one
         mask = getMaskFile(self.dir_path, self.config)
 
         # Compute JD for astrometry.net matching
         jd = date2JD(*self.img_handle.currentTime())
 
-        # Use override data if enabled and available, otherwise use original CALSTARS
-        has_star_data = False
-        star_data = None
-        if self.star_detection_override_enabled and ff_name_c in self.star_detection_override_data:
-            star_data = np.array(self.star_detection_override_data[ff_name_c])
-            has_star_data = True
-        elif ff_name_c in self.calstars:
-            star_data = np.array(self.calstars[ff_name_c])
-            has_star_data = True
+        star_data = self.getDetectedStars()
 
-        if has_star_data and (not upload_image):
+        if (star_data is not None) and (not upload_image):
 
             # Make sure that there are at least 10 stars
             if len(star_data) < 10:
@@ -13739,6 +14621,26 @@ class PlateTool(QtWidgets.QMainWindow):
         return solution
 
 
+    def _applyPointingToOriginalPlatepar(self, original_platepar, solution):
+        """ Put the platepar from before an auto fit back (distortion model, flags, scale) and apply the
+            astrometry.net pointing to it.
+
+            The solved scale is only used when the original platepar has no fitted distortion terms, as a
+            fitted distortion model is calibrated together with its own scale.
+
+        Arguments:
+            original_platepar: [Platepar] Copy of the platepar from before the auto fit.
+            solution: [tuple] The astrometry.net solution, as returned by _solveAstrometryNet.
+        """
+
+        self._restorePlateparInPlace(self.platepar, copy.deepcopy(original_platepar))
+
+        if not self._plateparHasDistortion(self.platepar):
+            self.platepar.F_scale = solution[3]
+
+        self._applyAstrometryNetPointing(solution)
+
+
     def _applyAstrometryNetPointing(self, solution):
         """ Apply astrometry.net pointing to existing platepar, preserving distortion.
 
@@ -13790,6 +14692,9 @@ class PlateTool(QtWidgets.QMainWindow):
             self.platepar.az_centre = azim_corr
             self.platepar.alt_centre = alt_corr
 
+        # Sync az_centre, alt_centre, and rotation_from_horiz with the final tangent point and pos_angle_ref
+        self.platepar.updateRefAltAz()
+
         # Log the result
         dist_cx, dist_cy = self.platepar.getDistortionCentre()
         dx = dist_cx - self.platepar.X_res/2.0
@@ -13816,46 +14721,51 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.param_manager.setQuickAlignButtonBusy(True)
         QtWidgets.QApplication.processEvents()
 
-        # Capture current catalog LM before fitting
+        # Capture current catalog LM before fitting, and the config LM which balancing sets for alignPlatepar
         user_cat_lim_mag = self.cat_lim_mag
+        config_cat_lim_mag = self.config.catalog_mag_limit
 
-        # Balance catalog magnitude before fitting
-        self.balanceCatalogMagnitude()
+        try:
+            # Balance catalog magnitude before fitting
+            self.balanceCatalogMagnitude()
 
-        # Try quick alignment with existing platepar (pointing only, no distortion fitting)
-        success = self.tryQuickAlignment(pointing_only=True)
+            # Try quick alignment with existing platepar (pointing only, no distortion fitting)
+            success = self.tryQuickAlignment(pointing_only=True)
 
-        if not success:
-            # NNalign failed — use astrometry.net to get correct pointing
-            solution = self._solveAstrometryNet(upload_image=False)
+            if not success:
+                # NNalign failed — use astrometry.net to get correct pointing
+                solution = self._solveAstrometryNet(upload_image=False)
 
-            if solution is not None:
-                # Apply pointing to existing platepar (preserve distortion)
-                self._applyAstrometryNetPointing(solution)
+                if solution is not None:
+                    # Apply pointing to existing platepar (preserve distortion)
+                    self._applyAstrometryNetPointing(solution)
 
-                # Try quick alignment again with corrected pointing
-                success = self.tryQuickAlignment(pointing_only=True)
+                    # Try quick alignment again with corrected pointing
+                    success = self.tryQuickAlignment(pointing_only=True)
 
-        # Report result
-        if success:
-            self.status_bar.showMessage("Auto pointing succeeded")
-        else:
-            self.status_bar.showMessage("Auto pointing failed — try Auto Fit for full recalibration")
+            # Report result
+            if success:
+                self.status_bar.showMessage("Auto pointing succeeded")
+            else:
+                self.status_bar.showMessage("Auto pointing failed — try Auto Fit for full recalibration")
+        finally:
+            # Restore the user's catalog LM
+            if self.cat_lim_mag != user_cat_lim_mag:
+                print(f"  Restoring user catalog LM: {user_cat_lim_mag:.1f}")
+                self.cat_lim_mag = user_cat_lim_mag
+                self.catalog_stars = self.loadCatalogStars(self.cat_lim_mag)
 
-        # Restore the user's catalog LM
-        if self.cat_lim_mag != user_cat_lim_mag:
-            print(f"  Restoring user catalog LM: {user_cat_lim_mag:.1f}")
-            self.cat_lim_mag = user_cat_lim_mag
-            self.catalog_stars = self.loadCatalogStars(self.cat_lim_mag)
+            # The balanced LM was only for this fit; keep the config's original LM
+            self.config.catalog_mag_limit = config_cat_lim_mag
 
-        # Update the GUI
-        self.updateDistortion()
-        self.updateLeftLabels()
-        self.updateStars()
-        self.tab.param_manager.updatePlatepar()
+            # Update the GUI
+            self.updateDistortion()
+            self.updateLeftLabels()
+            self.updateStars()
+            self.tab.param_manager.updatePlatepar()
 
-        # Restore button state
-        self.tab.param_manager.setQuickAlignButtonBusy(False)
+            # Restore button state
+            self.tab.param_manager.setQuickAlignButtonBusy(False)
 
 
     def autoFitAstrometryNet(self):
@@ -13878,44 +14788,50 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.param_manager.setAutoFitButtonBusy(True)
         QtWidgets.QApplication.processEvents()
 
-        # Capture current catalog LM before fitting (user may have set this via tune or manually)
+        # Capture current catalog LM before fitting (user may have set this via tune or manually), and the
+        #   config LM which balancing sets for alignPlatepar
         user_cat_lim_mag = self.cat_lim_mag
+        config_cat_lim_mag = self.config.catalog_mag_limit
 
-        # Balance catalog magnitude before any fitting (affects both quick and full paths)
-        self.balanceCatalogMagnitude()
+        try:
+            # Balance catalog magnitude before any fitting (affects both quick and full paths)
+            self.balanceCatalogMagnitude()
 
-        # First, try quick alignment with existing platepar (much faster than astrometry.net)
-        quick_fit_success = self.tryQuickAlignment()
-
-        if not quick_fit_success:
-            # Quick alignment failed — try astrometry.net to get correct pointing
-            solution = self._solveAstrometryNet(upload_image=False)
-
-            if solution is not None:
-                # Apply pointing to existing platepar (preserve distortion)
-                self._applyAstrometryNetPointing(solution)
-
-                # Try quick alignment again with corrected pointing
-                quick_fit_success = self.tryQuickAlignment()
+            # First, try quick alignment with existing platepar (much faster than astrometry.net)
+            quick_fit_success = self.tryQuickAlignment()
 
             if not quick_fit_success:
-                # Last resort: full recalibration with distortion reset
-                self.getInitialParamsAstrometryNet(upload_image=False)
+                # Quick alignment failed — try astrometry.net to get correct pointing
+                solution = self._solveAstrometryNet(upload_image=False)
 
-        # Restore the user's catalog LM (balancing may have changed it)
-        if self.cat_lim_mag != user_cat_lim_mag:
-            print(f"  Restoring user catalog LM: {user_cat_lim_mag:.1f}")
-            self.cat_lim_mag = user_cat_lim_mag
-            self.catalog_stars = self.loadCatalogStars(self.cat_lim_mag)
+                if solution is not None:
+                    # Apply pointing to existing platepar (preserve distortion)
+                    self._applyAstrometryNetPointing(solution)
 
-        # Update the GUI
-        self.updateDistortion()
-        self.updateLeftLabels()
-        self.updateStars()
-        self.tab.param_manager.updatePlatepar()
+                    # Try quick alignment again with corrected pointing
+                    quick_fit_success = self.tryQuickAlignment()
 
-        # Restore button state
-        self.tab.param_manager.setAutoFitButtonBusy(False)
+                if not quick_fit_success:
+                    # Last resort: full recalibration with distortion reset
+                    self.getInitialParamsAstrometryNet(upload_image=False)
+        finally:
+            # Restore the user's catalog LM (balancing may have changed it)
+            if self.cat_lim_mag != user_cat_lim_mag:
+                print(f"  Restoring user catalog LM: {user_cat_lim_mag:.1f}")
+                self.cat_lim_mag = user_cat_lim_mag
+                self.catalog_stars = self.loadCatalogStars(self.cat_lim_mag)
+
+            # The balanced LM was only for this fit; keep the config's original LM
+            self.config.catalog_mag_limit = config_cat_lim_mag
+
+            # Update the GUI
+            self.updateDistortion()
+            self.updateLeftLabels()
+            self.updateStars()
+            self.tab.param_manager.updatePlatepar()
+
+            # Restore button state
+            self.tab.param_manager.setAutoFitButtonBusy(False)
 
 
     def getInitialParamsAstrometryNet(self, upload_image=True, wide_fov_search=False):
@@ -13926,6 +14842,10 @@ class PlateTool(QtWidgets.QMainWindow):
             wide_fov_search: [bool] If True, use a wide FOV search range (2° to 200°) instead of
                 the config-based range. Used as fallback when the tight search fails.
         """
+
+        # Snapshot the platepar before recalibration so it can be restored if refinement is declined or fails
+        platepar_obj = self.platepar
+        original_platepar = copy.deepcopy(self.platepar)
 
         # Solve with astrometry.net
         solution = self._solveAstrometryNet(upload_image=upload_image, wide_fov_search=wide_fov_search)
@@ -13941,9 +14861,8 @@ class PlateTool(QtWidgets.QMainWindow):
         self.status_bar.showMessage("Astrometry.net solution found, processing...")
         QtWidgets.QApplication.processEvents()
 
-        # Compute JD and FF name (needed for post-solve steps)
+        # Compute JD (needed for post-solve steps)
         jd = date2JD(*self.img_handle.currentTime())
-        ff_name_c = convertFRNameToFF(self.img_handle.name())
 
         # Save user's settings for the final fit
         user_distortion_type = self.platepar.distortion_type
@@ -14059,6 +14978,13 @@ class PlateTool(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.StandardButton.Yes)
 
         if reply == QtWidgets.QMessageBox.StandardButton.No:
+
+            # Keep the user's distortion model and flags, applying only the astrometry.net pointing
+            self._applyPointingToOriginalPlatepar(original_platepar, solution)
+            self.fit_only_pointing = user_fit_only_pointing
+            self.updateStars()
+            self.updateLeftLabels()
+
             self.status_bar.showMessage("Astrometry.net solution applied (no refinement)")
             return self.platepar
 
@@ -14092,13 +15018,9 @@ class PlateTool(QtWidgets.QMainWindow):
             catalog_x_fov, catalog_y_fov, catalog_stars)
         print("  Catalog stars after mask filter: {:d}".format(len(catalog_stars)))
 
-        # Get detected stars - use override data if enabled, otherwise CALSTARS
+        # Get detected stars
         # CALSTARS format: Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7)
-        detected_stars = None
-        if self.star_detection_override_enabled and ff_name_c in self.star_detection_override_data:
-            detected_stars = np.array(self.star_detection_override_data[ff_name_c])
-        elif ff_name_c in self.calstars:
-            detected_stars = np.array(self.calstars[ff_name_c])
+        detected_stars = self.getDetectedStars()
 
         if detected_stars is not None and len(detected_stars) > 0:
             det_y = detected_stars[:, 0]
@@ -14155,8 +15077,9 @@ class PlateTool(QtWidgets.QMainWindow):
                 # Restore original platepar so optimizer isn't corrupted
                 self.platepar = saved_pp
 
+            nn_result = None
             try:
-                self.platepar.fitAstrometry(
+                nn_result = self.platepar.fitAstrometry(
                     jd, img_stars_arr, catalog_stars_extended,  # Extended catalog for edge stars
                     first_platepar_fit=True,
                     use_nn_cost=True,
@@ -14164,17 +15087,33 @@ class PlateTool(QtWidgets.QMainWindow):
                     iteration_callback=iteration_callback,
                     fit_by='SkyFit2 auto'
                 )
-                print("  NN fit complete: RA={:.2f} Dec={:.2f} Scale={:.3f} arcmin/px".format(
-                    self.platepar.RA_d, self.platepar.dec_d, 60/self.platepar.F_scale))
             except Exception as e:
                 print("  NN fit failed: {}".format(str(e)))
 
-            # Populate paired_stars from NN matches for visualization
+            # A rejected or failed NN fit leaves nothing to fit: the platepar star_list still holds the
+            #   pairs of an earlier fit (possibly of another image), so it must not be used. Restore the
+            #   platepar from before recalibration in place
+            if nn_result is None:
+                print("  NN fit rejected - restoring the platepar from before the auto fit")
+                self._restorePlateparInPlace(platepar_obj, original_platepar)
+                self.fit_only_pointing = user_fit_only_pointing
+                self.updateStars()
+                self.status_bar.showMessage("Auto-fit failed: the NN refinement was rejected")
+                qmessagebox(title='Auto-fit failed',
+                            message='The NN refinement of the astrometry.net solution was rejected.\n\n'
+                                    'The platepar was restored to its state before the auto fit.',
+                            message_type="warning")
+                return None
+
+            print("  NN fit complete: RA={:.2f} Dec={:.2f} Scale={:.3f} arcmin/px".format(
+                self.platepar.RA_d, self.platepar.dec_d, 60/self.platepar.F_scale))
+
+            # Populate paired_stars from the NN matches returned by the fit
+            img_stars_matched, catalog_matched = nn_result
             self.paired_stars = PairedStars()
-            if self.platepar.star_list:
-                for entry in self.platepar.star_list:
-                    # star_list format: [jd, x, y, intensity, ra, dec, mag]
-                    _, x, y, intensity, ra, dec, mag = entry
+            if len(img_stars_matched) > 0:
+                for (x, y, intensity), cat_star in zip(img_stars_matched, catalog_matched):
+                    ra, dec, mag = cat_star[:3]
                     sky_obj = CatalogStar(ra, dec, mag)
 
                     # Look up SNR, FWHM, and saturation from calstars by finding nearest detected star
@@ -14189,7 +15128,7 @@ class PlateTool(QtWidgets.QMainWindow):
                             saturated = det_saturated[closest_idx] > 0
 
                     self.paired_stars.addPair(x, y, fwhm, intensity, sky_obj, snr=snr, saturated=saturated)
-                print("  Loaded {} matched pairs".format(len(self.platepar.star_list)))
+                print("  Loaded {} matched pairs".format(len(self.paired_stars)))
 
         # Finalize the fit with user's settings
         if len(self.paired_stars) >= 10:
@@ -14237,13 +15176,9 @@ class PlateTool(QtWidgets.QMainWindow):
             self.updateStars()
             self.status_bar.showMessage("Auto-fit complete: {:d} stars matched".format(len(self.paired_stars)))
         else:
-            # Restore user's settings even if fit failed
-            self.platepar.equal_aspect = user_equal_aspect
-            self.platepar.asymmetry_corr = user_asymmetry_corr
-            self.platepar.decentering_corr = user_decentering_corr
-            self.platepar.force_distortion_centre = user_force_distortion_centre
-            self.platepar.setDistortionType(user_distortion_type, reset_params=True)
-            self.platepar.refraction = user_refraction
+            # Too few pairs to fit: keep the user's distortion model and flags, with the astrometry.net
+            #   pointing applied
+            self._applyPointingToOriginalPlatepar(original_platepar, solution)
             self.fit_only_pointing = user_fit_only_pointing
 
             print("  Not enough matched stars for fitting (need >= 10)")
@@ -14327,17 +15262,22 @@ class PlateTool(QtWidgets.QMainWindow):
 
         img_handle = None
 
+        # The file with the times of the frames, if given, or the capture times from the FT files of the input
+        frame_times = getattr(self, 'frame_times_path', None)
+        if frame_times is None:
+            frame_times = self.findCaptureTimes()
+
         # Load a state file
         if os.path.isfile(self.input_path):
             img_handle = detectInputTypeFile(self.input_path, self.config, beginning_time=beginning_time, 
-                                             flipud=self.flipud)
+                                             flipud=self.flipud, frame_times=frame_times)
         
         # Load given data from a folder
         elif os.path.isdir(self.input_path):
 
             # Detect input file type and load appropriate input plugin
             img_handle = detectInputTypeFolder(self.dir_path, self.config, beginning_time=beginning_time, \
-                use_fr_files=self.use_fr_files, flipud=self.flipud)
+                use_fr_files=self.use_fr_files, flipud=self.flipud, frame_times=frame_times)
 
             # If the data was not being able to load from the folder, choose a file to load
             if img_handle is None:
@@ -14355,9 +15295,61 @@ class PlateTool(QtWidgets.QMainWindow):
         # If no previous ways of opening data was successful, open a file
         if img_handle is None:
             img_handle = detectInputTypeFile(self.input_path, self.config, beginning_time=beginning_time, 
-                                             flipud=self.flipud)
+                                             flipud=self.flipud, frame_times=frame_times)
 
         self.img_handle = img_handle
+
+        # Tell the user when a timelapse has no frame times (its frames are timed at the nominal spacing)
+        if getattr(img_handle, 'timelapse_without_times', False):
+            messagebox(title="Timelapse without frame times", message=img_handle.timelapseWithoutTimesMessage())
+
+    def findCaptureTimes(self):
+        """ The capture times of the frames of a video of the capture or of FF files, from the FT files in the
+            folder of the input (also in their daily archives, *_FT.tar.bz2) and in the FT folders of the station
+            (see RMS.Formats.FrameTimes.findCaptureTimeSources).
+
+        Return:
+            [ndarray] The capture times (Unix seconds) of the span of the input, None without FT files.
+        """
+
+        input_path = self.input_path
+        if (input_path is None) or (not os.path.exists(input_path)):
+            return None
+
+        # The span of the frames of the input: a video of the capture (shorter than an hour), an FF or FR file, or
+        #   a folder of FF files
+        names = [os.path.basename(input_path)] if os.path.isfile(input_path) else sorted(os.listdir(input_path))
+        video_time = parseCaptureVideoName(names[0]) if os.path.isfile(input_path) else None
+        if video_time is not None:
+            t_start, t_end = video_time, video_time + datetime.timedelta(hours=1)
+
+        else:
+            ff_times = [filenameToDatetime(name) for name in names if validFFName(name) or validFRName(name)]
+            if not ff_times:
+                return None
+
+            t_start, t_end = min(ff_times), max(ff_times) + datetime.timedelta(seconds=256/self.config.fps)
+
+        # The FT files and archives of the span
+        sources = findCaptureTimeSources(input_path, t_start, t_end,
+            data_dirs=(self.config.video_dir, self.config.captured_dir, self.config.archived_dir),
+            times_dir=self.config.times_dir)
+        if not sources:
+            return None
+
+        # Read the capture times of the span (an archive is read once, see FrameTimes.readArchiveCaptureTimes)
+        try:
+            margin = datetime.timedelta(seconds=60)
+            capture_times = readCaptureTimes(sources, t_start=t_start - margin, t_end=t_end + margin)
+
+        except (IOError, OSError, ValueError) as e:
+            print("The FT files of the input cannot be used: {:s}".format(str(e)))
+            return None
+
+        print("Capture times of {:d} frames read from {:s}".format(len(capture_times),
+            ", ".join(os.path.basename(path) for path in sources[:3]) + (", ..." if len(sources) > 3 else "")))
+
+        return capture_times
 
 
     def loadCalstars(self):
@@ -14457,19 +15449,35 @@ class PlateTool(QtWidgets.QMainWindow):
             *args, **kwargs: Arguments passed to the function.
 
         Returns:
-            The return value of func(*args, **kwargs).
+            The return value of func(*args, **kwargs), or None if another background operation is still
+            running (the request is refused rather than nested).
 
         Raises:
             Any exception raised by func.
         """
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(func, *args, **kwargs)
 
-            while not future.done():
-                QtWidgets.QApplication.processEvents()
-                time.sleep(0.05)
+        # The processEvents loop below lets the user trigger another long operation while the first is
+        #   running, which would nest a second loop inside this one. Refuse the second request instead
+        if getattr(self, '_background_busy', False):
+            msg = "Another operation is still running, please wait for it to finish"
+            print(msg)
+            self.status_bar.showMessage(msg)
+            return None
 
-            return future.result()
+        self._background_busy = True
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(func, *args, **kwargs)
+
+                while not future.done():
+                    QtWidgets.QApplication.processEvents()
+                    time.sleep(0.05)
+
+                return future.result()
+
+        finally:
+            self._background_busy = False
 
 
     def loadCatalogStars(self, lim_mag):
@@ -14653,15 +15661,16 @@ class PlateTool(QtWidgets.QMainWindow):
                 self._star_label_html_name[i] = f'<a href="https://simbad.cds.unistra.fr/simbad/sim-id?Ident={url_name}" style="color: #dddddd; text-decoration: none;">{display_name}</a>'
 
 
-    def _findPlatepar(self, dir_path=None):
+    def _findPlatepar(self, dir_path=None, platepar_name=None):
         """Search for a platepar file in the given directory.
 
         If the default platepar name exists and is the only .cal file, return its path directly.
         If the default name is missing or multiple .cal files exist, prompt the user to pick one
         or create a new blank platepar.
 
-        Arguments:
+        Keyword arguments:
             dir_path: [str] Directory to search. Defaults to self.dir_path.
+            platepar_name: [str] Default platepar file name. Defaults to self.config.platepar_name.
 
         Return:
             [str or None] Path to the selected platepar file, empty string if the user chose to
@@ -14672,7 +15681,10 @@ class PlateTool(QtWidgets.QMainWindow):
         if dir_path is None:
             dir_path = self.dir_path
 
-        default_path = os.path.join(dir_path, self.config.platepar_name)
+        if platepar_name is None:
+            platepar_name = self.config.platepar_name
+
+        default_path = os.path.join(dir_path, platepar_name)
         cal_files = sorted(glob.glob(os.path.join(dir_path, '*.cal')))
 
         # Default name exists and is the only .cal file — use it directly
@@ -14822,16 +15834,16 @@ class PlateTool(QtWidgets.QMainWindow):
         self.updateFileManagerButton()
         print('Platepar written to:', self.platepar_file)
 
-    def saveDefaultPlatepar(self):
-        default_path = os.path.join(self.config.config_file_path, self.config.platepar_name)
+    def installPlateparIntoStation(self):
+        """ Install the platepar into the station folder, under the config's platepar name, after asking.
 
-        file_path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save Default Platepar", default_path,
-            "Platepar files (*.cal);;All Files (*)")
+            The capture and the processing read the platepar from there, so it is used for all new data. The
+            station folder is ~/source/Stations/<stationID>/ on a multi-camera station, else the folder of the
+            loaded config or ~/source/RMS/ (see CalibrationFilesDialog._stationFolderForInstall).
+        """
 
-        if file_path:
-            self.platepar.write(file_path, fmt=self.platepar_fmt)
-            print('Default platepar written to:', file_path)
+        dlg = CalibrationFilesDialog(self, parent=self)
+        dlg.installIntoStationFolder("Platepar")
 
     def showCalibrationFilesDialog(self, save_ftype=None):
         """Open the File Manager dialog, optionally auto-triggering Save for a file type."""
@@ -14899,6 +15911,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # The model of the distortion from the config file, with the coefficients reset
         applyPlateparModel(self.platepar, plateparModel(self.config), reset_params=True)
+        self.resetCoeffStash()
         self.dist_type_index = self.platepar.distortion_type_list.index(self.platepar.distortion_type)
 
 
@@ -15480,8 +16493,7 @@ class PlateTool(QtWidgets.QMainWindow):
             if self.platepar is not None:
 
                 # Compute time data
-                time_data = [jd2Date(datetime2JD(self.img_handle.beginning_datetime \
-                    + datetime.timedelta(seconds=frame/self.img_handle.fps))) for frame in frames]
+                time_data = [self.img_handle.currentFrameTime(frame_no=frame) for frame in frames]
 
                 # Compute measured RA/Dec from image coordinates
                 _, ra_data, dec_data, _ = xyToRaDecPP(time_data, x_data, \
@@ -15831,6 +16843,10 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Get the Julian date of the image that's being fit
         jd = date2JD(*self.img_handle.currentTime())
+
+        # A fit from scratch replaces the whole distortion model, so stashed coefficients are stale
+        if self.first_platepar_fit:
+            self.resetCoeffStash()
 
         # Fit the platepar to paired stars, with the paired catalog stars and image coordinates separately
         img_stars, catalog_stars = self.fitPairs(jd)
@@ -17081,6 +18097,12 @@ class PlateTool(QtWidgets.QMainWindow):
 
         print(self.img_handle.beginning_datetime.strftime("%Y%m%d_%H%M%S_"))
 
+        # The frame rate in the file: with the times of the frames, the frame numbers are computed from the times
+        #   of the picks with the frame rate as written (see FTPdetectinfo.timesToFrames)
+        ftp_fps = self.img_handle.fps
+        if self.perFrameTimes():
+            ftp_fps = writtenFPS(ftp_fps)
+
         # Create the list of picks for saving
         centroids = []
         for frame, pick in sorted(self.pick_list.items(), key=lambda x: x[0]):
@@ -17093,18 +18115,24 @@ class PlateTool(QtWidgets.QMainWindow):
             if pick['mode'] == 0:
                 continue
 
-            # Normalize the frame number to the actual time
-            frame_dt = self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)
-            frame_no = (frame_dt - self.img_handle.beginning_datetime).total_seconds()*self.img_handle.fps
+            # With the times of the frames, the frame number which gives the time of the pick when read back with
+            #   the FF name and the frame rate of the file (not rounded, the frames are not evenly spaced)
+            if self.perFrameTimes():
+                frame_no = timesToFrames([self.pickTime(frame, pick)], ff_name_ftp, ftp_fps)[0]
 
+            else:
 
-            # Get the rolling shutter corrected (or not, depending on the config) frame number
-            if self.config.deinterlace_order == -1:
-                frame_no = self.getRollingShutterCorrectedFrameNo(frame_no, pick)
+                # Normalize the frame number to the actual time
+                frame_dt = self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)
+                frame_no = (frame_dt - self.img_handle.beginning_datetime).total_seconds()*self.img_handle.fps
 
-            # If the global shutter is used, the frame number can only be an integer
-            if self.config.deinterlace_order == -2:
-                frame_no = round(frame_no, 0)
+                # Get the rolling shutter corrected (or not, depending on the config) frame number
+                if self.config.deinterlace_order == -1:
+                    frame_no = self.getRollingShutterCorrectedFrameNo(frame_no, pick)
+
+                # If the global shutter is used, the frame number can only be an integer
+                if self.config.deinterlace_order == -2:
+                    frame_no = round(frame_no, 0)
 
             # If the intensity sum is masked, assume it's 1
             if np.ma.is_masked(pick['intensity_sum']):
@@ -17155,7 +18183,7 @@ class PlateTool(QtWidgets.QMainWindow):
         station_id = ff_name_ftp.split('_')[1]
 
         # Write the FTPdetect info
-        writeFTPdetectinfo(meteor_list, dir_path, ftpdetectinfo_name, '', station_id, self.img_handle.fps)
+        writeFTPdetectinfo(meteor_list, dir_path, ftpdetectinfo_name, '', station_id, ftp_fps)
 
         print('FTPdetecinfo written to:', os.path.join(dir_path, ftpdetectinfo_name))
 
@@ -17195,8 +18223,15 @@ class PlateTool(QtWidgets.QMainWindow):
         t_end = None
         
         try:
+            # With the times of the frames, from the first to the last frame
+            if hasattr(self, 'img_handle') and (self.img_handle is not None) and self.perFrameTimes():
+                t_start = self.img_handle.currentFrameTime(frame_no=0, dt_obj=True)\
+                    .replace(tzinfo=datetime.timezone.utc)
+                t_end = self.img_handle.currentFrameTime(frame_no=self.img_handle.total_frames - 1, dt_obj=True)\
+                    .replace(tzinfo=datetime.timezone.utc)
+
             # Use manually provided start time if available
-            if hasattr(self, 'beginning_time') and self.beginning_time is not None:
+            elif hasattr(self, 'beginning_time') and self.beginning_time is not None:
                 t_start = self.beginning_time
                 if t_start.tzinfo is None:
                     t_start = t_start.replace(tzinfo=datetime.timezone.utc)
@@ -17270,48 +18305,11 @@ class PlateTool(QtWidgets.QMainWindow):
         jd = datetime2JD(t_start)
         
         # Generate FOV polygon by sampling edges
-        w = self.platepar.X_res
-        h = self.platepar.Y_res
-        
-        # Check if we can use cached FOV polygon
-        fov_poly = []
-        if self.fov_poly_cache is not None and self.fov_poly_jd == jd:
-            fov_poly = self.fov_poly_cache
-            # print("Using cached FOV polygon.")
-        else:
-            # print("Computing FOV polygon...")
-            # Define edges: (x1, y1) -> (x2, y2)
-            edges = [
-                ((0, 0), (w, 0)),   # Top
-                ((w, 0), (w, h)),   # Right
-                ((w, h), (0, h)),   # Bottom
-                ((0, h), (0, 0))    # Left
-            ]
-            
-            samples_per_side = 10
-            
-            try:
-                for (x_start, y_start), (x_end, y_end) in edges:
-                    xs = np.linspace(x_start, x_end, samples_per_side, endpoint=False)
-                    ys = np.linspace(y_start, y_end, samples_per_side, endpoint=False)
-                    
-                    # Prepare inputs
-                    n = len(xs)
-                    jd_arr = [jd]*n
-                    level_arr = [1]*n
-                    
-                    _, r_arr, d_arr, _ = xyToRaDecPP(jd_arr, xs, ys, level_arr, self.platepar, jd_time=True, extinction_correction=False)
-                    
-                    for r, d in zip(r_arr, d_arr):
-                        fov_poly.append((r, d))
-                        
-                # Update cache
-                self.fov_poly_cache = fov_poly
-                self.fov_poly_jd = jd
-                
-            except Exception as e:
-                print(f"Error computing FOV polygon: {e}")
-                return
+        try:
+            fov_poly = self.computeFOVPolygon(jd)
+        except Exception as e:
+            print(f"Error computing FOV polygon: {e}")
+            return
 
         try:
             self.satellite_tracks = predictor.getSatelliteTracks(self.platepar, fov_poly, sats)
@@ -17859,6 +18857,10 @@ class PlateTool(QtWidgets.QMainWindow):
             # For UWO .vid files DFN data, don't normalize the time to the FPS, as the time is GPS-synced
             if save_raw_times:
                 frame_time = frame_dt
+
+            # With the times of the frames, the time of the frame of the pick (and its row)
+            elif self.perFrameTimes():
+                frame_time = self.pickTime(frame, pick)
             
             else:
                 
@@ -17896,9 +18898,45 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
 
-    def getRollingShutterCorrectedFrameNo(self, frame, pick):
+    def perFrameTimes(self):
+        """ Whether the frames are timed from a file with the time of every frame (e.g. the frametimes file of a
+            timelapse, see RMS.Formats.FrameTimes), and not from a beginning and a frame rate.
+        """
+
+        return getattr(self.img_handle, 'frame_time_table', None) is not None
+
+    def pickTime(self, frame, pick):
+        """ The time of a pick on an input with the time of every frame: the time of its frame, plus the rolling
+            shutter delay of its row within one frame period of the camera (camera_fps). The frames are not evenly
+            spaced (e.g. a timelapse, single frames of the camera seconds apart), so the delay is not a fraction of
+            the spacing of the frames, and the time is not rounded to a frame.
+
+        Arguments:
+            frame: [int] Frame of the pick.
+            pick: [dict] The pick (its row is y_centroid).
+
+        Return:
+            [datetime] The time of the pick.
+        """
+
+        frame_dt = self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)
+
+        # The delay of the row of the pick in frames of the camera, as a time (the frame rate of the camera, not a
+        #   given FPS, see __init__)
+        if self.config.deinterlace_order == -1:
+            camera_fps = getattr(self, 'camera_fps', None) or self.config.fps
+            delay = self.getRollingShutterCorrectedFrameNo(0.0, pick, fps=camera_fps)/camera_fps
+            frame_dt += datetime.timedelta(seconds=float(delay))
+
+        return frame_dt
+
+    def getRollingShutterCorrectedFrameNo(self, frame, pick, fps=None):
         """ Given a pick object, return rolling shutter corrected (or not, depending on the config) frame
             number.
+
+        Keyword arguments:
+            fps: [float] The frame rate of the frames (the readout time in frames depends on it). None by default
+                (the frame rate of the input).
         """
 
         # Correct the rolling shutter effect
@@ -17913,7 +18951,8 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Compute the corrected frame time, with the readout time of the rows of the sensor and the crop of
             #   the capture for the inputs from the RMS capture (see RMS.Routines.RollingShutterCorrection)
-            fps = getattr(self.img_handle, 'fps', None) if self.img_handle is not None else None
+            if fps is None:
+                fps = getattr(self.img_handle, 'fps', None) if self.img_handle is not None else None
             cropped = (self.img_handle is None) or RollingShutterCorrection.croppedInput(self.img_handle.input_type)
             frame_no = RollingShutterCorrection.correctFrameTime(frame, pick['y_centroid'], img_h, self.config,
                                                                  fps=fps, cropped=cropped)
@@ -18153,6 +19192,16 @@ if __name__ == '__main__':
     arg_parser.add_argument('-f', '--fps', metavar='FPS', type=float,
                             help="Frames per second when images are used. If not given, it will be read from the config file.")
 
+    arg_parser.add_argument('--frametimes', metavar='FRAME_TIMES_PATH', type=str,
+                            help="File with the time of every frame of a video or an image folder, for frames which "
+                            "are not evenly spaced. A JSON file with {frame index: time} or a list of times, the "
+                            "times as YYYYMMDD_HHMMSS_mmm, ISO 8601 (YYYY-MM-DDTHH:MM:SS.ffffff, UTC) or Unix "
+                            "seconds (e.g. the *_frametimes.json of a timelapse, which is used without this "
+                            "option when it is next to the video); or the FT files of the capture for a video of "
+                            "the capture or FF files: an FT_*.bin file, a folder of them or an *_FT.tar.bz2 "
+                            "archive (without this option, they are looked for in the folder of the input and in "
+                            "the TimeFiles folder of the station).")
+
     arg_parser.add_argument('-g', '--gamma', metavar='CAMERA_GAMMA', type=float,
                             help="Camera gamma value. Science grade cameras have 1.0, consumer grade cameras have 0.45. "
                                  "Adjusting this is essential for good photometry, and doing star photometry through SkyFit"
@@ -18259,7 +19308,8 @@ if __name__ == '__main__':
                 mask.width, mask.height, config.width, config.height))
             mask = None
 
-        plate_tool.loadState(dir_path, state_name, beginning_time=beginning_time, mask=mask)
+        plate_tool.loadState(dir_path, state_name, beginning_time=beginning_time, mask=mask,
+                             frame_times=cml_args.frametimes)
 
         # Initialize satellite track related attributes for loaded state
         plate_tool.show_sattracks = cml_args.sattracks
@@ -18311,7 +19361,7 @@ if __name__ == '__main__':
             gamma=cml_args.gamma, use_fr_files=cml_args.fr, geo_points_input=cml_args.geopoints, \
             mask=mask, nobg=cml_args.nobg, peribg=cml_args.peribg, flipud=cml_args.flipud, \
             flatbiassub=cml_args.flatbiassub, exposure_ratio=cml_args.expratio, show_sattracks=cml_args.sattracks, \
-            tle_file=cml_args.tle_file)
+            tle_file=cml_args.tle_file, frame_times=cml_args.frametimes)
 
     else:
 
@@ -18320,7 +19370,7 @@ if __name__ == '__main__':
             gamma=cml_args.gamma, use_fr_files=cml_args.fr, geo_points_input=cml_args.geopoints,
             nobg=cml_args.nobg, peribg=cml_args.peribg, flipud=cml_args.flipud,
             flatbiassub=cml_args.flatbiassub, exposure_ratio=cml_args.expratio,
-            show_sattracks=cml_args.sattracks, tle_file=cml_args.tle_file)
+            show_sattracks=cml_args.sattracks, tle_file=cml_args.tle_file, frame_times=cml_args.frametimes)
 
 
 

@@ -87,7 +87,8 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
         roundness_threshold: [float] Minimum ratio of 2D Gaussian sigma X and sigma Y to be taken as a stars
             (hot pixels are narrow, while stars are round).
         max_feature_ratio: [float] Maximum ratio between 2 sigma of the star and the image segment area.
-        bit_depth: [int] Bit depth of the image. 8 bits by default.
+        bit_depth: [int] Bit depth of the image. 8 bits by default. For integer images it is capped at the
+            size of the data type (see Image.effectiveBitDepth).
         debug: [bool] Log the number of threshold passers, candidates and fitted stars. False by default.
         show_candidates: [bool] Show the raw star candidates before PSF fitting and the successfully fitted
             stars afterwards. False by default.
@@ -114,6 +115,9 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     img_max = filters.maximum_filter(img_convolved, neighborhood_size)
     maxima = (img_convolved == img_max)
     img_min = filters.minimum_filter(img_convolved, neighborhood_size)
+
+    # Cap the bit depth at what the image data type can hold (e.g. 8-bit data with a larger config value)
+    bit_depth = Image.effectiveBitDepth(img, bit_depth)
 
     # Scale the detection threshold to the image's actual background noise rather than the
     # nominal container bit depth. The base thresholds are tuned for ~8-bit sky noise; for
@@ -274,7 +278,7 @@ def extractStarsAuto(img, mask=None,
     for intens_thresh in intens_thresh_list:
 
         if verbose:
-            print("Detecting stars with intensity threshold: ", intens_thresh)
+            print("Detecting stars with intensity threshold (8-bit reference): ", intens_thresh)
 
         status = extractStars(img, img_median=img_median, mask=mask, 
                                 max_star_candidates=max_star_candidates, segment_radius=segment_radius, 
@@ -385,8 +389,11 @@ def extractStarsFF(
     # Calculate image mean and stddev
     img_median = np.median(ff.avepixel)
 
+    # Get the bit depth of the image data (capped at the data type size) before converting it to float
+    bit_depth = Image.effectiveBitDepth(ff.avepixel, config.bit_depth)
+
     # Check if the image is too bright and skip the image (scale the cutoff to the image bit depth)
-    if img_median > max_global_intensity*(2**(config.bit_depth - 8)):
+    if img_median > max_global_intensity*(2**(bit_depth - 8)):
         return error_return
 
     # Get the image data from the average pixel image
@@ -400,7 +407,7 @@ def extractStarsFF(
         max_star_candidates=config.max_stars, border=border,
         neighborhood_size=neighborhood_size, intensity_threshold=intensity_threshold,
         segment_radius=segment_radius, roundness_threshold=roundness_threshold,
-        max_feature_ratio=max_feature_ratio, bit_depth=config.bit_depth,
+        max_feature_ratio=max_feature_ratio, bit_depth=bit_depth,
         extra_info=extra_info, show_candidates=show_candidates
     )
 
@@ -553,8 +560,12 @@ def extractStarsImgHandle(img_handle,
         # Calculate image mean and stddev
         img_median = np.median(avepixel)
 
-        # The limit of the median brightness, scaled to the bit depth and to summed binned pixels
-        max_median = max_global_intensity*(2**(config.bit_depth - 8))*level_factor
+        # The bit depth of the chunk's data (capped at the size of its data type, e.g. 8-bit data with a larger
+        #   config value, see Image.effectiveBitDepth), including the bits of summed binned pixels
+        chunk_bit_depth = Image.effectiveBitDepth(avepixel, bit_depth)
+
+        # The limit of the median brightness, scaled to that bit depth
+        max_median = max_global_intensity*(2**(chunk_bit_depth - 8))
 
         if debug:
             log.debug(f"[extractStarsImgHandle] Image median brightness: {img_median:.2f} (max allowed: "
@@ -575,7 +586,7 @@ def extractStarsImgHandle(img_handle,
             max_star_candidates=config.max_stars, border=border,
             neighborhood_size=neighborhood_size, intensity_threshold=intensity_threshold, 
             segment_radius=segment_radius, roundness_threshold=roundness_threshold, 
-            max_feature_ratio=max_feature_ratio, bit_depth=bit_depth, debug=debug
+            max_feature_ratio=max_feature_ratio, bit_depth=chunk_bit_depth, debug=debug
         )
 
         # If the star extraction failed, return an empty list
@@ -642,7 +653,8 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
         roundness_threshold: [float] Minimum ratio of 2D Gaussian sigma X and sigma Y to be taken as a stars
             (hot pixels are narrow, while stars are round).
         max_feature_ratio: [float] Maximum ratio between 2 sigma of the star and the image segment area.
-        bit_depth: [int] Bit depth of the image.
+        bit_depth: [int] Bit depth of the image. For integer images it is capped at the size of the data
+            type (see Image.effectiveBitDepth).
 
     """
 
@@ -663,6 +675,9 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
 
     # Get the image dimensions
     nrows, ncols = img.shape
+
+    # Cap the bit depth at what the image data type can hold
+    bit_depth = Image.effectiveBitDepth(img, bit_depth)
 
     # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
     saturation_threshold_report = int(round(0.98*(2**bit_depth - 1)))
@@ -914,6 +929,24 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
 
 
 
+def printStarTable(star_data):
+    """ Print the extracted stars of one FF file as a table.
+
+    Arguments:
+        star_data: [list] Star rows in the CALSTARS column order: Y (row), X (column), IntensSum, Ampltd,
+            FWHM, BgLvl, SNR, NSatPx.
+
+    Return:
+        None
+    """
+
+    # Print the header and one row per star, with the amplitude before the integrated intensity
+    print('  ROW     COL       amp  intens FWHM Bg SNR SatCount')
+    for y, x, intensity, amplitude, fwhm, background, snr, saturated_count in star_data:
+        print(' {:7.2f} {:7.2f} {:6d} {:6d} {:5.2f} {:6d} {:5.2f} {:6d}'.format(round(y, 2), round(x, 2),
+            int(amplitude), int(intensity), fwhm, int(background), snr, int(saturated_count)))
+
+
 def plotStars(img, x2, y2, bit_depth=None, title=None, x_fitted=None, y_fitted=None):
     """ Plots detected stars on the input image.
 
@@ -1043,14 +1076,18 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
         # workers waiting for the tasks to finish
         num_cores = min(config.num_cores, len(extraction_list))
 
-        # Run the QueuedPool for detection
-        workpool = QueuedPool(extractStarsFF, cores=num_cores, backup_dir=ff_dir, input_queue_maxsize=None)
+        # Run the QueuedPool for detection. The calibration is the same for every file, so it is given to
+        # the workers once instead of being pickled into every queued job (the mask alone is ~0.9 MB per
+        # FF file at 720p, a flat adds ~15 MB, and all jobs are queued before the pool starts)
+        workpool = QueuedPool(extractStarsFF, cores=num_cores, backup_dir=ff_dir, input_queue_maxsize=None,
+            func_kwargs={'flat_struct': flat_struct, 'dark': dark, 'mask': mask, 'config': config},
+            config=config)
 
 
         # Add jobs for the pool
         for ff_name in extraction_list:
             log.info('Adding for extraction: ' + ff_name)
-            workpool.addJob([ff_dir, ff_name, flat_struct, dark, mask, config, None, None, None, None, None, None, None])
+            workpool.addJob([ff_dir, ff_name])
 
 
         log.info('Starting pool...')
@@ -1183,13 +1220,10 @@ if __name__ == "__main__":
 
         print()
         print(ff_name)
-        print('  ROW     COL       amp  intens FWHM Bg SNR SatCount')
-        for x, y, max_ampl, level, fwhm, background, snr, saturated_count in star_data:
-            print(' {:7.2f} {:7.2f} {:6d} {:6d} {:5.2f} {:6d} {:5.2f} {:6d}'.format(round(y, 2), round(x, 2), int(max_ampl), \
-                int(level), fwhm, int(background), snr, saturated_count))
+        printStarTable(star_data)
 
-
-        x2, y2, amplitude, intensity, fwhm_data, background, snr, saturated_count = np.array(star_data).T
+        # Unpack the CALSTARS columns: Y X IntensSum Ampltd FWHM BgLvl SNR NSatPx
+        y2, x2, intensity, amplitude, fwhm_data, background, snr, saturated_count = np.array(star_data).T
 
         # Store the star info to list        
         x_list += x2.tolist()
