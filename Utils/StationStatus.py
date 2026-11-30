@@ -22,10 +22,9 @@ import shutil
 import sqlite3
 import sys
 
+from RMS.CaptureDuration import captureDuration
 from RMS.CLITools import addConfigArgument, loadConfig
-from RMS.Formats.ObservationSummary import (OBSERVATION_DB_FILE_NAME, getObsDBConn,
-    getLatestObservationRecord, getObservationDuration, pingOnce)
-from RMS.Misc import RmsDateTime
+from RMS.Formats.ObservationSummary import OBSERVATION_DB_FILE_NAME, getLatestObservationRecord, pingOnce
 
 
 def getLastNightReport(config):
@@ -39,18 +38,19 @@ def getLastNightReport(config):
             read (e.g. locked by the capture).
     """
 
-    db_path = os.path.join(config.data_dir, OBSERVATION_DB_FILE_NAME)
+    db_path = os.path.join(os.path.expanduser(config.data_dir), OBSERVATION_DB_FILE_NAME)
 
     # Don't create the database as a side effect of a read-only status check
     if not os.path.isfile(db_path):
         return None
 
-    conn = getObsDBConn(config)
-
-    if conn is None:
+    # Open the database read-only, without creating its tables. A database being written by the capture may stay
+    #   locked longer than the timeout: the report then has no night instead of failing
+    try:
+        conn = sqlite3.connect("file:{:s}?mode=ro".format(db_path), uri=True, timeout=2)
+    except sqlite3.Error:
         return None
 
-    # A database being written by the capture may be locked for a moment; the report then has no night
     try:
         record = getLatestObservationRecord(conn)
     except sqlite3.Error:
@@ -92,12 +92,13 @@ def getCurrentStatus(config):
         status['camera_ip'] = None
         status['camera_reachable'] = None
 
-    # Next capture start and duration. The capture duration code works with naive UTC times, so a
-    # timezone-aware datetime must not be given.
+    # The next capture, scheduled as StartCapture does (captureDuration with the station location), in naive UTC.
+    #   In continuous capture the camera records all the time
+    status['continuous_capture'] = bool(getattr(config, 'continuous_capture', False))
     try:
-        start_time, duration, end_time = getObservationDuration(config, RmsDateTime.utcnow())
+        start_time, duration = captureDuration(config.latitude, config.longitude, config.elevation)
 
-        # A start of True means that the capture window is already open
+        # A start of True means that the capture window is open now; the duration is then what is left of it
         if start_time is True:
             status['next_capture_start'] = "now (in the capture window)"
         elif hasattr(start_time, 'strftime'):
@@ -106,6 +107,7 @@ def getCurrentStatus(config):
             status['next_capture_start'] = str(start_time)
 
         status['next_capture_duration_hrs'] = duration/3600 if duration is not None else None
+
     except Exception:
         status['next_capture_start'] = None
         status['next_capture_duration_hrs'] = None
@@ -180,6 +182,9 @@ def formatReport(config, record, status):
             "reachable" if status['camera_reachable'] else "NOT REACHABLE", status['camera_ip']))
     else:
         lines.append("  Camera:                 n/a (no IP camera configured)")
+
+    if status.get('continuous_capture'):
+        lines.append("  Capture:                continuous")
 
     if status['next_capture_start'] is not None:
         duration = status['next_capture_duration_hrs']

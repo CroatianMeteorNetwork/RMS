@@ -135,8 +135,11 @@ def test_report_text_with_and_without_a_night(tmp_path):
 def test_current_status_without_ip_camera(tmp_path, monkeypatch):
     """ A camera without an IP address is not pinged, and the disk of the data directory is reported. """
 
+    import datetime
+
     monkeypatch.setattr(StationStatus, 'pingOnce', lambda ip: pytest.fail("pinged"))
-    monkeypatch.setattr(StationStatus, 'getObservationDuration', lambda config, t: (t, 36000.0, t))
+    start = datetime.datetime(2026, 12, 1, 22, 20, 0)
+    monkeypatch.setattr(StationStatus, 'captureDuration', lambda lat, lon, elev: (start, 36000.0))
 
     status = StationStatus.getCurrentStatus(_config(tmp_path, device="0"))
     assert status['camera_ip'] is None and status['camera_reachable'] is None
@@ -164,15 +167,53 @@ def test_status_json_is_parseable(tmp_path):
 
 
 def test_capture_window_open_and_time_format(tmp_path, monkeypatch):
-    """ The next capture is shown to the second, and as now when the capture window is already open. """
+    """ The next capture is shown to the second, and as now (with what is left of the night) when the capture window
+        is open, as captureDuration schedules it for StartCapture. """
 
     import datetime
 
     monkeypatch.setattr(StationStatus, 'pingOnce', lambda ip: True)
 
     start = datetime.datetime(2026, 12, 1, 22, 20, 31, 815146)
-    monkeypatch.setattr(StationStatus, 'getObservationDuration', lambda config, t: (start, 3600.0, start))
+    monkeypatch.setattr(StationStatus, 'captureDuration', lambda lat, lon, elev: (start, 3600.0))
     assert StationStatus.getCurrentStatus(_config(tmp_path))['next_capture_start'] == "2026-12-01 22:20:31"
 
-    monkeypatch.setattr(StationStatus, 'getObservationDuration', lambda config, t: (True, 3600.0, None))
-    assert StationStatus.getCurrentStatus(_config(tmp_path))['next_capture_start'].startswith("now")
+    monkeypatch.setattr(StationStatus, 'captureDuration', lambda lat, lon, elev: (True, 1800.0))
+    status = StationStatus.getCurrentStatus(_config(tmp_path))
+    assert status['next_capture_start'].startswith("now")
+    assert status['next_capture_duration_hrs'] == pytest.approx(0.5)
+
+
+def test_next_capture_is_never_in_the_past(tmp_path, monkeypatch):
+    """ With the real scheduling, the next capture is now or in the future, at any time of the day. """
+
+    import datetime
+
+    monkeypatch.setattr(StationStatus, 'pingOnce', lambda ip: True)
+    status = StationStatus.getCurrentStatus(_config(tmp_path))
+    start = status['next_capture_start']
+    assert start is not None
+    if not start.startswith("now"):
+        start_dt = datetime.datetime.strptime(start, "%Y-%m-%d %H:%M:%S")
+        assert start_dt >= datetime.datetime.utcnow() - datetime.timedelta(seconds=5)
+
+
+def test_locked_database_gives_no_night(tmp_path):
+    """ A database locked by a writer gives no night (after the timeout), not an error, and is not changed. """
+
+    db_path = os.path.join(str(tmp_path), ObservationSummary.OBSERVATION_DB_FILE_NAME)
+    table, night_col = ObservationSummary.OBSERVATIONS_TABLE_NAME, ObservationSummary.NIGHT_DATA_DIR_COL
+    writer = sqlite3.connect(db_path)
+    writer.execute("CREATE TABLE {:s} ({:s} TEXT)".format(table, night_col))
+    writer.execute("INSERT INTO {:s} VALUES ('XX0001_20261129_224300_000000')".format(table))
+    writer.commit()
+
+    # Readable while nobody writes
+    record = StationStatus.getLastNightReport(_config(tmp_path))
+    assert record[night_col] == 'XX0001_20261129_224300_000000'
+
+    # Locked by an exclusive transaction of the writer
+    writer.execute("BEGIN EXCLUSIVE")
+    assert StationStatus.getLastNightReport(_config(tmp_path)) is None
+    writer.rollback()
+    writer.close()
