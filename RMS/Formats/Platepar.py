@@ -193,10 +193,15 @@ def getPairedStarsSkyPositions(img_x, img_y, jd, platepar):
         (ra_array, dec_array): [tuple of ndarrays] Arrays of RA and Dec of stars on the image.
     """
 
-    # Compute RA, Dec of image stars
-    img_time = jd2Date(jd)
+    # All stars share the time of the image, so its Julian date is computed once and given to every star.
+    #   It goes through the date tuple as before (the tuple keeps microseconds), so every star gets exactly
+    #   the Julian date it got when the tuple was converted once per star
+    jd_data = np.full(len(img_x), date2JD(*jd2Date(jd)), dtype=np.float64)
+
+    # Compute RA, Dec of image stars. No levels are given, as only the directions are used here, so the
+    #   magnitudes are not computed
     _, ra_array, dec_array, _ = RMS.Astrometry.ApplyAstrometry.xyToRaDecPP(
-        len(img_x) * [img_time], img_x, img_y, len(img_x) * [1], platepar, extinction_correction=False,
+        jd_data, img_x, img_y, None, platepar, extinction_correction=False, jd_time=True,
         precompute_pointing_corr=True
     )
 
