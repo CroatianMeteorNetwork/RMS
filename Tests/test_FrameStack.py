@@ -76,6 +76,46 @@ def testShapeChangeDiscardsPartialStack():
     assert s.count == 5 and stacker.discarded == 1           # frames 124-128
 
 
+def testResetDropsTheStackInProgressAcrossAModeSwitch():
+    # the camera goes from night to day in the middle of the stack of tick 1005: capture breaks off, reconnects
+    # 30 s later, and the frames then are the new mode's
+    stacker = FrameStacker(8, DT, FPS)
+    for i in range(121, 125):
+        assert stacker.add(_frame(i), 1000.0 + i/FPS) is None
+
+    stacker.reset()
+    assert stacker.discarded == 1
+
+    out = [stacker.add(_frame(i, (4, 6, 3)), 1000.0 + i/FPS) for i in range(875, 990)]      # from 1035.0 on
+    stacks = [x for x in out if x is not None]
+    assert [round(x.timestamp) for x in stacks] == [1035] and stacks[0].frame_sum.shape == (4, 6, 3)
+
+    stacker.reset()                                           # nothing in progress: nothing dropped
+    assert stacker.discarded == 1
+
+
+def testSavedFramesAreLabelledWithTheCamerasModeNotTheSwitchersFlag():
+    import ctypes
+    from multiprocessing import Value
+    from RMS.BufferedCapture import BufferedCapture
+
+    bc = BufferedCapture.__new__(BufferedCapture)             # the two fields cameraDaytime reads
+    bc.daytime_mode = Value(ctypes.c_bool, False, lock=False)
+    bc.last_daytime_mode = None
+    assert bc.cameraDaytime() is False                        # before the first block's end: the flag
+
+    bc.last_daytime_mode = False                              # a block ended at night
+    bc.daytime_mode.value = True                              # the switcher: day is due
+    assert bc.cameraDaytime() is False                        # the frames are still night frames
+
+    bc.last_daytime_mode = True                               # the block's end took the switch up
+    assert bc.cameraDaytime() is True
+
+    bc.daytime_mode = None                                    # no mode switching at all
+    bc.last_daytime_mode = None
+    assert bc.cameraDaytime() is False
+
+
 def testStartsStackOnlyOnFirstFrame():
     stacker = FrameStacker(8, DT, FPS)
     starts = []

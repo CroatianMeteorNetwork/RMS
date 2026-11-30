@@ -150,6 +150,16 @@ class FrameStacker(object):
         return out
 
 
+    def reset(self):
+        """ Abandon the stack in progress, if any (the camera is about to change mode: the frames that
+        would finish it come after the change). Its tick is not started again.
+        """
+        if self.tick is not None:
+            self.discarded += 1
+            self.done_tick, self.tick = self.tick, None
+            self.frame_sum = None
+
+
     def add(self, frame, ts, meta=None):
         """ Add one video frame.
 

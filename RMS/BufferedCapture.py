@@ -2239,6 +2239,25 @@ class BufferedCapture(Process):
         self._releasing_resources = False
 
 
+    def cameraDaytime(self):
+        """ Whether the frames now coming in were taken in daytime mode: what a saved frame is labelled with.
+
+        The mode switcher sets daytime_mode when the switch is due, but the camera is switched only when
+        capture reconnects, which the capture loop does at the end of its block of 256 frames, up to 10 s
+        later. The frames in between are still the old mode's. last_daytime_mode follows the flag at each
+        block's end, the one where the switch is taken up included, so it is the camera's mode. (Before the
+        first block's end, and on the backends that do not track it, it is the flag.)
+
+        Return:
+            [bool] True for daytime mode.
+        """
+
+        if self.last_daytime_mode is not None:
+            return bool(self.last_daytime_mode)
+
+        return bool(self.daytime_mode.value) if self.daytime_mode is not None else False
+
+
     def releaseRawArrays(self):
         """Clean up raw frame arrays and saver."""
         if self.raw_frame_saver:
@@ -2297,7 +2316,7 @@ class BufferedCapture(Process):
 
             # Store current array configuration
             self.current_raw_frame_shape = frame_shape
-            self.current_mode = self.daytime_mode.value if self.daytime_mode is not None else False
+            self.current_mode = self.cameraDaytime()
 
             return True
 
@@ -2687,8 +2706,10 @@ class BufferedCapture(Process):
                 if save_this_frame:
 
                     # Check if frame shape (color or grayscale) or capture mode changed (day or night)
+                    # The mode is the one the camera is in (cameraDaytime), not the switcher's flag: the
+                    # flag changes up to a block before the camera does
                     if (save_frame.shape != self.current_raw_frame_shape) or \
-                        (self.current_mode != (self.daytime_mode.value if self.daytime_mode is not None else False)) or \
+                        (self.current_mode != self.cameraDaytime()) or \
                         (self.frame_slots is None):
 
                         log.info("Frame shape/mode changed, reinitializing arrays...")
@@ -2705,7 +2726,7 @@ class BufferedCapture(Process):
                         else:
                             # Initialize new frame saver
                             self.raw_frame_saver = RawFrameSaver(self.saved_frames_dir, self.frame_slots,
-                                                                 self.daytime_mode.value, self.config)
+                                                                 self.cameraDaytime(), self.config)
                             self.raw_frame_saver.start()
                             log.info("Successfully reinitialized raw frame handling")
 
@@ -2836,6 +2857,11 @@ class BufferedCapture(Process):
 
                             # Reset media backend override to allow GStreamer retry
                             self.media_backend_override = False
+
+                            # A stack of frames in progress is the old mode's and would only be finished
+                            # by the first frame after the reconnect, in the new mode: drop it
+                            if getattr(self, 'frame_stacker', None) is not None:
+                                self.frame_stacker.reset()
 
                             # Force device re-initialization by releasing and reconnecting
                             log.info("Releasing resources to re-initialize video device with GStreamer")
