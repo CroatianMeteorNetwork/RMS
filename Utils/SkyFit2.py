@@ -8093,12 +8093,28 @@ class PlateTool(QtWidgets.QMainWindow):
         pixels lost to approxPolyDP simplification) are captured in the paint layer, so the full mask survives
         a round trip through save and load without any pixel loss.
 
+        A mask of another size than the image is resized to the image size first.
+
         Arguments:
             mask_img: [ndarray] Grayscale mask image (0 = masked, 255 = unmasked).
         """
 
         self.mask_polygons = []
         self.mask_current_polygon = []
+
+        # Resize a mask of another size to the image size (nearest neighbour, as the paint layer is resampled
+        #   when drawn) before anything is derived from it. Otherwise the polygons stay in the pixel coordinates
+        #   of the file, and the overlay, the saved mask and the mask used by the star detection disagree
+        if self.img.data is not None:
+
+            # The image data is indexed as (x, y), the mask image as (y, x)
+            img_width, img_height = self.img.data.shape[:2]
+            mask_height, mask_width = mask_img.shape[:2]
+
+            if (mask_width, mask_height) != (img_width, img_height):
+                print("Mask size {:d}x{:d} != image size {:d}x{:d}, resizing the mask to the image".format(
+                    mask_width, mask_height, img_width, img_height))
+                mask_img = cv2.resize(mask_img, (img_width, img_height), interpolation=cv2.INTER_NEAREST)
 
         # Find contours of masked (black, value=0) regions and convert to polygons.
         # approxPolyDP reduces vertex count while keeping contour fidelity within epsilon.

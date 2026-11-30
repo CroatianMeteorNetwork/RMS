@@ -1,0 +1,116 @@
+""" Tests of the SkyFit2 mask editor, the mode and tab switches and the keyboard handling.
+
+- A mask of another size than the image was decomposed into polygons at the size of the file, while only the paint
+  layer was resampled to the image, so the overlay, the saved mask and the mask of the star detection disagreed.
+
+The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI.
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import os
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+
+# Image size (px) of the data in the mask editor tests
+IMG_WIDTH = 320
+IMG_HEIGHT = 180
+
+
+@pytest.fixture(scope="module")
+def skyfit2():
+    """ The SkyFit2 module, skipped when Qt or pyqtgraph are not available. """
+
+    pg = pytest.importorskip("pyqtgraph")
+    if pg.Qt.QtWidgets.QApplication.instance() is None:
+        pg.Qt.QtWidgets.QApplication([])
+
+    try:
+        import Utils.SkyFit2 as SF
+    except SystemExit:
+        pytest.skip("SkyFit2 could not import its Qt dependencies")
+
+    return SF
+
+
+@pytest.fixture
+def maskEditor(skyfit2):
+    """ A stand-in with the mask editor methods of PlateTool and no GUI, on an image of IMG_WIDTH x IMG_HEIGHT. """
+
+    PlateTool = skyfit2.PlateTool
+
+    # The mask editor methods under test, taken from PlateTool
+    class MaskEditor(object):
+        loadMaskImage = PlateTool.loadMaskImage
+        generateMaskImage = PlateTool.generateMaskImage
+
+        # The GUI updates are not needed
+        def updateMaskDisplay(self):
+            return None
+
+        def _updateMaskStatus(self):
+            return None
+
+    pt = MaskEditor()
+    pt.mask = None
+    pt.mask_polygons = []
+    pt.mask_current_polygon = []
+    pt.mask_paint_layer = None
+    pt.mask_brush_stroke_history = []
+
+    # The image data is indexed as (x, y)
+    pt.img = SimpleNamespace(data=np.zeros((IMG_WIDTH, IMG_HEIGHT), dtype=np.uint8))
+
+    # The Mask tab only records what it is told
+    pt.tab = SimpleNamespace(mask=SimpleNamespace(setUndoEnabled=lambda enabled: None,
+                                                  setUnsaved=lambda unsaved: None))
+
+    return pt
+
+
+###################################################################################################
+# MASK EDITOR
+###################################################################################################
+
+def testMaskOfAnotherSizeIsResizedBeforeDecomposing(maskEditor):
+    """ A mask of half the image size is resized to the image, and the edited mask (polygons and paint layer),
+        the mask used by the star detection and the resized raster are the same. """
+
+    pt = maskEditor
+
+    # A mask of half the size, with a rectangle whose edges do not fall on even pixels
+    mask_img = np.full((IMG_HEIGHT//2, IMG_WIDTH//2), 255, dtype=np.uint8)
+    mask_img[11:52, 21:73] = 0
+    expected = cv2.resize(mask_img, (IMG_WIDTH, IMG_HEIGHT), interpolation=cv2.INTER_NEAREST)
+
+    pt.loadMaskImage(mask_img)
+
+    # The polygons alone already cover the resized rectangle, not the one in the coordinates of the file
+    polygons_only = np.full((IMG_HEIGHT, IMG_WIDTH), 255, dtype=np.uint8)
+    for polygon in pt.mask_polygons:
+        cv2.fillPoly(polygons_only, [np.array(polygon, dtype=np.int32)], 0)
+    assert np.mean(polygons_only != expected) < 0.01
+
+    # With the paint layer, the edited mask is the resized raster, the same as the mask of the star detection
+    assert np.array_equal(pt.generateMaskImage(), expected)
+    assert np.array_equal(pt.mask.img, expected)
+
+
+def testMaskOfTheImageSizeIsKept(maskEditor):
+    """ A mask of the image size is loaded unchanged (guard, this already worked). """
+
+    pt = maskEditor
+
+    mask_img = np.full((IMG_HEIGHT, IMG_WIDTH), 255, dtype=np.uint8)
+    mask_img[20:100, 40:150] = 0
+
+    pt.loadMaskImage(mask_img)
+
+    assert np.array_equal(pt.generateMaskImage(), mask_img)
+    assert np.array_equal(pt.mask.img, mask_img)

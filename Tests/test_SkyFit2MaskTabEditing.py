@@ -50,6 +50,7 @@ def _makeMaskTool(skyfit2, on_mask_tab):
     pt.mask_paint_layer = None
     pt.mask_brush_stroke_history = ["stale_stroke"]
     pt.mask_dragging_vertex = None
+    pt.img = SimpleNamespace(data=None)
     pt.img_frame = SimpleNamespace(
         panning_enabled=True,
         mapSceneToView=lambda pos: SimpleNamespace(x=lambda: pos.x(), y=lambda: pos.y()),
