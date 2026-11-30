@@ -142,7 +142,7 @@ def validatePath(path, file_name):
     return abs_path   
 
 
-def compareConfigs(config_path, template_path, configreader_path, dev_report=False):
+def compareConfigs(config_path, template_path, configreader_path, dev_report=False, template_git_fallback=True):
     """Audit .config, and optionally .configTemplate, by comparing options between '.config',
     '.configTemplate', and 'ConfigReader.py'
 
@@ -151,6 +151,9 @@ def compareConfigs(config_path, template_path, configreader_path, dev_report=Fal
         template_path: [str] Path to the .configTemplate file
         configreader_path: [str] Path to the ConfigReader.py file
         dev_report: [bool] enable auditing template file for developers
+        template_git_fallback: [bool] If the template file doesn't exist, compare against the default .config
+            committed in the repository (see readTemplateFromGit). True by default (the template of the station,
+            which only RMS_Update.sh writes); False for a template the user gave, whose absence is an error.
 
     Return:
         str: A formatted string containing the comparison results
@@ -179,8 +182,8 @@ def compareConfigs(config_path, template_path, configreader_path, dev_report=Fal
         except (ValueError, FileNotFoundError) as e:
 
             # Fall back to the pristine .config tracked in git, so fresh clones which don't have a
-            # .configTemplate yet still get a complete comparison
-            template_content = readTemplateFromGit()
+            # .configTemplate yet still get a complete comparison (not for a template the user gave)
+            template_content = readTemplateFromGit() if template_git_fallback else None
 
             if template_content is not None:
 
@@ -338,7 +341,7 @@ if __name__ == "__main__":
     arg_parser.add_argument("config_path", nargs='?', default=os.path.join(rms_root_dir, ".config"),
                         help="Path to the .config file (default: the one in the RMS repository root)")
 
-    arg_parser.add_argument("--template", default=os.path.join(rms_root_dir, ".configTemplate"),
+    arg_parser.add_argument("--template", default=None,
                         help="Path to .configTemplate (default: the one in the RMS repository root; "
                              "if missing, the repository default .config is used via git)")
 
@@ -353,8 +356,13 @@ if __name__ == "__main__":
     #########################
 
     try:
-        print(compareConfigs(cml_args.config_path, cml_args.template, cml_args.configreader,
-                             dev_report=cml_args.dev))
+        # The template of the station by default; a template given with --template is never replaced by the
+        #   default .config from git, so a wrong path stays an error
+        template_given = cml_args.template is not None
+        template_path = cml_args.template if template_given else os.path.join(rms_root_dir, ".configTemplate")
+
+        print(compareConfigs(cml_args.config_path, template_path, cml_args.configreader,
+                             dev_report=cml_args.dev, template_git_fallback=(not template_given)))
         
     except (ValueError, FileNotFoundError) as e:
         print("Error: {}".format(str(e)))

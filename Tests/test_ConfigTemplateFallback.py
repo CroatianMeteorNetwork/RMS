@@ -68,3 +68,31 @@ def test_migrate_with_wrong_explicit_template_fails(tmp_path):
                             text=True, timeout=300)
     assert "using the repository default .config" not in result.stdout
     assert (result.returncode != 0) or ("rror" in result.stdout + result.stderr)
+
+
+def test_audit_with_wrong_explicit_template_is_an_error(tmp_path):
+    """ A template given with --template is never replaced by the default .config from git: a wrong path gives the
+        error, not a comparison against another template. """
+
+    result = subprocess.run([sys.executable, "-m", "Utils.AuditConfig", "--template",
+                             str(tmp_path/"no_such_template")], cwd=RMS_ROOT, capture_output=True, text=True,
+                            timeout=300)
+    out = result.stdout + result.stderr
+    assert "using the repository default .config" not in out
+    assert "Error loading .configTemplate" in out
+
+
+def test_audit_station_template_falls_back_without_template_flag(tmp_path, monkeypatch, capsys):
+    """ compareConfigs as StartCapture and Reprocess call it (the station's template path, which may not exist)
+        uses the default .config from git; with the fallback off it reports the missing template. """
+
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    config_path = os.path.join(RMS_ROOT, ".config")
+    configreader_path = os.path.join(RMS_ROOT, "RMS", "ConfigReader.py")
+    missing_template = str(tmp_path/".configTemplate")
+
+    AuditConfig.compareConfigs(config_path, missing_template, configreader_path, template_git_fallback=False)
+    assert "Error loading .configTemplate" in capsys.readouterr().out
+
+    AuditConfig.compareConfigs(config_path, missing_template, configreader_path)
+    assert "using the repository default .config" in capsys.readouterr().out
