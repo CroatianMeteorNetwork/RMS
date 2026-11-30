@@ -388,3 +388,22 @@ def testInstallNamesMatchConfigReaderWithInlineComments(skyfit2, monkeypatch, tm
 
     assert dlg._targetFileName("Platepar", str(station)) == config.platepar_name == "custom.cal"
     assert dlg._targetFileName("Mask", str(station)) == config.mask_file == "mask_a.bmp"
+
+
+def testInstallPrefersLoadedConfigFolderOverRMSCheckout(skyfit2, monkeypatch, tmp_path):
+    """ With no multi-camera folder, the folder of the loaded config wins over a ~/source/RMS of the same station. """
+
+    home, station, rms_dir, data_dir, night = _makeInstallTree(tmp_path)
+    import shutil
+    shutil.rmtree(str(station))
+    (rms_dir/".config").write_text("[System]\nstationID: XX0001\n")
+    active = tmp_path/"active"/"XX0001"
+    active.mkdir(parents=True)
+    (active/".config").write_text("[System]\nstationID: XX0001\n")
+
+    dlg = _installStub(skyfit2, monkeypatch, home, data_dir, night, config_file_path=active)
+    assert dlg._stationFolderForInstall() == os.path.realpath(str(active))
+
+    # Config loaded from the night folder: ~/source/RMS of the same station is used
+    dlg = _installStub(skyfit2, monkeypatch, home, data_dir, night, config_file_path=night)
+    assert dlg._stationFolderForInstall() == os.path.realpath(str(rms_dir))

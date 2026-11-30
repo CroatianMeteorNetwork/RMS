@@ -2307,9 +2307,8 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
     def _stationFolderForInstall(self):
         """ Find the station folder the capture reads the platepar and mask from.
 
-            In order: the station folder of this station ID (~/source/Stations/<stationID>/ on a multi-camera
-            station, else ~/source/RMS/), the folder of the loaded config, and the RMS root folder, the first
-            that is a station folder of this station.
+            In order: ~/source/Stations/<stationID>/ (a multi-camera station), the folder of the loaded config,
+            ~/source/RMS/ and the RMS root folder, the first that is a station folder of this station.
 
         Return:
             [str] Folder path, or None if none was found.
@@ -2317,16 +2316,15 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
 
         pt = self.plate_tool
         current_id = getattr(pt.config, 'stationID', None)
+        home = os.path.expanduser("~")
 
+        # In order: the multi-camera station folder, the folder of the loaded config (the one the processing
+        #   reads, e.g. when the config was given with -c), then the single-camera RMS folder and the RMS root
         candidates = []
-
-        # The detected station folder, only if its .config has this station ID
-        station = self._detectStationFolder()
-        if (station is not None) and (station[0] == "Station"):
-            candidates.append(station[1])
-
-        # The folder of the loaded config and the RMS root (a night folder doesn't count, see _isStationFolder)
+        if current_id:
+            candidates.append(os.path.join(home, "source", "Stations", current_id))
         candidates.append(getattr(pt.config, 'config_file_path', None))
+        candidates.append(os.path.join(home, "source", "RMS"))
         candidates.append(getattr(pt.config, 'rms_root_dir', None))
 
         for path in candidates:
@@ -15621,8 +15619,8 @@ class PlateTool(QtWidgets.QMainWindow):
         """ Install the platepar into the station folder, under the config's platepar name, after asking.
 
             The capture and the processing read the platepar from there, so it is used for all new data. The
-            station folder is ~/source/Stations/<stationID>/ on a multi-camera station, else ~/source/RMS/ (or
-            the folder of the config, see CalibrationFilesDialog._stationFolderForInstall).
+            station folder is ~/source/Stations/<stationID>/ on a multi-camera station, else the folder of the
+            loaded config or ~/source/RMS/ (see CalibrationFilesDialog._stationFolderForInstall).
         """
 
         dlg = CalibrationFilesDialog(self, parent=self)
