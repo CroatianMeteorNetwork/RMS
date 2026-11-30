@@ -204,8 +204,8 @@ def test_locked_database_gives_no_night(tmp_path):
     db_path = os.path.join(str(tmp_path), ObservationSummary.OBSERVATION_DB_FILE_NAME)
     table, night_col = ObservationSummary.OBSERVATIONS_TABLE_NAME, ObservationSummary.NIGHT_DATA_DIR_COL
     writer = sqlite3.connect(db_path)
-    writer.execute("CREATE TABLE {:s} ({:s} TEXT)".format(table, night_col))
-    writer.execute("INSERT INTO {:s} VALUES ('XX0001_20261129_224300_000000')".format(table))
+    writer.execute("CREATE TABLE {:s} ({:s} TEXT, total_fits TEXT)".format(table, night_col))
+    writer.execute("INSERT INTO {:s} VALUES ('XX0001_20261129_224300_000000', '950')".format(table))
     writer.commit()
 
     # Readable while nobody writes
@@ -217,3 +217,50 @@ def test_locked_database_gives_no_night(tmp_path):
     assert StationStatus.getLastNightReport(_config(tmp_path)) is None
     writer.rollback()
     writer.close()
+
+
+def test_night_being_recorded_does_not_replace_last_night(tmp_path):
+    """ The night being recorded (its summary not finalized yet) is not the last night: the last finalized night is
+        reported, and the recording one is named separately. """
+
+    db_path = os.path.join(str(tmp_path), ObservationSummary.OBSERVATION_DB_FILE_NAME)
+    table, night_col = ObservationSummary.OBSERVATIONS_TABLE_NAME, ObservationSummary.NIGHT_DATA_DIR_COL
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE {:s} ({:s} TEXT, total_fits TEXT)".format(table, night_col))
+    conn.execute("INSERT INTO {:s} VALUES ('XX0001_20261129_224300_000000', '950')".format(table))
+    conn.execute("INSERT INTO {:s} VALUES ('XX0001_20261130_224300_000000', NULL)".format(table))
+    conn.commit()
+    conn.close()
+
+    last_night, recording = StationStatus.readObservationRecords(_config(tmp_path))
+    assert last_night[night_col] == 'XX0001_20261129_224300_000000'
+    assert last_night['total_fits'] == '950'
+    assert recording == 'XX0001_20261130_224300_000000'
+
+    text = StationStatus.formatReport(_config(tmp_path), last_night, {
+        'disk_free_gb': None, 'disk_total_gb': None, 'camera_ip': None, 'camera_reachable': None,
+        'next_capture_start': None, 'next_capture_duration_hrs': None}, recording=recording)
+    assert "Recording now:          XX0001_20261130_224300_000000" in text
+
+
+def test_json_stays_parseable_with_scheduling_messages(tmp_path, monkeypatch, capsys):
+    """ Messages printed while collecting the report (e.g. the search for the next sunset in polar day) go to
+        stderr with --json, so stdout is only the JSON document. """
+
+    import runpy
+
+    def _noisyCaptureDuration(lat, lon, elev):
+        print("Searching for the next sunset...")
+        return True, 3600.0
+
+    monkeypatch.setattr("RMS.CaptureDuration.captureDuration", _noisyCaptureDuration)
+    monkeypatch.setattr("RMS.CLITools.loadConfig", lambda *args, **kwargs: _config(tmp_path))
+    monkeypatch.setattr("RMS.Formats.ObservationSummary.pingOnce", lambda ip: False)
+    monkeypatch.setattr(sys, "argv", ["StationStatus", "--json"])
+
+    runpy.run_module("Utils.StationStatus", run_name="__main__")
+
+    out = capsys.readouterr()
+    report = json.loads(out.out)
+    assert report['current']['next_capture_start'].startswith("now")
+    assert "Searching for the next sunset" in out.err

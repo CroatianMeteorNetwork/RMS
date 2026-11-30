@@ -27,38 +27,61 @@ from RMS.CLITools import addConfigArgument, loadConfig
 from RMS.Formats.ObservationSummary import OBSERVATION_DB_FILE_NAME, getLatestObservationRecord, pingOnce
 
 
-def getLastNightReport(config):
-    """ Load the record of the most recent night from the observation summary database.
+def readObservationRecords(config):
+    """ Read the last finalized night and the night being recorded from the observation summary database.
 
     Arguments:
         config: [Config] The station configuration (its data directory holds the database).
 
     Return:
-        [dict or None] The latest observation record, or None if there is no data yet or the database can't be
-            read (e.g. locked by the capture).
+        (last_night, recording): [tuple]
+            - last_night: [dict or None] The record of the last night whose summary was finalized.
+            - recording: [str or None] The night directory being recorded now (its summary is not finalized
+                yet), None if there is none.
+        Both are None if there is no data yet or the database can't be read (e.g. locked by the capture).
     """
 
     db_path = os.path.join(os.path.expanduser(config.data_dir), OBSERVATION_DB_FILE_NAME)
 
     # Don't create the database as a side effect of a read-only status check
     if not os.path.isfile(db_path):
-        return None
+        return None, None
 
     # Open the database read-only, without creating its tables. A database being written by the capture may stay
     #   locked longer than the timeout: the report then has no night instead of failing
     try:
         conn = sqlite3.connect("file:{:s}?mode=ro".format(db_path), uri=True, timeout=2)
     except sqlite3.Error:
-        return None
+        return None, None
 
+    # The last finalized night, and the latest night if it is still being recorded
     try:
-        record = getLatestObservationRecord(conn)
+        last_night = getLatestObservationRecord(conn, completed_only=True)
+        latest = getLatestObservationRecord(conn)
     except sqlite3.Error:
-        record = None
+        last_night, latest = None, None
     finally:
         conn.close()
 
-    return record
+    recording = None
+    if (latest is not None) and ((last_night is None)
+                                 or (latest.get('night_data_dir') != last_night.get('night_data_dir'))):
+        recording = latest.get('night_data_dir')
+
+    return last_night, recording
+
+
+def getLastNightReport(config):
+    """ Load the record of the last night whose summary was finalized (see readObservationRecords).
+
+    Arguments:
+        config: [Config] The station configuration.
+
+    Return:
+        [dict or None] The record, or None if there is none or the database can't be read.
+    """
+
+    return readObservationRecords(config)[0]
 
 
 def getCurrentStatus(config):
@@ -115,13 +138,17 @@ def getCurrentStatus(config):
     return status
 
 
-def formatReport(config, record, status):
+def formatReport(config, record, status, recording=None):
     """ Format the status report as text.
 
     Arguments:
         config: [Config] The station configuration.
         record: [dict or None] The record of the last night (see getLastNightReport).
         status: [dict] The current state (see getCurrentStatus).
+
+    Keyword arguments:
+        recording: [str or None] The night directory being recorded now (see readObservationRecords). None by
+            default.
 
     Return:
         [str] The report.
@@ -171,6 +198,9 @@ def formatReport(config, record, status):
     # The current state of the station
     lines.append("Current state:")
 
+    if recording:
+        lines.append("  Recording now:          {:s}".format(os.path.basename(recording)))
+
     if status['disk_free_gb'] is not None:
         lines.append("  Disk free:              {:.1f} GB of {:.1f} GB ({:s})".format(
             status['disk_free_gb'], status['disk_total_gb'], config.data_dir))
@@ -211,24 +241,31 @@ camera, next capture). Works over SSH, no display needed.""")
 
     cml_args = arg_parser.parse_args()
 
-    ### Load the config ###
+    ### Load the config and collect the report ###
 
-    # With --json, keep stdout parseable - config loading prints its banner messages, so route them
-    # to stderr instead
+    def _collect():
+        """ Load the config and collect the report. """
+
+        config = loadConfig(cml_args.config)
+        record, recording = readObservationRecords(config)
+        status = getCurrentStatus(config)
+
+        return config, record, recording, status
+
+    # With --json, keep stdout parseable: the config loading and the scheduling (e.g. the search for the next sunset
+    #   in polar day) print messages, which go to stderr instead
     if cml_args.json:
         with contextlib.redirect_stdout(sys.stderr):
-            config = loadConfig(cml_args.config)
+            config, record, recording, status = _collect()
     else:
-        config = loadConfig(cml_args.config)
+        config, record, recording, status = _collect()
 
-    ### Collect and print the report ###
 
-    record = getLastNightReport(config)
-    status = getCurrentStatus(config)
+    ### Print the report ###
 
     if cml_args.json:
-        print(json.dumps({'station_id': config.stationID, 'last_night': record, 'current': status},
-            indent=4, sort_keys=True, default=str))
+        print(json.dumps({'station_id': config.stationID, 'last_night': record, 'recording': recording,
+                          'current': status}, indent=4, sort_keys=True, default=str))
 
     else:
-        print(formatReport(config, record, status))
+        print(formatReport(config, record, status, recording=recording))
