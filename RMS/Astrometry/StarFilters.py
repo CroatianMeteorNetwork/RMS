@@ -14,14 +14,78 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from RMS.Astrometry.StarClasses import PairedStars
-from RMS.Astrometry.ApplyAstrometry import extinctionCorrectionTrueToApparent, raDecToXYPP
-from RMS.Astrometry.Conversions import trueOfDateRaDec2J2000
+from RMS.Astrometry.ApplyAstrometry import extinctionCorrectionTrueToApparent, raDecToXYPP, xyToRaDecPP
+from RMS.Math import angularSeparationDeg
 
 
 # Default filtering parameters
 DEFAULT_PHOTOMETRIC_SIGMA = 2.5
 DEFAULT_BLEND_FWHM_MULT = 2.0  # Multiplier of FWHM for blending detection radius
 DEFAULT_BLEND_MAG_MARGIN = 0.3  # Margin above limiting magnitude for blend check
+
+# Multiplicative margin on the FOV radius used when catalog stars are preselected
+DEFAULT_FOV_RADIUS_MARGIN = 1.5
+
+
+def fovRadiusDeg(platepar, margin=DEFAULT_FOV_RADIUS_MARGIN):
+    """ Estimate the angular radius of the field of view from the platepar.
+
+    Half of the image diagonal is converted from pixels to degrees with the plate scale. The result is capped
+    at 90 deg, as nothing further than that from the pointing can be in front of the camera.
+
+    Arguments:
+        platepar: [Platepar] Platepar with X_res, Y_res (px) and F_scale (px/deg).
+
+    Keyword arguments:
+        margin: [float] Multiplicative margin on the radius. 1.5 by default, i.e. a 50% margin.
+
+    Return:
+        fov_radius: [float] FOV radius (deg), at most 90 deg.
+    """
+
+    # Half of the image diagonal in pixels
+    half_diagonal_px = np.sqrt(platepar.X_res**2 + platepar.Y_res**2)/2
+
+    # Convert it to degrees with the plate scale (px/deg) and apply the margin
+    fov_radius = margin*half_diagonal_px/abs(platepar.F_scale)
+
+    return min(fov_radius, 90.0)
+
+
+def catalogInFOVMask(catalog_ra, catalog_dec, platepar, jd, margin=DEFAULT_FOV_RADIUS_MARGIN):
+    """ Select the catalog stars within the FOV radius around the direction of the image centre at the given
+        time.
+
+    This is used before catalog stars are projected to image coordinates, as stars far outside the field (behind
+    the camera in particular) can otherwise project to valid-looking pixel positions.
+
+    The cone is centred on the sky position of the image centre at jd, not on the reference pointing of the
+    platepar (RA_d, dec_d), which belongs to platepar.JD. For a fixed camera the field moves by about 15 deg in
+    RA per hour, so a cone around the reference pointing would miss the field of a narrow lens a few hours
+    away from the reference time.
+
+    Arguments:
+        catalog_ra: [ndarray] Catalog right ascensions (deg, J2000).
+        catalog_dec: [ndarray] Catalog declinations (deg, J2000).
+        platepar: [Platepar] Platepar of the image.
+        jd: [float] Julian date of the image.
+
+    Keyword arguments:
+        margin: [float] Multiplicative margin on the FOV radius. 1.5 by default.
+
+    Return:
+        in_fov: [ndarray of bool] True for the catalog stars within the FOV radius.
+    """
+
+    # J2000 direction of the image centre at the time of the image, the frame of the catalog
+    _, ra_centre, dec_centre, _ = xyToRaDecPP([jd], [platepar.X_res/2.0], [platepar.Y_res/2.0], None,
+        platepar, extinction_correction=False, jd_time=True)
+
+    # Angular distance from the image centre to every catalog star
+    ang_dist_deg = angularSeparationDeg(ra_centre[0], dec_centre[0], np.asarray(catalog_ra),
+        np.asarray(catalog_dec))
+
+    return ang_dist_deg < fovRadiusDeg(platepar, margin=margin)
 
 
 def filterPhotometricOutliers(paired_stars, platepar, jd, sigma_threshold=DEFAULT_PHOTOMETRIC_SIGMA,
@@ -148,27 +212,10 @@ def filterBlendedStars(paired_stars, catalog_stars, platepar, jd, lim_mag,
     catalog_ra = catalog_stars[bright_mask, 0]
     catalog_dec = catalog_stars[bright_mask, 1]
 
-    # Filter to stars actually in front of the camera (within FOV + margin)
-    # This prevents false positives from stars behind the camera that could
-    # project to valid-looking pixel coordinates
-    ra_rad = np.radians(catalog_ra)
-    dec_rad = np.radians(catalog_dec)
-    # RA_d/dec_d are true of date; the catalog is J2000
-    ra_center, dec_center = trueOfDateRaDec2J2000(platepar.RA_d, platepar.dec_d, platepar.JD)
-    ra_center, dec_center = np.radians(ra_center), np.radians(dec_center)
-
-    # Spherical angular distance from camera pointing to each catalog star
-    cos_ang_dist = (np.sin(dec_center) * np.sin(dec_rad) +
-                    np.cos(dec_center) * np.cos(dec_rad) * np.cos(ra_rad - ra_center))
-    cos_ang_dist = np.clip(cos_ang_dist, -1, 1)
-    ang_dist_deg = np.degrees(np.arccos(cos_ang_dist))
-
-    # Estimate FOV radius from platepar (diagonal / 2 * scale, with margin)
-    fov_diagonal = np.sqrt(platepar.X_res**2 + platepar.Y_res**2)
-    fov_radius = (fov_diagonal / 2) * platepar.F_scale * 1.5  # 50% margin
-    fov_radius = min(fov_radius, 90)  # Cap at 90 degrees
-
-    in_fov = ang_dist_deg < fov_radius
+    # Keep only the stars within the FOV radius plus a margin around the image centre at the image time. This
+    #   prevents false positives from stars far outside the field (behind the camera in particular) that could
+    #   project to valid-looking pixel coordinates
+    in_fov = catalogInFOVMask(catalog_ra, catalog_dec, platepar, jd)
     catalog_ra = catalog_ra[in_fov]
     catalog_dec = catalog_dec[in_fov]
 
