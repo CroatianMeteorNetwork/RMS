@@ -169,12 +169,13 @@ def writeFTPdetectinfo(meteor_list, ff_directory, file_name, cal_directory, cam_
             else:
                 ang_vel = 0.0
 
-            # Write detection header
+            # Write detection header (a detection without a frame rate keeps 0, which readers take as no timing,
+            #   instead of the smallest rate written for slow inputs)
             detection_header = "{:>4s} {:0>4d} {:0>4d} {:07.2f} 000.0 000.0  00.0 {:>5.1f} {:06.1f} {:06.1f}\n".format(
                 str(cam_code),
                 int(meteor_No),
                 int(len(centroids)),
-                writtenFPS(meteor_fps),
+                writtenFPS(meteor_fps) if (float(meteor_fps) > 0) else 0.0,
                 round(ang_vel, 1),
                 round(rho, 1),
                 round(theta, 1),

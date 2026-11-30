@@ -78,7 +78,7 @@ def test_gamma_white_point_uses_data_bit_depth(monkeypatch):
     """ An 8-bit FF file with config.bit_depth = 12 is gamma corrected with the 8-bit white point. """
 
     # The thresholding is memoized on the FF object and is not under test here
-    monkeypatch.setattr(Detection, 'thresholdFF', lambda ff, k1, j1: None)
+    monkeypatch.setattr(Detection, 'thresholdFF', lambda ff, k1, j1, **kwargs: None)
 
     # A random 8-bit FF file
     rng = np.random.default_rng(0)
@@ -94,7 +94,7 @@ def test_gamma_white_point_uses_data_bit_depth(monkeypatch):
     for bit_depth in (8, 12):
         config = SimpleNamespace(k1_det=1.5, j1_det=9, j1=5, gamma=0.8, bit_depth=bit_depth,
                                  min_patch_intensity_multiplier=2.0, detection_binning_method='avg',
-                                 detection_binning_factor=1)
+                                 detection_binning_factor=1, detection_border=0)
         results.append(Detection.thresholdAndCorrectGammaFF(img_handle, config, None))
 
     # The gamma corrected image, weights and patch intensity don't depend on the configured bit depth

@@ -20,6 +20,7 @@ def _makeImagesHandle(tmp_path, file_names):
     handle.single_image_mode = False
     handle.uwo_png_mode = False
     handle.fripon_mode = False
+    handle.fits_mode = False
     handle.cabernet_status = False
     handle.flipud = False
     handle.detection = False

@@ -3168,25 +3168,30 @@ class InputTypeImages(InputType):
                 # Save the header
                 self.fits_header = header
 
-                # Load the frame time
-                timestamp_stripped = header["DATE-OBS"].strip("=").strip("'").strip()
-                try:
-                    # Use fromisoformat to handle ISO 8601 formats (including timezone offsets)
-                    self.dt_frame_time = datetime.datetime.fromisoformat(timestamp_stripped)
+                # Images with the time of the frame in the header (DATE-OBS) are timed from it (FITS mode),
+                #   others are a plain image sequence timed from the beginning time and the frame rate
+                fits_timed = "DATE-OBS" in header
+                if fits_timed:
 
-                    # Ensure the datetime is offset-naive UTC for consistency
-                    if self.dt_frame_time.tzinfo is not None:
-                        self.dt_frame_time = self.dt_frame_time.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-
-                except ValueError:
-                    # Fallback to existing strptime patterns if fromisoformat fails
+                    # Load the frame time
+                    timestamp_stripped = header["DATE-OBS"].strip("=").strip("'").strip()
                     try:
-                        self.dt_frame_time = datetime.datetime.strptime(timestamp_stripped, "%Y-%m-%dT%H:%M:%S.%f")
-                    except ValueError:
-                        self.dt_frame_time = datetime.datetime.strptime(timestamp_stripped, "%Y-%m-%dT%H:%M:%S")
+                        # Use fromisoformat to handle ISO 8601 formats (including timezone offsets)
+                        self.dt_frame_time = datetime.datetime.fromisoformat(timestamp_stripped)
 
-                # The timestamp corrected by frame_time_offset
-                self.dt_frame_time = self.offsetDatetime(self.dt_frame_time)
+                        # Ensure the datetime is offset-naive UTC for consistency
+                        if self.dt_frame_time.tzinfo is not None:
+                            self.dt_frame_time = self.dt_frame_time.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+                    except ValueError:
+                        # Fallback to existing strptime patterns if fromisoformat fails
+                        try:
+                            self.dt_frame_time = datetime.datetime.strptime(timestamp_stripped, "%Y-%m-%dT%H:%M:%S.%f")
+                        except ValueError:
+                            self.dt_frame_time = datetime.datetime.strptime(timestamp_stripped, "%Y-%m-%dT%H:%M:%S")
+
+                    # The timestamp corrected by frame_time_offset
+                    self.dt_frame_time = self.offsetDatetime(self.dt_frame_time)
 
                 # Show the FITS header of the first image loaded from this directory, so the
                 # calibration format is visible without flooding the output on every frame
@@ -3199,8 +3204,9 @@ class InputTypeImages(InputType):
                 # # Flip image vertically
                 # frame = np.flipud(frame)
 
-                # Set the fits mode
-                self.fits_mode = True
+                # Set the fits mode if the images carry their times
+                if fits_timed:
+                    self.fits_mode = True
 
         # Load a normal image
         else:

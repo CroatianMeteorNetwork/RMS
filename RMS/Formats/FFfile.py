@@ -457,8 +457,9 @@ def validFFName(ff_file, fmt=None):
 
     Keyword arguments:
         fmt: [str] Format of the FF file. If not given, it will tried to be determined from the file name
-            (bin or fits). PNG pseudo-FF files are only accepted with an explicit fmt='png', so the directory
-            scans never take a PNG image (e.g. made by BatchFFtoImage) for an FF file.
+            (bin, fits, or the max pixel image of a PNG image pair, see FFpng). Other PNG pseudo-FF files are
+            only accepted with an explicit fmt='png', so the directory scans never take a PNG image (e.g. made
+            by BatchFFtoImage) for an FF file.
 
     Return:
         [bool] True if the name is the name of an FF file in the given format.
@@ -468,6 +469,10 @@ def validFFName(ff_file, fmt=None):
     if fmt is None:
         if ff_file.endswith('.bin'):
             fmt = 'bin'
+
+        # The max pixel image of a PNG image pair written as an FF file (FFpng.writePair)
+        elif FFpng.isPairMaxName(ff_file):
+            fmt = 'png'
 
         else:
             fmt = 'fits'

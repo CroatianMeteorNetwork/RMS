@@ -451,7 +451,7 @@ def recalibrateFF(
     args = (config, working_platepar, jd, star_dict_ff, catalog_stars)
     kwargs = dict(max_match_radius=max_match_radius, force_platepar_save=force_platepar_save, lim_mag=lim_mag,
                   ignore_distance_threshold=ignore_distance_threshold, ignore_max_stars=ignore_max_stars,
-                  min_match_fraction=min_match_fraction)
+                  min_match_fraction=min_match_fraction, debug=debug, ff_name=ff_name)
 
     # The search of earlier versions first, so a recalibration which succeeded before is the same, and only if it
     #   fails the search of the offsets, which reaches pointings further off and near the poles
@@ -572,12 +572,16 @@ def _recalibrateSearch(
     ignore_distance_threshold=False,
     ignore_max_stars=False,
     min_match_fraction=None,
+    debug=False,
+    ff_name=None,
     search_class=None,
     require_alignment=False,
 ):
     """ The recalibration of recalibrateFF with the given search (see recalibrateFF for the other arguments).
 
     Keyword arguments:
+        debug: [bool] Show a debug plot after each successful fit iteration (see recalibrateFF). False by default.
+        ff_name: [str] Name of the FF file, for the debug plot labels. None by default.
         search_class: [class] CheckFit.SearchOffsets or CheckFit.SearchRaDec.
         require_alignment: [bool] With CheckFit.SearchOffsets, run the search only from a better pointing of the
             coarse alignment (not with the quick fit, nor if the alignment finds none). False by default.

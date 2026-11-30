@@ -371,6 +371,8 @@ class _UploadLoopStandIn(object):
         self.logging_queue = None
         self.config = None
         self.parent_pid = None
+        self.watch_parent = False
+        self.parent_gone = multiprocessing.Event()
         self.uploads = 0
 
 

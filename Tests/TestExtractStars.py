@@ -202,13 +202,13 @@ def testPlotStarsMarksFittedPositions(monkeypatch):
 def testPooledJobsCarryOnlyFileNames(monkeypatch, tmp_path):
     pools = []
 
-    config = SimpleNamespace(stationID='XX0001', height=32, width=32, num_cores=2)
+    config = SimpleNamespace(stationID='XX0001', height=32, width=32, num_cores=2, fps=25.0)
     calibration = ('mask', 'dark', 'flat')
 
     monkeypatch.setattr(ExtractStars, 'loadImageCalibration', lambda *args: calibration)
     monkeypatch.setattr(ExtractStars.os, 'listdir', lambda path: ['FF_b.bin', 'FF_a.bin'])
     monkeypatch.setattr(ExtractStars.FFfile, 'validFFName', lambda name: True)
-    monkeypatch.setattr(ExtractStars.CALSTARS, 'writeCALSTARS', lambda *args: None)
+    monkeypatch.setattr(ExtractStars.CALSTARS, 'writeCALSTARS', lambda *args, **kwargs: None)
 
     class RecordingPool(object):
         def __init__(self, func, **kwargs):
