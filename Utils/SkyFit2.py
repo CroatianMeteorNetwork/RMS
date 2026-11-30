@@ -4396,6 +4396,14 @@ class PlateTool(QtWidgets.QMainWindow):
         else:
             first_time = False
 
+        # Leave the mask brush and drawing modes when the mode changes, so the brush painting and the panning
+        #   lock don't carry over into the other mode
+        if not first_time:
+            if getattr(self, 'mask_brush_mode', False):
+                self._exitBrushMode()
+            if getattr(self, 'mask_draw_mode', False):
+                self.closeMaskPolygon()
+
 
         if new_mode == 'skyfit':
 
@@ -4510,6 +4518,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Update the great circle
             self.updateGreatCircle()
+
+        # The mode change shows the overlays of the mode and reloads the image. If the Mask tab stays open, apply
+        #   its entering logic again (hide the picks and the fit overlays, show the flat if it is the background)
+        if (not first_time) and self.isMaskTabCurrent():
+            self.onTabChanged(-1, self.tab.indexOf(self.tab.mask))
+
+        # Check the panning lock again, now that the tabs of the new mode decide which tab is open
+        self.updatePanningEnabled()
 
 
     def changeStation(self, dir_path=None, config_override=None):

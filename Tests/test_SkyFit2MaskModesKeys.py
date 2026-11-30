@@ -4,13 +4,19 @@
   layer was resampled to the image, so the overlay, the saved mask and the mask of the star detection disagreed.
 - The editor treated the gray pixels of a mask as masked, while RMS only masks the pixels equal to 0, and Invert
   also masked the holes of the masked regions (and simplified the result), so it was not an exact inversion.
+- A mode switch reopened the old tab index, which is another tab after the tabs of the mode were rebuilt, without
+  the tab change logic: from the Mask tab the brush mode, the brush cursor and the panning lock stayed on in the
+  other mode.
 
-The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI.
+The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI. The other tests run offscreen
+on a SkyFit2 PlateTool on a copy of the example station AU000A.
 """
 
 from __future__ import print_function, division, absolute_import
 
 import os
+import shutil
+import tarfile
 from types import SimpleNamespace
 
 import cv2
@@ -24,14 +30,29 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 IMG_WIDTH = 320
 IMG_HEIGHT = 180
 
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIONS_ARCHIVE = os.path.join(REPO_DIR, "Tests", "ExampleStationData", "stations.tar.bz2")
+
 
 @pytest.fixture(scope="module")
-def skyfit2():
-    """ The SkyFit2 module, skipped when Qt or pyqtgraph are not available. """
+def qapp():
+    """ The offscreen QApplication shared by the tests, skipped when Qt or pyqtgraph are not available. """
 
     pg = pytest.importorskip("pyqtgraph")
-    if pg.Qt.QtWidgets.QApplication.instance() is None:
-        pg.Qt.QtWidgets.QApplication([])
+
+    app = pg.Qt.QtWidgets.QApplication.instance()
+    if app is None:
+        try:
+            app = pg.Qt.QtWidgets.QApplication([])
+        except Exception as e:
+            pytest.skip("No Qt application could be created: {}".format(e))
+
+    return app
+
+
+@pytest.fixture(scope="module")
+def skyfit2(qapp):
+    """ The SkyFit2 module, skipped when it cannot import its Qt dependencies. """
 
     try:
         import Utils.SkyFit2 as SF
@@ -75,6 +96,88 @@ def maskEditor(skyfit2):
                                                   setUnsaved=lambda unsaved: None))
 
     return pt
+
+
+@pytest.fixture(scope="module")
+def stationArchive(tmp_path_factory):
+    """ The example station AU000A, extracted once per module. """
+
+    if not os.path.isfile(STATIONS_ARCHIVE):
+        pytest.skip("The example station archive is missing")
+
+    out_dir = str(tmp_path_factory.mktemp("stations"))
+    with tarfile.open(STATIONS_ARCHIVE, "r:bz2") as tar:
+        members = [m for m in tar.getmembers() if m.name.startswith("Stations/AU000A")]
+        tar.extractall(out_dir, members=members)
+
+    return os.path.join(out_dir, "Stations", "AU000A")
+
+
+@pytest.fixture
+def stationDir(stationArchive, tmp_path):
+    """ A fresh copy of the example station for each test. """
+
+    dir_path = str(tmp_path/"AU000A")
+    shutil.copytree(stationArchive, dir_path)
+
+    return dir_path
+
+
+@pytest.fixture
+def quietMessages(skyfit2, monkeypatch):
+    """ Do not show the SkyFit2 message boxes, and answer questions with Yes. """
+
+    import RMS.Routines.CustomPyqtgraphClasses as CPC
+    QtWidgets = skyfit2.QtWidgets
+
+    monkeypatch.setattr(skyfit2, "qmessagebox", lambda *a, **k: None)
+    monkeypatch.setattr(CPC, "qmessagebox", lambda *a, **k: None)
+
+    yes = QtWidgets.QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", staticmethod(lambda *a, **k: yes))
+    for name in ("warning", "information", "critical"):
+        monkeypatch.setattr(QtWidgets.QMessageBox, name, staticmethod(lambda *a, **k: None))
+
+
+@pytest.fixture
+def plateTool(qapp, skyfit2, stationDir, quietMessages):
+    """ A SkyFit2 PlateTool on a fresh copy of the example station, shown offscreen. """
+
+    import RMS.ConfigReader as cr
+
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+    pt = skyfit2.PlateTool(stationDir, config)
+    pt.show()
+    qapp.processEvents()
+
+    yield pt
+
+    pt.close()
+    pt.deleteLater()
+    qapp.processEvents()
+
+
+def openMaskTab(pt):
+    """ Open the Mask tab the way a click on its tab does.
+
+    Arguments:
+        pt: [PlateTool] The plate tool.
+    """
+
+    mask_index = pt.tab.indexOf(pt.tab.mask)
+    pt.tab.setCurrentIndex(mask_index)
+    pt.tab.onTabBarClicked(mask_index)
+
+
+def startBrush(pt):
+    """ Turn the mask brush on the way its button does.
+
+    Arguments:
+        pt: [PlateTool] The plate tool.
+    """
+
+    pt.tab.mask.brush_button.setChecked(True)
+    pt.toggleMaskBrushMode()
 
 
 ###################################################################################################
@@ -156,3 +259,50 @@ def testInvertMaskIsExact(maskEditor):
 
     pt.invertMaskPolygons()
     assert np.array_equal(pt.generateMaskImage(), mask_img)
+
+
+###################################################################################################
+# MODE AND TAB SWITCHES
+###################################################################################################
+
+@pytest.mark.parametrize("start_mode", ["skyfit", "manualreduction"])
+def testModeSwitchKeepsMaskTabAndLeavesBrush(plateTool, start_mode):
+    """ A mode switch on the Mask tab keeps the Mask tab open, leaves the brush mode and keeps the overlays of
+        the mode hidden. """
+
+    pt = plateTool
+
+    # Brush on, on the Mask tab of the start mode
+    pt.changeMode(start_mode)
+    openMaskTab(pt)
+    startBrush(pt)
+    assert pt.mask_brush_mode and pt.brush_cursor.isVisible()
+
+    # Switch to the other mode
+    other_mode = "manualreduction" if start_mode == "skyfit" else "skyfit"
+    pt.changeMode(other_mode)
+
+    # Still on the Mask tab, with the brush off and the panning still locked by the Mask tab
+    assert pt.tab.currentWidget() is pt.tab.mask
+    assert pt.tab.index == pt.tab.currentIndex()
+    assert not pt.mask_brush_mode
+    assert not pt.brush_cursor.isVisible()
+    assert not pt.img_frame.panning_enabled
+    assert not pt.pick_marker.isVisible()
+
+
+def testModeSwitchFromSkyFitOnlyTabUnlocksPanning(plateTool):
+    """ Switching to the manual reduction from a tab which only the SkyFit mode has (Station) does not open
+        the Mask tab without its tab change logic, and the panning stays free. """
+
+    pt = plateTool
+
+    station_index = pt.tab.indexOf(pt.tab.geolocation)
+    pt.tab.setCurrentIndex(station_index)
+    pt.tab.onTabBarClicked(station_index)
+
+    pt.changeMode("manualreduction")
+
+    assert pt.tab.currentWidget() is not pt.tab.mask
+    assert pt.tab.index == pt.tab.currentIndex()
+    assert pt.img_frame.panning_enabled
