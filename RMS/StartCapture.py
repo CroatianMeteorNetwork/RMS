@@ -18,6 +18,7 @@ from __future__ import print_function, absolute_import
 
 import os
 import sys
+import atexit
 import argparse
 import time
 import datetime
@@ -175,7 +176,8 @@ _early_station_lock = _earlyStationLock()
 
 
 import git
-from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict
+from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict, \
+    OBSERVATION_SUMMARY_NAME_JSON, OBSERVATION_SUMMARY_WORKING_NAME_JSON
 
 import numpy as np
 
@@ -192,7 +194,7 @@ from RMS.DeleteOldObservations import deleteOldObservations
 from RMS.DetectStarsAndMeteors import detectStarsAndMeteors
 from RMS.Formats.FFfile import validFFName
 from RMS.Misc import mkdirP, RmsDateTime, UTCFromTimestamp, setMultiprocessingStartMethod, frameBufferShape, \
-    disableGitPrompts
+    disableGitPrompts, getRMSStyleFileName
 from RMS.QueuedPool import QueuedPool
 from RMS.Reprocess import getPlatepar, processNight, processFramesFiles, nightProcessingState, \
     readProcessingStatus, updateProcessingStatus, NIGHT_PROCESSED, NIGHT_LEGACY_PROCESSED
@@ -205,6 +207,14 @@ from Utils.AuditConfig import compareConfigs
 
 # Flag indicating that capturing should be stopped
 STOP_CAPTURE = False
+
+# Continuous mode with a reboot after the processing: (BufferedCapture, night_data_dir) of the daytime capture
+#   which runCapture leaves running while the main loop waits to reboot, None if there is none (see
+#   stopPendingCapture)
+REBOOT_PENDING_CAPTURE = None
+
+# True once stopPendingCapture is registered to run at the program exit
+_pending_capture_atexit = False
 
 def breakHandler(signum, frame):
     """ Handles what happens when Ctrl+C is pressed. """
@@ -810,6 +820,42 @@ def stopStartedNight(next_night):
 
 
 
+def stopPendingCapture():
+    """ Stop the capture which runCapture left running for the reboot after the processing (continuous
+        mode), if there is one, and record its dropped frame count in the observation summary. Calling it
+        again does nothing.
+    """
+
+    global REBOOT_PENDING_CAPTURE
+
+    # Nothing left running
+    if REBOOT_PENDING_CAPTURE is None:
+        return
+
+    bc, night_data_dir = REBOOT_PENDING_CAPTURE
+    REBOOT_PENDING_CAPTURE = None
+
+    log.info('Ending capture before reboot...')
+
+    try:
+        dropped_frames = bc.stopCapture()
+        log.info('Total number of late or dropped frames: ' + str(dropped_frames))
+
+        # Record the dropped frame count in the observation summary, same as the normal stop path. Not once
+        #   the night was finalized (final summary written, working one removed): the summary is archived
+        #   already, and the write would only leave an orphaned working summary behind
+        finalized = os.path.isfile(getRMSStyleFileName(night_data_dir, OBSERVATION_SUMMARY_NAME_JSON)) \
+            and (not os.path.isfile(getRMSStyleFileName(night_data_dir, OBSERVATION_SUMMARY_WORKING_NAME_JSON)))
+
+        if not finalized:
+            obs_dict = getObservationSummaryDict(night_data_dir)
+            addObsParam(obs_dict, "dropped_frames", dropped_frames)
+
+    except Exception:
+        log.exception('Stopping the capture before the reboot failed')
+
+
+
 def runCapture(config, duration=None, video_file=None, nodetect=False, detect_end=False, \
     upload_manager=None, eventmonitor=None, resume_capture=False, daytime_mode=None, camera_mode_switch_trigger=None,
     session_cut=None, session_cut_time=None):
@@ -838,7 +884,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         night_archive_dir: [str] Path to the archive folder of the processed night.
     """
 
-    global STOP_CAPTURE
+    global STOP_CAPTURE, REBOOT_PENDING_CAPTURE, _pending_capture_atexit
 
 
     # Check if resuming capture to the last capture directory
@@ -1588,24 +1634,31 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         # Continuous mode: if the program just got done with nighttime processing and needs to reboot
         elif (not config.continuous_capture) or (not daytime_mode_prev and config.reboot_after_processing):
 
-            # Continuous mode: stop the capture before returning for the reboot. If the reboot
-            # fails, the main loop calls runCapture again - the old capture must not be left
-            # running, or two captures will run in parallel and save every frame twice, with the
-            # old one stamping a stale day/night suffix (it holds the previous daytime_mode)
+            # Continuous mode: hand the capture over to the main loop, which stops it right before the reboot
+            #   command (tryRebootAfterProcessing). Uploads or the reboot lock file can delay the reboot by
+            #   hours, and stopping the capture here lost the daytime capture for all that time. If the reboot
+            #   does not happen, the capture is stopped before runCapture is called again - the old capture must
+            #   not be left running, or two captures will run in parallel and save every frame twice, with the
+            #   old one stamping a stale day/night suffix (it holds the previous daytime_mode)
             if config.continuous_capture:
 
                 # A night started at a polar night split must not keep running either
                 stopStartedNight(next_night)
                 next_night = None
 
-                log.info('Ending capture before reboot...')
-                dropped_frames = bc.stopCapture()
-                log.info('Total number of late or dropped frames: ' + str(dropped_frames))
+                REBOOT_PENDING_CAPTURE = (bc, night_data_dir)
 
-                # Record the dropped frame count in the observation summary, same as the
-                # normal stop path above
-                obs_dict = getObservationSummaryDict(night_data_dir)
-                addObsParam(obs_dict, "dropped_frames", dropped_frames)
+                # Never leave the capture running if the program exits while it waits for the reboot
+                if not _pending_capture_atexit:
+                    atexit.register(stopPendingCapture)
+                    _pending_capture_atexit = True
+
+                # Only a daytime capture is kept running, at night there is no compressor for its frames
+                if daytime_mode.value:
+                    log.info('Leaving the daytime capture running until the reboot...')
+
+                else:
+                    stopPendingCapture()
 
             break
 
@@ -1798,6 +1851,120 @@ def processIncompleteCaptures(config, upload_manager):
                 log.info("Capture should have started, do not start reprocessing another directory")
                 break
 
+
+
+
+def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=None):
+    """ Reboot the computer after the night was processed, waiting (up to 4 hours) while an upload is in
+        progress or the reboot lock file exists.
+
+        In continuous mode the daytime capture which runCapture left running (REBOOT_PENDING_CAPTURE) is
+        stopped right before the reboot command, or as soon as the capture mode switcher turns to night mode
+        during the wait. If no reboot happens (the reboot command fails, the retries run out or, in standard
+        mode, the capture should start), it is stopped before returning, so the main loop never starts a
+        second capture next to it.
+
+    Arguments:
+        config: [Config] Configuration object.
+        upload_manager: [UploadManager] Upload manager whose upload in progress delays the reboot, or None.
+        start_time: [datetime or bool] Start time of the next capture (see captureDuration).
+
+    Keyword arguments:
+        daytime_mode: [multiprocessing.Value] Shared day/night flag of the capture mode switcher, or None.
+            None by default.
+    """
+
+    log.info("Trying to reboot after processing in 30 seconds...")
+    time.sleep(30)
+
+    # Try rebooting for 4 hours, stop if capture should run
+    for reboot_try in range(4*60):
+
+        # Continuous mode: the daytime capture goes on while the reboot waits, but once the capture mode
+        #   switcher turns to night mode there is no compressor for its frames, so it is stopped then
+        if (daytime_mode is not None) and (not daytime_mode.value) and (REBOOT_PENDING_CAPTURE is not None):
+            log.info("Night mode started while waiting to reboot, stopping the daytime capture")
+            stopPendingCapture()
+
+        reboot_go = True
+
+        # Check if the upload manager is uploading
+        if upload_manager is not None:
+
+            # Prevent rebooting if the upload manager is uploading
+            if upload_manager.upload_in_progress.is_set():
+                log.info("Reboot delayed for 1 minute due to upload...")
+                reboot_go = False
+
+        # Check if the reboot lock file exists
+        reboot_lock_file_path = os.path.join(config.data_dir, config.reboot_lock_file)
+        if os.path.exists(reboot_lock_file_path):
+            log.info("Reboot delayed for 1 minute because the lock file exists: {:s}".format(reboot_lock_file_path))
+            reboot_go = False
+
+
+        # Reboot the computer
+        if reboot_go:
+
+            log.info('Rebooting now!')
+
+            # Continuous mode: the capture only stops now, right before the reboot
+            stopPendingCapture()
+
+            # Reboot the computer (script needs sudo privileges, works only on Linux)
+            try:
+                exit_status = os.system('sudo shutdown -r now')
+
+                if exit_status == 0:
+
+                    # The reboot command was accepted - wait in place for the system to go
+                    # down. Don't re-run the command, as a repeat invocation during the
+                    # shutdown can return non-zero and falsely report a failure
+                    log.info('Reboot command accepted, waiting for the system to go down...')
+                    time.sleep(300)
+                    log.error('System still running 5 minutes after the reboot command '
+                        'succeeded, giving up on rebooting')
+
+                else:
+
+                    # os.system returns a wait status, not the exit code directly
+                    if hasattr(os, 'waitstatus_to_exitcode'):
+                        exit_code = os.waitstatus_to_exitcode(exit_status)
+                    else:
+                        exit_code = exit_status >> 8
+
+                    log.error('Reboot command failed with exit code {}, '
+                        'giving up on rebooting'.format(exit_code))
+
+                break
+
+            except Exception as e:
+                log.debug('Rebooting failed with message:\n' + repr(e))
+                log.debug(repr(traceback.format_exception(*sys.exc_info())))
+
+        else:
+
+            # Wait one more minute and try again to reboot
+            time.sleep(60)
+
+
+        ### Stop reboot tries if it's time to capture ###
+        if (not config.continuous_capture):
+            
+            if isinstance(start_time, bool):
+                if start_time:
+                    break
+
+            time_now = RmsDateTime.utcnow()
+            waiting_time = start_time - time_now
+            if waiting_time.total_seconds() <= 0:
+                break
+
+        ### ###
+
+
+    # No reboot: stop the capture left running for it before the capture resumes
+    stopPendingCapture()
 
 
 
@@ -2001,6 +2168,9 @@ if __name__ == "__main__":
     slideshow_view = None
     switcher_stop_event = None
     capture_switcher = None
+
+    # Day/night flag of the capture mode switcher (continuous mode), set up before every capture
+    daytime_mode = None
     while True:
 
         if config.continuous_capture:
@@ -2022,86 +2192,10 @@ if __name__ == "__main__":
         # Reboot the computer after processing is done for the previous night
         if ran_once and config.reboot_after_processing:
 
-            log.info("Trying to reboot after processing in 30 seconds...")
-            time.sleep(30)
+            tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=daytime_mode)
 
-            # Try rebooting for 4 hours, stop if capture should run
-            for reboot_try in range(4*60):
-
-                reboot_go = True
-
-                # Check if the upload manager is uploading
-                if upload_manager is not None:
-
-                    # Prevent rebooting if the upload manager is uploading
-                    if upload_manager.upload_in_progress.is_set():
-                        log.info("Reboot delayed for 1 minute due to upload...")
-                        reboot_go = False
-
-                # Check if the reboot lock file exists
-                reboot_lock_file_path = os.path.join(config.data_dir, config.reboot_lock_file)
-                if os.path.exists(reboot_lock_file_path):
-                    log.info("Reboot delayed for 1 minute because the lock file exists: {:s}".format(reboot_lock_file_path))
-                    reboot_go = False
-
-
-                # Reboot the computer
-                if reboot_go:
-
-                    log.info('Rebooting now!')
-
-                    # Reboot the computer (script needs sudo privileges, works only on Linux)
-                    try:
-                        exit_status = os.system('sudo shutdown -r now')
-
-                        if exit_status == 0:
-
-                            # The reboot command was accepted - wait in place for the system to go
-                            # down. Don't re-run the command, as a repeat invocation during the
-                            # shutdown can return non-zero and falsely report a failure
-                            log.info('Reboot command accepted, waiting for the system to go down...')
-                            time.sleep(300)
-                            log.error('System still running 5 minutes after the reboot command '
-                                'succeeded, giving up on rebooting')
-
-                        else:
-
-                            # os.system returns a wait status, not the exit code directly
-                            if hasattr(os, 'waitstatus_to_exitcode'):
-                                exit_code = os.waitstatus_to_exitcode(exit_status)
-                            else:
-                                exit_code = exit_status >> 8
-
-                            log.error('Reboot command failed with exit code {}, '
-                                'giving up on rebooting'.format(exit_code))
-
-                        break
-
-                    except Exception as e:
-                        log.debug('Rebooting failed with message:\n' + repr(e))
-                        log.debug(repr(traceback.format_exception(*sys.exc_info())))
-
-                else:
-
-                    # Wait one more minute and try again to reboot
-                    time.sleep(60)
-
-
-                ### Stop reboot tries if it's time to capture ###
-                if (not config.continuous_capture):
-                    
-                    if isinstance(start_time, bool):
-                        if start_time:
-                            break
-
-                    time_now = RmsDateTime.utcnow()
-                    waiting_time = start_time - time_now
-                    if waiting_time.total_seconds() <= 0:
-                        break
-
-                ### ###
-
-            # If reboot didn't happen in continuous capture mode, reset so capture resumes normally
+            # If reboot didn't happen in continuous capture mode, reset so capture resumes normally (the old
+            #   capture was stopped by tryRebootAfterProcessing)
             if config.continuous_capture:
                 log.warning("Reboot did not happen, resuming capture")
                 ran_once = False
