@@ -1,0 +1,160 @@
+""" Tests of the SkyFit2 fits, the star detection tuning, the temporary catalogs and the state files.
+
+- A radial model fitted to fewer stars than its distortion needs changed nothing, and SkyFit2 did not say that only
+  the pointing could be fitted.
+
+The tests run offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A, and are skipped when Qt is
+not available.
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import os
+import shutil
+import tarfile
+
+import numpy as np
+import pytest
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIONS_ARCHIVE = os.path.join(REPO_DIR, "Tests", "ExampleStationData", "stations.tar.bz2")
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    """ The offscreen QApplication shared by the tests, skipped when Qt or pyqtgraph are not available. """
+
+    pg = pytest.importorskip("pyqtgraph")
+
+    app = pg.Qt.QtWidgets.QApplication.instance()
+    if app is None:
+        try:
+            app = pg.Qt.QtWidgets.QApplication([])
+        except Exception as e:
+            pytest.skip("No Qt application could be created: {}".format(e))
+
+    return app
+
+
+@pytest.fixture(scope="module")
+def skyfit2(qapp):
+    """ The SkyFit2 module, skipped when it cannot import its Qt dependencies. """
+
+    try:
+        import Utils.SkyFit2 as SF
+    except SystemExit:
+        pytest.skip("SkyFit2 could not import its Qt dependencies")
+
+    return SF
+
+
+@pytest.fixture(scope="module")
+def stationArchive(tmp_path_factory):
+    """ The example station AU000A, extracted once per module. """
+
+    if not os.path.isfile(STATIONS_ARCHIVE):
+        pytest.skip("The example station archive is missing")
+
+    out_dir = str(tmp_path_factory.mktemp("stations"))
+    with tarfile.open(STATIONS_ARCHIVE, "r:bz2") as tar:
+        members = [m for m in tar.getmembers() if m.name.startswith("Stations/AU000A")]
+        tar.extractall(out_dir, members=members)
+
+    return os.path.join(out_dir, "Stations", "AU000A")
+
+
+@pytest.fixture
+def stationDir(stationArchive, tmp_path):
+    """ A fresh copy of the example station for each test. """
+
+    dir_path = str(tmp_path/"AU000A")
+    shutil.copytree(stationArchive, dir_path)
+
+    return dir_path
+
+
+@pytest.fixture
+def quietMessages(skyfit2, monkeypatch):
+    """ Do not show the SkyFit2 message boxes, and answer questions with Yes. """
+
+    import RMS.Routines.CustomPyqtgraphClasses as CPC
+    QtWidgets = skyfit2.QtWidgets
+
+    monkeypatch.setattr(skyfit2, "qmessagebox", lambda *a, **k: None)
+    monkeypatch.setattr(CPC, "qmessagebox", lambda *a, **k: None)
+
+    yes = QtWidgets.QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", staticmethod(lambda *a, **k: yes))
+    for name in ("warning", "information", "critical"):
+        monkeypatch.setattr(QtWidgets.QMessageBox, name, staticmethod(lambda *a, **k: None))
+
+
+@pytest.fixture
+def plateTool(qapp, skyfit2, stationDir, quietMessages):
+    """ A SkyFit2 PlateTool on a fresh copy of the example station. """
+
+    import RMS.ConfigReader as cr
+
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+    pt = skyfit2.PlateTool(stationDir, config)
+    qapp.processEvents()
+
+    yield pt
+
+    pt.close()
+    pt.deleteLater()
+    qapp.processEvents()
+
+
+def pairBrightestStars(skyfit2, pt, n_stars, saturated=False):
+    """ Pair the brightest catalog stars in the image with their own image positions.
+
+    Arguments:
+        skyfit2: [module] The SkyFit2 module.
+        pt: [PlateTool] The plate tool.
+        n_stars: [int] Number of stars to pair.
+
+    Keyword arguments:
+        saturated: [bool] Flag the paired stars as saturated. False by default.
+    """
+
+    from RMS.Astrometry.Conversions import date2JD
+
+    # Image positions of the catalog stars at the time of the image, away from the edges
+    jd = date2JD(*pt.img_handle.currentTime())
+    x, y, _ = skyfit2.getCatalogStarsImagePositions(pt.catalog_stars, jd, pt.platepar)
+    in_image = (x > 50) & (x < pt.platepar.X_res - 50) & (y > 50) & (y < pt.platepar.Y_res - 50)
+    idx = np.where(in_image)[0]
+    idx = idx[np.argsort(pt.catalog_stars[idx, 2])][:n_stars]
+
+    # Pair them, with the intensity of their magnitude
+    pt.paired_stars = skyfit2.PairedStars()
+    for i in idx:
+        ra, dec, mag = pt.catalog_stars[i][:3]
+        pt.paired_stars.addPair(x[i], y[i], 2.5, 10**(-0.4*(mag - 12.0)), skyfit2.CatalogStar(ra, dec, mag),
+            snr=50, saturated=saturated)
+
+
+###################################################################################################
+# FITS
+###################################################################################################
+
+def testFitWithTooFewStarsForDistortionSaysSo(skyfit2, plateTool):
+    """ A fit of a radial model to fewer stars than its distortion needs tells the user that only the pointing
+        was fitted. """
+
+    pt = plateTool
+    assert pt.platepar.distortion_type.startswith("radial")
+    assert not pt.fit_only_pointing
+
+    # Enough stars for a fit, but too few for the distortion
+    n_stars = pt.platepar.poly_length
+    assert n_stars >= pt.getMinFitStars()
+    pairBrightestStars(skyfit2, pt, n_stars)
+
+    pt.fitPickedStars()
+
+    assert "Only the pointing was fitted" in pt.status_bar.currentMessage()
