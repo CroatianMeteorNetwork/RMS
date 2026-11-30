@@ -3530,8 +3530,13 @@ class Platepar(object):
                 # Local import to avoid circular dependency (ApplyAstrometry imports Platepar)
                 from RMS.Astrometry.ApplyAstrometry import computeFOVSize
                 self.fov_h, self.fov_v = computeFOVSize(self)
-            except Exception:
-                pass  # Keep existing values if computation fails (e.g. uncalibrated platepar)
+            except Exception as e:
+                # Keep the existing values if the computation fails (e.g. an uncalibrated platepar). The FOV size
+                #   is only stored for information, so a failure must never stop the platepar from being written,
+                #   but it is logged so it doesn't go unnoticed
+                import logging
+                logging.getLogger('rmslogger').warning("Platepar.write: the FOV size could not be computed, "
+                    "keeping the previous value: %r", e)
 
         # Set JSON to be the default format
         if fmt is None:
