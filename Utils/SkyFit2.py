@@ -562,6 +562,17 @@ except Exception as exc:
     sys.exit(1)
 
 
+# Distortion types set with CTRL + digit in the SkyFit mode, as (key, distortion type) pairs
+CTRL_DIGIT_DISTORTION_TYPES = [
+    (QtCore.Qt.Key.Key_1, "poly3+radial"),
+    (QtCore.Qt.Key.Key_2, "poly3+radial3"),
+    (QtCore.Qt.Key.Key_3, "radial3-odd"),
+    (QtCore.Qt.Key.Key_4, "radial5-odd"),
+    (QtCore.Qt.Key.Key_5, "radial7-odd"),
+    (QtCore.Qt.Key.Key_6, "radial9-odd"),
+]
+
+
 # Names used unqualified further down. They are taken from the binding that pyqtgraph already
 # selected, so this process never ends up with two Qt bindings loaded at once.
 Qt = QtCore.Qt
@@ -11712,75 +11723,22 @@ class PlateTool(QtWidgets.QMainWindow):
         # Handle keys in the SkyFit mode
         elif self.mode == 'skyfit':
 
-            # Change distortion type to poly3+radial
-            if (event.key() == QtCore.Qt.Key.Key_1) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
+            # CTRL + digit. All of them are handled here, as they must not reach the plain digit keys below,
+            #   which edit the distortion coefficients
+            if (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier) \
+                and any(event.key() == getattr(QtCore.Qt.Key, "Key_{:d}".format(i)) for i in range(10)):
 
-                self.dist_type_index = 0
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to poly3+radial3
-            if (event.key() == QtCore.Qt.Key.Key_2) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 1
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to poly3+radial5
-            if (event.key() == QtCore.Qt.Key.Key_3) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 6
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial3
-            elif (event.key() == QtCore.Qt.Key.Key_4) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 7
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial5
-            elif (event.key() == QtCore.Qt.Key.Key_5) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 8
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial7
-            elif (event.key() == QtCore.Qt.Key.Key_6) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 9
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial9
-            elif (event.key() == QtCore.Qt.Key.Key_7) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 10
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
+                # Change the distortion type with CTRL + 1..6 (poly3+radial, poly3+radial3, radial3/5/7/9-odd, as
+                #   in the keyboard reference of the Help), looked up by name in the list of the platepar. The
+                #   other digits are not bound
+                dist_types = [name for key, name in CTRL_DIGIT_DISTORTION_TYPES if event.key() == key]
+                if dist_types:
+                    self.dist_type_index = self.platepar.distortion_type_list.index(dist_types[0])
+                    self.changeDistortionType()
+                    self.tab.param_manager.updatePlatepar()
+                    self.updateLeftLabels()
+                    self.updateDistortion()
+                    self.updateStars()
 
             # Make new platepar, its model of the distortion shown in the fit parameters
             elif (event.key() == QtCore.Qt.Key.Key_N) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):

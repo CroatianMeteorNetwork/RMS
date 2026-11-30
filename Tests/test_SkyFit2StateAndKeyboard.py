@@ -1,18 +1,22 @@
 """
-Tests of loading SkyFit2 state files.
+Tests of loading SkyFit2 state files and of the keyboard shortcuts of the distortion type.
 
 - A state file saved by an older version of SkyFit2 (e.g. master) lacks the attributes and the config options added
   since, and crashed on load (e.g. AttributeError on platepar_modified or _show_calibration_dialog_on_start).
 - A state file restored the mask brush and draw flags without their buttons, so a state saved with the brush on
   left the brush painting with its button unchecked.
+- CTRL + 7 set a distortion type index past the end of the list (IndexError), and CTRL + 1 and CTRL + 2 also ran
+  the plain 1 and 2 keys, which moved the X offset of the new distortion model by 0.5 px.
 
 The tests run offscreen on a copy of the example station AU000A, and are skipped when Qt is not available.
 """
 
+import copy
 import os
 import shutil
 import tarfile
 
+import numpy as np
 import pytest
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -24,7 +28,7 @@ try:
 except SystemExit:
     pytest.skip("SkyFit2 could not import its Qt dependencies", allow_module_level=True)
 
-from pyqtgraph.Qt import QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 import RMS.ConfigReader as cr
 import RMS.Routines.CustomPyqtgraphClasses as CPC
@@ -124,6 +128,31 @@ def plateTool(qapp, stationDir, quietMessages):
     qapp.processEvents()
 
 
+def pressKey(pt, monkeypatch, key, modifier=None):
+    """ Send a key press to the plate tool, with the given modifier held down.
+
+    Arguments:
+        pt: [PlateTool] The plate tool.
+        monkeypatch: [MonkeyPatch] Used to report the modifier, which keyPressEvent reads from the application.
+        key: [Qt.Key] Key to press.
+
+    Keyword arguments:
+        modifier: [Qt.KeyboardModifier] Modifier held down. None (default) for no modifier.
+    """
+
+    # No modifier by default
+    if modifier is None:
+        modifier = QtCore.Qt.KeyboardModifier.NoModifier
+
+    # keyPressEvent reads the modifiers from the application, not from the event
+    monkeypatch.setattr(QtWidgets.QApplication, "keyboardModifiers", staticmethod(lambda: modifier))
+    monkeypatch.setattr(QtWidgets.QApplication, "queryKeyboardModifiers", staticmethod(lambda: modifier))
+
+    # Press the key
+    event = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, modifier)
+    pt.keyPressEvent(event)
+
+
 ###################################################################################################
 # STATE FILES
 ###################################################################################################
@@ -196,3 +225,58 @@ def testLoadStateMidSessionResetsMaskModes(plateTool, stationDir, qapp):
     assert not pt.mask_brush_painting
     assert not tab.mask.brush_button.isChecked()
     assert pt.img_frame.panning_enabled == (tab.currentIndex() != mask_idx)
+
+
+###################################################################################################
+# KEYBOARD
+###################################################################################################
+
+@pytest.mark.parametrize("digit, dist_type", [(1, "poly3+radial"), (2, "poly3+radial3"), (3, "radial3-odd"),
+                                              (4, "radial5-odd"), (5, "radial7-odd"), (6, "radial9-odd"),
+                                              (7, None), (8, None), (0, None)])
+def testCtrlDigitDistortionShortcuts(plateTool, monkeypatch, digit, dist_type):
+    """ CTRL + 1..6 set the distortion type listed in the Help and nothing else; the other CTRL + digit keys do
+        nothing (no IndexError, no edit of the distortion coefficients). """
+
+    # Start from a model which none of the keys sets
+    pt = plateTool
+    pt.platepar.setDistortionType("radial5-all")
+    before = copy.deepcopy(pt.platepar)
+
+    pressKey(pt, monkeypatch, getattr(QtCore.Qt.Key, "Key_{:d}".format(digit)),
+             QtCore.Qt.KeyboardModifier.ControlModifier)
+
+    # Unbound keys leave the platepar as it was
+    if dist_type is None:
+        expected = before
+
+    # The bound keys set a fresh model of the type
+    else:
+        expected = copy.deepcopy(before)
+        expected.setDistortionType(dist_type)
+
+        assert pt.dist_type_index == pt.platepar.distortion_type_list.index(dist_type)
+
+    # No coefficient and no extinction edits by the plain digit keys
+    assert pt.platepar.distortion_type == expected.distortion_type
+    for name in ("x_poly_fwd", "x_poly_rev", "y_poly_fwd", "y_poly_rev"):
+        assert np.array_equal(getattr(pt.platepar, name), getattr(expected, name))
+    assert pt.platepar.extinction_scale == expected.extinction_scale
+
+
+def testHelpListsTheCtrlDigitDistortionTypes():
+    """ The keyboard reference of the Help lists the CTRL + digit distortion types in the order of the keys. """
+
+    from types import SimpleNamespace
+
+    import RMS.Routines.SkyFitHelp as SkyFitHelp
+
+    # The page of the SkyFit shortcuts
+    page = SkyFitHelp._topic_shortcuts_skyfit(SimpleNamespace(ctrl_label="CTRL"))
+
+    # CTRL + 1..N, with the two poly3 types and the odd radial orders
+    names = [name for _, name in SF.CTRL_DIGIT_DISTORTION_TYPES]
+    assert "CTRL + 1..{:d}".format(len(names)) in page
+    assert names[:2] == ["poly3+radial", "poly3+radial3"]
+    assert names[2:] == ["radial{:d}-odd".format(order) for order in (3, 5, 7, 9)]
+    assert "poly3+radial, poly3+radial3, radial3/5/7/9" in page
