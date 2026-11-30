@@ -9,6 +9,7 @@
   other mode.
 - Opening the Help (Help menu, SHIFT + F1, the help buttons) set the tab directly without the tab change logic, so
   from the Mask tab the brush mode and the panning lock stayed on.
+- CTRL + Z on the Mask tab with no brush stroke to undo went on to the SkyFit shortcut and fitted the plate.
 
 The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI. The other tests run offscreen
 on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -171,6 +172,33 @@ def openMaskTab(pt):
     pt.tab.onTabBarClicked(mask_index)
 
 
+def pressKey(pt, monkeypatch, key, modifier=None):
+    """ Send a key press to the plate tool, with the given modifier held down.
+
+    Arguments:
+        pt: [PlateTool] The plate tool.
+        monkeypatch: [MonkeyPatch] Used to report the modifier, which keyPressEvent reads from the application.
+        key: [Qt.Key] Key to press.
+
+    Keyword arguments:
+        modifier: [Qt.KeyboardModifier] Modifier held down. None (default) for no modifier.
+    """
+
+    from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+
+    # No modifier by default
+    if modifier is None:
+        modifier = QtCore.Qt.KeyboardModifier.NoModifier
+
+    # keyPressEvent reads the modifiers from the application, not from the event
+    monkeypatch.setattr(QtWidgets.QApplication, "keyboardModifiers", staticmethod(lambda: modifier))
+    monkeypatch.setattr(QtWidgets.QApplication, "queryKeyboardModifiers", staticmethod(lambda: modifier))
+
+    # Press the key
+    event = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, modifier)
+    pt.keyPressEvent(event)
+
+
 def startBrush(pt):
     """ Turn the mask brush on the way its button does.
 
@@ -328,3 +356,32 @@ def testHelpFromMaskTabLeavesBrush(plateTool):
     assert not pt.mask_brush_mode
     assert not pt.brush_cursor.isVisible()
     assert pt.img_frame.panning_enabled
+
+
+###################################################################################################
+# KEYBOARD
+###################################################################################################
+
+def testCtrlZOnMaskTabNeverFits(plateTool, monkeypatch):
+    """ CTRL + Z on the Mask tab with no brush stroke to undo does not fit the plate. """
+
+    QtCore = pytest.importorskip("pyqtgraph").Qt.QtCore
+
+    pt = plateTool
+
+    # Note the fits instead of running them
+    fits = []
+    pt.fitPickedStars = lambda *args, **kwargs: fits.append(1)
+
+    # CTRL + Z on the Mask tab, nothing to undo
+    openMaskTab(pt)
+    pt.mask_brush_stroke_history = []
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier)
+
+    assert fits == []
+
+    # Off the Mask tab, CTRL + Z still fits the plate
+    pt.tab.showTab(pt.tab.indexOf(pt.tab.hist))
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier)
+
+    assert fits == [1]
