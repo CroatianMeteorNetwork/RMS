@@ -18854,13 +18854,15 @@ class PlateTool(QtWidgets.QMainWindow):
                 if self.img_handle.fripon_mode or self.img_handle.uwo_png_mode:
                     save_raw_times = True
 
-            # For UWO .vid files DFN data, don't normalize the time to the FPS, as the time is GPS-synced
-            if save_raw_times:
-                frame_time = frame_dt
-
-            # With the times of the frames, the time of the frame of the pick (and its row)
-            elif self.perFrameTimes():
+            # With the times of the frames, the time of the frame of the pick (and its row). This comes before the
+            #   raw times, so a UWO PNG or FRIPON sequence given a frame time file gets the rolling shutter delay of
+            #   the row like in FTPdetectinfo
+            if self.perFrameTimes():
                 frame_time = self.pickTime(frame, pick)
+
+            # For UWO .vid files DFN data, don't normalize the time to the FPS, as the time is GPS-synced
+            elif save_raw_times:
+                frame_time = frame_dt
             
             else:
                 

@@ -756,6 +756,32 @@ def test_skyfit2_ecsv_has_capture_times(tmp_path, deinterlace_order):
         assert abs((t - expected).total_seconds()) < 2e-6
 
 
+def test_skyfit2_ecsv_frame_times_before_raw_times(tmp_path):
+
+    # An image sequence whose images carry their own times (e.g. UWO PNG) but is timed from a frame time file: the
+    #   ECSV times are those of the file plus the rolling shutter delay of the row, as in FTPdetectinfo, not the raw
+    #   times of the images
+    skyfit2 = pytest.importorskip("Utils.SkyFit2")
+    handle = InputTypeVideo(writeTimelapse(tmp_path), makeConfig())
+    handle.input_type = "images"
+    handle.uwo_png_mode = True
+    handle.fripon_mode = False
+    config = makeConfig()
+    pt = makePlateTool(skyfit2, handle, config, -1)
+
+    assert skyfit2.PlateTool.saveECSV(pt)
+
+    ecsv_files = [f for f in os.listdir(str(tmp_path)) if f.endswith(".ecsv")]
+    with open(os.path.join(str(tmp_path), ecsv_files[0])) as f:
+        rows = [line for line in f if not line.startswith("#") and not line.startswith("datetime")]
+
+    times = [datetime.datetime.strptime(row.split(",")[0], "%Y-%m-%dT%H:%M:%S.%f") for row in rows]
+    expected = expectedPickTimes(config, -1)
+    assert len(times) == len(expected)
+    for t, exp in zip(times, expected):
+        assert abs((t - exp).total_seconds()) < 2e-6
+
+
 @pytest.mark.parametrize("deinterlace_order", [-2, -1])
 def test_skyfit2_ftpdetectinfo_has_capture_times(tmp_path, deinterlace_order):
 
