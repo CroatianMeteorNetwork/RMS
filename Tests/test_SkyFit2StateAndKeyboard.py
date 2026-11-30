@@ -1,5 +1,5 @@
 """
-Tests of loading SkyFit2 state files and of the keyboard shortcuts of the distortion type.
+Tests of loading SkyFit2 state files and of the keyboard edits of the platepar.
 
 - A state file saved by an older version of SkyFit2 (e.g. master) lacks the attributes and the config options added
   since, and crashed on load (e.g. AttributeError on platepar_modified or _show_calibration_dialog_on_start).
@@ -7,6 +7,8 @@ Tests of loading SkyFit2 state files and of the keyboard shortcuts of the distor
   left the brush painting with its button unchecked.
 - CTRL + 7 set a distortion type index past the end of the list (IndexError), and CTRL + 1 and CTRL + 2 also ran
   the plain 1 and 2 keys, which moved the X offset of the new distortion model by 0.5 px.
+- The keyboard edits of the platepar (WASD, Q/E, the scale, the digit keys) did not mark it as modified, so the
+  File Manager did not warn about the unsaved platepar when the station was changed.
 
 The tests run offscreen on a copy of the example station AU000A, and are skipped when Qt is not available.
 """
@@ -256,12 +258,61 @@ def testCtrlDigitDistortionShortcuts(plateTool, monkeypatch, digit, dist_type):
         expected.setDistortionType(dist_type)
 
         assert pt.dist_type_index == pt.platepar.distortion_type_list.index(dist_type)
+        assert pt.platepar_modified
 
     # No coefficient and no extinction edits by the plain digit keys
     assert pt.platepar.distortion_type == expected.distortion_type
     for name in ("x_poly_fwd", "x_poly_rev", "y_poly_fwd", "y_poly_rev"):
         assert np.array_equal(getattr(pt.platepar, name), getattr(expected, name))
     assert pt.platepar.extinction_scale == expected.extinction_scale
+
+
+@pytest.mark.parametrize("key_name", ["Key_W", "Key_A", "Key_S", "Key_D", "Key_Q", "Key_E", "Key_Up", "Key_Down",
+                                      "Key_1", "Key_4", "Key_5", "Key_8", "Key_9", "Key_G"])
+def testKeyboardEditMarksPlateparModified(plateTool, monkeypatch, key_name):
+    """ Keyboard edits of the platepar mark it as modified (unsaved in the File Manager). """
+
+    # Start from a saved platepar in the SkyFit mode
+    pt = plateTool
+    assert pt.mode == 'skyfit'
+    pt.platepar_modified = False
+
+    # G (equal aspect) is a radial model option
+    if key_name == "Key_G":
+        pt.platepar.setDistortionType("radial5-odd")
+
+    pressKey(pt, monkeypatch, getattr(QtCore.Qt.Key, key_name))
+
+    assert pt.platepar_modified
+
+
+@pytest.mark.parametrize("key_name, modifier_name", [("Key_M", "NoModifier"), ("Key_H", "NoModifier"),
+                                                      ("Key_Right", "NoModifier"), ("Key_Left", "NoModifier"),
+                                                      ("Key_Plus", "NoModifier"), ("Key_U", "ControlModifier"),
+                                                      ("Key_Space", "ShiftModifier")])
+def testKeyboardViewKeysKeepPlateparUnmodified(plateTool, monkeypatch, key_name, modifier_name):
+    """ Keys which do not edit the platepar do not mark it as modified, also those which derive RA/Dec again from
+        the pointing (the jump to the next star). """
+
+    # Start from a saved platepar
+    pt = plateTool
+    pt.platepar_modified = False
+
+    pressKey(pt, monkeypatch, getattr(QtCore.Qt.Key, key_name),
+             getattr(QtCore.Qt.KeyboardModifier, modifier_name))
+
+    assert not pt.platepar_modified
+
+
+def testPlateparFingerprintTolerance():
+    """ Float rounding and the 0/360 deg wrap are not changes of the platepar, a real nudge is. """
+
+    # Fingerprints which differ only in the azimuth
+    fingerprint = lambda az: ((az, 45.0, 10.0, 0.0, 14.5, "radial5-odd"), (np.zeros(3),))
+
+    assert not SF.PlateTool._plateparFingerprintsDiffer(fingerprint(359.9999999999999), fingerprint(0.0))
+    assert not SF.PlateTool._plateparFingerprintsDiffer(fingerprint(120.0), fingerprint(120.0 + 1e-13))
+    assert SF.PlateTool._plateparFingerprintsDiffer(fingerprint(120.0), fingerprint(120.001))
 
 
 def testHelpListsTheCtrlDigitDistortionTypes():

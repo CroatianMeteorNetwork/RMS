@@ -11483,7 +11483,107 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Star picking is handled in onMouseReleased to distinguish clicks from drags (panning)
 
+    def _plateparFingerprint(self):
+        """ Values of the platepar which the keyboard shortcuts edit, to tell whether a shortcut changed it.
+
+            The pointing is taken as the reference azimuth and altitude, which the edits change. RA/Dec are left
+            out, as keys which are not edits (e.g. the jump to the next star) derive them again from az/alt at the
+            image time. The reference time is left out too, as it follows the image.
+
+        Return:
+            [tuple] (scalars, polys), or None if there is no platepar.
+        """
+
+        # Nothing to note without a platepar
+        pp = getattr(self, 'platepar', None)
+        if pp is None:
+            return None
+
+        # Pointing, scale, rotation, extinction and the flags of the distortion model
+        scalars = tuple(getattr(pp, name, None) for name in (
+            'az_centre', 'alt_centre', 'pos_angle_ref', 'rotation_from_horiz', 'F_scale', 'extinction_scale',
+            'refraction', 'distortion_type', 'equal_aspect', 'asymmetry_corr', 'force_distortion_centre',
+            'decentering_corr', 'vignetting_coeff', 'vignetting_fixed'))
+
+        # Distortion coefficients (copies, the shortcuts edit the arrays in place)
+        polys = tuple(np.array(getattr(pp, name), dtype=np.float64) for name in (
+            'x_poly_fwd', 'x_poly_rev', 'y_poly_fwd', 'y_poly_rev'))
+
+        return scalars, polys
+
+
+    @staticmethod
+    def _plateparFingerprintsDiffer(before, after, tol=1e-9):
+        """ Compare two values of _plateparFingerprint, ignoring float rounding and the 0/360 deg wrap of angles
+            (e.g. by (x + 360) % 360).
+
+        Arguments:
+            before: [tuple] Fingerprint before.
+            after: [tuple] Fingerprint after.
+
+        Keyword arguments:
+            tol: [float] Tolerance of the float values (deg for the angles). 1e-9 by default.
+
+        Return:
+            [bool] True if the platepar was changed.
+        """
+
+        # Without a platepar on one side, only a platepar which appeared or disappeared is a change
+        if (before is None) or (after is None):
+            return before is not after
+
+        scalars_before, polys_before = before
+        scalars_after, polys_after = after
+
+        # Floats are equal within the tolerance, also across the 0/360 wrap; the rest must be identical
+        for a, b in zip(scalars_before, scalars_after):
+
+            if isinstance(a, float) and isinstance(b, float):
+
+                diff = abs(a - b)
+                if min(diff, abs(diff - 360.0)) > tol:
+                    return True
+
+            elif a != b:
+                return True
+
+        # The distortion coefficients must not change at all (the shortcuts change them by 0.01 or more)
+        for a, b in zip(polys_before, polys_after):
+            if (a.shape != b.shape) or (not np.allclose(a, b, rtol=0.0, atol=1e-15)):
+                return True
+
+        return False
+
+
     def keyPressEvent(self, event):
+        """ Handle the keyboard shortcuts, and mark the platepar as modified if a shortcut changed it.
+
+        Arguments:
+            event: [QKeyEvent] Key press event.
+        """
+
+        # Note the platepar before the shortcut, so every shortcut which edits it (WASD, Q/E, the scale, the
+        #   digit keys, the distortion type, the fits) marks it as unsaved. The spin boxes of the Fit Parameters
+        #   tab only mark the values edited in them, not the ones the shortcuts put in
+        platepar = getattr(self, 'platepar', None)
+        before = self._plateparFingerprint()
+
+        # Run the shortcut
+        self._handleKeyPress(event)
+
+        # Another platepar object means that a platepar was loaded, which is not an edit
+        if (platepar is not None) and (self.platepar is platepar):
+            if self._plateparFingerprintsDiffer(before, self._plateparFingerprint()):
+                self.platepar_modified = True
+                self.updateFileManagerButton()
+
+
+    def _handleKeyPress(self, event):
+        """ Run the keyboard shortcut of a key press (see keyPressEvent).
+
+        Arguments:
+            event: [QKeyEvent] Key press event.
+        """
 
         # Don't run shortcuts while typing in a text input (e.g. the Help search box). Escape is
         # still allowed through (it returns focus to the image).
