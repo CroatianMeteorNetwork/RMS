@@ -4371,6 +4371,9 @@ class PlateTool(QtWidgets.QMainWindow):
             self.image_navigation_slider.hide()
             self.image_navigation_label.hide()
 
+            # The manual reduction needs an image, changeMode enables the button once data is loaded
+            self.manualreduction_button.setDisabled(True)
+
         self.updateFileManagerButton()
 
         # Auto-open File Manager when starting empty
@@ -4390,6 +4393,13 @@ class PlateTool(QtWidgets.QMainWindow):
             new_mode [str]: either 'skyfit' or 'manualreduction'
 
         """
+
+        # The manual reduction works on the loaded images, so it cannot be entered without data (the mode would
+        #   be switched with half of the GUI failing on the missing image)
+        if (new_mode == 'manualreduction') and (not self.hasData()):
+            self.status_bar.showMessage("Load data before switching to the manual reduction")
+            return
+
         # Won't update image if not necessary
         if self.mode == new_mode:
             first_time = True

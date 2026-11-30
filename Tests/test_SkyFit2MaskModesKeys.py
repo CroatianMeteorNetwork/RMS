@@ -7,6 +7,8 @@
 - A mode switch reopened the old tab index, which is another tab after the tabs of the mode were rebuilt, without
   the tab change logic: from the Mask tab the brush mode, the brush cursor and the panning lock stayed on in the
   other mode.
+- The ManualReduction button was enabled on an empty start (no data), and pressing it raised on the missing image
+  and left the GUI half switched.
 - Opening the Help (Help menu, SHIFT + F1, the help buttons) set the tab directly without the tab change logic, so
   from the Mask tab the brush mode and the panning lock stayed on.
 - Changing the image on the Mask tab replaced the flat shown as the background of the mask editing with the image.
@@ -339,6 +341,28 @@ def testModeSwitchFromSkyFitOnlyTabUnlocksPanning(plateTool):
     assert pt.tab.currentWidget() is not pt.tab.mask
     assert pt.tab.index == pt.tab.currentIndex()
     assert pt.img_frame.panning_enabled
+
+
+def testManualReductionWithoutData(skyfit2, qapp, quietMessages, monkeypatch):
+    """ Without data the ManualReduction button is disabled and the manual reduction cannot be entered. """
+
+    # Start empty, without the File Manager which opens on an empty start
+    monkeypatch.setattr(skyfit2.PlateTool, "showCalibrationFilesDialog", lambda self, *args, **kwargs: None)
+    pt = skyfit2.PlateTool()
+    qapp.processEvents()
+
+    try:
+        assert not pt.hasData()
+        assert not pt.manualreduction_button.isEnabled()
+
+        # A switch to the manual reduction is refused, the mode stays SkyFit
+        pt.changeMode('manualreduction')
+        assert pt.mode == 'skyfit'
+
+    finally:
+        pt.close()
+        pt.deleteLater()
+        qapp.processEvents()
 
 
 def testHelpFromMaskTabLeavesBrush(plateTool):
