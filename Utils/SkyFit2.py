@@ -2156,9 +2156,117 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
 
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             paths = [cb.property("path") for cb in checkboxes if cb.isChecked()]
-            if paths:
+            if paths and self._confirmInstall(ftype, paths):
                 save_lm = (lm_checkbox is not None) and lm_checkbox.isChecked()
                 self._saveFile(ftype, paths, save_lm=save_lm)
+
+    def _maskFileName(self):
+        """ Name of the mask file the capture and the processing read (config mask_file). """
+
+        mask_file = getattr(getattr(self.plate_tool, 'config', None), 'mask_file', None)
+        if not mask_file:
+            return "mask.bmp"
+
+        return os.path.basename(mask_file)
+
+    def _isStationFolder(self, path):
+        """ Check whether a folder is a station folder, i.e. one the capture reads its files from.
+
+            A station folder holds the station's .config. A night folder also holds a copy of it, so the
+            data folder and anything under the RMS data directory don't count.
+
+        Arguments:
+            path: [str] Folder path.
+
+        Return:
+            [bool] True for a station folder.
+        """
+
+        pt = self.plate_tool
+        resolved = os.path.realpath(path)
+
+        if not os.path.isfile(os.path.join(resolved, ".config")):
+            return False
+
+        # The data folder (a night folder) is not a station folder
+        if pt.hasData() and (resolved == os.path.realpath(pt.dir_path)):
+            return False
+
+        # Nor is anything in the RMS data directory (captured and archived nights)
+        data_dir = getattr(pt.config, 'data_dir', None)
+        if data_dir:
+            data_dir = os.path.realpath(os.path.expanduser(data_dir))
+            if (resolved == data_dir) or resolved.startswith(data_dir + os.sep):
+                return False
+
+        return True
+
+    def _confirmInstall(self, ftype, paths):
+        """ Ask before a platepar or a mask is written into a station folder, as the capture uses it from then on.
+
+        Arguments:
+            ftype: [str] File type ("Platepar", "Mask", ...).
+            paths: [list] Target folders.
+
+        Return:
+            [bool] True to go ahead with the save.
+        """
+
+        if ftype == "Platepar":
+            file_name = self.plate_tool.config.platepar_name
+            what = "platepar"
+        elif ftype == "Mask":
+            file_name = self._maskFileName()
+            what = "mask"
+        else:
+            return True
+
+        station_paths = [path for path in paths if self._isStationFolder(path)]
+        if not station_paths:
+            return True
+
+        # List every folder to be written into (one per line, not wrapped) and say which ones the capture uses
+        lines = []
+        for path in paths:
+            dest = html.escape(self._shortenPath(path))
+            if path in station_paths:
+                lines.append("<li style=\"white-space:pre\"><b>{:s}</b> (station folder)</li>".format(dest))
+            else:
+                lines.append("<li style=\"white-space:pre\">{:s}</li>".format(dest))
+
+        message = (
+            "<p>The {what} will be saved as <b>{file}</b> into:</p><ul>{files}</ul>"
+            "<p>The capture and the processing use the {what} in the station folder: from the next capture "
+            "run on, all new data will be processed with this {what}. The {file} there now will be "
+            "replaced.</p><p>Save the {what}?</p>").format(what=what, files="".join(lines),
+                                                          file=html.escape(file_name))
+
+        return self._askInstall("Install {:s} into the station folder".format(what), message)
+
+    def _askInstall(self, title, message):
+        """ Show the question of _confirmInstall, wide enough for the file paths, with Cancel as the default.
+
+        Arguments:
+            title: [str] Window title.
+            message: [str] Question (rich text).
+
+        Return:
+            [bool] True if Save was pressed.
+        """
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle(title)
+        box.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        box.setText(message)
+        box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Save
+                               | QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+
+        # A message box is narrow by default, which would cut the paths
+        box.setStyleSheet("QLabel#qt_msgbox_label{min-width: 600px;}")
+
+        return box.exec() == QtWidgets.QMessageBox.StandardButton.Save
 
 
     def _addConfigPreview(self, layout):
@@ -2278,18 +2386,9 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
         for target_dir in target_dirs:
             if ftype == "Platepar":
                 try:
-                    # A platepar loaded from this folder is saved back into its own file (one picked from
-                    #   several .cal files must not overwrite the default one). Anything else (a new
-                    #   platepar, or one loaded from elsewhere, e.g. a backup) is saved under the config
-                    #   name, which is the one the night processing uses
-                    platepar_name = pt.config.platepar_name
-                    loaded_file = getattr(pt, 'platepar_file', None)
-                    loaded_base = os.path.basename(loaded_file) if loaded_file else ''
-                    if loaded_base and (os.path.realpath(os.path.dirname(loaded_file))
-                                        == os.path.realpath(target_dir)):
-                        platepar_name = loaded_base
-
-                    dest = os.path.join(target_dir, platepar_name)
+                    # Always saved under the name in the config, the one the capture and the processing
+                    #   read (saving back into a loaded file of another name is what Save platepar does)
+                    dest = os.path.join(target_dir, pt.config.platepar_name)
                     pt.platepar.write(dest, fmt=pt.platepar_fmt, fov=computeFOVSize(pt.platepar))
                     pt.platepar_modified = False
                     results.append("Platepar saved to: " + dest)
@@ -2338,7 +2437,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
 
             elif ftype == "Mask":
                 try:
-                    dest = os.path.join(target_dir, "mask.bmp")
+                    dest = os.path.join(target_dir, self._maskFileName())
                     if not cv2.imwrite(dest, mask_img):
                         raise IOError("the image could not be written")
                     last_mask_dest = dest
