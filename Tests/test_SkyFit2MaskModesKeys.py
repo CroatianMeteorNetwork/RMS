@@ -2,6 +2,8 @@
 
 - A mask of another size than the image was decomposed into polygons at the size of the file, while only the paint
   layer was resampled to the image, so the overlay, the saved mask and the mask of the star detection disagreed.
+- The editor treated the gray pixels of a mask as masked, while RMS only masks the pixels equal to 0, and Invert
+  also masked the holes of the masked regions (and simplified the result), so it was not an exact inversion.
 
 The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI.
 """
@@ -49,6 +51,7 @@ def maskEditor(skyfit2):
     class MaskEditor(object):
         loadMaskImage = PlateTool.loadMaskImage
         generateMaskImage = PlateTool.generateMaskImage
+        invertMaskPolygons = PlateTool.invertMaskPolygons
 
         # The GUI updates are not needed
         def updateMaskDisplay(self):
@@ -114,3 +117,42 @@ def testMaskOfTheImageSizeIsKept(maskEditor):
 
     assert np.array_equal(pt.generateMaskImage(), mask_img)
     assert np.array_equal(pt.mask.img, mask_img)
+
+
+def testGrayMaskPixelsAreUnmasked(maskEditor):
+    """ As in RMS, only the pixels equal to 0 are masked: the gray pixels of a mask are unmasked in the editor
+        and in the saved mask. """
+
+    pt = maskEditor
+
+    mask_img = np.full((IMG_HEIGHT, IMG_WIDTH), 255, dtype=np.uint8)
+    mask_img[10:60, 10:60] = 0
+    mask_img[100:150, 200:280] = 128
+    mask_img[120:130, 20:30] = 1
+
+    pt.loadMaskImage(mask_img)
+
+    expected = np.where(mask_img > 0, 255, 0).astype(np.uint8)
+    assert np.array_equal(pt.generateMaskImage(), expected)
+    assert np.array_equal(pt.mask.img == 0, mask_img == 0)
+
+
+def testInvertMaskIsExact(maskEditor):
+    """ Invert swaps the masked and the unmasked pixels exactly, also for a masked region with an unmasked hole
+        (e.g. the sky of an all-sky mask) with a masked island in it, and twice gives the mask back. """
+
+    pt = maskEditor
+
+    # A masked frame edge around an unmasked disc, with a masked tree in the disc
+    mask_img = np.zeros((IMG_HEIGHT, IMG_WIDTH), dtype=np.uint8)
+    cv2.circle(mask_img, (IMG_WIDTH//2, IMG_HEIGHT//2), 85, 255, -1)
+    cv2.rectangle(mask_img, (150, 140), (170, 175), 0, -1)
+
+    pt.loadMaskImage(mask_img)
+    assert np.array_equal(pt.generateMaskImage(), mask_img)
+
+    pt.invertMaskPolygons()
+    assert np.array_equal(pt.generateMaskImage(), 255 - mask_img)
+
+    pt.invertMaskPolygons()
+    assert np.array_equal(pt.generateMaskImage(), mask_img)

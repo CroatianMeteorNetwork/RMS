@@ -3005,6 +3005,58 @@ class GeoPoints(object):
             platepar, refraction_fraction=0.0)
 
 
+def decomposeMaskImage(mask_img):
+    """ Split a binary mask image into editable polygons and a paint layer with the pixels the polygons don't
+        reproduce (e.g. prior brush strokes, or boundary pixels lost to the approxPolyDP simplification), so
+        drawing both gives the mask image back exactly.
+
+    Arguments:
+        mask_img: [ndarray] Binary mask image (0 = masked, 255 = unmasked).
+
+    Return:
+        (polygons, paint_layer): [tuple] List of polygons as lists of (x, y) points, and the paint layer
+            (1 = masked, 2 = unmasked, 0 = as the polygons), None if the polygons reproduce the image.
+    """
+
+    polygons = []
+
+    # Find contours of masked (black, value=0) regions and convert to polygons.
+    # approxPolyDP reduces vertex count while keeping contour fidelity within epsilon.
+    inverted = cv2.bitwise_not(mask_img)
+    contours, _ = cv2.findContours(inverted, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    for contour in contours:
+        epsilon = 0.002*cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour, epsilon, True)
+        points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
+        if len(points) >= 3:
+            polygons.append(points)
+
+    # Detect raster residuals: pixels that differ between the original mask
+    # and what the simplified polygons would reproduce.  These arise from
+    # prior brush strokes or from boundary pixels rounded away by approxPolyDP.
+    # They are stored in the paint layer so they are preserved on next save.
+    polygon_mask = np.full_like(mask_img, 255)
+    for polygon in polygons:
+        pts = np.array(polygon, dtype=np.int32)
+        cv2.fillPoly(polygon_mask, [pts], 0)
+
+    img_height, img_width = mask_img.shape[:2]
+    paint_layer = np.zeros((img_height, img_width), dtype=np.uint8)
+
+    # Pixels masked in file but not covered by any polygon → paint (value=1)
+    paint_layer[(mask_img == 0) & (polygon_mask == 255)] = 1
+
+    # Pixels unmasked in file but inside a polygon → erase (value=2)
+    paint_layer[(mask_img == 255) & (polygon_mask == 0)] = 2
+
+    # No paint layer is needed if the polygons reproduce the image
+    if not np.any(paint_layer != 0):
+        paint_layer = None
+
+    return polygons, paint_layer
+
+
 # CatalogStar, GeoPoint, and PairedStars are now imported from RMS.Astrometry.StarClasses
 
 
@@ -7503,39 +7555,23 @@ class PlateTool(QtWidgets.QMainWindow):
                                     has_brush_strokes=self._hasBrushStrokes())
 
     def invertMaskPolygons(self):
-        """ Invert the current mask polygons using the mask image. """
+        """ Invert the current mask exactly: the mask image is inverted and converted to new polygons, with the
+            pixels the polygons don't reproduce in the paint layer. The brush undo history is dropped, as the
+            strokes are part of the new polygons and paint layer. """
 
         if self.img.data is None:
             return
 
-        # Generate current binary mask
-        current_mask_img = self.generateMaskImage()
+        # Invert the mask image (0 = masked, 255 = unmasked), so the masked and the unmasked pixels swap
+        #   exactly, including the holes of the masked regions and the brush strokes
+        inverted_mask_img = 255 - self.generateMaskImage()
 
-        # Find contours of the currently unmasked regions
-        # current_mask_img has 0 for masked, 255 for unmasked. 
-        # findContours finds the contours of regions with value 255.
-        contours, _ = cv2.findContours(current_mask_img, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-
-        self.mask_polygons = []
+        # Convert it to editable polygons, with the pixels the polygons don't reproduce in the paint layer
+        self.mask_polygons, self.mask_paint_layer = decomposeMaskImage(inverted_mask_img)
         self.mask_current_polygon = []
-
-        for contour in contours:
-            
-            # Approximate the contour to a polygon to reduce the number of vertices.
-            # epsilon is the maximum distance from contour to approximated contour.
-            epsilon = 0.002*cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, epsilon, True)
-            
-            # Extract the points into a flat list of (x, y) coordinate tuples
-            points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
-            
-            # Only add to mask polygons if it has at least 3 points (a valid polygon)
-            if len(points) >= 3:
-                self.mask_polygons.append(points)
 
         print(f"Mask inverted: {len(self.mask_polygons)} new polygon(s) created.")
 
-        self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
@@ -8116,39 +8152,17 @@ class PlateTool(QtWidgets.QMainWindow):
                     mask_width, mask_height, img_width, img_height))
                 mask_img = cv2.resize(mask_img, (img_width, img_height), interpolation=cv2.INTER_NEAREST)
 
-        # Find contours of masked (black, value=0) regions and convert to polygons.
-        # approxPolyDP reduces vertex count while keeping contour fidelity within epsilon.
-        inverted = cv2.bitwise_not(mask_img)
-        contours, _ = cv2.findContours(inverted, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # RMS masks only the pixels equal to 0 (see RMS.Routines.MaskImage.maskImage), so every other value is
+        #   unmasked (e.g. the gray pixels of a mask edited in an image editor)
+        mask_img = np.where(mask_img > 0, 255, 0).astype(np.uint8)
 
-        for contour in contours:
-            epsilon = 0.002 * cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, epsilon, True)
-            points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
-            if len(points) >= 3:
-                self.mask_polygons.append(points)
-
-        # Detect raster residuals: pixels that differ between the original mask
-        # and what the simplified polygons would reproduce.  These arise from
-        # prior brush strokes or from boundary pixels rounded away by approxPolyDP.
-        # They are stored in the paint layer so they are preserved on next save.
-        polygon_mask = np.full_like(mask_img, 255)
-        for polygon in self.mask_polygons:
-            pts = np.array(polygon, dtype=np.int32)
-            cv2.fillPoly(polygon_mask, [pts], 0)
-
-        img_height, img_width = mask_img.shape[:2]
-        paint_layer = np.zeros((img_height, img_width), dtype=np.uint8)
-
-        # Pixels masked in file but not covered by any polygon → paint (value=1)
-        paint_layer[(mask_img == 0) & (polygon_mask == 255)] = 1
-
-        # Pixels unmasked in file but inside a polygon → erase (value=2)
-        paint_layer[(mask_img == 255) & (polygon_mask == 0)] = 2
+        # Convert the masked regions to editable polygons, with the pixels the polygons don't reproduce in the
+        #   paint layer
+        self.mask_polygons, paint_layer = decomposeMaskImage(mask_img)
 
         # The undo history belongs to the previous mask, so it is always cleared on load
         self.mask_brush_stroke_history = []
-        if np.any(paint_layer != 0):
+        if paint_layer is not None:
             self.mask_paint_layer = paint_layer
             print(f"Loaded {len(self.mask_polygons)} polygon(s) + raster residuals from mask")
         else:
@@ -8158,7 +8172,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.setUndoEnabled(False)
         self.updateMaskDisplay()
 
-        # Rebuild the MaskStructure used by star detection from the raw pixel data
+        # Rebuild the MaskStructure used by star detection from the same mask image
         self.mask = MaskStructure(mask_img)
         print("Mask updated for star detection")
 
