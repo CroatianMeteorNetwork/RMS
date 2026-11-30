@@ -28,16 +28,17 @@ from RMS.Formats.ObservationSummary import OBSERVATION_DB_FILE_NAME, getLatestOb
 
 
 def readObservationRecords(config):
-    """ Read the last finalized night and the night being recorded from the observation summary database.
+    """ Read the last finalized night and the latest unfinished night from the observation summary database.
 
     Arguments:
         config: [Config] The station configuration (its data directory holds the database).
 
     Return:
-        (last_night, recording): [tuple]
+        (last_night, unfinished): [tuple]
             - last_night: [dict or None] The record of the last night whose summary was finalized.
-            - recording: [str or None] The night directory being recorded now (its summary is not finalized
-                yet), None if there is none.
+            - unfinished: [str or None] The latest night directory whose summary is not finalized yet (being
+                recorded or processed, or stopped before the end), None if there is none. This doesn't tell
+                whether the capture runs now.
         Both are None if there is no data yet or the database can't be read (e.g. locked by the capture).
     """
 
@@ -54,7 +55,7 @@ def readObservationRecords(config):
     except sqlite3.Error:
         return None, None
 
-    # The last finalized night, and the latest night if it is still being recorded
+    # The last finalized night, and the latest night if its summary is not finalized
     try:
         last_night = getLatestObservationRecord(conn, completed_only=True)
         latest = getLatestObservationRecord(conn)
@@ -63,12 +64,12 @@ def readObservationRecords(config):
     finally:
         conn.close()
 
-    recording = None
+    unfinished = None
     if (latest is not None) and ((last_night is None)
                                  or (latest.get('night_data_dir') != last_night.get('night_data_dir'))):
-        recording = latest.get('night_data_dir')
+        unfinished = latest.get('night_data_dir')
 
-    return last_night, recording
+    return last_night, unfinished
 
 
 def getLastNightReport(config):
@@ -138,7 +139,7 @@ def getCurrentStatus(config):
     return status
 
 
-def formatReport(config, record, status, recording=None):
+def formatReport(config, record, status, unfinished=None):
     """ Format the status report as text.
 
     Arguments:
@@ -147,8 +148,8 @@ def formatReport(config, record, status, recording=None):
         status: [dict] The current state (see getCurrentStatus).
 
     Keyword arguments:
-        recording: [str or None] The night directory being recorded now (see readObservationRecords). None by
-            default.
+        unfinished: [str or None] The latest night whose summary is not finalized (see readObservationRecords).
+            None by default.
 
     Return:
         [str] The report.
@@ -198,8 +199,8 @@ def formatReport(config, record, status, recording=None):
     # The current state of the station
     lines.append("Current state:")
 
-    if recording:
-        lines.append("  Recording now:          {:s}".format(os.path.basename(recording)))
+    if unfinished:
+        lines.append("  Unfinished night:       {:s} (summary not finalized yet)".format(os.path.basename(unfinished)))
 
     if status['disk_free_gb'] is not None:
         lines.append("  Disk free:              {:.1f} GB of {:.1f} GB ({:s})".format(
@@ -247,25 +248,25 @@ camera, next capture). Works over SSH, no display needed.""")
         """ Load the config and collect the report. """
 
         config = loadConfig(cml_args.config)
-        record, recording = readObservationRecords(config)
+        record, unfinished = readObservationRecords(config)
         status = getCurrentStatus(config)
 
-        return config, record, recording, status
+        return config, record, unfinished, status
 
     # With --json, keep stdout parseable: the config loading and the scheduling (e.g. the search for the next sunset
     #   in polar day) print messages, which go to stderr instead
     if cml_args.json:
         with contextlib.redirect_stdout(sys.stderr):
-            config, record, recording, status = _collect()
+            config, record, unfinished, status = _collect()
     else:
-        config, record, recording, status = _collect()
+        config, record, unfinished, status = _collect()
 
 
     ### Print the report ###
 
     if cml_args.json:
-        print(json.dumps({'station_id': config.stationID, 'last_night': record, 'recording': recording,
+        print(json.dumps({'station_id': config.stationID, 'last_night': record, 'unfinished_night': unfinished,
                           'current': status}, indent=4, sort_keys=True, default=str))
 
     else:
-        print(formatReport(config, record, status, recording=recording))
+        print(formatReport(config, record, status, unfinished=unfinished))

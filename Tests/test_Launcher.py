@@ -219,9 +219,9 @@ def test_locked_database_gives_no_night(tmp_path):
     writer.close()
 
 
-def test_night_being_recorded_does_not_replace_last_night(tmp_path):
-    """ The night being recorded (its summary not finalized yet) is not the last night: the last finalized night is
-        reported, and the recording one is named separately. """
+def test_unfinished_night_does_not_replace_last_night(tmp_path):
+    """ A night whose summary is not finalized yet (being recorded or processed, or stopped early) is not the last
+        night: the last finalized night is reported, and the unfinished one is named separately. """
 
     db_path = os.path.join(str(tmp_path), ObservationSummary.OBSERVATION_DB_FILE_NAME)
     table, night_col = ObservationSummary.OBSERVATIONS_TABLE_NAME, ObservationSummary.NIGHT_DATA_DIR_COL
@@ -232,15 +232,15 @@ def test_night_being_recorded_does_not_replace_last_night(tmp_path):
     conn.commit()
     conn.close()
 
-    last_night, recording = StationStatus.readObservationRecords(_config(tmp_path))
+    last_night, unfinished = StationStatus.readObservationRecords(_config(tmp_path))
     assert last_night[night_col] == 'XX0001_20261129_224300_000000'
     assert last_night['total_fits'] == '950'
-    assert recording == 'XX0001_20261130_224300_000000'
+    assert unfinished == 'XX0001_20261130_224300_000000'
 
     text = StationStatus.formatReport(_config(tmp_path), last_night, {
         'disk_free_gb': None, 'disk_total_gb': None, 'camera_ip': None, 'camera_reachable': None,
-        'next_capture_start': None, 'next_capture_duration_hrs': None}, recording=recording)
-    assert "Recording now:          XX0001_20261130_224300_000000" in text
+        'next_capture_start': None, 'next_capture_duration_hrs': None}, unfinished=unfinished)
+    assert "Unfinished night:       XX0001_20261130_224300_000000" in text
 
 
 def test_json_stays_parseable_with_scheduling_messages(tmp_path, monkeypatch, capsys):
