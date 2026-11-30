@@ -1,5 +1,7 @@
 """ Tests of the SkyFit2 fits, the star detection tuning, the temporary catalogs and the state files.
 
+- The test of the quick alignment with the config LM (SHIFT + Q) aligned at the time of the first frame of the FF
+  file, not at the time of the image which the quick alignment it simulates uses.
 - A radial model fitted to fewer stars than its distortion needs changed nothing, and SkyFit2 did not say that only
   the pointing could be fitted.
 - The band ratio fit left out all saturated and variable stars without the fallback of the photometry fit, so with
@@ -167,6 +169,25 @@ def testFitWithTooFewStarsForDistortionSaysSo(skyfit2, plateTool):
     pt.fitPickedStars()
 
     assert "Only the pointing was fitted" in pt.status_bar.currentMessage()
+
+
+def testConfigLMQuickAlignUsesImageTime(skyfit2, plateTool, monkeypatch):
+    """ The quick alignment test with the config LM aligns at the time of the image, as tryQuickAlignment does. """
+
+    pt = plateTool
+
+    # Note the times the alignment is called with
+    calls = []
+
+    def _align(config, platepar, calstars_time, detected_stars, **kwargs):
+        calls.append(list(calstars_time))
+        return platepar, config.catalog_mag_limit
+
+    monkeypatch.setattr(skyfit2, "alignPlatepar", _align)
+
+    pt.testQuickAlignWithConfigMagLimit()
+
+    assert calls == [list(pt.img_handle.currentTime())]
 
 
 ###################################################################################################

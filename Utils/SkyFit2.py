@@ -14209,15 +14209,9 @@ class PlateTool(QtWidgets.QMainWindow):
                 0 if detected_stars is None else len(detected_stars)), flush=True)
             return
 
-        # Get time for current image
-        if hasattr(self.img_handle, 'currentFrameTime'):
-            calstars_time = list(self.img_handle.currentFrameTime(dt_obj=False))
-            if len(calstars_time) == 6:
-                calstars_time.append(0)
-        else:
-            calstars_time = list(jd2Date(self.img_handle.currentTime(), dt_obj=False))
-            if len(calstars_time) == 6:
-                calstars_time.append(0)
+        # Get the time of the current image, the same as tryQuickAlignment (the time of the image, not the time of
+        #   the first frame of the chunk)
+        calstars_time = list(self.img_handle.currentTime())
 
         print("  Detected stars: {}".format(len(detected_stars)), flush=True)
         print("  Image time: {}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(*calstars_time[:6]), flush=True)
