@@ -227,6 +227,41 @@ def addRequiredColumns(conn, d):
 
     return set(getColumns(conn))
 
+def getLatestObservationRecord(conn, completed_only=False):
+    """Get the most recent observation summary record from the database.
+
+    Arguments:
+        conn: connection to database.
+
+    Keyword arguments:
+        completed_only: [bool] Only a night whose summary was finalized (its total_fits is set at the end of the
+            night, see finalizeObservationSummary), not the night being recorded. False by default.
+
+    Return:
+        [dict or None] The latest record as a column name -> value dict, or None if there is none.
+    """
+
+    # The latest night, the one being recorded included unless only finalized nights are asked for. A database
+    #   without the column of the finalized summary has no finalized night
+    where = ""
+    if completed_only:
+        if "total_fits" not in getColumns(conn):
+            return None
+        where = " WHERE total_fits IS NOT NULL AND total_fits != ''"
+
+    cursor = conn.execute(
+        f"SELECT * FROM {OBSERVATIONS_TABLE_NAME}{where} ORDER BY {NIGHT_DATA_DIR_COL} DESC LIMIT 1")
+
+    row = cursor.fetchone()
+
+    if row is None:
+        return None
+
+    columns = [description[0] for description in cursor.description]
+
+    return dict(zip(columns, row))
+
+
 def storeDictInDB(conn, d, debug=False):
     """Store the dict d in the observation summary database, create new columns if needed.
 
