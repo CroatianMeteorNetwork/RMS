@@ -104,6 +104,7 @@ def _settingsTool(override_enabled, override_data):
     pt.getDetectedStars = lambda: skyfit2.PlateTool.getDetectedStars(pt)
     pt.activeStarFitSettings = lambda: skyfit2.PlateTool.activeStarFitSettings(pt)
     pt.calstarsStarFitSettings = lambda: skyfit2.PlateTool.calstarsStarFitSettings(pt)
+    pt.limitingMagnitudeRawImage = lambda img: (None, None, None)
     pt.limitingMagnitudeMaskKey = lambda img: skyfit2.PlateTool.limitingMagnitudeMaskKey(pt, img)
 
     return skyfit2, pt
@@ -133,9 +134,9 @@ def test_noise_factor_measured_with_the_settings_of_the_detections(monkeypatch):
     def fakeFactor(img, sigma, segment_radius, **kwargs):
         calls.append((segment_radius, kwargs['roundness_threshold'], kwargs['max_feature_ratio'],
                       kwargs['gamma']))
-        return 1.5, None
+        return {'noise_factor': 1.5}
 
-    monkeypatch.setattr(skyfit2, "extractorNoiseFactor", fakeFactor)
+    monkeypatch.setattr(skyfit2, "extractorNoise", fakeFactor)
     img = np.zeros((50, 60))
 
     assert skyfit2.PlateTool.limitingMagnitudeNoiseFactor(pt, img, 2.5) == 1.5
@@ -164,9 +165,9 @@ def test_noise_factor_measured_again_for_another_mask(monkeypatch):
     def fakeFactor(img, sigma, segment_radius, **kwargs):
         mask = kwargs['mask']
         masks.append(None if mask is None else mask.img.copy())
-        return results[len(masks) - 1], None
+        return {'noise_factor': results[len(masks) - 1]}
 
-    monkeypatch.setattr(skyfit2, "extractorNoiseFactor", fakeFactor)
+    monkeypatch.setattr(skyfit2, "extractorNoise", fakeFactor)
     img = np.zeros((50, 60))
 
     # A mask which leaves no room: no factor

@@ -557,13 +557,52 @@ def test_failures(nights, tmp_path, caplog):
     with pytest.raises(ValueError):
         jointDistortionFit(dirs, start, few, n_iter=1, nproc=1)
 
-    # The SNR of all stars (50) below the minimum: no night is used, and the warning says why
+    # The SNR of all stars (50) below the minimum of their CALSTARS files (the older version, without the SNR
+    #   header line): no night is used, and the warning says why
     with caplog.at_level(logging.WARNING, logger="rmslogger"):
-        assert readNights(dirs, config, snr_min=60) == []
+        assert readNights(dirs, config, snr_min=60, snr_min_v1=60) == []
         with pytest.raises(ValueError):
-            jointDistortionFit(dirs, start, config, n_iter=1, snr_min=60, nproc=1)
-    assert any('SNR' in record.getMessage() and 'older CALSTARS' in record.getMessage()
-               for record in caplog.records)
+            jointDistortionFit(dirs, start, config, n_iter=1, snr_min=60, snr_min_v1=60, nproc=1)
+    assert any('SNR >= 60.0' in record.getMessage() for record in caplog.records)
+
+
+def test_snr_min_by_the_version_of_the_calstars(nights, tmp_path):
+    """ The minimum SNR of a night is the one of the version of its CALSTARS files: the S/N against the sky (with
+        the SNR header line) takes snr_min, the older S/N of the CCD equation takes snr_min_v1. """
+
+    config, truth, start, dirs, pointings = nights
+
+    # The stars of a night (all of SNR 50), written in an older file and in a file with the S/N against the sky
+    star_list, _ = CALSTARS.readCALSTARS(dirs[0], "CALSTARS_XX0001.txt")
+    dir_v1 = str(tmp_path/"night_v1")
+    dir_v2 = str(tmp_path/"night_v2")
+    os.makedirs(dir_v1)
+    os.makedirs(dir_v2)
+    CALSTARS.writeCALSTARS(star_list, dir_v1, "CALSTARS_XX0001.txt", "XX0001", truth.Y_res, truth.X_res)
+    CALSTARS.writeCALSTARS(star_list, dir_v2, "CALSTARS_XX0001.txt", "XX0001", truth.Y_res, truth.X_res,
+                           snr_noise={'noise_factor': 2.0, 'flux_floor': 0.05})
+    assert JointDistortionFit.calstarsSNRVersion(dir_v1) == 1
+    assert JointDistortionFit.calstarsSNRVersion(dir_v2) == CALSTARS.SNR_VERSION
+
+    # A minimum of 60 on the new scale and 40 on the old one keeps the older night only, and the other way round
+    kept = readNights([dir_v1, dir_v2], config, snr_min=60, snr_min_v1=40)
+    assert [night['dir'] for night in kept] == [dir_v1]
+    assert kept[0]['snr_min'] == 40
+    kept = readNights([dir_v1, dir_v2], config, snr_min=40, snr_min_v1=60)
+    assert [night['dir'] for night in kept] == [dir_v2]
+    assert kept[0]['snr_min'] == 40
+
+    # Neither night kept: the error gives both minimums
+    with pytest.raises(ValueError, match=r"SNR >= 60.0, >= 70.0 in older CALSTARS files"):
+        jointDistortionFit([dir_v1, dir_v2], start, config, snr_min=60, snr_min_v1=70, nproc=1)
+
+    # The report gives the minimum of the nights with older files
+    report = {'distortion_type': 'radial3-odd', 'nights': [dir_v1, dir_v2], 'held_out': [], 'chunks': 10,
+              'match_radius': 1.0, 'lim_mag': 6.0, 'snr_min': 15.0, 'snr_min_v1': 10.0,
+              'snr_min_nights': [10.0, 15.0], 'iterations': [{'iteration': 0, 'stats': None, 'recalibrated': 0}],
+              'night_stats': []}
+    header = JointDistortionFit.formatReport(report).split('\n')[1]
+    assert 'SNR >= 15.0 (10.0 for 1 nights with older CALSTARS files)' in header
 
 
 def test_held_out_numpy_and_missing_dirs(caplog):

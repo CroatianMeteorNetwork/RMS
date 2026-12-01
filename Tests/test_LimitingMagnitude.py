@@ -99,9 +99,9 @@ def recordExcludeMask(module, records):
 
     orig = module.limitingMagnitudeExcludeMask
 
-    def record(snr_arr, saturated=None):
+    def record(snr_arr, saturated=None, **kwargs):
         records.append(np.array(snr_arr, dtype=np.float64))
-        return orig(snr_arr, saturated=saturated)
+        return orig(snr_arr, saturated=saturated, **kwargs)
 
     return record
 
@@ -251,15 +251,13 @@ def starGrid(shape, spacing, intens, seed):
     return [(x, y, i) for (x, y), i in zip(places, intens)]
 
 
-def fitStars(img, stars, seed=0):
-    """ Measure stars with the star extractor's fit (ExtractStars.fitPSF) from within half a pixel of their place.
+def fitStars(img, stars):
+    """ Measure stars with the star extractor's fit (ExtractStars.fitPSF) from where the star detection would
+        start them (SkyNoise.detectionStart).
 
     Arguments:
         img: [ndarray] The image.
         stars: [list] (x, y, intensity) of each star.
-
-    Keyword arguments:
-        seed: [int] Seed of the starting positions.
 
     Return:
         (x, y, intens, fwhm, true_intens): [tuple of ndarrays] The fitted stars found at their place, and their
@@ -268,11 +266,13 @@ def fitStars(img, stars, seed=0):
 
     from RMS.ExtractStars import fitPSF
 
-    # Fit all stars from starting positions within half a pixel
-    rng = np.random.default_rng(seed)
+    from RMS.Routines.SkyNoise import detectionStart
+
+    # Fit all stars from where the star detection would start them
     img = img.astype(np.float32)
-    x_init = [x + rng.uniform(-0.5, 0.5) for x, _, _ in stars]
-    y_init = [y + rng.uniform(-0.5, 0.5) for _, y, _ in stars]
+    starts = [detectionStart(img, x, y) for x, y, _ in stars]
+    x_init = [x for x, _ in starts]
+    y_init = [y for _, y in starts]
     x_arr, y_arr, _, intens, sigma_y, sigma_x, _, _, _ = fitPSF(img, np.median(img), x_init, y_init)
 
     # Match the fitted stars to the true ones (within 2 px)
@@ -325,7 +325,8 @@ def testBackgroundLimitedSNRAgreesWithTheScatterOfStars(correlated):
 
 def testBackgroundLimitedSNRSkyLevelAndMissingValues():
     """ The S/N does not depend on the background level (the S/N of the CALSTARS files does), a star without a
-        FWHM gets the median FWHM, and a star off the image has no S/N. """
+        FWHM gets the median FWHM, a star on a sky of one value the median scatter of the sky, and a star off
+        the image has no S/N. """
 
     from RMS.Routines.SkyNoise import backgroundLimitedSNR
 
@@ -349,6 +350,14 @@ def testBackgroundLimitedSNRSkyLevelAndMissingValues():
                                        list(intens_arr) + [100], fwhm_arr + [fwhm], noise_factor=1.0)
     assert np.allclose(snr_no_fwhm[:-1], snr)
     assert np.isnan(snr_no_fwhm[-1])
+
+    # A star whose sky is of one value (a quiet camera) gets the median scatter of the sky of the others
+    flat_sky = img.copy()
+    x_last, y_last = int(x_arr[-1]), int(y_arr[-1])
+    flat_sky[y_last - 20:y_last + 21, x_last - 20:x_last + 21] = 50.0
+    snr_flat = backgroundLimitedSNR(flat_sky, x_arr, y_arr, intens_arr, [fwhm]*len(stars), noise_factor=1.0)
+    assert np.all(np.isfinite(snr_flat))
+    assert np.allclose(snr_flat[:-1], snr[:-1])
 
     # Without room for the empty places the noise cannot be measured, and no S/N is given
     assert np.all(np.isnan(backgroundLimitedSNR(img[:40, :40], [20], [20], [100], [fwhm])))

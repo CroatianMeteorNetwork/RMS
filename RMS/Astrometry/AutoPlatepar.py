@@ -179,7 +179,39 @@ def scoreFrameDistribution(star_data, img_width, img_height, n_grid=4):
     return score, details
 
 
-def scoreFrameQuality(star_data, min_stars=10, max_stars=200, penalty_stars=None):
+# The mean S/N of the unsaturated stars of a frame at which the S/N part of its score is full: by the version of the
+#   S/N of the CALSTARS file (CALSTARS.readCALSTARSSNRInfo; the S/N against the sky of version 2 is 2-5 times the
+#   S/N of the CCD equation of the older files)
+SNR_SCORE_FULL = {1: 10.0, 2: 30.0}
+
+
+def snrScoreFull(dir_path, calstars_file=None):
+    """ The mean S/N of a frame at which the S/N part of its score is full, by the version of the S/N of the
+        CALSTARS file.
+
+    Arguments:
+        dir_path: [str] Directory with the CALSTARS file.
+
+    Keyword arguments:
+        calstars_file: [str] Name of the CALSTARS file. None by default: the first one in the directory.
+
+    Return:
+        [float] The mean S/N (SNR_SCORE_FULL).
+    """
+
+    # The CALSTARS file of the directory
+    if calstars_file is None:
+        names = sorted(name for name in os.listdir(dir_path) if ('CALSTARS' in name) and name.endswith('.txt'))
+        calstars_file = names[0] if names else None
+
+    # Its version, the older one if it can't be read
+    info = CALSTARS.readCALSTARSSNRInfo(dir_path, calstars_file) if calstars_file is not None else None
+    version = info['version'] if info is not None else 1
+
+    return SNR_SCORE_FULL.get(version, SNR_SCORE_FULL[1])
+
+
+def scoreFrameQuality(star_data, min_stars=10, max_stars=200, penalty_stars=None, snr_full=SNR_SCORE_FULL[1]):
     """
     Score a frame's star quality based on SNR, saturation, and count.
 
@@ -190,6 +222,8 @@ def scoreFrameQuality(star_data, min_stars=10, max_stars=200, penalty_stars=None
 
     Keyword arguments:
         penalty_stars: [int or None] Star count above which over-count penalty begins. Defaults to max_stars.
+        snr_full: [float] The mean S/N at which the S/N part of the score is full, by the version of the S/N of
+            the CALSTARS file (see snrScoreFull). 10 by default (the older S/N).
 
     Returns:
         score: [float] Quality score (0-1, higher is better)
@@ -217,7 +251,7 @@ def scoreFrameQuality(star_data, min_stars=10, max_stars=200, penalty_stars=None
     else:
         mean_snr = np.mean(snr)
 
-    snr_score = min(mean_snr/10.0, 1.0)
+    snr_score = min(mean_snr/snr_full, 1.0)
 
     if penalty_stars is None:
         penalty_stars = max_stars
@@ -252,7 +286,8 @@ def scoreFrameQuality(star_data, min_stars=10, max_stars=200, penalty_stars=None
     return score, details
 
 
-def selectBestFrame(calstars, img_width, img_height, min_stars=10, max_stars=200, verbose=False):
+def selectBestFrame(calstars, img_width, img_height, min_stars=10, max_stars=200, verbose=False,
+        snr_full=SNR_SCORE_FULL[1]):
     """
     Select the best frame from CALSTARS data based on star distribution and quality.
 
@@ -263,6 +298,8 @@ def selectBestFrame(calstars, img_width, img_height, min_stars=10, max_stars=200
         min_stars: [int] Minimum number of stars for a valid frame
         max_stars: [int] Star count at which count_score reaches 1.0
         verbose: [bool] Print detailed scoring info
+        snr_full: [float] The mean S/N at which the S/N part of the score is full (see snrScoreFull). 10 by
+            default (the older S/N).
 
     Returns:
         best_ff: [str] Filename of the best frame (or None if no valid frames)
@@ -284,7 +321,7 @@ def selectBestFrame(calstars, img_width, img_height, min_stars=10, max_stars=200
 
         dist_score, dist_details = scoreFrameDistribution(star_data, img_width, img_height)
         qual_score, qual_details = scoreFrameQuality(
-            star_data, min_stars, max_stars, penalty_stars=penalty_stars)
+            star_data, min_stars, max_stars, penalty_stars=penalty_stars, snr_full=snr_full)
 
         if qual_details.get('valid', False):
             combined_score = 0.5 * dist_score + 0.5 * qual_score
@@ -621,7 +658,7 @@ def autoFitPlatepar(dir_path, config, catalog_stars, platepar_template=None,
         best_ff, best_score, all_scores = selectBestFrame(
             calstars, img_width, img_height,
             min_stars=10, max_stars=200,
-            verbose=verbose
+            verbose=verbose, snr_full=snrScoreFull(dir_path, calstars_file)
         )
 
         if best_ff is None:
