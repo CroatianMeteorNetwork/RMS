@@ -138,7 +138,7 @@ LOGGER_PROBLEM_KEYS = ("log records were dropped", "Logging pipeline restarted b
 # Every text the log messages are looked at for: one search for all of them first skips the many other messages
 LOG_KEYS_RE = re.compile("|".join(re.escape(key) for key in
     [key for key, _ in LOG_PHASES] + list(CAMERA_PROBLEM_KEYS) + list(LOGGER_PROBLEM_KEYS)
-    + [CAMERA_RECONNECT_KEY, WATCHDOG_RESTART_KEY, "Data directory:", "Buffer fill:", "Compression time:",
+    + [CAMERA_RECONNECT_KEY, WATCHDOG_RESTART_KEY, "Data directory:", "New data directory:", "Buffer fill:", "Compression time:",
        "Saving time:", "Detected stars:", " detected meteors:", "Upload successful", "Uploading failed",
        "Exception during SFTP upload", "Failed to open SFTP connection", "SSH connection failed", "Upload delayed",
        "GB for next night", "Traceback (most recent call last)"]))
@@ -585,8 +585,9 @@ class LogTail(object):
                 self.phase_time = line_time
                 break
 
-        # The night directory of the capture (only its name: the screen may run on a copy of the data)
-        if msg.startswith("Data directory:"):
+        # The night directory of the capture (only its name: the screen may run on a copy of the data). A
+        #   continuous capture moves on to the next night's directory without a restart
+        if msg.startswith("Data directory:") or msg.startswith("New data directory:"):
             self.data_dir_name = os.path.basename(msg.split(":", 1)[1].strip().rstrip("/\\"))
 
         # The capture window

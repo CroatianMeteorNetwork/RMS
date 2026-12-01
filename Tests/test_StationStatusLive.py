@@ -301,6 +301,20 @@ def _render(config, paths, width=80, height=24, now=NOW, **kwargs):
 
 ### The log ###
 
+def test_log_follows_the_next_night_of_a_continuous_capture(tmp_path):
+    """ A continuous capture moves on to the next night's directory without a restart ("New data directory"): the
+        log gives the new directory. """
+
+    new_name = "{:s}_20261201_210000_000000".format(STATION)
+    extra = [(NOW - datetime.timedelta(minutes=1), "INFO", "StartCapture",
+              "New data directory: /home/rms/RMS_data/CapturedFiles/{:s}".format(new_name))]
+    config, paths = makeStation(tmp_path, log_extra=extra)
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+
+    assert tail.data_dir_name == new_name
+
+
 def test_log_phase_events_and_counts(tmp_path):
     """ The log gives the phase, the capture window, the camera and upload events and the counts since the program
         start; the log of another tool in the same folder is not followed. """
