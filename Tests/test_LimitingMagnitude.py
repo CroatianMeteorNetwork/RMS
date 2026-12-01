@@ -932,3 +932,47 @@ def testSkyFitRedetectionKeepsItsSettings(plateTool):
     # The automatic pairs made now are tagged with the settings of the re-detection
     obj = pt.tagDetectedStarPair(SF.CatalogStar(10.0, 20.0, 3.0))
     assert tuple(obj.star_fit_settings) == settings
+
+
+def testSkyFitCalstarsSettingsKeptWhenTheConfigChanges(plateTool):
+    """ The settings of the star fit of the CALSTARS stars are those of the config they were loaded with: writing
+        new star detection settings into the config (File Manager save), loading another config (File Manager)
+        or switching the re-detection on and off does not change them, and the gamma of the CALSTARS is restored
+        when the re-detection is switched off; loading the CALSTARS again takes the settings of the config. """
+
+    SF, pt = plateTool
+    import RMS.ConfigReader as cr
+
+    # The settings when the CALSTARS were loaded
+    loaded = (pt.config.segment_radius, pt.config.roundness_threshold, pt.config.max_feature_ratio,
+              pt.config.gamma)
+    assert tuple(pt.calstars_star_fit_settings) == loaded
+    assert tuple(pt.activeStarFitSettings()) == loaded
+
+    # The File Manager writes the star detection settings into the loaded config
+    pt.config.segment_radius = loaded[0] + 3
+    pt.config.roundness_threshold = 0.2
+    pt.config.max_feature_ratio = 0.95
+    assert tuple(pt.activeStarFitSettings()) == loaded
+    assert tuple(pt.tagDetectedStarPair(SF.CatalogStar(10.0, 20.0, 3.0)).star_fit_settings) == loaded
+
+    # Another config loaded by the File Manager, with another gamma
+    config_path = os.path.join(pt.dir_path, '.config')
+    new_config = cr.parse(config_path)
+    new_config.gamma = 0.7
+    pt.config = new_config
+    assert tuple(pt.activeStarFitSettings()) == loaded
+
+    # The re-detection switched on with another gamma and off again: the CALSTARS gamma is restored
+    pt.override_gamma = 0.6
+    pt.toggleStarDetectionOverride()
+    assert pt.config.gamma == 0.6
+    pt.toggleStarDetectionOverride()
+    assert pt.config.gamma == loaded[3]
+    assert tuple(pt.activeStarFitSettings()) == loaded
+
+    # Loading the CALSTARS again takes the settings of the config of that time
+    pt.config.segment_radius = 6
+    pt.loadCalstars()
+    assert tuple(pt.calstars_star_fit_settings) == (6, pt.config.roundness_threshold,
+                                                    pt.config.max_feature_ratio, pt.config.gamma)

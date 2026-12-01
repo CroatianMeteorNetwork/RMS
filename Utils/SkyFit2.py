@@ -3338,7 +3338,10 @@ class PlateTool(QtWidgets.QMainWindow):
         self.override_segment_radius = 4
         self.override_max_feature_ratio = 0.8
         self.override_roundness_threshold = 0.5
-        self._original_config_gamma = None  # Store original config gamma for restoration
+        # The settings of the star fit the CALSTARS stars were extracted with (segment_radius,
+        #   roundness_threshold, max_feature_ratio, gamma): those of the config when the CALSTARS were loaded,
+        #   kept apart from the config, which the Star Detection tab and the File Manager change
+        self.calstars_star_fit_settings = None
 
         # Mask drawing state
         self.mask_draw_mode = False
@@ -4726,7 +4729,7 @@ class PlateTool(QtWidgets.QMainWindow):
     # Attributes reset by _resetStationState, and restored by changeStation if the new station fails
     STATION_STATE_ATTRIBUTES = (
         'catalog_lm_tuned', 'tuned_cat_lim_mag', 'star_detection_override_enabled',
-        'star_detection_override_data', 'star_detection_override_settings', '_original_config_gamma',
+        'star_detection_override_data', 'star_detection_override_settings', 'calstars_star_fit_settings',
         'first_platepar_fit',
         'flat_struct', 'flat_source_path', 'dark', 'dark_source_path',
         'flat_image_data', 'mask_use_flat_background', 'mask_source_path',
@@ -4809,11 +4812,12 @@ class PlateTool(QtWidgets.QMainWindow):
         if hasattr(self, 'tuned_cat_lim_mag'):
             del self.tuned_cat_lim_mag
 
-        # Star detection overrides (re-detected stars per FF file and the gamma they were made with)
+        # Star detection overrides (re-detected stars per FF file and the settings they were made with), and the
+        #   settings of the CALSTARS stars (set again when the CALSTARS of the new station are loaded)
         self.star_detection_override_enabled = False
         self.star_detection_override_data = {}
         self.star_detection_override_settings = {}
-        self._original_config_gamma = None
+        self.calstars_star_fit_settings = None
         if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
             self.tab.star_detection.use_override_checkbox.setChecked(False)
             self.tab.star_detection.updateStatus(False)
@@ -5868,9 +5872,6 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Update both platepar.gamma and config.gamma to match the detection source
         if self.star_detection_override_enabled:
-            # Store original config gamma before overriding
-            if self._original_config_gamma is None:
-                self._original_config_gamma = getattr(self.config, 'gamma', 1.0)
 
             # Using override detections - use override gamma everywhere
             if self.platepar is not None:
@@ -5878,12 +5879,12 @@ class PlateTool(QtWidgets.QMainWindow):
             self.config.gamma = self.override_gamma
             print(f"Switched to override detections (gamma={self.override_gamma:.3f})")
         else:
-            # Using original CALSTARS - restore original gamma
-            if self._original_config_gamma is not None:
-                if self.platepar is not None:
-                    self.platepar.gamma = self._original_config_gamma
-                self.config.gamma = self._original_config_gamma
-                print(f"Switched to original CALSTARS (gamma={self._original_config_gamma:.3f})")
+            # Using original CALSTARS - restore the gamma they were extracted with
+            calstars_gamma = self.calstarsStarFitSettings()[3]
+            if self.platepar is not None:
+                self.platepar.gamma = calstars_gamma
+            self.config.gamma = calstars_gamma
+            print(f"Switched to original CALSTARS (gamma={calstars_gamma:.3f})")
 
         # Update the display
         self.updateCalstars()
@@ -5974,9 +5975,8 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.star_detection_override_enabled = True
                 self.tab.star_detection.use_override_checkbox.setChecked(True)
 
-                # Sync gamma: keep override gamma in config and platepar
-                if self._original_config_gamma is None:
-                    self._original_config_gamma = original_gamma
+                # Sync gamma: keep override gamma in config and platepar (the gamma of the CALSTARS is kept
+                #   with their settings)
                 self.config.gamma = self.override_gamma
                 if self.platepar is not None:
                     self.platepar.gamma = self.override_gamma
@@ -6105,9 +6105,8 @@ class PlateTool(QtWidgets.QMainWindow):
         self.star_detection_override_enabled = True
         self.tab.star_detection.use_override_checkbox.setChecked(True)
 
-        # Sync gamma: keep override gamma in config and platepar
-        if self._original_config_gamma is None:
-            self._original_config_gamma = original_gamma
+        # Sync gamma: keep override gamma in config and platepar (the gamma of the CALSTARS is kept with their
+        #   settings)
         self.config.gamma = self.override_gamma
         if self.platepar is not None:
             self.platepar.gamma = self.override_gamma
@@ -8575,8 +8574,8 @@ class PlateTool(QtWidgets.QMainWindow):
     def activeStarFitSettings(self):
         """ The settings of the star fit the detected stars of the current image were measured with: those the
             image was re-detected with in the Star Detection tab while its override is used for the image (the
-            current override values for a re-detection of a state saved before they were kept), else the
-            config's, with the gamma of the config before the override changed it.
+            current override values for a re-detection of a state saved before they were kept), else those the
+            CALSTARS stars were extracted with (calstarsStarFitSettings).
 
         Return:
             (segment_radius, roundness_threshold, max_feature_ratio, gamma): [tuple]
@@ -8592,7 +8591,28 @@ class PlateTool(QtWidgets.QMainWindow):
             return (self.override_segment_radius, self.override_roundness_threshold,
                     self.override_max_feature_ratio, self.override_gamma)
 
-        # The CALSTARS stars, extracted with the config (whose gamma the override may have changed)
+        # The CALSTARS stars
+        return self.calstarsStarFitSettings()
+
+
+    def calstarsStarFitSettings(self):
+        """ The settings of the star fit the CALSTARS stars were extracted with: those of the config when the
+            CALSTARS were loaded (loadCalstars), unchanged by later changes of the config in memory (the Star
+            Detection tab, the File Manager), which do not extract the stars again.
+
+            A state saved before the settings were kept falls back to the current config, with the gamma it kept
+            from before the override changed the config (if any).
+
+        Return:
+            (segment_radius, roundness_threshold, max_feature_ratio, gamma): [tuple]
+        """
+
+        # The settings kept when the CALSTARS were loaded
+        settings = getattr(self, 'calstars_star_fit_settings', None)
+        if settings is not None:
+            return tuple(settings)
+
+        # An older state: the current config
         gamma = getattr(self, '_original_config_gamma', None)
         if gamma is None:
             gamma = self.config.gamma
@@ -15724,6 +15744,10 @@ class PlateTool(QtWidgets.QMainWindow):
 
     def loadCalstars(self):
         """ Loads data from calstars file and updates self.calstars """
+
+        # The CALSTARS (read, or extracted now if missing) hold stars extracted with the settings of this config
+        self.calstars_star_fit_settings = (self.config.segment_radius, self.config.roundness_threshold,
+            self.config.max_feature_ratio, self.config.gamma)
 
         # Find the CALSTARS file in the given folder
         calstars_file = None

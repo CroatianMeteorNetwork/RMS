@@ -66,7 +66,7 @@ def _makeStationTool(skyfit2, dir_a):
     pt.tuned_cat_lim_mag = 8.4
     pt.star_detection_override_enabled = True
     pt.star_detection_override_data = {"FF_A": [1, 2]}
-    pt._original_config_gamma = 0.45
+    pt.calstars_star_fit_settings = (4, 0.5, 0.8, 0.45)
     pt.first_platepar_fit = False
     pt.flat_struct = SimpleNamespace(tag="flat_a")
     pt.flat_source_path = "/a/flat.bmp"
@@ -187,7 +187,7 @@ def testChangeStationResetsStationState(skyfit2, monkeypatch, tmp_path):
     assert not hasattr(pt, 'tuned_cat_lim_mag')
     assert pt.star_detection_override_enabled is False
     assert pt.star_detection_override_data == {}
-    assert pt._original_config_gamma is None
+    assert pt.calstars_star_fit_settings is None
     assert pt.first_platepar_fit is True
     assert pt.flat_struct is None and pt.flat_source_path is None
     assert pt.dark is None and pt.dark_source_path is None
@@ -297,6 +297,7 @@ def testChangeStationFailureRestoresCurrentStationState(skyfit2, monkeypatch, tm
     assert pt.tuned_cat_lim_mag == pytest.approx(8.4)
     assert pt.star_detection_override_enabled is True
     assert pt.star_detection_override_data == {"FF_A": [1, 2]}
+    assert pt.calstars_star_fit_settings == (4, 0.5, 0.8, 0.45)
     assert pt.flat_struct is orig_flat and pt.dark is orig_dark
     assert pt.img.flat_struct is orig_flat and pt.img.dark is orig_dark
     assert pt.img_zoom.flat_struct is orig_flat and pt.img_zoom.dark is orig_dark

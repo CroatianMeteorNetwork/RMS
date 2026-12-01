@@ -103,6 +103,7 @@ def _settingsTool(override_enabled, override_data):
     pt.override_gamma = 0.8
     pt.getDetectedStars = lambda: skyfit2.PlateTool.getDetectedStars(pt)
     pt.activeStarFitSettings = lambda: skyfit2.PlateTool.activeStarFitSettings(pt)
+    pt.calstarsStarFitSettings = lambda: skyfit2.PlateTool.calstarsStarFitSettings(pt)
     pt.limitingMagnitudeMaskKey = lambda img: skyfit2.PlateTool.limitingMagnitudeMaskKey(pt, img)
 
     return skyfit2, pt
@@ -205,7 +206,7 @@ def test_mask_of_another_size_does_not_enter_the_key():
 def test_star_fit_settings_of_each_redetection():
     """ The settings of the star fit are those each image was re-detected with, not the current values of the
         override sliders; a re-detection of an older state without them takes the current override values, and
-        the CALSTARS stars take the gamma of the config before the override changed it. """
+        the CALSTARS stars take the settings kept when they were loaded. """
 
     skyfit2, pt = _settingsTool(True, {FF_NAME: OVERRIDE_STARS})
 
@@ -217,8 +218,16 @@ def test_star_fit_settings_of_each_redetection():
     pt.star_detection_override_settings = {}
     assert skyfit2.PlateTool.activeStarFitSettings(pt) == (7, 0.3, 0.9, 0.8)
 
-    # The CALSTARS stars of an image which was not re-detected, with the config gamma changed by the override
+    # The CALSTARS stars of an image which was not re-detected: the settings kept when they were loaded, not the
+    #   config changed since (by the override gamma, the File Manager)
     skyfit2, pt = _settingsTool(True, {})
+    pt.calstars_star_fit_settings = (4, 0.5, 0.8, 1.0)
     pt.config.gamma = 0.8
-    pt._original_config_gamma = 1.0
+    pt.config.segment_radius = 6
     assert skyfit2.PlateTool.activeStarFitSettings(pt) == (4, 0.5, 0.8, 1.0)
+
+    # A state saved before the settings were kept: the current config, with the gamma it kept before the
+    #   override changed the config
+    pt.calstars_star_fit_settings = None
+    pt._original_config_gamma = 1.0
+    assert skyfit2.PlateTool.activeStarFitSettings(pt) == (6, 0.5, 0.8, 1.0)
