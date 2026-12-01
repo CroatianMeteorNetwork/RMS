@@ -415,6 +415,8 @@ def test_log_start_after_a_rollover_reads_the_previous_log(tmp_path):
         f.write(_logLine(NIGHT_START, "INFO", "StartCapture", "Starting capture for 10.00 hours"))
         f.write(_logLine(NIGHT_START, "INFO", "StartCapture", "Capturing in nighttime mode..."))
     with open(str(new), "w") as f:
+        f.write(_logLine(NOW, "INFO", "DetectStarsAndMeteors",
+                         "Running detection on file: " + _ffName(NOW - datetime.timedelta(seconds=20), 0)))
         f.write(_logLine(NOW, "INFO", "DetectStarsAndMeteors", "Detected stars: 50"))
     os.utime(str(old), (_ts(NOW) - 60, _ts(NOW) - 60))
     os.utime(str(new), (_ts(NOW), _ts(NOW)))
@@ -424,7 +426,7 @@ def test_log_start_after_a_rollover_reads_the_previous_log(tmp_path):
     assert tail.path == str(new)
     assert tail.phase == "capturing (night)"
     assert tail.capture_start == NIGHT_START
-    assert tail.star_counts[-1] == (NOW, 50)
+    assert tail.star_counts[-1] == (NOW - datetime.timedelta(seconds=20), 50)
 
 
 def test_log_long_file_reads_only_its_end(tmp_path):
@@ -612,13 +614,63 @@ def test_sky_no_data(tmp_path):
 def test_sky_from_the_log_without_backups(tmp_path):
     """ Without backups the star counts of the log still give a verdict (without FWHM and background). """
 
-    extra = [(NOW - datetime.timedelta(seconds=10*(12 - i)), "INFO", "DetectStarsAndMeteors",
-              "Detected stars: {:d}".format(4)) for i in range(12)]
+    extra = []
+    for i in range(12):
+        dt = NOW - datetime.timedelta(seconds=10*(12 - i))
+        extra.append((dt, "INFO", "DetectStarsAndMeteors",
+                      "Running detection on file: " + _ffName(dt - datetime.timedelta(seconds=15), i*256)))
+        extra.append((dt, "INFO", "DetectStarsAndMeteors", "Detected stars: {:d}".format(4)))
     config, paths = makeStation(tmp_path, n_backups=0, log_extra=extra)
     monitor, snap, lines = _render(config, paths)
     assert snap['sky']['source'] == "log"
     assert snap['sky']['verdict'] == "cloudy"
     assert snap['sky']['fwhm'] is None
+
+
+def test_sky_from_the_log_uses_the_image_times(tmp_path):
+    """ The star counts of the log are kept with the times of their images: images of the night detected late
+        (e.g. at the end of the night) are not taken as the sky of now, and a count whose image isn't known is
+        not kept. """
+
+    extra = []
+    for i in range(12):
+        dt = NOW - datetime.timedelta(seconds=10*(12 - i))
+        extra.append((dt, "INFO", "DetectStarsAndMeteors",
+                      "Running detection on file: " + _ffName(NIGHT_START + datetime.timedelta(seconds=10*i), i*256)))
+        extra.append((dt, "INFO", "DetectStarsAndMeteors", "Detected stars: 200"))
+    extra.append((NOW, "INFO", "DetectStarsAndMeteors", "Detected stars: 300"))
+    config, paths = makeStation(tmp_path, n_backups=0, log_extra=extra)
+    monitor, snap, lines = _render(config, paths)
+
+    assert snap['log'].star_counts[-1] == (NIGHT_START + datetime.timedelta(seconds=110), 200)
+    assert len(snap['log'].star_counts) == 12
+    assert snap['sky']['verdict'] == "no data"
+    assert snap['sky']['source'] == "log"
+
+
+def test_continuous_capture_switches_to_day_while_processing(tmp_path):
+    """ A continuous capture switches the camera to the day while it still processes the night: the capture is
+        then a daytime capture (no FF files expected). """
+
+    extra = [(NOW - datetime.timedelta(minutes=3), "INFO", "StartCapture", "Ending capture..."),
+             (NOW - datetime.timedelta(minutes=2), "INFO", "BufferedCapture",
+              "Night->Day transition detected, resetting counters and media backend"),
+             (NOW - datetime.timedelta(minutes=1), "INFO", "StartCapture", "Collecting results...")]
+    extra = [(NOW - datetime.timedelta(minutes=4), "INFO", "StartCapture",
+              "New data directory: /home/rms/RMS_data/CapturedFiles/{:s}_20261201_060000_000000".format(STATION))] \
+        + extra
+    config, paths = makeStation(tmp_path, log_extra=extra)
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+    assert tail.capture_active
+    assert tail.capture_phase == "capturing (day, no FF files)"
+
+    # And back to the night
+    config, paths = makeStation(tmp_path/"night", log_extra=extra + [
+        (NOW, "INFO", "BufferedCapture", "Day->Night transition detected, resetting counters and media backend")])
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+    assert tail.capture_phase == "capturing (night)"
 
 
 def test_sparkline():
@@ -1288,6 +1340,8 @@ def _detectionLog(n_detected):
     lines = []
     for i in range(n_detected):
         dt = NIGHT_START + datetime.timedelta(seconds=30 + i*FF_PERIOD + 15)
+        lines.append((dt, "INFO", "DetectStarsAndMeteors",
+                      "Running detection on file: " + _ffName(dt - datetime.timedelta(seconds=15), i*256)))
         lines.append((dt, "INFO", "DetectStarsAndMeteors", "Detected stars: 100"))
         if i in (5, 12):
             lines.append((dt, "INFO", "DetectStarsAndMeteors", "{:s} detected meteors: 1".format(_ffName(dt, i*256))))

@@ -139,7 +139,8 @@ LOGGER_PROBLEM_KEYS = ("log records were dropped", "Logging pipeline restarted b
 LOG_KEYS_RE = re.compile("|".join(re.escape(key) for key in
     [key for key, _ in LOG_PHASES] + list(CAMERA_PROBLEM_KEYS) + list(LOGGER_PROBLEM_KEYS)
     + [CAMERA_RECONNECT_KEY, WATCHDOG_RESTART_KEY, "Data directory:", "New data directory:", "Buffer fill:",
-       "Compression time:", "Saving time:", "Detected stars:", " detected meteors:", "Upload successful", "Uploading failed",
+       "transition detected", "Running detection on file:", "Compression time:", "Saving time:", "Detected stars:",
+       " detected meteors:", "Upload successful", "Uploading failed",
        "Exception during SFTP upload", "Failed to open SFTP connection", "SSH connection failed", "Upload delayed",
        "GB for next night", "Traceback (most recent call last)"]))
 
@@ -403,6 +404,7 @@ class LogTail(object):
         self.ff_detected = 0
         self.meteors = 0
         self.star_counts = collections.deque(maxlen=KEPT_STAR_ROWS*4)
+        self.detecting = collections.deque(maxlen=100)
         self.upload_ok = None
         self.upload_fail = None
         self.upload_delayed = None
@@ -600,6 +602,13 @@ class LogTail(object):
             self.capture_active = self.next_night_opened
             self.next_night_opened = False
 
+        # A continuous capture switches between night and day while it may still process the previous night
+        elif "Night->Day transition detected" in msg:
+            self.capture_phase = "capturing (day, no FF files)"
+
+        elif "Day->Night transition detected" in msg:
+            self.capture_phase = "capturing (night)"
+
         # Waiting, a reboot or a full disk: nothing records
         elif any(key in msg for key in ("Next start time:", "to start recording for", "before capture start",
                                         "Rebooting now!", "No more disk space can be freed up!")):
@@ -690,11 +699,19 @@ class LogTail(object):
         if match:
             self.saving = float(match.group(1))
 
-        # The detection: stars and meteors of each FF file
+        # The detection: stars and meteors of each FF file. The star counts are kept with the time of their FF file
+        #   (the detection may run long after the capture); the files go into the detection in order, so the
+        #   oldest file which started the detection is the one counted. A count whose file isn't known is not kept
+        if msg.startswith("Running detection on file:"):
+            ff_name = os.path.basename(msg.split(":", 1)[1].strip())
+            self.detecting.append(filenameToDatetime(ff_name) if validFFName(ff_name) else None)
+
         match = re.match(r"Detected stars: (\d+)", msg)
         if match:
             self.ff_detected += 1
-            self.star_counts.append((line_time, int(match.group(1))))
+            ff_time = self.detecting.popleft() if self.detecting else None
+            if ff_time is not None:
+                self.star_counts.append((ff_time, int(match.group(1))))
 
         match = re.match(r"\S+ detected meteors: (\d+)", msg)
         if match:
