@@ -113,8 +113,14 @@ def validVideoCrop(crop_str):
         crop_str: [str] The video_crop value from the config.
 
     Return:
-        [bool] True if the string is a well-formed videocrop spec, False otherwise.
+        [bool] True if the string is a well-formed videocrop spec, False otherwise. An empty or
+            whitespace-only string is rejected, as it would put a bare 'videocrop !' element in the
+            pipeline.
     """
+
+    # Reject a missing or empty crop (no tokens would leave the loop below with nothing to check)
+    if (crop_str is None) or (not crop_str.split()):
+        return False
 
     valid_keys = {"top", "bottom", "left", "right"}
     for token in crop_str.split():
@@ -1776,8 +1782,10 @@ class BufferedCapture(Process):
             finally:
                 self.raw_frame_saver = None
 
-        # Clean up array resources
+        # Clean up array resources, the shape of the raw array too, so a RawFrameSaver can never be
+        #   made with the shape of the released arrays
         self.current_raw_frame_shape = None
+        self.raw_array_shape = None
         self.shared_raw_array = None
         
         # Safely delete shared memory arrays
