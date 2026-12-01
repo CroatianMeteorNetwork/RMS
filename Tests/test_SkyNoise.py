@@ -1,0 +1,270 @@
+"""
+Tests of the noise of measurements on the sky (RMS.Routines.SkyNoise).
+
+The noise of the FF averages of the video cameras is correlated between neighbouring pixels, so the noise of a
+star's intensity is not the per-pixel scatter times the square root of the number of pixels. The helpers measure
+the noise of a measurement by making the same measurement on empty sky. Here they are checked against the known
+truth on synthetic images: white noise, and correlated noise (white noise smoothed with a Gaussian of 1 px, which
+makes the noise of a star-sized sum about two times the white-noise expectation, as on real FF files).
+"""
+
+import math
+
+import numpy as np
+import pytest
+import scipy.ndimage as ndi
+
+from RMS.Routines import SkyNoise
+
+
+def noiseImage(shape, noise, correlated, seed, background=40.0):
+    """ A flat sky with white or correlated noise of a given per-pixel standard deviation.
+
+    Arguments:
+        shape: [tuple] Image shape (rows, columns).
+        noise: [float] Standard deviation of the noise per pixel.
+        correlated: [bool] Smooth the white noise with a Gaussian of 1 px (correlated noise), or not.
+        seed: [int] Seed of the noise.
+
+    Keyword arguments:
+        background: [float] Background level.
+
+    Return:
+        img: [ndarray] The image (float).
+    """
+
+    rng = np.random.RandomState(seed)
+    white = rng.normal(0, 1, shape)
+
+    # Smooth the noise and bring it back to the given per-pixel scatter
+    if correlated:
+        white = ndi.gaussian_filter(white, 1.0)
+        white /= np.std(white)
+
+    return background + noise*white
+
+
+def gaussianStar(shape, x, y, intens, sigma):
+    """ A Gaussian star of a given intensity (sum) at a given position, on an empty image.
+
+    Arguments:
+        shape: [tuple] Image shape (rows, columns).
+        x: [float] X (column) coordinate.
+        y: [float] Y (row) coordinate.
+        intens: [float] Intensity (sum of the pixels).
+        sigma: [float] Gaussian sigma (px).
+
+    Return:
+        [ndarray] The star image.
+    """
+
+    y_ind, x_ind = np.indices(shape)
+
+    return intens*np.exp(-((x_ind - x)**2 + (y_ind - y)**2)/(2*sigma**2))/(2*np.pi*sigma**2)
+
+
+def fitPlaces(img, x_arr, y_arr, intens, sigma, rng):
+    """ Put a Gaussian star at each place of an image, one at a time, and measure it with the star extractor.
+
+    Arguments:
+        img: [ndarray] The image.
+        x_arr: [ndarray] X coordinates of the places.
+        y_arr: [ndarray] Y coordinates of the places.
+        intens: [float] Intensity of the stars.
+        sigma: [float] Gaussian sigma of the stars (px).
+        rng: [RandomState] Random numbers for the starting positions of the fits (within half a pixel).
+
+    Return:
+        [list] The intensities of the stars the extractor found at their place.
+    """
+
+    from RMS.ExtractStars import fitPSF
+
+    intens_list = []
+    for x, y in zip(x_arr, y_arr):
+
+        # Add the star to a cut-out around the place and fit it
+        x0, y0 = int(x) - 7, int(y) - 7
+        cut = img[y0:y0 + 15, x0:x0 + 15] + gaussianStar((15, 15), x - x0, y - y0, intens, sigma)
+        fit = fitPSF(cut.astype(np.float32), 40.0, [x - x0 + rng.uniform(-0.5, 0.5)],
+                     [y - y0 + rng.uniform(-0.5, 0.5)])
+
+        # Keep the stars found at their place
+        if (len(fit[0]) == 1) and (math.hypot(fit[0][0] - (x - x0), fit[1][0] - (y - y0)) <= 2.0):
+            intens_list.append(fit[3][0])
+
+    return intens_list
+
+
+def testRobustStd():
+    """ The robust standard deviation of normal values is their standard deviation, and outliers do not change
+        it. """
+
+    rng = np.random.RandomState(0)
+    values = rng.normal(5.0, 2.0, 20000)
+    assert abs(SkyNoise.robustStd(values) - 2.0) < 0.05
+
+    # 5 % of large outliers and NaNs
+    values[:1000] = 1e6
+    values[1000:1100] = np.nan
+    assert abs(SkyNoise.robustStd(values) - 2.0) < 0.15
+
+    # No finite values
+    assert np.isnan(SkyNoise.robustStd([np.nan, np.nan]))
+
+
+def testAnnulusSkyStd():
+    """ The annulus gives the per-pixel noise of the sky, also with a star in it, and nothing off the image. """
+
+    img = noiseImage((200, 200), 2.0, False, seed=1)
+    assert abs(SkyNoise.annulusSkyStd(img, 100.3, 99.6, 8, 14) - 2.0) < 0.2
+
+    # A bright star in the annulus is clipped out
+    img_star = img + gaussianStar(img.shape, 111, 100, 5000.0, 1.0)
+    assert abs(SkyNoise.annulusSkyStd(img_star, 100.3, 99.6, 8, 14) - 2.0) < 0.25
+
+    # Off the image there are not enough sky pixels
+    assert np.isnan(SkyNoise.annulusSkyStd(img, -30, -30, 8, 14))
+
+
+def testEmptySkyPositions():
+    """ The empty places keep away from the stars, the masked pixels and the edges, and are repeatable. """
+
+    shape = (300, 400)
+    x_stars = [100, 200, 300]
+    y_stars = [150, 150, 150]
+    mask = np.full(shape, 255, dtype=np.uint8)
+    mask[:, :120] = 0
+
+    x_arr, y_arr = SkyNoise.emptySkyPositions(shape, 200, 20, x_avoid=x_stars, y_avoid=y_stars,
+                                              avoid_radius=15, mask=mask, seed=3)
+    assert len(x_arr) == 200
+
+    # Away from the stars, the edges and the mask (20 px margin)
+    for xs, ys in zip(x_stars, y_stars):
+        assert np.all(np.hypot(x_arr - xs, y_arr - ys) >= 15)
+    assert np.all((x_arr >= 20) & (x_arr <= shape[1] - 21) & (y_arr >= 20) & (y_arr <= shape[0] - 21))
+    assert np.all(x_arr >= 120 + 20 - 1)
+
+    # The same seed gives the same places, another one others
+    x2, y2 = SkyNoise.emptySkyPositions(shape, 200, 20, x_avoid=x_stars, y_avoid=y_stars, mask=mask, seed=3)
+    assert np.array_equal(x_arr, x2) and np.array_equal(y_arr, y2)
+    x3, _ = SkyNoise.emptySkyPositions(shape, 200, 20, x_avoid=x_stars, y_avoid=y_stars, mask=mask, seed=4)
+    assert not np.array_equal(x_arr, x3)
+
+    # An image smaller than the margins has no places
+    x4, _ = SkyNoise.emptySkyPositions((30, 30), 10, 20)
+    assert len(x4) == 0
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def testEmptySkyNoiseOfAnAperture(correlated):
+    """ The noise of an aperture measurement from empty places of one image is its true noise (its scatter at
+        one place over many noise images), with white and with correlated noise. The white-noise formula
+        (apertureNoise) holds only for white noise. """
+
+    noise = 2.0
+
+    def measure(img, x, y):
+        return SkyNoise.apertureIntensity(img, x, y, 3.0, 8.0, 14.0)
+
+    # The truth: the same measurement on 600 noise images, each at a random place within a pixel (the number of
+    #   pixels in the aperture changes with the place)
+    rng = np.random.RandomState(11)
+    truth = SkyNoise.robustStd([measure(noiseImage((40, 40), noise, correlated, seed), 20 + rng.uniform(-0.5, 0.5),
+                                        20 + rng.uniform(-0.5, 0.5)) for seed in range(600)])
+
+    # The empty places of one image
+    img = noiseImage((400, 600), noise, correlated, seed=1000)
+    measured, n_used = SkyNoise.emptySkyNoise(img, measure, 15, n_positions=400)
+    assert n_used == 400
+    assert abs(measured/truth - 1) < 0.12
+
+    # The white-noise formula is right for white noise and far too low for correlated noise
+    white = SkyNoise.apertureNoise(noise, 19.7, 20.2, 3.0, 8.0, 14.0)
+    if correlated:
+        assert truth/white > 1.5
+    else:
+        assert abs(truth/white - 1) < 0.1
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def testExtractorNoiseFactor(correlated):
+    """ The extractor's noise factor is the true scatter of the intensity the extractor measures for faint stars,
+        in units of the white-noise expectation, with white and with correlated noise. """
+
+    noise = 2.0
+    sigma = 1.0
+    white_scale = noise*math.sqrt(math.pi*(3*sigma)**2)
+
+    # The factor measured on one image (without the flux floor, which is small at a S/N of 5)
+    img = noiseImage((400, 600), noise, correlated, seed=1000)
+    factor, n_used = SkyNoise.extractorNoiseFactor(img, sigma, 4, n_positions=600, flux_floor=0.0)
+    assert n_used > 400
+
+    # The truth: stars at the S/N of the factor (5), put one at a time at 300 places of each of 4 other noise
+    #   images and fitted by the extractor from within half a pixel
+    intens = []
+    rng = np.random.RandomState(7)
+    for seed in range(4):
+        truth_img = noiseImage((400, 600), noise, correlated, seed=2000 + seed)
+        x_arr, y_arr = SkyNoise.emptySkyPositions(truth_img.shape, 300, 20, seed=seed)
+        intens += fitPlaces(truth_img, x_arr, y_arr, 5*factor*white_scale, sigma, rng)
+    truth = SkyNoise.robustStd(intens)/white_scale
+    assert abs(factor/truth - 1) < 0.15
+
+    # Correlated noise makes the extractor's intensity much noisier than white noise
+    if correlated:
+        assert factor > 1.5
+
+
+def testTemporalNoise():
+    """ The noise per pixel of raw frames is the scatter of each pixel over the frames, also with an object
+        crossing some frames. """
+
+    rng = np.random.RandomState(2)
+    noise_map = np.linspace(1.0, 10.0, 50)[None, :]*np.ones((40, 1))
+    frames = 100.0 + noise_map[None]*rng.normal(0, 1, (300, 40, 50))
+
+    # A bright object in 10 frames
+    frames[:10, 20, 25] += 1000
+
+    measured = SkyNoise.temporalNoise(frames)
+    assert np.median(np.abs(measured/noise_map - 1)) < 0.05
+    assert abs(measured[20, 25]/noise_map[20, 25] - 1) < 0.15
+
+
+def testApertureNoiseOnWhiteFrames():
+    """ The noise of an aperture measurement on one frame with white noise is the white-noise formula, with a
+        noise map or one value. """
+
+    noise = 3.0
+    rng = np.random.RandomState(5)
+    values = [SkyNoise.apertureIntensity(100 + noise*rng.normal(0, 1, (40, 40)), 20.2, 19.6, 3.0, 8.0, 14.0)
+              for _ in range(2000)]
+    predicted = SkyNoise.apertureNoise(np.full((40, 40), noise), 20.2, 19.6, 3.0, 8.0, 14.0)
+    assert abs(np.std(values)/predicted - 1) < 0.06
+    assert SkyNoise.apertureNoise(noise, 20.2, 19.6, 3.0, 8.0, 14.0) == pytest.approx(predicted)
+
+    # A map too small for the annulus gives no noise
+    assert np.isnan(SkyNoise.apertureNoise(np.full((20, 20), noise), 10, 10, 3.0, 8.0, 14.0))
+
+
+def testSnrTotalAndMagnitudeError():
+    """ The S/N of the flux is the S/N against the sky for faint objects and stops at the flux floor for bright
+        ones; the photon noise lowers it; the magnitude error follows the S/N of the flux. """
+
+    # Faint: the sky noise dominates
+    assert SkyNoise.snrTotal(30.0, 10.0) == pytest.approx(3.0, rel=0.03)
+
+    # Bright: 1/flux_floor
+    assert SkyNoise.snrTotal(1e7, 10.0, flux_floor=0.08) == pytest.approx(12.5, rel=0.001)
+
+    # Photon noise of 4 ADU per unit of intensity on 400 ADU, no sky noise and no floor: sqrt(400/4) = 10
+    assert SkyNoise.snrTotal(400.0, 0.0, flux_floor=0.0, shot_gain=4.0) == pytest.approx(10.0)
+
+    # Arrays, and the magnitude error of a 10 % flux error
+    snr = SkyNoise.snrTotal(np.array([30.0, 1e7]), np.array([10.0, 10.0]))
+    assert snr.shape == (2,)
+    assert SkyNoise.magnitudeError(10.0) == pytest.approx(0.10857, rel=1e-3)
+    assert np.isnan(SkyNoise.magnitudeError(0.0))
