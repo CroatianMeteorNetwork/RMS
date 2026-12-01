@@ -1,0 +1,314 @@
+"""
+Tests of the S/N of the CALSTARS files against the sky (version 2) and of its readers.
+
+The S/N of the older CALSTARS files is the CCD equation on the counts of the average image, several times lower
+than the true S/N of the stars. The star extraction now keeps the S/N of each star against the sky with a noise
+factor of 1 (the scatter of the sky around the star over the star area), and the CALSTARS file divides it by the
+noise factor of the night, measured on a few FF files with test stars, and says so in its header (the SNR and
+Floor lines). The readers of the S/N (the joint distortion fit, the frame score of the automatic platepar, the
+calibration report, SkyFit2) treat the older files as before.
+
+The tests run on a copy of the example station AU000A.
+"""
+
+import os
+import shutil
+import tarfile
+
+import numpy as np
+import pytest
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+import RMS.ConfigReader as cr
+from RMS.Formats import CALSTARS
+
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIONS_ARCHIVE = os.path.join(REPO_DIR, "Tests", "ExampleStationData", "stations.tar.bz2")
+
+# Two stars in the CALSTARS columns Y X IntensSum Ampltd FWHM BgLvl SNR NSatPx
+STARS = [(100.0, 200.0, 5000, 300, 2.5, 40, 123.45, 0), (150.0, 250.0, 3000, 200, 2.4, 41, 1234.5, 0)]
+FF_NAME = "FF_XX0001_20261021_201500_123_0000512.fits"
+
+
+@pytest.fixture(scope="module")
+def stationArchive(tmp_path_factory):
+    """ The example station AU000A, extracted once per module. """
+
+    if not os.path.isfile(STATIONS_ARCHIVE):
+        pytest.skip("The example station archive is missing")
+
+    out_dir = str(tmp_path_factory.mktemp("stations"))
+    with tarfile.open(STATIONS_ARCHIVE, "r:bz2") as tar:
+        members = [m for m in tar.getmembers() if m.name.startswith("Stations/AU000A")]
+        tar.extractall(out_dir, members=members)
+
+    return os.path.join(out_dir, "Stations", "AU000A")
+
+
+@pytest.fixture
+def stationDir(stationArchive, tmp_path):
+    """ A fresh copy of the example station for each test. """
+
+    dir_path = str(tmp_path / "AU000A")
+    shutil.copytree(stationArchive, dir_path)
+
+    return dir_path
+
+
+def calstarsName(dir_path):
+    """ The name of the CALSTARS file of a directory. """
+
+    return sorted(name for name in os.listdir(dir_path) if name.startswith("CALSTARS"))[0]
+
+
+def testWriteAndReadTheSNRVersion(tmp_path):
+    """ A file with the noise of the night has the SNR and Floor header lines and the S/N with one decimal up to
+        999.9; a file without it is of version 1, with the S/N capped at 99.99, as before. Both read the same
+        stars. """
+
+    dir_path = str(tmp_path)
+
+    # The older file
+    CALSTARS.writeCALSTARS([[FF_NAME, STARS]], dir_path, "CALSTARS_v1.txt", "XX0001", 720, 1280)
+    info = CALSTARS.readCALSTARSSNRInfo(dir_path, "CALSTARS_v1.txt")
+    assert info == {'version': 1, 'noise_factor': None, 'flux_floor': None, 'snr_cap': CALSTARS.SNR_CAP_V1}
+    stars, _ = CALSTARS.readCALSTARS(dir_path, "CALSTARS_v1.txt")
+    assert [star[6] for star in stars[0][1]] == [99.99, 99.99]
+
+    # The file with the S/N against the sky
+    CALSTARS.writeCALSTARS([[FF_NAME, STARS]], dir_path, "CALSTARS_v2.txt", "XX0001", 720, 1280, fps=25.0,
+                           snr_noise={'noise_factor': 2.137, 'flux_floor': 0.0512})
+    info = CALSTARS.readCALSTARSSNRInfo(dir_path, "CALSTARS_v2.txt")
+    assert info['version'] == CALSTARS.SNR_VERSION == 2
+    assert info['noise_factor'] == pytest.approx(2.137)
+    assert info['flux_floor'] == pytest.approx(0.0512)
+    assert info['snr_cap'] == CALSTARS.SNR_CAP_V2
+    stars, frames, fps = CALSTARS.readCALSTARS(dir_path, "CALSTARS_v2.txt", return_fps=True)
+    assert [star[6] for star in stars[0][1]] == [123.5, 999.9]
+    assert fps == 25.0
+    assert stars[0][1][0][:6] == [100.0, 200.0, 5000, 300, 2.5, 40]
+
+    # A missing file has no S/N information
+    assert CALSTARS.readCALSTARSSNRInfo(dir_path, "CALSTARS_missing.txt") is None
+
+
+def testExtractionKeepsTheSNRAgainstTheSky(stationDir):
+    """ The star extraction returns the S/N of the CCD equation as before, and gives the S/N against the sky with
+        a noise factor of 1 in extra_info, on the calibrated image before the mask. """
+
+    from RMS.DetectionTools import loadImageCalibration
+    from RMS.ExtractStars import extractStarsFF
+    from RMS.Formats.FFfile import read as readFF
+    from RMS.Routines import SkyNoise
+
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+    ff_name = [name for name in os.listdir(stationDir) if name.startswith("FF_")][0]
+    mask, dark, flat_struct = loadImageCalibration(stationDir, config)
+
+    extra_info = {}
+    result = extractStarsFF(stationDir, ff_name, config=config, flat_struct=flat_struct, dark=dark, mask=mask,
+                            extra_info=extra_info)
+    _, x_arr, y_arr, _, intensity, fwhm, _, snr, _ = result
+    assert len(x_arr) > 20
+
+    # The returned S/N is unchanged (the CCD equation, a few times lower than the S/N against the sky)
+    assert len(extra_info['snr_sky']) == len(x_arr)
+    assert np.median(np.array(extra_info['snr_sky'])/np.array(snr)) > 2
+
+    # The S/N against the sky is the one of SkyNoise with a noise factor of 1
+    ff = readFF(stationDir, ff_name)
+    expected = SkyNoise.backgroundLimitedSNR(ff.avepixel, x_arr, y_arr, intensity, fwhm, gamma=config.gamma,
+                                             bit_depth=config.bit_depth, noise_factor=1.0)
+    assert np.allclose(extra_info['snr_sky'], expected, equal_nan=True)
+
+
+def testNightNoiseAndTheSNRStarList(stationDir, monkeypatch):
+    """ The noise of the night is measured on the FF files of the stars; the star list gets the S/N against the
+        sky (divided by the factor) only if every file has it. """
+
+    from RMS import ExtractStars
+
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+    star_list, _ = CALSTARS.readCALSTARS(stationDir, calstarsName(stationDir))
+
+    # The noise of the night of the example station
+    noise = ExtractStars.measureNightSkyNoise(stationDir, star_list, config, n_ff=1)
+    assert noise['n_ff'] == 1
+    assert 1.0 < noise['noise_factor'] < 4.0
+    assert 0.0 <= noise['flux_floor'] < 0.3
+
+    # The S/N against the sky of every star, divided by a factor of 2; NaN (no sky around a star) becomes 0
+    monkeypatch.setattr(ExtractStars, "measureNightSkyNoise",
+                        lambda *a, **k: {'noise_factor': 2.0, 'flux_floor': 0.05, 'n_ff': 1})
+    snr_sky = [[10.0*(i + 1) for i in range(len(stars))] for _, stars in star_list]
+    snr_sky[0][0] = np.nan
+    new_list, snr_noise = ExtractStars.skySNRStarList(star_list, snr_sky, stationDir, config)
+    assert snr_noise['noise_factor'] == 2.0
+    assert new_list[0][1][0][6] == 0.0
+    assert new_list[0][1][1][6] == pytest.approx(10.0)
+    assert [list(star[:6]) + [star[7]] for star in new_list[0][1]] \
+        == [list(star[:6]) + [star[7]] for star in star_list[0][1]]
+
+    # A file without the S/N against the sky (results of an older version): the S/N stays the older one
+    new_list, snr_noise = ExtractStars.skySNRStarList(star_list, [None]*len(star_list), stationDir, config)
+    assert snr_noise is None
+    assert new_list is star_list
+
+
+def testSaveDetectionsWritesTheSNRVersion(stationDir, monkeypatch):
+    """ The detections of a night are saved with the S/N against the sky (version 2) if every image has it, and
+        with the S/N of the CCD equation (version 1) if the results of an older version (backups) do not. """
+
+    from RMS import DetectStarsAndMeteors, ExtractStars
+
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+    star_list, _ = CALSTARS.readCALSTARS(stationDir, calstarsName(stationDir))
+    ff_name, stars = star_list[0]
+    stars = np.array(stars)
+    star_data = [ff_name, stars[:, 1], stars[:, 0], stars[:, 3], stars[:, 2], stars[:, 4], stars[:, 5],
+                 stars[:, 6], stars[:, 7]]
+    monkeypatch.setattr(ExtractStars, "measureNightSkyNoise",
+                        lambda *a, **k: {'noise_factor': 2.0, 'flux_floor': 0.05, 'n_ff': 1})
+
+    # Every image with the S/N against the sky
+    for name in os.listdir(stationDir):
+        if name.startswith("CALSTARS"):
+            os.remove(os.path.join(stationDir, name))
+    results = [(ff_name, star_data, [], {'snr_sky': list(10.0*np.ones(len(stars)))})]
+    calstars_name, _, _ = DetectStarsAndMeteors.saveDetections(results, stationDir, config)
+    info = CALSTARS.readCALSTARSSNRInfo(stationDir, calstars_name)
+    assert info['version'] == 2 and info['noise_factor'] == 2.0
+    saved, _ = CALSTARS.readCALSTARS(stationDir, calstars_name)
+    assert np.allclose([star[6] for star in saved[0][1]], 5.0)
+
+    # A result of an older version, without it
+    results = [(ff_name, star_data, [], {})]
+    calstars_name, _, _ = DetectStarsAndMeteors.saveDetections(results, stationDir, config)
+    assert CALSTARS.readCALSTARSSNRInfo(stationDir, calstars_name)['version'] == 1
+
+
+def testExtractStarsAndSaveWritesTheSNRVersion(stationDir):
+    """ The standalone star extraction writes the S/N against the sky with the noise of the night. """
+
+    from RMS.ExtractStars import extractStarsAndSave
+
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+    for name in os.listdir(stationDir):
+        if name.startswith("CALSTARS"):
+            os.remove(os.path.join(stationDir, name))
+
+    extractStarsAndSave(config, stationDir)
+    name = calstarsName(stationDir)
+    info = CALSTARS.readCALSTARSSNRInfo(stationDir, name)
+    assert info['version'] == 2
+    assert 1.0 < info['noise_factor'] < 4.0
+    stars, _ = CALSTARS.readCALSTARS(stationDir, name)
+    assert len(stars[0][1]) > 20
+
+
+def testFrameScoreAndExclusionByTheVersion(tmp_path):
+    """ The S/N part of the frame score is full at a mean S/N of 10 for the older files and 30 for the S/N
+        against the sky; the limiting magnitude leaves out the stars at the cap of the version. """
+
+    from RMS.Astrometry.ApplyAstrometry import limitingMagnitudeExcludeMask
+    from RMS.Astrometry.AutoPlatepar import SNR_SCORE_FULL, scoreFrameQuality, snrScoreFull
+
+    dir_v1 = str(tmp_path/"v1")
+    dir_v2 = str(tmp_path/"v2")
+    os.makedirs(dir_v1)
+    os.makedirs(dir_v2)
+    CALSTARS.writeCALSTARS([[FF_NAME, STARS]], dir_v1, "CALSTARS_XX0001.txt", "XX0001", 720, 1280)
+    CALSTARS.writeCALSTARS([[FF_NAME, STARS]], dir_v2, "CALSTARS_XX0001.txt", "XX0001", 720, 1280,
+                           snr_noise={'noise_factor': 2.0, 'flux_floor': 0.05})
+    assert snrScoreFull(dir_v1) == SNR_SCORE_FULL[1] == 10.0
+    assert snrScoreFull(dir_v2) == SNR_SCORE_FULL[2] == 30.0
+
+    # A frame of 20 stars of S/N 15: full on the old scale, half on the new one
+    stars = np.array([[100.0 + i, 200.0, 1000, 100, 2.5, 40, 15.0, 0] for i in range(20)])
+    assert scoreFrameQuality(stars)[1]['snr_score'] == 1.0
+    assert scoreFrameQuality(stars, snr_full=30.0)[1]['snr_score'] == pytest.approx(0.5)
+
+    # The cap of the exclusion
+    snr = [99.99, 150.0, 999.9]
+    assert list(limitingMagnitudeExcludeMask(snr)) == [True, True, True]
+    assert list(limitingMagnitudeExcludeMask(snr, snr_cap=CALSTARS.SNR_CAP_V2)) == [False, False, True]
+
+
+def rewriteAsVersion2(dir_path, noise_factor=1.7, flux_floor=0.03):
+    """ Rewrite the CALSTARS file of a directory with the S/N against the sky (the S/N values kept). """
+
+    name = calstarsName(dir_path)
+    star_list, chunk_frames = CALSTARS.readCALSTARS(dir_path, name)
+    CALSTARS.writeCALSTARS(star_list, dir_path, name, "AU000A", 720, 1280, chunk_frames=chunk_frames,
+                           snr_noise={'noise_factor': noise_factor, 'flux_floor': flux_floor})
+
+    return name
+
+
+def testCalibrationReportUsesTheNoiseOfTheFile(stationDir, monkeypatch):
+    """ The calibration report takes the noise factor of the night from a CALSTARS file with the S/N against the
+        sky, and leaves out the stars at its cap (999.9); with an older file it measures the factor itself. """
+
+    import matplotlib
+    matplotlib.use('Agg')
+    import Utils.CalibrationReport as CalibrationReport
+
+    calls = []
+    orig = CalibrationReport.SkyNoise.backgroundLimitedSNR
+
+    def record(*args, **kwargs):
+        calls.append(kwargs)
+        return orig(*args, **kwargs)
+
+    caps = []
+    orig_exclude = CalibrationReport.limitingMagnitudeExcludeMask
+
+    def recordExclude(snr_arr, saturated=None, **kwargs):
+        caps.append(kwargs.get('snr_cap'))
+        return orig_exclude(snr_arr, saturated=saturated, **kwargs)
+
+    monkeypatch.setattr(CalibrationReport.SkyNoise, "backgroundLimitedSNR", record)
+    monkeypatch.setattr(CalibrationReport, "limitingMagnitudeExcludeMask", recordExclude)
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+
+    # The older file
+    CalibrationReport.generateCalibrationReport(config, stationDir)
+    assert calls[-1]['noise_factor'] is None
+    assert caps[-1] == CALSTARS.SNR_CAP_V1
+
+    # The file with the S/N against the sky
+    rewriteAsVersion2(stationDir, noise_factor=1.7)
+    CalibrationReport.generateCalibrationReport(config, stationDir)
+    assert calls[-1]['noise_factor'] == pytest.approx(1.7)
+    assert caps[-1] == CALSTARS.SNR_CAP_V2
+
+
+def testSkyFitReadsTheSNRVersion(stationDir, monkeypatch):
+    """ SkyFit2 keeps which S/N the loaded CALSTARS file has: the cap of the limiting magnitude and the S/N of a
+        full frame score follow it. """
+
+    pytest.importorskip("pyqtgraph")
+    try:
+        import Utils.SkyFit2 as SF
+    except SystemExit:
+        pytest.skip("SkyFit2 could not import its Qt dependencies")
+    from pyqtgraph.Qt import QtWidgets
+    import RMS.Routines.CustomPyqtgraphClasses as CPC
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    monkeypatch.setattr(SF, "qmessagebox", lambda *a, **k: None)
+    monkeypatch.setattr(CPC, "qmessagebox", lambda *a, **k: None)
+
+    for version in (1, 2):
+        if version == 2:
+            rewriteAsVersion2(stationDir)
+        pt = SF.PlateTool(stationDir, cr.loadConfigFromDirectory('.config', stationDir))
+        app.processEvents()
+        assert pt.calstars_snr_info['version'] == version
+        assert pt.calstarsSNRCap() == (CALSTARS.SNR_CAP_V1 if version == 1 else CALSTARS.SNR_CAP_V2)
+        assert pt.calstarsSNRScoreFull() == (10.0 if version == 1 else 30.0)
+        pt.close()
+        pt.deleteLater()
+        app.processEvents()

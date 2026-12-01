@@ -21,7 +21,19 @@ import math
 from RMS.Formats.FFfile import validFFName
 
 
-def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, chunk_frames=256, fps=None):
+# The version of the S/N of the stars written by writeCALSTARS when the noise of the night is given: the S/N against
+#   the sky (the intensity over the noise the star extractor's intensity has on empty sky). Files without the SNR
+#   header line have the S/N of the CCD equation (Image.signalToNoise) on the counts of the average image, which
+#   is several times lower and capped at SNR_CAP_V1
+SNR_VERSION = 2
+
+# The caps of the written S/N: 99.99 for the S/N of the CCD equation, 999.9 for the S/N against the sky
+SNR_CAP_V1 = 99.99
+SNR_CAP_V2 = 999.9
+
+
+def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, chunk_frames=256, fps=None,
+        snr_noise=None):
     """ Writes the star list into the CAMS CALSTARS format.
 
     Arguments:
@@ -41,6 +53,12 @@ def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, ch
             header (FPS field) so the time can be reconstructed without relying on a possibly-wrong config
             fps. For inputs with real per-frame timestamps (e.g. .vid) give the measured fps from the image
             handle, not the nominal config value. None by default (not written).
+        snr_noise: [dict] If given, the S/N of the stars is the S/N against the sky (version SNR_VERSION):
+            'noise_factor' (the noise factor of the star extractor of the night) and 'flux_floor' (the relative
+            flux scatter of the extractor and the flat of the night, for the magnitude errors; both from
+            ExtractStars.measureNightSkyNoise), written
+            in the SNR and Floor header lines, and the S/N with one decimal (capped at SNR_CAP_V2). None by
+            default: the S/N of the CCD equation (capped at SNR_CAP_V1), no header lines.
 
     Return:
         None
@@ -66,6 +84,13 @@ def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, ch
         star_file.write("FWHM    = 2.355*sqrt((sigma_x^2 + sigma_y^2)/2)\n")
         if fps is not None:
             star_file.write("FPS     = {:.6f}\n".format(fps))
+
+        # The definition of the S/N column: against the sky, with the noise factor of the night, and the flux
+        #   floor for the magnitude errors. Older files, without these lines, have the S/N of the CCD equation
+        if snr_noise is not None:
+            star_file.write("SNR     = I/(c*sig_sky*sqrt(pi*(3*sigma)^2)), c = {:.3f}, version {:d}\n".format(
+                snr_noise['noise_factor'], SNR_VERSION))
+            star_file.write("Floor   = {:.4f}\n".format(snr_noise['flux_floor']))
         star_file.write("Nstars  = -1" + "\n")
 
         # Write all stars in the CALSTARS file
@@ -94,16 +119,68 @@ def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, ch
                 if saturated_count > 999999:
                     saturated_count = 999999
 
-                # Limit the SNR to 99.99
-                if snr > 99.99:
-                    snr = 99.99
+                # Limit the SNR to its cap, written with one decimal against the sky and two otherwise (the same
+                #   column width)
+                if snr_noise is not None:
+                    snr_str = "{:5.1f}".format(min(snr, SNR_CAP_V2))
+                else:
+                    snr_str = "{:5.2f}".format(min(snr, SNR_CAP_V1))
 
-                star_file.write("{:7.2f} {:7.2f} {:9d} {:6d} {:5.2f} {:6d} {:5.2f} {:6d}".format(
+                star_file.write("{:7.2f} {:7.2f} {:9d} {:6d} {:5.2f} {:6d} {:s} {:6d}".format(
                     round(y, 2), round(x, 2),
-                    int(intensity), int(amplitude), fwhm, int(background), snr, int(saturated_count)) + "\n")
+                    int(intensity), int(amplitude), fwhm, int(background), snr_str, int(saturated_count)) + "\n")
 
         # Write the end separator
         star_file.write("##########################################################################\n")
+
+
+
+def readCALSTARSSNRInfo(file_path, file_name):
+    """ Read which S/N a CALSTARS file has, from its header.
+
+    Arguments:
+        file_path: [str] Path to the directory where the CALSTARS file is located.
+        file_name: [str] Name of the CALSTARS file.
+
+    Return:
+        [dict] 'version' (1: the S/N of the CCD equation of older files, capped at SNR_CAP_V1; 2: the S/N against
+            the sky, capped at SNR_CAP_V2), 'noise_factor' and 'flux_floor' (None for version 1), 'snr_cap'.
+            None if the file can't be read.
+    """
+
+    # No file, no information
+    calstars_path = os.path.join(file_path, file_name)
+    if not os.path.isfile(calstars_path):
+        return None
+
+    # The older version unless the header says otherwise
+    info = {'version': 1, 'noise_factor': None, 'flux_floor': None, 'snr_cap': SNR_CAP_V1}
+
+    with open(calstars_path) as star_file:
+        for line in star_file:
+
+            # The header ends at the first FF block
+            if validFFName(line.strip()):
+                break
+
+            # The definition of the S/N against the sky, with its noise factor and version
+            if line.startswith("SNR"):
+                try:
+                    fields = line.split('=', 1)[1].split(',')
+                    info['noise_factor'] = float(fields[1].split('=')[1])
+                    info['version'] = int(fields[2].split()[-1])
+                except (ValueError, IndexError):
+                    info['version'] = SNR_VERSION
+                info['snr_cap'] = SNR_CAP_V2
+
+            # The flux floor of the night
+            elif line.startswith("Floor"):
+                try:
+                    info['flux_floor'] = float(line.split('=')[1])
+                except (ValueError, IndexError):
+                    info['flux_floor'] = None
+
+    return info
 
 
 

@@ -838,7 +838,8 @@ def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit
         flat_struct: [FlatStruct] The flat of raw_img. None by default.
 
     Return:
-        snr_arr: [ndarray] S/N per star, NaN where the noise could not be measured.
+        snr_arr: [ndarray] S/N per star, NaN where the noise could not be measured (no factor, or a star off the
+            image or without a position or an intensity).
     """
 
     # The star columns as arrays, no S/N where the noise cannot be measured
@@ -876,22 +877,26 @@ def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit
     if not np.isfinite(noise_factor):
         return snr_arr
 
-    for i, (x, y, intens, fwhm) in enumerate(zip(x_arr, y_arr, intens_arr, fwhm_arr)):
+    # The scatter of the sky pixels in the annulus around every star
+    sky_std_arr = np.full(len(x_arr), np.nan)
+    for i, (x, y, fwhm) in enumerate(zip(x_arr, y_arr, fwhm_arr)):
+        if np.isfinite(x) and np.isfinite(y):
+            r_inner = max(3*fwhm, 5.0)
+            sky_std_arr[i] = annulusSkyStd(img_corr, x, y, r_inner, r_inner + 5.0)
 
-        # Skip the stars without a position or an intensity
-        if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(intens)):
-            continue
+    # A star on the image whose annulus gives no scatter (too few pixels at the edge, or a sky of one integer
+    #   value around it on a quiet camera) gets the median scatter of the others
+    nrows, ncols = img.shape
+    on_image = np.isfinite(x_arr) & np.isfinite(y_arr) & (x_arr >= 0) & (x_arr <= ncols - 1) & (y_arr >= 0) \
+        & (y_arr <= nrows - 1)
+    measured = np.isfinite(sky_std_arr)
+    if np.any(measured):
+        sky_std_arr[on_image & ~measured] = np.median(sky_std_arr[measured])
 
-        # The scatter of the sky pixels in the annulus around the star
-        r_inner = max(3*fwhm, 5.0)
-        sky_std = annulusSkyStd(img_corr, x, y, r_inner, r_inner + 5.0)
-        if not np.isfinite(sky_std):
-            continue
-
-        # The noise of the extractor's intensity: the white-noise expectation over the star area of the
-        #   extractor's S/N (the 3 sigma ellipse), times the measured factor
-        sigma = fwhm/2.355
-        star_px_area = np.pi*(3*sigma)**2
-        snr_arr[i] = intens/(noise_factor*sky_std*np.sqrt(star_px_area))
+    # The noise of the extractor's intensity: the white-noise expectation over the star area of the extractor's
+    #   S/N (the 3 sigma ellipse), times the measured factor
+    star_px_area = np.pi*(3*fwhm_arr/2.355)**2
+    with np.errstate(invalid='ignore', divide='ignore'):
+        snr_arr = intens_arr/(noise_factor*sky_std_arr*np.sqrt(star_px_area))
 
     return snr_arr

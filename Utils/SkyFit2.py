@@ -600,7 +600,8 @@ from RMS.Astrometry.Conversions import date2JD, JD2HourAngle, trueRaDec2Apparent
     jd2Date, datetime2JD, JD2LST, geo2Cartesian, vector2RaDec, raDec2Vector, raDec2AltAz
 from RMS.Astrometry.AstrometryNet import astrometryNetSolve
 from RMS.Astrometry.ApplyRecalibrate import recalibrateFF
-from RMS.Astrometry.AutoPlatepar import selectBestFrame, autoFitPlatepar, plateparModel, applyPlateparModel
+from RMS.Astrometry.AutoPlatepar import selectBestFrame, autoFitPlatepar, plateparModel, applyPlateparModel, \
+    SNR_SCORE_FULL
 from RMS.Astrometry.NNalign import alignPlatepar
 import RMS.ConfigReader as cr
 from RMS.ExtractStars import extractStarsAndSave, extractStarsFF
@@ -3344,6 +3345,9 @@ class PlateTool(QtWidgets.QMainWindow):
         #   kept apart from the config, which the Star Detection tab and the File Manager change
         self.calstars_star_fit_settings = None
 
+        # Which S/N the loaded CALSTARS file has (CALSTARS.readCALSTARSSNRInfo), None if none was read
+        self.calstars_snr_info = None
+
         # Mask drawing state
         self.mask_draw_mode = False
         self.mask_current_polygon = []  # Points being drawn
@@ -4731,6 +4735,7 @@ class PlateTool(QtWidgets.QMainWindow):
     STATION_STATE_ATTRIBUTES = (
         'catalog_lm_tuned', 'tuned_cat_lim_mag', 'star_detection_override_enabled',
         'star_detection_override_data', 'star_detection_override_settings', 'calstars_star_fit_settings',
+        'calstars_snr_info',
         'first_platepar_fit',
         'flat_struct', 'flat_source_path', 'dark', 'dark_source_path',
         'flat_image_data', 'mask_use_flat_background', 'mask_source_path',
@@ -4819,6 +4824,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.star_detection_override_data = {}
         self.star_detection_override_settings = {}
         self.calstars_star_fit_settings = None
+        self.calstars_snr_info = None
         if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
             self.tab.star_detection.use_override_checkbox.setChecked(False)
             self.tab.star_detection.updateStatus(False)
@@ -8596,6 +8602,33 @@ class PlateTool(QtWidgets.QMainWindow):
         return self.calstarsStarFitSettings()
 
 
+    def calstarsSNRScoreFull(self):
+        """ The mean S/N of a frame at which the S/N part of its score for the best frame is full, by the version
+            of the S/N of the loaded CALSTARS file (AutoPlatepar.SNR_SCORE_FULL).
+
+        Return:
+            [float] The mean S/N.
+        """
+
+        info = getattr(self, 'calstars_snr_info', None)
+        version = info['version'] if info is not None else 1
+
+        return SNR_SCORE_FULL.get(version, SNR_SCORE_FULL[1])
+
+
+    def calstarsSNRCap(self):
+        """ The cap of the S/N of the loaded CALSTARS file, by its version (CALSTARS.readCALSTARSSNRInfo): the
+            stars at it are left out of the limiting magnitude.
+
+        Return:
+            [float] The cap (the one of the older files if no CALSTARS file was read).
+        """
+
+        info = getattr(self, 'calstars_snr_info', None)
+
+        return info['snr_cap'] if info is not None else CALSTARS.SNR_CAP_V1
+
+
     def calstarsStarFitSettings(self):
         """ The settings of the star fit the CALSTARS stars were extracted with: those of the config when the
             CALSTARS were loaded (loadCalstars), unchanged by later changes of the config in memory (the Star
@@ -9106,7 +9139,8 @@ class PlateTool(QtWidgets.QMainWindow):
                                            aperture_gammas=aperture_gamma_list)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
-            exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list))
+            exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list,
+                                                      snr_cap=self.calstarsSNRCap()))
 
         # Update the values in the platepar tab in the GUI
         self.tab.param_manager.updatePlatepar()
@@ -14760,7 +14794,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Find the best frame from all merged data
         best_ff, best_score, all_scores = selectBestFrame(
-            merged_calstars, img_width, img_height, verbose=False
+            merged_calstars, img_width, img_height, verbose=False, snr_full=self.calstarsSNRScoreFull()
         )
 
         if best_ff is None:
@@ -14786,7 +14820,7 @@ class PlateTool(QtWidgets.QMainWindow):
             return
 
         best_available_ff, best_available_score, _ = selectBestFrame(
-            calstars_available, img_width, img_height, verbose=False
+            calstars_available, img_width, img_height, verbose=False, snr_full=self.calstarsSNRScoreFull()
         )
 
         # Determine which frame to use
@@ -15815,8 +15849,9 @@ class PlateTool(QtWidgets.QMainWindow):
 
         else:
 
-            # Load the calstars file
+            # Load the calstars file, and which S/N it has
             calstars_list, _ = CALSTARS.readCALSTARS(self.dir_path, calstars_file)
+            self.calstars_snr_info = CALSTARS.readCALSTARSSNRInfo(self.dir_path, calstars_file)
 
             print('CALSTARS file: ' + calstars_file + ' loaded!')
 

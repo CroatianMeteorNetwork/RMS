@@ -325,7 +325,8 @@ def testBackgroundLimitedSNRAgreesWithTheScatterOfStars(correlated):
 
 def testBackgroundLimitedSNRSkyLevelAndMissingValues():
     """ The S/N does not depend on the background level (the S/N of the CALSTARS files does), a star without a
-        FWHM gets the median FWHM, and a star off the image has no S/N. """
+        FWHM gets the median FWHM, a star on a sky of one value the median scatter of the sky, and a star off
+        the image has no S/N. """
 
     from RMS.Routines.SkyNoise import backgroundLimitedSNR
 
@@ -349,6 +350,14 @@ def testBackgroundLimitedSNRSkyLevelAndMissingValues():
                                        list(intens_arr) + [100], fwhm_arr + [fwhm], noise_factor=1.0)
     assert np.allclose(snr_no_fwhm[:-1], snr)
     assert np.isnan(snr_no_fwhm[-1])
+
+    # A star whose sky is of one value (a quiet camera) gets the median scatter of the sky of the others
+    flat_sky = img.copy()
+    x_last, y_last = int(x_arr[-1]), int(y_arr[-1])
+    flat_sky[y_last - 20:y_last + 21, x_last - 20:x_last + 21] = 50.0
+    snr_flat = backgroundLimitedSNR(flat_sky, x_arr, y_arr, intens_arr, [fwhm]*len(stars), noise_factor=1.0)
+    assert np.all(np.isfinite(snr_flat))
+    assert np.allclose(snr_flat[:-1], snr[:-1])
 
     # Without room for the empty places the noise cannot be measured, and no S/N is given
     assert np.all(np.isnan(backgroundLimitedSNR(img[:40, :40], [20], [20], [100], [fwhm])))

@@ -93,6 +93,14 @@ MATCH_RADIUS = 1.0
 # A chunk is used in the fit of the distortion only with at least this many matched stars
 MIN_CHUNK_STARS = 15
 
+# Minimum S/N of the stars of the fit, on the scale of the CALSTARS files with the S/N against the sky (version 2,
+#   CALSTARS.readCALSTARSSNRInfo). 15 keeps the stars whose positions are good to about 0.05-0.07 px
+SNR_MIN = 15.0
+
+# Minimum S/N of the stars of the older CALSTARS files, whose S/N (the CCD equation on the counts of the average)
+#   is several times lower
+SNR_MIN_V1 = 10.0
+
 # The stars of the fit are spread over the image: at most an equal number of stars in every cell of a grid of
 #   this many cells along each axis
 FIT_GRID = 16
@@ -419,7 +427,28 @@ def readChunks(dir_path, config):
     return sorted(chunks.values(), key=lambda chunk: chunk[1])
 
 
-def readNights(dir_paths, config, min_stars=0, snr_min=0):
+def calstarsSNRVersion(dir_path):
+    """ The version of the S/N of the CALSTARS files of a directory (see CALSTARS.readCALSTARSSNRInfo), the lowest
+        if they differ.
+
+    Arguments:
+        dir_path: [str] Directory with CALSTARS files.
+
+    Return:
+        [int] The version, 1 if there are no CALSTARS files.
+    """
+
+    versions = []
+    for name in os.listdir(dir_path):
+        if name.startswith('CALSTARS') and name.endswith('.txt'):
+            info = CALSTARS.readCALSTARSSNRInfo(dir_path, name)
+            if info is not None:
+                versions.append(info['version'])
+
+    return min(versions) if versions else 1
+
+
+def readNights(dir_paths, config, min_stars=0, snr_min=0, snr_min_v1=None):
     """ Read the chunks and the platepar of every directory (a night) and sort the nights by time.
 
     Arguments:
@@ -429,12 +458,15 @@ def readNights(dir_paths, config, min_stars=0, snr_min=0):
     Keyword arguments:
         min_stars: [int] Only the chunks with at least this many stars are kept. 0 by default.
         snr_min: [float] If positive, only the chunks with at least MIN_CHUNK_STARS stars of at least this SNR are
-            kept. 0 by default.
+            kept, for the CALSTARS files with the S/N against the sky (version 2). 0 by default.
+        snr_min_v1: [float] The same for the older CALSTARS files (version 1, the S/N of the CCD equation). None
+            by default: snr_min.
 
     Return:
-        [list] Nights as dictionaries with the directory ('dir'), the chunks ('chunks', see readChunks) and the
-            platepar of the directory ('platepar', None if there is none or it can't be used), sorted by the time
-            of the first chunk. Directories without chunks are left out.
+        [list] Nights as dictionaries with the directory ('dir'), the chunks ('chunks', see readChunks), the
+            platepar of the directory ('platepar', None if there is none or it can't be used) and the minimum SNR
+            of its stars ('snr_min', by the version of its CALSTARS files), sorted by the time of the first chunk.
+            Directories without chunks are left out.
     """
 
     nights = []
@@ -448,16 +480,21 @@ def readNights(dir_paths, config, min_stars=0, snr_min=0):
                 min_stars, dir_path))
             continue
 
-        # The chunks with enough stars of the minimum SNR. The SNR of the CALSTARS files of older versions of RMS
-        #   is on another scale (much lower), so their nights may have none
-        if (snr_min is not None) and (snr_min > 0):
+        # The minimum SNR on the scale of the CALSTARS files of the night: the SNR of the files of older versions
+        #   of RMS is on another scale (much lower)
+        night_snr_min = snr_min
+        if (snr_min_v1 is not None) and (calstarsSNRVersion(dir_path) < CALSTARS.SNR_VERSION):
+            night_snr_min = snr_min_v1
+
+        # The chunks with enough stars of the minimum SNR
+        if (night_snr_min is not None) and (night_snr_min > 0):
             snr = np.concatenate([chunk[2][:, STAR_SNR] for chunk in chunks])
-            chunks = [chunk for chunk in chunks if np.count_nonzero(chunk[2][:, STAR_SNR] >= snr_min)
+            chunks = [chunk for chunk in chunks if np.count_nonzero(chunk[2][:, STAR_SNR] >= night_snr_min)
                       >= MIN_CHUNK_STARS]
             if not chunks:
                 log.warning("No chunks with {:d} stars of SNR >= {:.1f} in {:s} (99th percentile of the SNR of its "
-                            "stars {:.1f}; older CALSTARS files have the SNR on another scale), the directory is "
-                            "not used".format(MIN_CHUNK_STARS, snr_min, dir_path, np.percentile(snr, 99)))
+                            "stars {:.1f}), the directory is not used".format(MIN_CHUNK_STARS, night_snr_min,
+                                                                               dir_path, np.percentile(snr, 99)))
                 continue
 
         # The platepar of the night, read as the processing reads it (a flat-fielded camera gets no default
@@ -470,7 +507,7 @@ def readNights(dir_paths, config, min_stars=0, snr_min=0):
                 log.warning("The platepar {:s} can't be used, the night starts from the starting platepar".format(
                     platepar_path))
 
-        nights.append({'dir': dir_path, 'chunks': chunks, 'platepar': platepar})
+        nights.append({'dir': dir_path, 'chunks': chunks, 'platepar': platepar, 'snr_min': night_snr_min})
 
     return sorted(nights, key=lambda night: night['chunks'][0][1])
 
@@ -759,6 +796,23 @@ def residualStats(matched, scale, width, height):
             'corners': corners}
 
 
+def _snrMinOf(snr_min, key):
+    """ The minimum SNR of the stars of a chunk.
+
+    Arguments:
+        snr_min: [float or dict] Minimum SNR, or the minimum SNR of each night by its index.
+        key: [tuple] Key of the chunk (night index, chunk index).
+
+    Return:
+        [float] The minimum SNR of the chunk.
+    """
+
+    if isinstance(snr_min, dict):
+        return snr_min.get(key[0], 0)
+
+    return snr_min
+
+
 def _goodStars(matched, snr_min):
     """ The matched stars of at least the minimum SNR.
 
@@ -782,7 +836,7 @@ def _collect(results, keys, snr_min):
     Arguments:
         results: [dict] Results of recalibrateChunks.
         keys: [list] Keys of the chunks to collect.
-        snr_min: [float] Minimum SNR of the stars.
+        snr_min: [float or dict] Minimum SNR of the stars (see _snrMinOf).
 
     Return:
         (matched, scale, n_recalibrated): [tuple] The matched stars, the scale and the number of recalibrated
@@ -795,7 +849,7 @@ def _collect(results, keys, snr_min):
         if platepar is None:
             continue
         n_recalibrated += 1
-        stars = _goodStars(stars, snr_min)
+        stars = _goodStars(stars, _snrMinOf(snr_min, key))
         matched.append(stars)
         scale.append(np.full(len(stars), 3600.0/platepar.F_scale))
 
@@ -934,10 +988,11 @@ def fitDistortion(platepars, matched_stars, jds, distortion_type, max_stars, see
     return platepar, len(chosen), reference_key
 
 
-def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdout=None, n_iter=4, snr_min=10.0,
+def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdout=None, n_iter=4, snr_min=SNR_MIN,
                        max_stars=20000, chunk_step=2, match_radius=None, lim_mag=None, nproc=None, decentering=None,
                        holdout_chunks=None, holdout_names=None, max_chunks=None, qc=True, qc_options=None,
-                       holdout_baseline='night', mask=None, fit_by='JointDistortionFit', bright_mag=None):
+                       holdout_baseline='night', mask=None, fit_by='JointDistortionFit', bright_mag=None,
+                       snr_min_v1=SNR_MIN_V1):
     """ Fit one distortion on the stars of many nights, with the pointing of every chunk fitted separately (see
         the description of the module).
 
@@ -953,7 +1008,8 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             which case the type of the starting platepar is kept. A different type is fitted from no distortion.
         holdout: [tuple or list] Nights held out of the fit (see heldOutNights). None by default.
         n_iter: [int] Number of fits of the distortion, at least 1. 4 by default.
-        snr_min: [float] Minimum SNR of the stars (not applied if not positive). 10 by default.
+        snr_min: [float] Minimum SNR of the stars (not applied if not positive), for the CALSTARS files with the
+            S/N against the sky (version 2). SNR_MIN by default.
         max_stars: [int] Maximum number of stars in a fit of the distortion. 20000 by default.
         chunk_step: [int] Every chunk_step-th chunk of the nights of the fit is used. 2 by default.
         match_radius: [float] Match radius of the stars (px). None by default, in which case MATCH_RADIUS is
@@ -986,6 +1042,8 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             default, in which case config.auto_calibration_bright_star_mag is used (None there keeps all stars).
             It must be brighter than the limiting magnitude of the matched stars, otherwise a ValueError is
             raised.
+        snr_min_v1: [float] Minimum SNR of the stars of the older CALSTARS files (version 1, the S/N of the CCD
+            equation, several times lower). SNR_MIN_V1 by default.
 
     Return:
         (platepar, report): [tuple] The fitted platepar (the distortion of the last fit with the pointing of the
@@ -1047,11 +1105,16 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
     # The nights in time order, with the chunks with enough stars to be recalibrated and to be used in the fit, and
     #   the held-out nights
     min_stars = max(config.ff_min_stars, config.min_matched_stars)
-    nights = readNights(dir_paths, config, min_stars=min_stars, snr_min=snr_min)
+    nights = readNights(dir_paths, config, min_stars=min_stars, snr_min=snr_min, snr_min_v1=snr_min_v1)
     if not nights:
-        raise ValueError("No chunks with at least {:d} stars (and {:d} of SNR >= {:.1f}) in the given "
-                         "directories".format(min_stars, MIN_CHUNK_STARS, snr_min))
+        raise ValueError("No chunks with at least {:d} stars (and {:d} of SNR >= {:.1f}, >= {:.1f} in older "
+                         "CALSTARS files) in the given directories".format(min_stars, MIN_CHUNK_STARS, snr_min,
+                                                                           snr_min if snr_min_v1 is None
+                                                                           else snr_min_v1))
     held = heldOutNights(nights, holdout)
+
+    # The minimum SNR of the stars of every night, on the scale of its CALSTARS files
+    snr_min_nights = {n: night['snr_min'] for n, night in enumerate(nights)}
 
     # The platepars of the nights whose pointing can't be carried over to the starting distortion (another camera,
     #   or a broken platepar) are not used
@@ -1160,7 +1223,9 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
     report = {'nights': [night['dir'] for night in nights], 'held_out': sorted(nights[n]['dir'] for n in held),
               'distortion_type': distortion_type, 'decentering': decentering, 'match_radius': match_radius,
               'lim_mag': lim_mag, 'bright_mag': bright_mag,
-              'snr_min': snr_min, 'chunks': len(train_keys), 'held_chunks': len(held_keys), 'iterations': []}
+              'snr_min': snr_min, 'snr_min_v1': snr_min_v1,
+              'snr_min_nights': [night['snr_min'] for night in nights], 'chunks': len(train_keys),
+              'held_chunks': len(held_keys), 'iterations': []}
     width, height = platepar.X_res, platepar.Y_res
 
     try:
@@ -1175,7 +1240,7 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             results = recalibrateChunks(_tasks(train_keys, starts), pool=pool)
 
             # The residuals of the stars of the chunks of the fit
-            matched, scale, n_recalibrated = _collect(results, train_keys, snr_min)
+            matched, scale, n_recalibrated = _collect(results, train_keys, snr_min_nights)
             entry = {'iteration': iteration, 'recalibrated': n_recalibrated,
                      'stats': residualStats(matched, scale, width, height)}
             report['iterations'].append(entry)
@@ -1184,13 +1249,13 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
 
             # The nights whose chunks give no stars for the fit are reported once
             if iteration == 0:
-                _warnNightsWithoutStars(nights, train_keys, results, snr_min)
+                _warnNightsWithoutStars(nights, train_keys, results, snr_min_nights)
 
             if iteration == n_iter:
                 break
 
             # The chunks and nights whose residuals are far larger than the others' are left out of this fit
-            outliers = _outliers(results, train_keys, snr_min)
+            outliers = _outliers(results, train_keys, snr_min_nights)
             entry['outlier_chunks'] = len(outliers)
 
             # The chunks with enough matched stars for the fit of the distortion
@@ -1201,12 +1266,13 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
                 pp_chunk, stars = results[key]
                 if pp_chunk is None:
                     continue
-                stars = _goodStars(stars, snr_min)
+                stars = _goodStars(stars, snr_min_nights[key[0]])
                 if len(stars) >= MIN_CHUNK_STARS:
                     fit_platepars[key], fit_stars[key] = pp_chunk, stars
             if not fit_platepars:
-                raise ValueError("No recalibrated chunk has {:d} matched stars of SNR >= {:.1f} for the fit".format(
-                    MIN_CHUNK_STARS, snr_min))
+                raise ValueError("No recalibrated chunk has {:d} matched stars of the minimum SNR for the fit "
+                    "({:s})".format(MIN_CHUNK_STARS, ', '.join('{:.1f}'.format(value)
+                                                              for value in sorted(set(snr_min_nights.values())))))
 
             previous = distortion
             distortion, n_fit, reference_key = fitDistortion(fit_platepars, fit_stars, jds, distortion_type,
@@ -1224,16 +1290,16 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
         _warnIfWorse(report['iterations'])
 
         # The chunks of the final distortion which are outliers
-        report['iterations'][-1]['outlier_chunks'] = len(_outliers(results, train_keys, snr_min))
+        report['iterations'][-1]['outlier_chunks'] = len(_outliers(results, train_keys, snr_min_nights))
 
         # The residuals of every night of the fit with the final distortion
         report['night_stats'] = []
         for n in sorted(set(key[0] for key in train_keys)):
             keys = [key for key in train_keys if key[0] == n]
-            matched, scale, n_recalibrated = _collect(results, keys, snr_min)
+            matched, scale, n_recalibrated = _collect(results, keys, snr_min_nights)
             report['night_stats'].append((nights[n]['dir'], len(keys), n_recalibrated,
                                           residualStats(matched, scale, width, height)))
-        report['stars'] = {'fit': _collect(results, train_keys, snr_min)[0]}
+        report['stars'] = {'fit': _collect(results, train_keys, snr_min_nights)[0]}
 
         # The held-out nights recalibrated from their own platepars (as they were) and from the fitted distortion
         #   with their pointing carried over
@@ -1250,11 +1316,11 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             for label, starts in (('start', own), ('fitted', fitted)):
 
                 results = recalibrateChunks(_tasks(held_keys, starts), pool=pool)
-                matched, scale, n_recalibrated = _collect(results, held_keys, snr_min)
+                matched, scale, n_recalibrated = _collect(results, held_keys, snr_min_nights)
                 per_night = []
                 for n in held_nights:
                     keys = [key for key in held_keys if key[0] == n]
-                    m, s, r = _collect(results, keys, snr_min)
+                    m, s, r = _collect(results, keys, snr_min_nights)
                     per_night.append((nights[n]['dir'], len(keys), r, residualStats(m, s, width, height)))
                 report['held_out_stats'][label] = {'chunks': len(held_keys), 'recalibrated': n_recalibrated,
                                                    'stats': residualStats(matched, scale, width, height),
@@ -1312,7 +1378,7 @@ def _outliers(results, keys, snr_min):
     Arguments:
         results: [dict] Results of recalibrateChunks.
         keys: [list] Keys of the chunks (night index, chunk index).
-        snr_min: [float] Minimum SNR of the stars.
+        snr_min: [float or dict] Minimum SNR of the stars (see _snrMinOf).
 
     Return:
         [set] Keys of the outlier chunks.
@@ -1324,7 +1390,7 @@ def _outliers(results, keys, snr_min):
         platepar, stars = results.get(key, (None, None))
         if platepar is None:
             continue
-        stars = _goodStars(stars, snr_min)
+        stars = _goodStars(stars, _snrMinOf(snr_min, key))
         if len(stars) >= MIN_CHUNK_STARS:
             medians[key] = float(np.median(np.hypot(stars[:, 0] - stars[:, 7], stars[:, 1] - stars[:, 8])))
 
@@ -1543,7 +1609,7 @@ def _warnNightsWithoutStars(nights, keys, results, snr_min):
         nights: [list] Nights (see readNights).
         keys: [list] Keys of the chunks (night index, chunk index).
         results: [dict] Results of recalibrateChunks.
-        snr_min: [float] Minimum SNR of the stars.
+        snr_min: [float or dict] Minimum SNR of the stars (see _snrMinOf).
 
     Return:
         None
@@ -1559,8 +1625,8 @@ def _warnNightsWithoutStars(nights, keys, results, snr_min):
         if n_recalibrated == 0:
             reason = "none of its {:d} chunks was recalibrated".format(len(night_keys))
         else:
-            reason = "no matched star of its {:d} recalibrated chunks has SNR >= {:.1f} (older CALSTARS files " \
-                "have the SNR on another scale)".format(n_recalibrated, snr_min)
+            reason = "no matched star of its {:d} recalibrated chunks has SNR >= {:.1f}".format(n_recalibrated,
+                _snrMinOf(snr_min, (n, 0)))
         log.warning("No usable stars in {:s}: {:s}".format(nights[n]['dir'], reason))
 
 
@@ -1658,9 +1724,14 @@ def formatReport(report):
 
     lines = ['Joint distortion fit, distortion type {:s}{:s}'.format(
         report['distortion_type'], ' with the decentering correction' if report.get('decentering') else '')]
+    # The minimum SNR, and the one of the nights with older CALSTARS files if there are any
+    snr_text = 'SNR >= {:.1f}'.format(report['snr_min'])
+    older = [value for value in report.get('snr_min_nights', []) if value != report['snr_min']]
+    if older:
+        snr_text += ' ({:.1f} for {:d} nights with older CALSTARS files)'.format(older[0], len(older))
     lines.append('{:d} nights, {:d} held out, {:d} chunks in the fit; match radius {:.2f} px, catalog to mag '
-                 '{:.1f}, SNR >= {:.1f}'.format(len(report['nights']), len(report['held_out']), report['chunks'],
-                                                report['match_radius'], report['lim_mag'], report['snr_min']))
+                 '{:.1f}, {:s}'.format(len(report['nights']), len(report['held_out']), report['chunks'],
+                                       report['match_radius'], report['lim_mag'], snr_text))
     if report.get('bright_mag') is not None:
         lines.append('Stars brighter than mag {:.1f} left out of the fit and the residuals'.format(
             report['bright_mag']))
@@ -1819,8 +1890,13 @@ def main(argv=None):
     arg_parser.add_argument('--iter', metavar='N_ITER', type=_positiveInt, default=4,
                             help="Number of fits of the distortion (at least 1). 4 by default.")
 
-    arg_parser.add_argument('--snrmin', metavar='SNR', type=float, default=10.0,
-                            help="Minimum SNR of the stars. 10 by default.")
+    arg_parser.add_argument('--snrmin', metavar='SNR', type=float, default=SNR_MIN,
+                            help="Minimum SNR of the stars, for the CALSTARS files with the S/N against the sky. "
+                            "{:g} by default.".format(SNR_MIN))
+
+    arg_parser.add_argument('--snrminv1', metavar='SNR', type=float, default=SNR_MIN_V1,
+                            help="Minimum SNR of the stars of the older CALSTARS files (the S/N of the CCD "
+                            "equation). {:g} by default.".format(SNR_MIN_V1))
 
     arg_parser.add_argument('--maxstars', metavar='N_STARS', type=_positiveInt, default=20000,
                             help="Maximum number of stars in a fit of the distortion. 20000 by default.")
@@ -1885,6 +1961,7 @@ def main(argv=None):
                                                 distortion_type=cml_args.type,
                                                 holdout=(cml_args.holdoutdirs or cml_args.holdout),
                                                 n_iter=cml_args.iter, snr_min=cml_args.snrmin,
+                                                snr_min_v1=cml_args.snrminv1,
                                                 max_stars=cml_args.maxstars, chunk_step=cml_args.step,
                                                 match_radius=cml_args.radius, lim_mag=cml_args.limmag,
                                                 bright_mag=cml_args.brightmag,

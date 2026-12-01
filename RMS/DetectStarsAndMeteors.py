@@ -30,7 +30,7 @@ from RMS.Formats import FTPdetectinfo
 from RMS.Formats import CALSTARS
 from RMS.Formats.FFfile import validFFName, constructFFName
 from RMS.Formats.FrameInterface import detectInputType, detectInputTypeFile, checkIfVideoFile
-from RMS.ExtractStars import extractStarsFF
+from RMS.ExtractStars import extractStarsFF, hasSkySNR, skySNRStarList
 from RMS.ExtractStarsFrameInterface import extractStarsFrameInterface
 from RMS.Detection import detectMeteors
 from RMS.DetectionTools import loadImageCalibration
@@ -198,8 +198,9 @@ def detectStarsAndMeteors(ff_directory, ff_name, config, flat_struct=None, dark=
 
     Return:
         [ff_name, star_list, meteor_list, diagnostics] detected stars and meteors, and the detection
-            diagnostics dict (white ratio checks, see Detection.getLines), empty if meteor detection
-            did not run.
+            diagnostics dict (white ratio checks, see Detection.getLines, which meteor detection fills when it
+            runs, and the S/N of the stars against the sky with a noise factor of 1, 'snr_sky', for the CALSTARS
+            file).
 
     """
 
@@ -228,9 +229,12 @@ def detectStarsAndMeteors(ff_directory, ff_name, config, flat_struct=None, dark=
         byteswap=img_handle.byteswap)
 
 
-    # Run star extraction on FF files
+    # Run star extraction on FF files, keeping the S/N of the stars against the sky (with a noise factor of 1)
+    #   for the CALSTARS file
+    extraction_info = {}
     star_list = extractStarsFF(ff_directory, ff_name, config=config, 
-                               flat_struct=flat_struct, dark=dark, mask=mask)
+                               flat_struct=flat_struct, dark=dark, mask=mask, extra_info=extraction_info)
+    diagnostics['snr_sky'] = extraction_info.get('snr_sky', [])
 
 
     log.info('Detected stars: ' + str(len(star_list[1])))
@@ -414,15 +418,17 @@ def saveDetections(detection_results, ff_dir, config, output_suffix=''):
 
 
     # Save the detections to a file
-    for ff_name, star_data, meteor_data, _ in detection_results:
+    snr_sky_list = []
+    for ff_name, star_data, meteor_data, diagnostics in detection_results:
 
         # Skip if no stars were found
         star_rows = starRows(star_data)
         if not star_rows:
             continue
 
-        # Add star info to the star list
+        # Add star info to the star list, with the S/N against the sky (None in the results of older versions)
         star_list.append([ff_name, star_rows])
+        snr_sky_list.append(diagnostics.get('snr_sky') if isinstance(diagnostics, dict) else None)
 
         # Handle the detected meteors
         meteor_No = 1
@@ -458,9 +464,17 @@ def saveDetections(detection_results, ff_dir, config, output_suffix=''):
     if not os.path.exists(ff_dir):
         os.makedirs(ff_dir)
 
+    # The S/N of the stars against the sky, with the noise of the night, if every image has it (the
+    #   calibration of the images is needed only then)
+    mask = dark = flat_struct = None
+    if hasSkySNR(star_list, snr_sky_list):
+        mask, dark, flat_struct = loadImageCalibration(ff_dir, config)
+    star_list, snr_noise = skySNRStarList(star_list, snr_sky_list, ff_dir, config, flat_struct=flat_struct,
+        dark=dark, mask=mask)
+
     # Write detected stars to the CALSTARS file
     CALSTARS.writeCALSTARS(star_list, ff_dir, calstars_name, config.stationID, config.height, 
-        config.width)
+        config.width, snr_noise=snr_noise)
 
     # Generate FTPdetectinfo file name
     ftpdetectinfo_name = 'FTPdetectinfo_' + os.path.basename(ff_dir) + suffix + '.txt'

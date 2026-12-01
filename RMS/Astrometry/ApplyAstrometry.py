@@ -264,7 +264,7 @@ def photomLineMinimize(params, px_sum, radius, catalog_mags, fixed_vignetting, w
 CALSTARS_SNR_CAP = 99.99
 
 
-def limitingMagnitudeExcludeMask(snr_arr, saturated=None):
+def limitingMagnitudeExcludeMask(snr_arr, saturated=None, snr_cap=CALSTARS_SNR_CAP):
     """ Flag the stars whose S/N does not follow their flux, to leave them out of the limiting magnitude fit.
 
         The S/N saved in the CALSTARS files is capped at CALSTARS_SNR_CAP, so the brightest stars all have the
@@ -279,13 +279,16 @@ def limitingMagnitudeExcludeMask(snr_arr, saturated=None):
     Keyword arguments:
         saturated: [ndarray] Per star, a flag or the number of saturated pixels (saturated if > 0; the CALSTARS
             files without that column give -1). None (default) if unknown.
+        snr_cap: [float] The cap of the S/N of the CALSTARS file (CALSTARS.readCALSTARSSNRInfo: 99.99 for the
+            S/N of the CCD equation of the older files, 999.9 for the S/N against the sky). CALSTARS_SNR_CAP by
+            default.
 
     Return:
         exclude_mask: [ndarray of bool] True for the stars to leave out of the fit.
     """
 
     # Stars at the S/N cap
-    exclude_mask = np.array(snr_arr, dtype=np.float64) >= CALSTARS_SNR_CAP
+    exclude_mask = np.array(snr_arr, dtype=np.float64) >= snr_cap
 
     # Saturated stars
     if saturated is not None:
