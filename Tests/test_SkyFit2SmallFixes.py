@@ -10,6 +10,8 @@
 - A held key was tracked once per auto-repeated press but untracked by one release, so e.g. a released 0 key still
   counted as held for the manual reduction clicks.
 - The geo point marker size used the aspect of the frame size in the config instead of the displayed image.
+- The pointing indicator changed its bounds before notifying Qt (prepareGeometryChange), in setData and on every
+  zoom, so Qt could keep stale bounds in its scene index.
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -652,3 +654,77 @@ def testGeoMarkerSizeUsesTheImageAspect(skyfit2):
     # Before an image is loaded, the config aspect is used: the image would be 562.5 px tall
     pt.img = SimpleNamespace(data=None)
     assert pt.geoMarkerSize() == pytest.approx(562.5/65.0)
+
+
+###################################################################################################
+# POINTING INDICATOR BOUNDS
+###################################################################################################
+
+def recordingIndicator():
+    """ A pointing indicator which notes its bounds whenever it notifies Qt of a geometry change.
+
+    Return:
+        [PointingIndicator] The indicator, with the noted bounds in its rects attribute.
+    """
+
+    from RMS.Routines.CustomPyqtgraphClasses import PointingIndicator
+
+    class RecordingIndicator(PointingIndicator):
+        def prepareGeometryChange(self):
+            self.rects.append(self.boundingRect())
+            super(RecordingIndicator, self).prepareGeometryChange()
+
+    indicator = RecordingIndicator()
+    indicator.rects = []
+
+    return indicator
+
+
+def testPointingIndicatorNotifiesBeforeItsBoundsChange(qapp):
+    """ setData notifies Qt of the geometry change while the bounds are still the old ones. """
+
+    indicator = recordingIndicator()
+    before = indicator.boundingRect()
+
+    # A step bar much longer than the arrow, which makes the bounds larger
+    indicator.setData(0.0, 0.0, 180.0, 45.0, 2000.0, 1, True)
+
+    assert indicator.rects == [before]
+    assert indicator.boundingRect() != before
+
+
+def testPointingIndicatorBoundsChangeOnlyOnRefresh(qapp):
+    """ A zoom changes the bounds of the indicator only through refresh, which notifies Qt first. """
+
+    pg = pytest.importorskip("pyqtgraph")
+
+    # The indicator in a shown view
+    widget = pg.GraphicsLayoutWidget()
+    widget.resize(400, 300)
+    view_box = widget.addViewBox()
+    view_box.setRange(xRange=(0, 400), yRange=(0, 300), padding=0)
+
+    indicator = recordingIndicator()
+    view_box.addItem(indicator, ignoreBounds=True)
+    widget.show()
+    qapp.processEvents()
+
+    indicator.setData(0.0, 0.0, 180.0, 45.0, 300.0, 1, True)
+    qapp.processEvents()
+    before = indicator.boundingRect()
+
+    # Zoom in 4x: the bounds don't change behind the back of Qt
+    view_box.setRange(xRange=(0, 100), yRange=(0, 75), padding=0)
+    qapp.processEvents()
+    assert indicator.boundingRect() == before
+
+    # The refresh notifies Qt with the old bounds, then takes the new zoom
+    indicator.rects = []
+    indicator.refresh()
+
+    assert indicator.rects == [before]
+    assert indicator.boundingRect().width() > before.width()
+
+    widget.close()
+    widget.deleteLater()
+    qapp.processEvents()

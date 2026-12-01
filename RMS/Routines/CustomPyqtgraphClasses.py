@@ -1085,6 +1085,11 @@ class PointingIndicator(pg.GraphicsObject):
         self.precision = 0         # decimals for the Az/Alt readout (FOV-dependent)
         self.valid_zenith = True   # False when the centre is at/near the zenith
 
+        # Device pixels per image pixel along X, which the bounds depend on. It is kept from one notification
+        #   of a geometry change (setData, refresh) to the next, because Qt requires the bounds to change only
+        #   after prepareGeometryChange, while the live value changes with every zoom
+        self.device_scale_x = 1.0
+
         # Colours (muted, so the glyph stays unobtrusive over the image)
         self.arrow_color = QtGui.QColor(170, 175, 180)
         self.notch_color = QtGui.QColor(210, 215, 220)
@@ -1097,6 +1102,11 @@ class PointingIndicator(pg.GraphicsObject):
 
 
     def setData(self, angle, east_angle, azimuth, elevation, step_px, precision, valid_zenith):
+
+        # Qt has to be notified before anything the bounds depend on (step_px, device_scale_x) changes, so that
+        #   it can drop the old bounds from the scene index
+        self.prepareGeometryChange()
+
         self.angle = float(angle)
         self.east_angle = float(east_angle)
         self.azimuth = float(azimuth)
@@ -1104,14 +1114,21 @@ class PointingIndicator(pg.GraphicsObject):
         self.step_px = float(step_px)
         self.precision = int(precision)
         self.valid_zenith = bool(valid_zenith)
-        self.prepareGeometryChange()
+
+        # Device scale at the current zoom, then repaint
+        self.device_scale_x = self._deviceScaleX()
         self.update()
 
 
     def refresh(self):
         """ Recompute geometry and repaint. Connect this to the view's range-change signal so the
             step bar (which scales with zoom) is redrawn with up-to-date bounds. """
+
+        # Notify Qt before the device scale which the bounds depend on is updated
         self.prepareGeometryChange()
+
+        # Device scale at the new zoom, then repaint
+        self.device_scale_x = self._deviceScaleX()
         self.update()
 
 
@@ -1133,7 +1150,7 @@ class PointingIndicator(pg.GraphicsObject):
 
     def boundingRect(self):
         # Cover the arrow (plus arrowhead and text margin) and the horizontal step bar (zoom-scaled)
-        bar_half = 0.5*self.step_px*self._deviceScaleX()
+        bar_half = 0.5*self.step_px*self.device_scale_x
         reach = max(self.arrow_length + 34.0, bar_half + 24.0, 122.0)
         return QtCore.QRectF(-reach, -reach, 2*reach, 2*reach)
 
@@ -1150,7 +1167,7 @@ class PointingIndicator(pg.GraphicsObject):
         # the middle is North, little notches mark West and East (+/- 90 deg), and a longer notch slides to
         # the current azimuth. The compass spans +/-180 deg over the bar (the ends are South).
         if self.step_px > 0.5:
-            half = 0.5*self.step_px*self._deviceScaleX()
+            half = 0.5*self.step_px*self.device_scale_x
             ea = np.radians(self.east_angle)
             ux, uy = np.cos(ea), -np.sin(ea)         # unit toward East along the horizon (device coords)
             px_, py_ = -uy, ux                       # unit perpendicular (for the notch ticks)
