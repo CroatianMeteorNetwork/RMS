@@ -9,6 +9,10 @@ Tests of loading SkyFit2 state files and of the keyboard edits of the platepar.
   the plain 1 and 2 keys, which moved the X offset of the new distortion model by 0.5 px.
 - The keyboard edits of the platepar (WASD, Q/E, the scale, the digit keys) did not mark it as modified, so the
   File Manager did not warn about the unsaved platepar when the station was changed.
+- Keys 1-4 moved the offsets of the polynomial models only: on a radial model they moved the distortion centre
+  by ~320 px or edited unused or other terms (aspect, asymmetry with a forced centre). They now move the
+  distortion centre of every model by half a pixel times the key increment, and keys 5-8 only edit the
+  polynomial models.
 
 The tests run offscreen on a copy of the example station AU000A, and are skipped when Qt is not available.
 """
@@ -277,9 +281,11 @@ def testKeyboardEditMarksPlateparModified(plateTool, monkeypatch, key_name):
     assert pt.mode == 'skyfit'
     pt.platepar_modified = False
 
-    # G (equal aspect) is a radial model option
+    # G (equal aspect) is a radial model option, 5-8 edit the terms of the polynomial models
     if key_name == "Key_G":
         pt.platepar.setDistortionType("radial5-odd")
+    elif key_name in ("Key_5", "Key_8"):
+        pt.platepar.setDistortionType("poly3+radial")
 
     pressKey(pt, monkeypatch, getattr(QtCore.Qt.Key, key_name))
 
@@ -331,3 +337,92 @@ def testHelpListsTheCtrlDigitDistortionTypes():
     assert names[:2] == ["poly3+radial", "poly3+radial3"]
     assert names[2:] == ["radial{:d}-odd".format(order) for order in (3, 5, 7, 9)]
     assert "poly3+radial, poly3+radial3, radial3/5/7/9" in page
+
+
+###################################################################################################
+# DISTORTION CENTRE KEYS
+###################################################################################################
+
+def _distortionCentrePx(pp):
+    """ The distortion centre (or the offsets of a polynomial model) of a platepar in pixels. """
+
+    if pp.distortion_type.startswith("radial"):
+        return pp.x_poly_fwd[0]*pp.X_res/2.0, pp.x_poly_fwd[1]*pp.Y_res/2.0, \
+            pp.x_poly_rev[0]*pp.X_res/2.0, pp.x_poly_rev[1]*pp.Y_res/2.0
+
+    return pp.x_poly_fwd[0], pp.y_poly_fwd[0], pp.x_poly_rev[0], pp.y_poly_rev[0]
+
+
+@pytest.mark.parametrize("dist_type", ["poly3+radial", "poly3+radial5", "radial3-odd", "radial5-odd",
+                                       "radial7-odd", "radial9-odd", "radial4-all"])
+@pytest.mark.parametrize("key_name, dx, dy", [("Key_1", 0.5, 0.0), ("Key_2", -0.5, 0.0), ("Key_3", 0.0, 0.5),
+                                               ("Key_4", 0.0, -0.5)])
+def testDigitKeysMoveTheDistortionCentreOfEveryModel(plateTool, monkeypatch, dist_type, key_name, dx, dy):
+    """ Keys 1/2 move the distortion centre right/left and 3/4 down/up by half a pixel times the key increment, in
+        the units of each distortion model, and change nothing else. """
+
+    pt = plateTool
+    pt.platepar.setDistortionType(dist_type)
+    pt.platepar.force_distortion_centre = False
+    pt.platepar.setDistortionType(dist_type)
+    before = copy.deepcopy(pt.platepar)
+    centre_before = _distortionCentrePx(before)
+
+    pressKey(pt, monkeypatch, getattr(QtCore.Qt.Key, key_name))
+
+    # The centre moved by the step in pixels, in both the forward and the reverse model
+    centre_after = _distortionCentrePx(pt.platepar)
+    assert np.allclose(np.array(centre_after) - np.array(centre_before), [dx, dy, dx, dy], atol=1e-9)
+
+    # Nothing else in the coefficients changed
+    for name in ("x_poly_fwd", "x_poly_rev", "y_poly_fwd", "y_poly_rev"):
+        a, b = np.array(getattr(before, name)), np.array(getattr(pt.platepar, name))
+        if dist_type.startswith("radial"):
+            skip = [0, 1] if name.startswith("x_") else []
+        else:
+            skip = [0]
+        keep = [i for i in range(len(a)) if i not in skip]
+        assert np.array_equal(a[keep], b[keep])
+
+    assert pt.platepar_modified
+
+
+def testDistortionCentreStepFollowsTheKeyIncrement(plateTool, monkeypatch):
+    """ The step is half a pixel times the key increment (+/- keys). """
+
+    pt = plateTool
+    pt.platepar.setDistortionType("radial7-odd")
+    pt.key_increment = 10.0
+    x_before = pt.platepar.x_poly_fwd[0]*pt.platepar.X_res/2.0
+
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_1)
+
+    assert pt.platepar.x_poly_fwd[0]*pt.platepar.X_res/2.0 - x_before == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("key_name", ["Key_1", "Key_2", "Key_3", "Key_4", "Key_5", "Key_6", "Key_7", "Key_8"])
+def testForcedCentreAndRadialModelsKeepTheCoefficients(plateTool, monkeypatch, key_name):
+    """ With the distortion centre forced to the image centre there is no centre to move, so 1-4 change nothing
+        (they used to edit the aspect and asymmetry terms); keys 5-8 edit the polynomial terms only, so on a radial
+        model they change nothing either. """
+
+    pt = plateTool
+    pt.platepar.setDistortionType("radial5-odd")
+    pt.platepar.force_distortion_centre = True
+    pt.platepar.setDistortionType("radial5-odd")
+    before = copy.deepcopy(pt.platepar)
+
+    pressKey(pt, monkeypatch, getattr(QtCore.Qt.Key, key_name))
+
+    for name in ("x_poly_fwd", "x_poly_rev", "y_poly_fwd", "y_poly_rev"):
+        assert np.array_equal(getattr(pt.platepar, name), getattr(before, name))
+
+
+def testHelpDescribesTheDistortionCentreKeys():
+    """ The keyboard reference says that 1-4 move the distortion centre of any model. """
+
+    import RMS.Routines.SkyFitHelp as SH
+
+    import inspect
+    source = inspect.getsource(SH)
+    assert "Distortion centre right / left, down / up" in source

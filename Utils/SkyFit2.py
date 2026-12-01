@@ -8304,6 +8304,79 @@ class PlateTool(QtWidgets.QMainWindow):
             self.residual_lines_astro.clear()
 
 
+    def moveDistortionCentre(self, dx, dy):
+        """ Move the distortion centre by a step in the image, in the units of the distortion model used.
+
+            The step is half a pixel times the key increment (+/- keys), in the direction (dx, dy), e.g. (1, 0) moves
+            it right. The polynomial models keep their offsets in pixels in x_poly[0] and y_poly[0], the radial ones
+            keep the centre in x_poly[0] and x_poly[1] in units of half the image width and height. A radial model
+            with the distortion centre forced to the image centre has no centre to move.
+
+        Arguments:
+            dx: [float] Direction of the step in X (1 right, -1 left, 0 none).
+            dy: [float] Direction of the step in Y (1 down, -1 up, 0 none).
+
+        Return:
+            [bool] True if the centre was moved.
+        """
+
+        pp = self.platepar
+
+        # The step in pixels
+        step = 0.5*self.key_increment
+
+        # A forced centre is the image centre, it has no coefficients
+        if pp.distortion_type.startswith("radial") and pp.force_distortion_centre:
+            self.status_bar.showMessage("The distortion centre is forced to the image centre (B), it cannot be "
+                "moved")
+            print("The distortion centre is forced to the image centre, turn it off with B to move it")
+            return False
+
+        # Radial models: the centre in units of half the image size, both coordinates in the X polynomial
+        if pp.distortion_type.startswith("radial"):
+
+            for poly in (pp.x_poly_fwd, pp.x_poly_rev):
+                poly[0] += dx*step/(pp.X_res/2.0)
+                poly[1] += dy*step/(pp.Y_res/2.0)
+
+        # Polynomial models: the offsets in pixels
+        else:
+
+            for poly in (pp.x_poly_fwd, pp.x_poly_rev):
+                poly[0] += dx*step
+            for poly in (pp.y_poly_fwd, pp.y_poly_rev):
+                poly[0] += dy*step
+
+        # Show the new values and the plate
+        self.tab.param_manager.updatePlatepar()
+        if dx != 0:
+            if self.tab.param_manager.fit_parameters.currentIndex() != 2:
+                self.tab.param_manager.fit_parameters.setCurrentIndex(0)
+        elif self.tab.param_manager.fit_parameters.currentIndex() != 3:
+            self.tab.param_manager.fit_parameters.setCurrentIndex(1)
+        self.updateStars()
+        self.updateDistortion()
+
+        return True
+
+
+    def polyDistortionKeysIgnored(self):
+        """ Whether the keys 5-8, which edit the 1st order terms of the polynomial distortion, do nothing. The
+            radial models keep other parameters at those places (the centre, the aspect), so the keys are only
+            for the polynomial models.
+
+        Return:
+            [bool] True (with a message) if the distortion model is radial.
+        """
+
+        if self.platepar.distortion_type.startswith("radial"):
+            self.status_bar.showMessage("Keys 5-8 edit the polynomial distortion terms, not used by the radial "
+                "models")
+            return True
+
+        return False
+
+
     def updateDistortion(self):
         """ Draw distortion guides. """
 
@@ -11936,53 +12009,25 @@ class PlateTool(QtWidgets.QMainWindow):
 
             elif event.key() == QtCore.Qt.Key.Key_1:
 
-                # Increment X offset
-                self.platepar.x_poly_rev[0] += 0.5
-                self.platepar.x_poly_fwd[0] += 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 2:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(0)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre right (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(1.0, 0.0)
 
             elif event.key() == QtCore.Qt.Key.Key_2:
 
-                # Decrement X offset
-                self.platepar.x_poly_rev[0] -= 0.5
-                self.platepar.x_poly_fwd[0] -= 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 2:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(0)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre left (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(-1.0, 0.0)
 
             elif event.key() == QtCore.Qt.Key.Key_3:
 
-                # Increment Y offset
-                self.platepar.y_poly_rev[0] += 0.5
-                self.platepar.y_poly_fwd[0] += 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 3:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(1)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre down (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(0.0, 1.0)
 
             elif event.key() == QtCore.Qt.Key.Key_4:
 
-                # Decrement Y offset
-                self.platepar.y_poly_rev[0] -= 0.5
-                self.platepar.y_poly_fwd[0] -= 0.5
+                # Move the distortion centre up (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(0.0, -1.0)
 
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 3:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(1)
-                self.updateStars()
-                self.updateDistortion()
-
-            elif event.key() == QtCore.Qt.Key.Key_5:
+            elif (event.key() == QtCore.Qt.Key.Key_5) and (not self.polyDistortionKeysIgnored()):
 
                 # Decrement X 1st order distortion
                 self.platepar.x_poly_rev[1] -= 0.01
@@ -11994,7 +12039,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_6:
+            elif (event.key() == QtCore.Qt.Key.Key_6) and (not self.polyDistortionKeysIgnored()):
 
                 # Increment X 1st order distortion
                 self.platepar.x_poly_rev[1] += 0.01
@@ -12006,7 +12051,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_7:
+            elif (event.key() == QtCore.Qt.Key.Key_7) and (not self.polyDistortionKeysIgnored()):
 
                 # Decrement Y 1st order distortion
                 self.platepar.y_poly_rev[2] -= 0.01
@@ -12018,7 +12063,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_8:
+            elif (event.key() == QtCore.Qt.Key.Key_8) and (not self.polyDistortionKeysIgnored()):
 
                 # Increment Y 1st order distortion
                 self.platepar.y_poly_rev[2] += 0.01
