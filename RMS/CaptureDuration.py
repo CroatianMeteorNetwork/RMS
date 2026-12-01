@@ -6,7 +6,12 @@ import ephem
 import RMS.ConfigReader as cr
 import os
 
+from RMS.Logger import getLogger
 from RMS.Misc import RmsDateTime
+
+
+# Get the logger from the main module
+log = getLogger("rmslogger")
 
 
 SWITCH_HORIZON_DEG = "-9"  # Used for continuous capture mode switching
@@ -95,7 +100,7 @@ def captureDuration(lat, lon, elevation, current_time=None, continuous_capture=N
         # Search in 1 hour increments until the next sunset is found. The window covers ~13 months
         # so that a full polar day at the exact poles (where day/night each last ~6 months) is
         # always spanned.
-        print("Searching for the next sunset...")
+        log.info("Polar day: searching for the next sunset...")
         next_set = None
         for i in range(0, 13*30*24):
 
