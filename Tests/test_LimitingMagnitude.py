@@ -8,8 +8,10 @@ the two gave different limiting magnitudes for the same stars. Both now leave ou
 
 The S/N of the CALSTARS files counts the background level as noise, which made it 5-16 times too low on real
 nights, and the free slope of the fit came out far too flat, so the limiting magnitude at S/N = 5 was 0.3-6 mag
-instead of 6-8. The S/N is now measured against the noise of the sky around each star
-(Image.backgroundLimitedSNR) and the slope is fixed at -0.4.
+instead of 6-8. The S/N is now measured against the noise the extractor's intensity has on empty sky
+(SkyNoise.backgroundLimitedSNR) and the slope is fixed at -0.4. The noise of FF averages is correlated between
+neighbouring pixels, so the scatter of the sky pixels alone (white noise) would make the S/N about two times too
+high; the tests use white and correlated noise with a known truth.
 
 The SkyFit2 tests run offscreen on a copy of the example station AU000A, and are skipped when Qt is not
 available.
@@ -21,6 +23,7 @@ import tarfile
 
 import numpy as np
 import pytest
+import scipy.ndimage as ndi
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -108,8 +111,8 @@ def recordBackgroundSNR(module, records):
 
     Arguments:
         module: [module] The module whose backgroundLimitedSNR is replaced.
-        records: [list] A dict with the image ('img'), the star columns ('x', 'y', 'intens', 'fwhm') and the
-            result ('snr') of each call is appended to it.
+        records: [list] A dict with the image ('img'), the star columns ('x', 'y', 'intens', 'fwhm'), the keyword
+            arguments ('kwargs') and the result ('snr') of each call is appended to it.
 
     Return:
         [function] The stand-in.
@@ -121,14 +124,14 @@ def recordBackgroundSNR(module, records):
         snr_arr = orig(img, x_arr, y_arr, intens_arr, fwhm_arr, **kwargs)
         records.append({'img': np.array(img), 'x': np.array(x_arr, dtype=np.float64),
                         'y': np.array(y_arr, dtype=np.float64), 'intens': np.array(intens_arr, dtype=np.float64),
-                        'fwhm': np.array(fwhm_arr, dtype=np.float64), 'snr': snr_arr})
+                        'fwhm': np.array(fwhm_arr, dtype=np.float64), 'kwargs': kwargs, 'snr': snr_arr})
         return snr_arr
 
     return record
 
 
-def starImage(stars, fwhm, noise, background=50.0, shape=(200, 300), seed=0):
-    """ A synthetic image with Gaussian stars on a flat background with white noise.
+def starImage(stars, fwhm, noise, background=50.0, shape=(200, 300), seed=0, correlated=False):
+    """ A synthetic image with Gaussian stars on a flat background with white or correlated noise.
 
     Arguments:
         stars: [list] (x, y, intensity) of each star.
@@ -139,13 +142,19 @@ def starImage(stars, fwhm, noise, background=50.0, shape=(200, 300), seed=0):
         background: [float] Background level.
         shape: [tuple] Image shape (rows, columns).
         seed: [int] Seed of the noise.
+        correlated: [bool] Smooth the noise with a Gaussian of 1 px (correlated between neighbouring pixels,
+            as on FF files), keeping its per-pixel standard deviation. False by default.
 
     Return:
         img: [ndarray] The image (float).
     """
 
     rng = np.random.default_rng(seed)
-    img = background + rng.normal(0, noise, shape)
+    noise_img = rng.normal(0, 1, shape)
+    if correlated:
+        noise_img = ndi.gaussian_filter(noise_img, 1.0)
+        noise_img /= np.std(noise_img)
+    img = background + noise*noise_img
 
     # Add the stars, normalized to their intensities
     sigma = fwhm/2.355
@@ -219,37 +228,171 @@ def testCalibrationReportExcludesCappedAndSaturatedStars(stationDir, monkeypatch
     assert list(exclude_mask) == list(expected)
 
 
-def testBackgroundLimitedSNRMeasuresTheSkyNoise():
-    """ The S/N of stars is their intensity over the measured sky noise of the star area, and does not depend on
-        the background level (the S/N of the CALSTARS files does). """
+def starGrid(shape, spacing, intens, seed):
+    """ Stars of one intensity on a grid, each at a random place within a pixel.
 
-    from RMS.Routines.Image import backgroundLimitedSNR
+    Arguments:
+        shape: [tuple] Image shape (rows, columns).
+        spacing: [int] Distance between the stars (px), also from the image edges.
+        intens: [float or ndarray] Intensity of the stars (one value, or one per star).
+        seed: [int] Seed of the places.
 
-    # Stars of different intensities on a sky with a noise of 1.5 counts
+    Return:
+        [list] (x, y, intensity) of each star.
+    """
+
+    # The grid nodes, each moved within a pixel
+    rng = np.random.default_rng(seed)
+    places = [(x + rng.uniform(-0.5, 0.5), y + rng.uniform(-0.5, 0.5))
+              for y in range(spacing, shape[0] - spacing + 1, spacing)
+              for x in range(spacing, shape[1] - spacing + 1, spacing)]
+    intens = np.broadcast_to(intens, (len(places),))
+
+    return [(x, y, i) for (x, y), i in zip(places, intens)]
+
+
+def fitStars(img, stars, seed=0):
+    """ Measure stars with the star extractor's fit (ExtractStars.fitPSF) from within half a pixel of their place.
+
+    Arguments:
+        img: [ndarray] The image.
+        stars: [list] (x, y, intensity) of each star.
+
+    Keyword arguments:
+        seed: [int] Seed of the starting positions.
+
+    Return:
+        (x, y, intens, fwhm, true_intens): [tuple of ndarrays] The fitted stars found at their place, and their
+            true intensities.
+    """
+
+    from RMS.ExtractStars import fitPSF
+
+    # Fit all stars from starting positions within half a pixel
+    rng = np.random.default_rng(seed)
+    img = img.astype(np.float32)
+    x_init = [x + rng.uniform(-0.5, 0.5) for x, _, _ in stars]
+    y_init = [y + rng.uniform(-0.5, 0.5) for _, y, _ in stars]
+    x_arr, y_arr, _, intens, sigma_y, sigma_x, _, _, _ = fitPSF(img, np.median(img), x_init, y_init)
+
+    # Match the fitted stars to the true ones (within 2 px)
+    out = []
+    for x, y, i, sy, sx in zip(x_arr, y_arr, intens, sigma_y, sigma_x):
+        dist = [np.hypot(x - xs, y - ys) for xs, ys, _ in stars]
+        j = int(np.argmin(dist))
+        if dist[j] <= 2.0:
+            out.append((x, y, i, 2.355*np.sqrt((sx**2 + sy**2)/2), stars[j][2]))
+
+    return tuple(np.array(col) for col in zip(*out))
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def testBackgroundLimitedSNRAgreesWithTheScatterOfStars(correlated):
+    """ The noise behind the S/N of faint stars is the true scatter of their intensities (stars of one intensity
+        measured by the extractor), with white noise and with noise correlated between neighbouring pixels. With
+        correlated noise, the scatter of the sky pixels alone (a factor of 1) gives a S/N far too high. """
+
+    from RMS.Routines.SkyNoise import backgroundLimitedSNR, robustStd
+
+    # About 300 faint stars (S/N about 4) on a sky with a noise of 2 counts
+    fwhm = 2.4
+    noise = 2.0
+    shape = (600, 900)
+    white_noise = noise*np.sqrt(np.pi*(3*fwhm/2.355)**2)
+    intens_true = (10.0 if correlated else 4.5)*white_noise
+    stars = starGrid(shape, 40, intens_true, seed=1)
+    img = starImage(stars, fwhm, noise, shape=shape, seed=2, correlated=correlated)
+
+    # Measure them as the extractor does
+    x_arr, y_arr, intens_arr, fwhm_arr, _ = fitStars(img, stars)
+    assert len(x_arr) > 150
+
+    # The true noise of their intensities, and the noise behind their S/N
+    true_noise = robustStd(intens_arr)
+    snr = backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr)
+    assert np.all(np.isfinite(snr))
+    reported_noise = np.median(intens_arr/snr)
+    assert abs(reported_noise/true_noise - 1) < 0.15
+
+    # Assuming white noise (#1254 before this fix) is right only for white noise
+    snr_white = backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, noise_factor=1.0)
+    white_reported = np.median(intens_arr/snr_white)
+    if correlated:
+        assert white_reported/true_noise < 0.6
+    else:
+        assert abs(white_reported/true_noise - 1) < 0.25
+
+
+def testBackgroundLimitedSNRSkyLevelAndMissingValues():
+    """ The S/N does not depend on the background level (the S/N of the CALSTARS files does), a star without a
+        FWHM gets the median FWHM, and a star off the image has no S/N. """
+
+    from RMS.Routines.SkyNoise import backgroundLimitedSNR
+
+    # Stars of different intensities on a sky with a noise of 1.5 counts, the noise factor given
     fwhm = 2.5
-    noise = 1.5
     stars = [(40 + 50*i, 40 + 60*j, 100.0*(1 + i + 5*j)) for i in range(5) for j in range(3)]
     x_arr, y_arr, intens_arr = np.array(stars).T
-    img = starImage(stars, fwhm, noise)
-
-    # The expected S/N: the intensity over the noise of the sum over the 3 sigma ellipse
-    star_px_area = np.pi*(3*fwhm/2.355)**2
-    expected = intens_arr/(noise*np.sqrt(star_px_area))
-
-    snr = backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, [fwhm]*len(stars))
-    assert np.allclose(snr, expected, rtol=0.1)
+    img = starImage(stars, fwhm, 1.5)
+    snr = backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, [fwhm]*len(stars), noise_factor=1.0)
+    assert np.all(np.isfinite(snr))
 
     # A brighter sky with the same noise gives the same S/N
-    snr_bright_sky = backgroundLimitedSNR(img + 100, x_arr, y_arr, intens_arr, [fwhm]*len(stars))
+    snr_bright_sky = backgroundLimitedSNR(img + 100, x_arr, y_arr, intens_arr, [fwhm]*len(stars),
+                                          noise_factor=1.0)
     assert np.allclose(snr_bright_sky, snr, rtol=1e-4)
 
     # A star without a FWHM gets the median FWHM, a star off the image has no S/N
     fwhm_arr = [fwhm]*len(stars)
     fwhm_arr[0] = 0
     snr_no_fwhm = backgroundLimitedSNR(img, list(x_arr) + [1000], list(y_arr) + [1000],
-                                       list(intens_arr) + [100], fwhm_arr + [fwhm])
+                                       list(intens_arr) + [100], fwhm_arr + [fwhm], noise_factor=1.0)
     assert np.allclose(snr_no_fwhm[:-1], snr)
     assert np.isnan(snr_no_fwhm[-1])
+
+    # Without room for the empty places the noise cannot be measured, and no S/N is given
+    assert np.all(np.isnan(backgroundLimitedSNR(img[:40, :40], [20], [20], [100], [fwhm])))
+
+
+def testLimitingMagnitudeOnASyntheticNight():
+    """ The limiting magnitude of a synthetic FF average with correlated noise, from the stars the extractor
+        detects, is the magnitude at which the true S/N of a star is 5 (within 0.2 mag: the factor, the truth and
+        the median of the stars are each measured to about 5 %). """
+
+    from RMS.Routines.SkyNoise import backgroundLimitedSNR, robustStd
+
+    fwhm = 2.4
+    noise = 1.5
+    shape = (720, 1280)
+    mag_zero = 12.0
+
+    # The truth: the scatter of the extractor's intensity of faint stars (S/N about 4) of one intensity, so the
+    #   limiting magnitude at S/N = 5 is where the intensity is 5 times that scatter
+    white_noise = noise*np.sqrt(np.pi*(3*fwhm/2.355)**2)
+    probe = starGrid(shape, 40, 10*white_noise, seed=3)
+    probe_img = np.round(starImage(probe, fwhm, noise, background=40.0, shape=shape, seed=4, correlated=True))
+    true_noise = robustStd(fitStars(probe_img, probe)[2])
+    lm_true = mag_zero - 2.5*np.log10(5*true_noise)
+
+    # A night: stars from magnitude 2 to 7 (intensity 10**(-0.4*(mag - mag_zero))) on another noise image, of
+    #   which those with a true S/N >= 15 are detected (the extractor finds stars down to a S/N of 10-35)
+    rng = np.random.default_rng(5)
+    places = starGrid(shape, 60, 1.0, seed=6)
+    mags = rng.uniform(2.0, 7.0, len(places))
+    stars = [(x, y, 10**(-0.4*(m - mag_zero))) for (x, y, _), m in zip(places, mags)]
+    img = np.round(starImage(stars, fwhm, noise, background=40.0, shape=shape, seed=7, correlated=True))
+    detected = [star for star in stars if star[2] >= 15*true_noise]
+    x_arr, y_arr, intens_arr, fwhm_arr, intens_true = fitStars(img, detected)
+    mags_detected = mag_zero - 2.5*np.log10(intens_true)
+
+    # The limiting magnitude from the S/N against the measured noise
+    snr = backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr)
+    result = limitingMagnitude(mags_detected, snr)
+    assert abs(result['lm'][5] - lm_true) < 0.2
+
+    # Assuming white noise puts it far too faint
+    snr_white = backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, noise_factor=1.0)
+    assert limitingMagnitude(mags_detected, snr_white)['lm'][5] - lm_true > 0.5
 
 
 def testLimitingMagnitudeWithADetectionThreshold():
@@ -281,8 +424,9 @@ def testLimitingMagnitudeWithADetectionThreshold():
 
 
 def testCalibrationReportLimitingMagnitudeFromSkyNoise(stationDir, monkeypatch):
-    """ The calibration report measures the S/N of the limiting magnitude against the sky noise of the FF file,
-        and all matched stars, which the extractor detected, are brighter than its S/N = 10 limit. """
+    """ The calibration report measures the S/N of the limiting magnitude against the noise of the extractor's
+        intensity on the FF file, away from all its stars, and the matched stars, which the extractor detected,
+        are brighter than its S/N = 5 limit. """
 
     # The report draws its plots without a screen
     import matplotlib
@@ -294,8 +438,8 @@ def testCalibrationReportLimitingMagnitudeFromSkyNoise(stationDir, monkeypatch):
     records = []
     snr_records = []
     monkeypatch.setattr(CalibrationReport, "limitingMagnitude", recordLimitingMagnitude(records))
-    monkeypatch.setattr(CalibrationReport.Image, "backgroundLimitedSNR",
-                        recordBackgroundSNR(CalibrationReport.Image, snr_records))
+    monkeypatch.setattr(CalibrationReport.SkyNoise, "backgroundLimitedSNR",
+                        recordBackgroundSNR(CalibrationReport.SkyNoise, snr_records))
     config = cr.loadConfigFromDirectory('.config', stationDir)
     CalibrationReport.generateCalibrationReport(config, stationDir)
 
@@ -315,10 +459,18 @@ def testCalibrationReportLimitingMagnitudeFromSkyNoise(stationDir, monkeypatch):
         i = np.argmin(np.hypot(star_data[:, 1] - x, star_data[:, 0] - y))
         assert np.allclose(star_data[i, [1, 0, 2, 4]], [x, y, intens, fwhm])
 
-    # The matched stars were detected, so 90 % of them are brighter than the S/N = 10 limit
+    # The noise was measured with the settings of the star fit, away from all stars of the FF file
+    kwargs = snr_records[0]['kwargs']
+    assert kwargs['segment_radius'] == config.segment_radius
+    assert np.allclose(kwargs['x_avoid'], star_data[:, 1])
+    assert np.allclose(kwargs['y_avoid'], star_data[:, 0])
+    assert np.all(np.isfinite(snr_records[0]['snr']))
+
+    # The matched stars were detected (the extractor finds stars down to a S/N of about 5-10 against the sky), so
+    #   90 % of them are brighter than the S/N = 5 limit
     result = records[0]['result']
     assert result is not None
-    assert result['lm'][10] > np.percentile(records[0]['mags'], 90)
+    assert result['lm'][5] > np.percentile(records[0]['mags'], 90)
 
 
 @pytest.fixture
@@ -409,7 +561,11 @@ def testSkyFitLimitingMagnitudeFromSkyNoise(plateTool, monkeypatch):
     assert np.allclose(snr_records[0]['y'], star_list[:, 1])
     assert np.allclose(snr_records[0]['intens'], star_list[:, 2])
 
-    # The paired stars were detected, so 90 % of them are brighter than the S/N = 10 limit
+    # The noise factor was measured on the image with the settings of the star fit
+    assert np.isfinite(snr_records[0]['kwargs']['noise_factor'])
+    assert snr_records[0]['kwargs']['segment_radius'] == pt.config.segment_radius
+
+    # The paired stars were detected, so 90 % of them are brighter than the S/N = 5 limit
     result = records[0]['result']
     assert result is not None
-    assert result['lm'][10] > np.percentile(records[0]['mags'], 90)
+    assert result['lm'][5] > np.percentile(records[0]['mags'], 90)

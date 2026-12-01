@@ -2,9 +2,9 @@
 
 Two numbers describe how good a measurement of a star (or of a meteor in one frame) is:
 
-    - S/N against the sky: the intensity over the noise the same measurement has on empty sky. It says how
-        clearly the object stands out from the sky, and is the S/N of the limiting magnitude, of detection
-        thresholds and of position weights.
+    - S/N against the sky (backgroundLimitedSNR): the intensity over the noise the same measurement has
+        on empty sky. It says how clearly the object stands out from the sky, and is the S/N of the limiting
+        magnitude, of detection thresholds and of position weights.
     - S/N of the flux (snrTotal): the sky noise plus the object's own photon noise plus a floor of relative
         flux scatter that does not average down with the sky noise (the star extractor's own error and the
         flat on FF averages, scintillation on single frames). It says how precise the brightness is, and gives
@@ -541,3 +541,96 @@ def magnitudeError(snr):
     snr = np.asarray(snr, dtype=np.float64)
     with np.errstate(divide='ignore', invalid='ignore'):
         return np.where(snr > 0, MAG_PER_RELATIVE_FLUX/snr, np.nan)
+
+
+
+def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit_depth=8, segment_radius=4,
+        roundness_threshold=0.5, max_feature_ratio=0.8, mask=None, x_avoid=None, y_avoid=None,
+        noise_factor=None):
+    """ The S/N of stars against the noise their intensity has on empty sky (the S/N against the sky).
+
+        The noise of each star is the scatter of the sky pixels in an annulus around it (3 FWHM out, at least
+        5 px, 5 px wide), times the square root of the star area of the extractor's S/N (the 3 sigma ellipse),
+        times the factor by which the extractor's intensity on empty places of the same image is noisier than
+        this white-noise expectation (extractorNoiseFactor). The S/N is proportional to the star intensity.
+
+    Arguments:
+        img: [ndarray] The image the intensities were measured on (rows, columns), e.g. the average pixel of an
+            FF file with the dark and the flat applied.
+        x_arr: [ndarray] X (column) image coordinates of the stars.
+        y_arr: [ndarray] Y (row) image coordinates of the stars.
+        intens_arr: [ndarray] Background subtracted intensities of the stars (sums of the gamma corrected
+            pixels, like IntensSum of CALSTARS).
+        fwhm_arr: [ndarray] FWHM of the stars (px). A star without a positive FWHM gets the median of the others.
+
+    Keyword arguments:
+        gamma: [float] Gamma of the camera. The sky pixels are gamma corrected like the stars by the extractor.
+        bit_depth: [int] Bit depth of the image, for the white point of the gamma correction.
+        segment_radius: [int] Radius of the segment of the star fit (px), config.segment_radius.
+        roundness_threshold: [float] config.roundness_threshold of the star fit.
+        max_feature_ratio: [float] config.max_feature_ratio of the star fit.
+        mask: [ndarray or MaskStructure] Mask image, 0 where masked, to measure the noise away from it. None by
+            default.
+        x_avoid: [array like] X coordinates of all stars of the image (also those not given), to measure the
+            noise away from them. The given stars are always avoided.
+        y_avoid: [array like] Y coordinates of all stars of the image.
+        noise_factor: [float] The factor of extractorNoiseFactor, if already known. Measured on the image if
+            None (default).
+
+    Return:
+        snr_arr: [ndarray] S/N per star, NaN where the noise could not be measured.
+    """
+
+    # The star columns as arrays, no S/N where the noise cannot be measured
+    img = np.asarray(img)
+    x_arr = np.atleast_1d(np.array(x_arr, dtype=np.float64))
+    y_arr = np.atleast_1d(np.array(y_arr, dtype=np.float64))
+    intens_arr = np.atleast_1d(np.array(intens_arr, dtype=np.float64))
+    fwhm_arr = np.atleast_1d(np.array(fwhm_arr, dtype=np.float64))
+
+    snr_arr = np.full(len(x_arr), np.nan)
+
+    # Give the stars without a valid FWHM the median FWHM of the others
+    fwhm_valid = np.isfinite(fwhm_arr) & (fwhm_arr > 0)
+    if not np.any(fwhm_valid):
+        return snr_arr
+    fwhm_arr = np.where(fwhm_valid, fwhm_arr, np.median(fwhm_arr[fwhm_valid]))
+
+    # Gamma correct the image like the star pixels, with the white point of the star extractor
+    gamma_wp = 2**effectiveBitDepth(img, bit_depth) - 1
+    img_corr = gammaCorrectionImage(img.astype(np.float32), gamma, wp=gamma_wp, out_type=np.float32)
+
+    # Measure how much noisier the extractor's intensity is than white noise, at empty places of the image
+    #   away from the stars, for the median star size
+    if noise_factor is None:
+        x_stars, y_stars = x_arr, y_arr
+        if (x_avoid is not None) and (y_avoid is not None):
+            x_stars = np.concatenate([x_stars, np.asarray(x_avoid, dtype=np.float64).ravel()])
+            y_stars = np.concatenate([y_stars, np.asarray(y_avoid, dtype=np.float64).ravel()])
+        noise_factor, _ = extractorNoiseFactor(img, np.median(fwhm_arr)/2.355, segment_radius,
+            x_avoid=x_stars, y_avoid=y_stars, mask=mask, gamma=gamma, bit_depth=bit_depth,
+            roundness_threshold=roundness_threshold, max_feature_ratio=max_feature_ratio)
+
+    # Without the factor the noise is unknown
+    if not np.isfinite(noise_factor):
+        return snr_arr
+
+    for i, (x, y, intens, fwhm) in enumerate(zip(x_arr, y_arr, intens_arr, fwhm_arr)):
+
+        # Skip the stars without a position or an intensity
+        if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(intens)):
+            continue
+
+        # The scatter of the sky pixels in the annulus around the star
+        r_inner = max(3*fwhm, 5.0)
+        sky_std = annulusSkyStd(img_corr, x, y, r_inner, r_inner + 5.0)
+        if not np.isfinite(sky_std):
+            continue
+
+        # The noise of the extractor's intensity: the white-noise expectation over the star area of the
+        #   extractor's S/N (the 3 sigma ellipse), times the measured factor
+        sigma = fwhm/2.355
+        star_px_area = np.pi*(3*sigma)**2
+        snr_arr[i] = intens/(noise_factor*sky_std*np.sqrt(star_px_area))
+
+    return snr_arr

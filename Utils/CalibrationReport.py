@@ -23,6 +23,7 @@ from RMS.Formats.FFfile import read as readFF
 from RMS.Formats.Platepar import Platepar
 from RMS.Formats import StarCatalog, FFfile
 from RMS.Routines import Image
+from RMS.Routines import SkyNoise
 from RMS.Routines.AddCelestialGrid import addEquatorialGrid
 
 # Import Cython functions
@@ -512,16 +513,21 @@ def generateCalibrationReport(config, night_dir_path, match_radius=2.0, platepar
         lm_radius = np.hypot(image_stars[:, 0] - img_h/2, image_stars[:, 1] - img_w/2)
         lm_pred_mags = photomLine((lm_intens, lm_radius), photom_offset, platepar.vignetting_coeff)
 
-        # Measure the S/N against the noise of the sky around each star, on the average image with the dark and
-        #   the flat of the star extraction (the S/N of the CALSTARS file counts the background level as noise)
-        _, lm_dark, lm_flat_struct = loadImageCalibration(night_dir_path, config, dtype=ff.avepixel.dtype)
+        # Measure the S/N against the noise the extractor's intensity has on empty sky, on the average image with
+        #   the dark and the flat of the star extraction (the S/N of the CALSTARS file counts the background
+        #   level as noise). The noise is measured away from all stars of the image and from the mask
+        lm_mask, lm_dark, lm_flat_struct = loadImageCalibration(night_dir_path, config, dtype=ff.avepixel.dtype)
         lm_img = ff.avepixel
         if lm_dark is not None:
             lm_img = Image.applyDark(lm_img, lm_dark)
         if lm_flat_struct is not None:
             lm_img = Image.applyFlat(lm_img, lm_flat_struct)
-        lm_snr = Image.backgroundLimitedSNR(lm_img, image_stars[:, 1], image_stars[:, 0], lm_intens,
-            image_stars[:, 4], gamma=config.gamma, bit_depth=config.bit_depth)
+        all_stars = np.array(star_dict[max_jd])
+        lm_snr = SkyNoise.backgroundLimitedSNR(lm_img, image_stars[:, 1], image_stars[:, 0], lm_intens,
+            image_stars[:, 4], gamma=config.gamma, bit_depth=config.bit_depth,
+            segment_radius=config.segment_radius, roundness_threshold=config.roundness_threshold,
+            max_feature_ratio=config.max_feature_ratio, mask=lm_mask, x_avoid=all_stars[:, 1],
+            y_avoid=all_stars[:, 0])
 
         # Leave out the stars at the S/N cap of the CALSTARS file and the saturated ones (number of saturated
         #   pixels in column 7), as SkyFit2 does

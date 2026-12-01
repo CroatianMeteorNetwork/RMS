@@ -620,7 +620,8 @@ from RMS.Routines.SkyFitHelp import shortcutsTopicId
 from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
-from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, backgroundLimitedSNR, gammaCorrectionImage, adjustLevels, saveImage, loadImage
+from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
+from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoiseFactor
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
 from RMS.Routines import RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
@@ -8511,6 +8512,45 @@ class PlateTool(QtWidgets.QMainWindow):
         return img_data.T
 
 
+    def limitingMagnitudeNoiseFactor(self, img, fwhm):
+        """ The factor by which the star extractor's intensity on the image is noisier than white noise, for the
+            S/N of the limiting magnitude (SkyNoise.extractorNoiseFactor).
+
+            Measuring it fits a few hundred stars, so it is kept for the image and the star size until either
+            changes (the photometry runs again on every fit).
+
+        Arguments:
+            img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
+            fwhm: [float] Median FWHM of the stars (px).
+
+        Return:
+            [float] The factor, NaN if it could not be measured.
+        """
+
+        # The image, the star size and the settings of the star fit identify the factor, which is kept until
+        #   one of them changes
+        key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), round(float(fwhm), 2),
+               self.config.segment_radius, self.config.gamma)
+        cache = getattr(self, '_lm_noise_factor_cache', None)
+        if (cache is not None) and (cache[0] == key):
+            return cache[1]
+
+        # Measure it away from the detected stars of the image and from the mask
+        x_avoid = y_avoid = None
+        star_data = self.getDetectedStars()
+        if (star_data is not None) and (len(star_data) > 0):
+            y_avoid, x_avoid = star_data[:, 0], star_data[:, 1]
+        factor, _ = extractorNoiseFactor(img, fwhm/2.355, self.config.segment_radius, x_avoid=x_avoid,
+            y_avoid=y_avoid, mask=getattr(self, 'mask', None), gamma=self.config.gamma,
+            bit_depth=self.config.bit_depth, roundness_threshold=self.config.roundness_threshold,
+            max_feature_ratio=self.config.max_feature_ratio)
+
+        # Keep it for the next photometry
+        self._lm_noise_factor_cache = (key, factor)
+
+        return factor
+
+
     def photometry(self, show_plot=False, force_update=False):
         """
         Perform the photometry on selected stars. Updates residual text above and below picked stars
@@ -8661,14 +8701,23 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Compute the limiting magnitude from the calibrated (vignetting + extinction corrected) apparent
         # magnitudes, as in the calibration report. The predicted magnitude per star equals the catalog
-        # magnitude minus the fit residual. The S/N is measured against the noise of the sky around each
-        # star (the S/N of the CALSTARS files and of the picks counts the background level as noise). The
-        # stars at the S/N cap of the CALSTARS files and the saturated ones are excluded, as in the report
+        # magnitude minus the fit residual. The S/N is measured against the noise the extractor's intensity
+        # has on empty sky of the image (the S/N of the CALSTARS files and of the picks counts the background
+        # level as noise). The stars at the S/N cap of the CALSTARS files and the saturated ones are excluded,
+        # as in the report
         predicted_mags = np.array(catalog_mags) - np.array(self.photom_fit_resids)
         star_coords_arr = np.array(star_coords)
-        lm_snr = backgroundLimitedSNR(self.limitingMagnitudeImage(), star_coords_arr[:, 0],
+        # The noise factor of the image for the median star size (no S/N without any star size)
+        lm_img = self.limitingMagnitudeImage()
+        fwhm_arr = np.array(fwhm_list, dtype=np.float64)
+        fwhm_valid = fwhm_arr[np.isfinite(fwhm_arr) & (fwhm_arr > 0)]
+        lm_noise_factor = self.limitingMagnitudeNoiseFactor(lm_img, np.median(fwhm_valid)) \
+            if len(fwhm_valid) else np.nan
+        lm_snr = backgroundLimitedSNR(lm_img, star_coords_arr[:, 0],
                                       star_coords_arr[:, 1], px_intens_list, fwhm_list,
-                                      gamma=self.config.gamma, bit_depth=self.config.bit_depth)
+                                      gamma=self.config.gamma, bit_depth=self.config.bit_depth,
+                                      segment_radius=self.config.segment_radius,
+                                      noise_factor=lm_noise_factor)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
             exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list))
