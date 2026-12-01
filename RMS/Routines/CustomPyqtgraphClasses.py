@@ -371,7 +371,7 @@ class TextItemList(pg.GraphicsObject):
         # Get scene once for efficiency
         try:
             scene = self.parentItem().scene()
-        except:
+        except Exception:
             scene = None
 
         # Remove all items (iterate in reverse to avoid O(n²) from pop(0))
@@ -380,7 +380,7 @@ class TextItemList(pg.GraphicsObject):
             if scene is not None:
                 try:
                     scene.removeItem(item)
-                except:
+                except Exception:
                     pass
             item.setParentItem(None)
 
@@ -394,7 +394,7 @@ class TextItemList(pg.GraphicsObject):
         item = self.text_list.pop(i)
         try:
             self.parentItem().scene().removeItem(item)
-        except:
+        except Exception:
             pass
         item.setParentItem(None)
 

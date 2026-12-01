@@ -13,6 +13,7 @@
 - The pointing indicator changed its bounds before notifying Qt (prepareGeometryChange), in setData and on every
   zoom, so Qt could keep stale bounds in its scene index.
 - Turning the auto levels off raised if no manual levels were saved before they were turned on.
+- Bare except clauses (which also catch KeyboardInterrupt and SystemExit) in SkyFit2 and its GUI classes.
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -20,6 +21,7 @@ offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
 
 from __future__ import print_function, division, absolute_import
 
+import ast
 import json
 import os
 import shutil
@@ -751,3 +753,21 @@ def testAutoLevelsOffWithoutSavedManualLevels(qapp):
 
     assert hist.auto_levels is False
     assert tuple(hist.getLevels()) == pytest.approx((10, 200))
+
+
+###################################################################################################
+# EXCEPT CLAUSES
+###################################################################################################
+
+@pytest.mark.parametrize("rel_path", ["Utils/SkyFit2.py", "RMS/Routines/CustomPyqtgraphClasses.py"])
+def testNoBareExcept(rel_path):
+    """ SkyFit2 and its GUI classes have no bare except clauses, which would also catch KeyboardInterrupt and
+        SystemExit. """
+
+    with open(os.path.join(REPO_DIR, rel_path)) as f:
+        tree = ast.parse(f.read())
+
+    # Line numbers of the bare except clauses
+    bare = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler) and (node.type is None)]
+
+    assert bare == []

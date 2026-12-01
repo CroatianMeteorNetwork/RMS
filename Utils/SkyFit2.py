@@ -8872,7 +8872,7 @@ class PlateTool(QtWidgets.QMainWindow):
                         self.astrometry_plot_highlight_marker2_outer.hide()
                         if not force_update:
                             return
-                except:
+                except Exception:
                     pass
                 self.fig_photometry = None
                 self.astrometry_plot_highlight_marker.hide()
@@ -8909,7 +8909,7 @@ class PlateTool(QtWidgets.QMainWindow):
             except AttributeError:
                 fig_p.canvas.manager.window.setWindowTitle('Photometry')
             
-            except:
+            except Exception:
                 print("Warning: Could not set window title for photometry plot.")
 
             # Plot catalog magnitude vs. raw logsum of pixel intensities
@@ -17009,47 +17009,6 @@ class PlateTool(QtWidgets.QMainWindow):
         # Get image coordinates of catalog stars
         catalog_x, catalog_y, catalog_mag = getCatalogStarsImagePositions(catalog_stars, jd, self.platepar)
 
-        # ## Compute standard coordinates ##
-
-        # # Platepar with no distortion
-        # pp_nodist = copy.deepcopy(self.platepar)
-        # pp_nodist.x_poly_rev *= 0
-        # pp_nodist.y_poly_rev *= 0
-
-        # standard_x, standard_y, _ = getCatalogStarsImagePositions(catalog_stars, jd, pp_nodist)
-
-        # ## ##
-
-
-
-        # ### TEST ###
-
-        # print("time:", self.img_handle.currentTime())
-        # print("jd:", jd)
-        # print("LST:", JD2LST(jd, self.platepar.lon)[0])
-        # print()
-
-        # print("RA_J2000, Dec_J2000, RA_date, Dec_date, RA_ref, Dec_ref, Azim_ref, Elev_ref")
-        # for cat_coords in catalog_stars:
-        #     ra, dec, _ = cat_coords
-
-        #     # Precess to epoch of date
-        #     ra_date, dec_date = equatorialCoordPrecession(2451545.0, jd, np.radians(ra), np.radians(dec))
-        #     ra_date, dec_date = np.degrees(ra_date), np.degrees(dec_date)
-
-        #     # Compute apparent RA/Dec with the applied refraction
-        #     azim, elev = cyTrueRaDec2ApparentAltAz(np.radians(ra), np.radians(dec), jd, np.radians(self.platepar.lat), np.radians(self.platepar.lon), refraction=True)
-        #     ra_ref, dec_ref = cyaltAz2RADec(azim, elev, jd, np.radians(self.platepar.lat), np.radians(self.platepar.lon))
-        #     azim, elev = np.degrees(azim), np.degrees(elev)
-        #     ra_ref, dec_ref = np.degrees(ra_ref), np.degrees(dec_ref)
-
-
-        #     print("{:>12.6f}, {:>+13.6f}, {:>12.6f}, {:>+13.6f}, {:>12.6f}, {:>+13.6f}, {:>12.6f}, {:>+13.6f}".format(ra, dec, ra_date, dec_date, ra_ref, dec_ref, azim, elev))
-
-        # ### ###
-
-
-
         print()
         print("Image time =", self.img_handle.currentTime(dt_obj=True), "UTC")
         print("Image JD = {:.8f}".format(jd))
@@ -17230,7 +17189,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     self.astrometry_plot_highlight_marker2_outer.hide()
                     if not force_update:
                         return
-            except:
+            except Exception:
                 pass
             self.fig_astrometry = None
             self.astrometry_plot_highlight_marker.hide()
@@ -17356,7 +17315,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             fig_a.canvas.manager.window.setWindowTitle("Astrometry fit")
 
-        except:
+        except Exception:
 
             # Handle FigureCanvasQTAgg error on some versions of Qt
             print("Failed to set the window title!")
