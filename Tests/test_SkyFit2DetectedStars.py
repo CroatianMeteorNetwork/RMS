@@ -200,3 +200,25 @@ def test_mask_of_another_size_does_not_enter_the_key():
     key = skyfit2.PlateTool.limitingMagnitudeMaskKey(pt, img)
     pt.mask.img[0, 0] = 0
     assert skyfit2.PlateTool.limitingMagnitudeMaskKey(pt, img) != key
+
+
+def test_star_fit_settings_of_each_redetection():
+    """ The settings of the star fit are those each image was re-detected with, not the current values of the
+        override sliders; a re-detection of an older state without them takes the current override values, and
+        the CALSTARS stars take the gamma of the config before the override changed it. """
+
+    skyfit2, pt = _settingsTool(True, {FF_NAME: OVERRIDE_STARS})
+
+    # Stored settings of the re-detection of the image
+    pt.star_detection_override_settings = {FF_NAME: (5, 0.4, 0.7, 0.9)}
+    assert skyfit2.PlateTool.activeStarFitSettings(pt) == (5, 0.4, 0.7, 0.9)
+
+    # An older state without the stored settings
+    pt.star_detection_override_settings = {}
+    assert skyfit2.PlateTool.activeStarFitSettings(pt) == (7, 0.3, 0.9, 0.8)
+
+    # The CALSTARS stars of an image which was not re-detected, with the config gamma changed by the override
+    skyfit2, pt = _settingsTool(True, {})
+    pt.config.gamma = 0.8
+    pt._original_config_gamma = 1.0
+    assert skyfit2.PlateTool.activeStarFitSettings(pt) == (4, 0.5, 0.8, 1.0)

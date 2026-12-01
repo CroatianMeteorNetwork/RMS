@@ -728,8 +728,9 @@ def testSkyFitManualPickSNRWithItsOwnRadius(plateTool, monkeypatch):
         noise = pt.limitingMagnitudeApertureNoise(img, radius)
         assert snr == pytest.approx(intens/(noise*annulusSkyStd(img.astype(np.float32), x, y, radius, 2*radius)))
 
-    # The noise of each radius is kept for the image
-    assert sorted(pt._lm_aperture_noise_cache[1].keys()) == [3.0, 5.0, 6.0]
+    # The noise of each radius (and gamma) is kept for the image
+    assert sorted(pt._lm_aperture_noise_cache[1].keys()) == [(3.0, pt.config.gamma), (5.0, pt.config.gamma),
+                                                             (6.0, pt.config.gamma)]
 
 
 def testSkyFitPickRadiusSavedWithStateAndPairsFile(plateTool):
@@ -857,3 +858,77 @@ def testSkyFitPairMeasurementSavedWithThePairsFile(plateTool):
     assert tuple(objs[0].star_fit_settings) == tuple(pt.activeStarFitSettings())
     assert objs[1].star_fit_settings is None
     assert [obj.aperture_radius for obj in objs] == [None, 3.5]
+
+
+def testSkyFitManualPickKeepsItsGamma(plateTool, monkeypatch):
+    """ A manual pick keeps the gamma centroid measured it with when the gamma is changed before the pair is made
+        (in the Star Detection tab), its S/N uses the aperture noise and the sky scatter of that gamma, and the
+        gamma is saved with the pairs file (an older file has none: the current gamma is used). """
+
+    SF, pt = plateTool
+    from RMS.Routines.Image import gammaCorrectionImage
+    from RMS.Routines.SkyNoise import annulusSkyStd
+
+    # A pick measured with gamma 1.0, the gamma changed to 0.8 before the pairing
+    star_data = np.array(pt.getDetectedStars())
+    pt.paired_stars = SF.PairedStars()
+    pairDetectedStars(SF, pt, list(range(12)))
+    pt.config.gamma = 1.0
+    pt.star_pick_mode = True
+    pt.star_aperture_radius = 5.0
+    pt.mouse_x, pt.mouse_y = star_data[20, 1] + 0.5, star_data[20, 0] + 0.5
+    from pyqtgraph.Qt import QtCore, QtGui
+    pt.handleStarPick(QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.KeyboardModifier.NoModifier)
+    pt.config.gamma = 0.8
+    pt.keyPressEvent(QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Return,
+                                     QtCore.Qt.KeyboardModifier.NoModifier))
+    pick = pt.paired_stars.paired_stars[-1]
+    assert pick[4].aperture_gamma == 1.0
+
+    # Its S/N with the aperture noise and the sky scatter of gamma 1.0
+    records = []
+    monkeypatch.setattr(SF, "limitingMagnitude", recordLimitingMagnitude(records))
+    pt.photometry()
+    img = pt.limitingMagnitudeImage()
+    noise = pt.limitingMagnitudeApertureNoise(img, 5.0, gamma=1.0)
+    img_corr = gammaCorrectionImage(img.astype(np.float32), 1.0, bp=0, wp=(2**pt.config.bit_depth - 1),
+                                    out_type=np.float32)
+    assert records[0]['snr'][-1] == pytest.approx(pick[3]/(noise*annulusSkyStd(img_corr, pick[0], pick[1], 5.0,
+                                                                                 10.0)))
+    assert (5.0, 0.8) not in pt._lm_aperture_noise_cache[1]
+
+    # The pairs file keeps the gamma
+    pt.savePairs()
+    pt.paired_stars = SF.PairedStars()
+    pt.loadPairs()
+    assert pt.paired_stars.paired_stars[-1][4].aperture_gamma == 1.0
+    assert pt.paired_stars.paired_stars[0][4].aperture_gamma is None
+
+
+def testSkyFitRedetectionKeepsItsSettings(plateTool):
+    """ A re-detection of the image keeps the settings of the star fit it was made with: changing the sliders of
+        the Star Detection tab afterwards does not change the settings the detected stars and their pairs are
+        measured with. """
+
+    SF, pt = plateTool
+
+    # Re-detect with a segment radius of 5 px and a roundness threshold of 0.4
+    pt.override_segment_radius = 5
+    pt.override_roundness_threshold = 0.4
+    pt.override_max_feature_ratio = 0.8
+    pt.override_gamma = pt.config.gamma
+    pt.redetectStars()
+    ff_name = SF.convertFRNameToFF(pt.img_handle.name())
+    assert pt.star_detection_override_enabled
+    assert ff_name in pt.star_detection_override_data
+    settings = (5, 0.4, 0.8, pt.config.gamma)
+    assert tuple(pt.star_detection_override_settings[ff_name]) == settings
+
+    # The sliders changed without re-detecting
+    pt.updateSegmentRadius(8)
+    pt.updateRoundnessThreshold(0.2)
+    assert tuple(pt.activeStarFitSettings()) == settings
+
+    # The automatic pairs made now are tagged with the settings of the re-detection
+    obj = pt.tagDetectedStarPair(SF.CatalogStar(10.0, 20.0, 3.0))
+    assert tuple(obj.star_fit_settings) == settings

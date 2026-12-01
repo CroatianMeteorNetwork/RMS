@@ -3328,6 +3328,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Star detection override parameters
         self.star_detection_override_enabled = False  # Use override parameters instead of CALSTARS
         self.star_detection_override_data = {}  # Store re-detected stars per FF file
+        # The settings of the star fit each re-detection was made with (segment_radius, roundness_threshold,
+        #   max_feature_ratio, gamma), per FF file
+        self.star_detection_override_settings = {}
         self.override_intensity_threshold = 18
         self.override_neighborhood_size = 10
         self.override_max_stars = 200
@@ -4723,7 +4726,8 @@ class PlateTool(QtWidgets.QMainWindow):
     # Attributes reset by _resetStationState, and restored by changeStation if the new station fails
     STATION_STATE_ATTRIBUTES = (
         'catalog_lm_tuned', 'tuned_cat_lim_mag', 'star_detection_override_enabled',
-        'star_detection_override_data', '_original_config_gamma', 'first_platepar_fit',
+        'star_detection_override_data', 'star_detection_override_settings', '_original_config_gamma',
+        'first_platepar_fit',
         'flat_struct', 'flat_source_path', 'dark', 'dark_source_path',
         'flat_image_data', 'mask_use_flat_background', 'mask_source_path',
         'astrometry_solution_info', 'unsuitable_stars'
@@ -4808,6 +4812,7 @@ class PlateTool(QtWidgets.QMainWindow):
         # Star detection overrides (re-detected stars per FF file and the gamma they were made with)
         self.star_detection_override_enabled = False
         self.star_detection_override_data = {}
+        self.star_detection_override_settings = {}
         self._original_config_gamma = None
         if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
             self.tab.star_detection.use_override_checkbox.setChecked(False)
@@ -5958,8 +5963,10 @@ class PlateTool(QtWidgets.QMainWindow):
                 # Note: intensity=IntensSum (integrated), amplitude=Ampltd (peak)
                 star_data = list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))
 
-                # Store the override detected stars
+                # Store the override detected stars and the settings of the star fit they were made with
                 self.star_detection_override_data[ff_name] = star_data
+                self.star_detection_override_settings[ff_name] = (self.override_segment_radius,
+                    self.override_roundness_threshold, self.override_max_feature_ratio, self.override_gamma)
                 original_count = len(self.calstars.get(ff_name, []))
                 print(f"  Detected {len(star_data)} stars (original: {original_count})")
 
@@ -6058,6 +6065,11 @@ class PlateTool(QtWidgets.QMainWindow):
                         # CALSTARS format: Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7)
                         star_data = list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))
                         self.star_detection_override_data[ff_name] = star_data
+
+                        # The settings of the star fit the stars were detected with
+                        self.star_detection_override_settings[ff_name] = (self.override_segment_radius,
+                            self.override_roundness_threshold, self.override_max_feature_ratio,
+                            self.override_gamma)
                         
                         # Store candidate count in star data if needed, or handle separately. 
                         # For redetectAllImages, we usually just update the main status for the last one
@@ -8561,22 +8573,32 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def activeStarFitSettings(self):
-        """ The settings of the star fit the detected stars of the current image were measured with: those of
-            the re-detection in the Star Detection tab while its override is used for the image, else the
-            config's.
+        """ The settings of the star fit the detected stars of the current image were measured with: those the
+            image was re-detected with in the Star Detection tab while its override is used for the image (the
+            current override values for a re-detection of a state saved before they were kept), else the
+            config's, with the gamma of the config before the override changed it.
 
         Return:
             (segment_radius, roundness_threshold, max_feature_ratio, gamma): [tuple]
         """
 
+        # The re-detected stars of the image, with the settings they were made with
         ff_name = convertFRNameToFF(self.img_handle.name())
         if getattr(self, 'star_detection_override_enabled', False) \
                 and (ff_name in getattr(self, 'star_detection_override_data', {})):
+            settings = getattr(self, 'star_detection_override_settings', {}).get(ff_name)
+            if settings is not None:
+                return tuple(settings)
             return (self.override_segment_radius, self.override_roundness_threshold,
                     self.override_max_feature_ratio, self.override_gamma)
 
+        # The CALSTARS stars, extracted with the config (whose gamma the override may have changed)
+        gamma = getattr(self, '_original_config_gamma', None)
+        if gamma is None:
+            gamma = self.config.gamma
+
         return (self.config.segment_radius, self.config.roundness_threshold, self.config.max_feature_ratio,
-                self.config.gamma)
+                gamma)
 
 
     def limitingMagnitudeMaskKey(self, img):
@@ -8653,33 +8675,41 @@ class PlateTool(QtWidgets.QMainWindow):
         return from_detected
 
 
-    def limitingMagnitudeApertureNoise(self, img, radius):
+    def limitingMagnitudeApertureNoise(self, img, radius, gamma=None):
         """ The noise of the intensity centroid measures for manual picks (centroidApertureIntensity), per unit of
             the scatter of the sky pixels in its annulus (from the aperture radius to twice that), measured with the
             same aperture at empty places of the image (SkyNoise.emptySkyNoise). It is kept per aperture radius
-            for the image and the mask until one of them changes.
+            and gamma for the image and the mask until one of them changes.
 
         Arguments:
             img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
             radius: [float] The aperture radius (px).
 
+        Keyword arguments:
+            gamma: [float] The gamma the picks were measured with. None by default: the gamma of the config.
+
         Return:
             [float] The noise per unit of the annulus scatter, NaN if it could not be measured.
         """
 
-        # The image, the mask and the gamma identify the noises kept, one per aperture radius (the picks may have
-        #   been measured with different radii)
+        # The gamma of the picks
+        if gamma is None:
+            gamma = self.config.gamma
+
+        # The image and the mask identify the noises kept, one per aperture radius and gamma (the picks may have
+        #   been measured with different ones)
         key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), self.limitingMagnitudeMaskKey(img),
-               self.config.gamma, self.config.bit_depth)
+               self.config.bit_depth)
+        sub_key = (float(radius), float(gamma))
         cache = getattr(self, '_lm_aperture_noise_cache', None)
         if (cache is None) or (cache[0] != key):
             cache = (key, {})
             self._lm_aperture_noise_cache = cache
-        if float(radius) in cache[1]:
-            return cache[1][float(radius)]
+        if sub_key in cache[1]:
+            return cache[1][sub_key]
 
         # The gamma corrected image for the scatter of the sky pixels around each place
-        img_corr = gammaCorrectionImage(img.astype(np.float32), self.config.gamma, bp=0,
+        img_corr = gammaCorrectionImage(img.astype(np.float32), gamma, bp=0,
             wp=(2**self.config.bit_depth - 1), out_type=np.float32)
 
         # The measurement of centroid at empty places away from the detected stars and the mask, each over the
@@ -8689,18 +8719,18 @@ class PlateTool(QtWidgets.QMainWindow):
         if (star_data is not None) and (len(star_data) > 0):
             y_avoid, x_avoid = star_data[:, 0], star_data[:, 1]
         noise, _ = emptySkyNoise(img,
-            lambda im, x, y: centroidApertureIntensity(im, x, y, radius, self.config.gamma, self.config.bit_depth),
+            lambda im, x, y: centroidApertureIntensity(im, x, y, radius, gamma, self.config.bit_depth),
             2*radius + 2, x_avoid=x_avoid, y_avoid=y_avoid, mask=getattr(self, 'mask', None),
             normalize=lambda im, x, y: annulusSkyStd(img_corr, x, y, radius, 2*radius))
 
         # Keep it for the next photometry
-        cache[1][float(radius)] = noise
+        cache[1][sub_key] = noise
 
         return noise
 
 
     def limitingMagnitudeSNR(self, x_arr, y_arr, intens_arr, fwhm_arr, aperture_radii=None, sources=None,
-            star_fit_settings=None):
+            star_fit_settings=None, aperture_gammas=None):
         """ The S/N of the pairs against the noise their own measurement has on empty sky of the image, for the
             limiting magnitude: the pairs with the intensity of a detected star against the noise of the star
             extractor (SkyNoise.backgroundLimitedSNR), the manual picks against the noise of the aperture of
@@ -8722,6 +8752,8 @@ class PlateTool(QtWidgets.QMainWindow):
                 None by default (all inferred).
             star_fit_settings: [list] The settings of the star fit each extractor pair was measured with, as
                 stored with it, None where not stored (the current settings are used). None by default.
+            aperture_gammas: [list] The gamma each manual pick was measured with, None where not known (the
+                gamma of the config is used). None by default.
 
         Return:
             [ndarray] S/N per pair, NaN where the noise could not be measured.
@@ -8762,19 +8794,34 @@ class PlateTool(QtWidgets.QMainWindow):
                 fwhm_group, gamma=gamma, bit_depth=self.config.bit_depth, segment_radius=segment_radius,
                 noise_factor=noise_factor)
 
-        # The manual picks: the noise of the aperture of centroid, with the radius each pick was measured with
-        #   (the current one where it is not known), at the sky of each pick
+        # The manual picks: the noise of the aperture of centroid, with the radius and the gamma each pick was
+        #   measured with (the current ones where they are not known), at the sky of each pick
         if np.any(~from_detected):
             if aperture_radii is None:
                 aperture_radii = [None]*len(x_arr)
-            img_corr = gammaCorrectionImage(lm_img.astype(np.float32), self.config.gamma, bp=0,
-                wp=(2**self.config.bit_depth - 1), out_type=np.float32)
+            if aperture_gammas is None:
+                aperture_gammas = [None]*len(x_arr)
+
+            # The image gamma corrected with each gamma of the picks
+            img_corr_by_gamma = {}
+
             for i in np.nonzero(~from_detected)[0]:
+
+                # The radius and the gamma of the pick
                 radius = aperture_radii[i]
                 if (radius is None) or (not np.isfinite(radius)) or (radius <= 0):
                     radius = self.star_aperture_radius
-                aperture_noise = self.limitingMagnitudeApertureNoise(lm_img, radius)
-                sky_std = annulusSkyStd(img_corr, x_arr[i], y_arr[i], radius, 2*radius)
+                gamma = aperture_gammas[i]
+                if (gamma is None) or (not np.isfinite(gamma)) or (gamma <= 0):
+                    gamma = self.config.gamma
+                gamma = float(gamma)
+                if gamma not in img_corr_by_gamma:
+                    img_corr_by_gamma[gamma] = gammaCorrectionImage(lm_img.astype(np.float32), gamma, bp=0,
+                        wp=(2**self.config.bit_depth - 1), out_type=np.float32)
+
+                # Its intensity over the aperture noise times the scatter of the sky in its annulus
+                aperture_noise = self.limitingMagnitudeApertureNoise(lm_img, radius, gamma=gamma)
+                sky_std = annulusSkyStd(img_corr_by_gamma[gamma], x_arr[i], y_arr[i], radius, 2*radius)
                 snr_arr[i] = intens_arr[i]/(aperture_noise*sky_std)
 
         return snr_arr
@@ -8872,6 +8919,7 @@ class PlateTool(QtWidgets.QMainWindow):
         aperture_radius_list = []
         source_list = []
         fit_settings_list = []
+        aperture_gamma_list = []
 
         for paired_star, pair_entry in zip(self.paired_stars.allCoords(), self.paired_stars.paired_stars):
 
@@ -8899,6 +8947,7 @@ class PlateTool(QtWidgets.QMainWindow):
             #   radius of a manual pick (kept with its sky object), None if not stored
             aperture_radius_list.append(getattr(pair_entry[4], 'aperture_radius', None))
             source_list.append(getattr(pair_entry[4], 'measured_by', None))
+            aperture_gamma_list.append(getattr(pair_entry[4], 'aperture_gamma', None))
             fit_settings_list.append(getattr(pair_entry[4], 'star_fit_settings', None))
 
             # Check if this is a highly variable star that should be excluded from photometry
@@ -9000,7 +9049,8 @@ class PlateTool(QtWidgets.QMainWindow):
         star_coords_arr = np.array(star_coords)
         lm_snr = self.limitingMagnitudeSNR(star_coords_arr[:, 0], star_coords_arr[:, 1], px_intens_list,
                                            fwhm_list, aperture_radii=aperture_radius_list, sources=source_list,
-                                           star_fit_settings=fit_settings_list)
+                                           star_fit_settings=fit_settings_list,
+                                           aperture_gammas=aperture_gamma_list)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
             exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list))
@@ -9444,11 +9494,7 @@ class PlateTool(QtWidgets.QMainWindow):
         i_mags = []
         bvri_indices = []  # indices into the main lists for stars with valid BVRI
 
-        aperture_radius_list = []
-        source_list = []
-        fit_settings_list = []
-
-        for paired_star, pair_entry in zip(self.paired_stars.allCoords(), self.paired_stars.paired_stars):
+        for paired_star in self.paired_stars.allCoords():
 
             img_star, catalog_star = paired_star
             star_x, star_y, fwhm, px_intens, snr, saturated = img_star
@@ -10706,6 +10752,8 @@ class PlateTool(QtWidgets.QMainWindow):
                 pair['star_fit_settings'] = [float(value) for value in obj.star_fit_settings]
             if getattr(obj, 'aperture_radius', None) is not None:
                 pair['aperture_radius'] = float(obj.aperture_radius)
+            if getattr(obj, 'aperture_gamma', None) is not None:
+                pair['aperture_gamma'] = float(obj.aperture_gamma)
 
             # A solar system body keeps its name and the frame of its direction: the marker is only set
             #   when the direction is in the catalog frame, so loadPairs converts any that is not
@@ -10819,14 +10867,15 @@ class PlateTool(QtWidgets.QMainWindow):
             else:
                 star = CatalogStar(p['ra'], p['dec'], p['mag'])
 
-            # The measurement of the pair, its star fit settings and the aperture radius of a manual pick, if
-            #   saved (None: the measurement is inferred from the current detections, the current settings and
-            #   radius are used)
+            # The measurement of the pair, its star fit settings and the aperture radius and gamma of a manual
+            #   pick, if saved (None: the measurement is inferred from the current detections, the current
+            #   settings, radius and gamma are used)
             star.measured_by = p.get('measured_by')
             settings = p.get('star_fit_settings')
             star.star_fit_settings = None if settings is None else \
                 (int(settings[0]), float(settings[1]), float(settings[2]), float(settings[3]))
             star.aperture_radius = p.get('aperture_radius')
+            star.aperture_gamma = p.get('aperture_gamma')
 
             new_pairs.addPair(p['x'], p['y'], p['fwhm'], p['intens_acc'], star,
                               snr=p.get('snr', 0), saturated=p.get('saturated', False))
@@ -11204,6 +11253,10 @@ class PlateTool(QtWidgets.QMainWindow):
             self.sat_track_arrows = []
         if not hasattr(self, "sat_markers"):
             self.sat_markers = []
+
+        # States saved before the settings of the re-detections were kept: the current override values are used
+        if not hasattr(self, "star_detection_override_settings"):
+            self.star_detection_override_settings = {}
 
         # If the paired stars are a list (old version), reset it to a new version where it's an object
         if isinstance(self.paired_stars, list):
@@ -12530,12 +12583,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
                         # Add the image/catalog pair to the list, the pair's sky object keeping that it is a manual
-                        #   pick and the aperture radius centroid measured it with (they move with the pair when
-                        #   pairs are removed, and are saved with the state and the pairs file)
+                        #   pick and the aperture radius and gamma centroid measured it with (they move with the
+                        #   pair when pairs are removed, and are saved with the state and the pairs file)
                         if not unsuitable:
                             pair_obj.measured_by = 'aperture'
                             pair_obj.aperture_radius = getattr(self, 'centroid_aperture_radius',
                                                                self.star_aperture_radius)
+                            pair_obj.aperture_gamma = getattr(self, 'centroid_gamma', self.config.gamma)
                             self.paired_stars.addPair(self.x_centroid, self.y_centroid, self.star_fwhm,
                                     self.star_intensity, pair_obj,
                                     snr=self.star_snr, saturated=self.star_saturated)
@@ -16531,9 +16585,10 @@ class PlateTool(QtWidgets.QMainWindow):
         # Outer circle radius
         outer_radius = self.star_aperture_radius*2
 
-        # Keep the aperture radius of this measurement, for the noise of a pick made with it (the radius can be
-        #   changed with the mouse wheel before the next pick)
+        # Keep the aperture radius and the gamma of this measurement, for the noise of a pick made with it (the
+        #   radius can be changed with the mouse wheel and the gamma in the Star Detection tab before the pairing)
         self.centroid_aperture_radius = self.star_aperture_radius
+        self.centroid_gamma = self.config.gamma
 
         x_min = int(round(mouse_x - outer_radius))
         if x_min < 0: x_min = 0

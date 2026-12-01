@@ -14,11 +14,12 @@ class CatalogStar(object):
 
     # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
     #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
-    #   gamma), 'aperture' for a manual pick with the aperture radius (px) of centroid; None if not known (older
-    #   states and pair files)
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) and the gamma of centroid; None if not
+    #   known (older states and pair files)
     measured_by = None
     star_fit_settings = None
     aperture_radius = None
+    aperture_gamma = None
 
     def __init__(self, ra, dec, mag):
         """ Container for a catalog star.
@@ -51,11 +52,12 @@ class GeoPoint(object):
 
     # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
     #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
-    #   gamma), 'aperture' for a manual pick with the aperture radius (px) of centroid; None if not known (older
-    #   states and pair files)
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) and the gamma of centroid; None if not
+    #   known (older states and pair files)
     measured_by = None
     star_fit_settings = None
     aperture_radius = None
+    aperture_gamma = None
 
     def __init__(self, geo_points_obj, geo_point_index):
         """ Container for a geo point.
@@ -95,11 +97,12 @@ class PlanetPoint(object):
 
     # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
     #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
-    #   gamma), 'aperture' for a manual pick with the aperture radius (px) of centroid; None if not known (older
-    #   states and pair files)
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) and the gamma of centroid; None if not
+    #   known (older states and pair files)
     measured_by = None
     star_fit_settings = None
     aperture_radius = None
+    aperture_gamma = None
 
     def __init__(self, name, ra, dec, mag):
         """ Container for a solar system body (planet, Moon, Sun).
