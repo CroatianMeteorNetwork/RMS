@@ -2910,6 +2910,12 @@ class Platepar(object):
             if len(img_stars) < min_fit_stars:
                 print('Too few stars to fit the distortion, only the astrometric parameters where fitted!')
 
+        # The distortion fitted after the last update of the reference pointing turns the image w.r.t. the horizon
+        #   as well, so the stored rotation is taken from the fitted plate. It is applied again when the pointing is
+        #   moved with the rotation kept (updateRefRADec with preserve_rotation)
+        if pointing_fitted or distortion_fitted:
+            self.rotation_from_horiz = RMS.Astrometry.ApplyAstrometry.rotationWrtHorizon(self)
+
         # Set the list of stars used for the fit to the platepar
         # Note: use_nn_cost=True returns early after RANSAC, so this only runs for matched-pair fits
         fit_star_list = []
