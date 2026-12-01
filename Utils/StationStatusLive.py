@@ -585,7 +585,14 @@ class LogTail(object):
         # The night directory of the capture (only its name: the screen may run on a copy of the data). A
         #   continuous capture moves on to the next night's directory without a restart
         if msg.startswith("Data directory:") or msg.startswith("New data directory:"):
-            self.data_dir_name = os.path.basename(msg.split(":", 1)[1].strip().rstrip("/\\"))
+            data_dir_name = os.path.basename(msg.split(":", 1)[1].strip().rstrip("/\\"))
+
+            # The detection counts of the log belong to one night: a new night starts them again
+            if data_dir_name != self.data_dir_name:
+                self.ff_detected = 0
+                self.meteors = 0
+
+            self.data_dir_name = data_dir_name
 
         # The capture window
         match = re.match(r"Starting capture for ([0-9.]+) hours", msg)
@@ -1732,8 +1739,11 @@ def detectionCounts(night, log):
     meteors = sum(res['meteors'] for res in night.results.values())
     reading = len(night.results) < night.backups_present
 
-    # The backups were removed and the log saw more FF files done than the backups read
-    if (night.backups_present < len(night.results) or night.backups_present == 0) \
+    # The backups were removed and the log saw more FF files done than the backups read. The log's counts are
+    #   used only if they are of this night (a continuous capture logs several nights without a restart)
+    log_night = (log.data_dir_name is not None) \
+        and (log.data_dir_name == os.path.basename(os.path.normpath(night.night_dir)))
+    if log_night and (night.backups_present < len(night.results) or night.backups_present == 0) \
             and (log.ff_detected > len(night.results)):
         return log.ff_detected, log.meteors, True, False
 

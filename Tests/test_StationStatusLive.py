@@ -1246,6 +1246,39 @@ def _overviewCell(row, title):
     raise KeyError(title)
 
 
+def test_log_detection_counts_belong_to_one_night(tmp_path):
+    """ A continuous capture logs several nights without a restart: the detection counts of the log start again
+        with each night, and the counts of another night are never used for the night on the screen. """
+
+    next_name = "{:s}_20261201_210000_000000".format(STATION)
+    extra = _detectionLog(17) + [
+        (NOW - datetime.timedelta(minutes=2), "INFO", "StartCapture",
+         "New data directory: /home/rms/RMS_data/CapturedFiles/{:s}".format(next_name)),
+        (NOW - datetime.timedelta(minutes=1), "INFO", "DetectStarsAndMeteors", "Detected stars: 50")]
+    config, paths = makeStation(tmp_path, n_ff=20, n_backups=17, log_extra=extra)
+
+    # Only the detection of the new night is counted
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+    assert tail.data_dir_name == next_name
+    assert (tail.ff_detected, tail.meteors) == (1, 0)
+
+    # The night on the screen is still the old one (the new directory doesn't exist here): with its backups
+    #   removed, the counts of the new night in the log are not taken for it
+    monitor = _monitor(config, paths)
+    monitor.max_backups = 5
+    monitor.refresh(now=NOW, now_ts=_ts(NOW), force_slow=True)
+    for name in os.listdir(paths['night']):
+        if name.startswith("rms_queue_bkup_"):
+            os.remove(os.path.join(paths['night'], name))
+    snap = monitor.refresh(now=NOW, now_ts=_ts(NOW))
+
+    assert os.path.basename(snap['night'].night_dir) == NIGHT_NAME
+    done, meteors, from_log, _ = live.detectionCounts(snap['night'], snap['log'])
+    assert not from_log
+    assert done == 5
+
+
 def test_detection_counts_from_the_log_when_the_backups_are_removed(tmp_path):
     """ The screen read only a part of the backups when the capture removed them at the end of the processing: the
         FF files done and the meteors come from the log, not from the part read. """
