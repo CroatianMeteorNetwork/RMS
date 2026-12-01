@@ -648,7 +648,8 @@ def _topic_mask(gui):
         "<ul>"
         "<li><b>Draw mode</b>: click to lay down polygon vertices; the enclosed area is masked.</li>"
         "<li><b>Brush mode</b>: paint / erase the mask freehand; adjust the brush size.</li>"
-        "<li>Undo strokes, clear polygons, invert, and toggle the overlay from the same tab.</li>"
+        "<li>Undo strokes (" + _key(_ctrl(gui) + " + Z") + ", redo with " + _key(_ctrl(gui) + " + SHIFT + Z")
+        + "), clear polygons, invert, and toggle the overlay from the same tab.</li>"
         "</ul>"
         "<p>Launch with <b>-m / --mask PATH</b> to start from an existing mask.</p>"
     )
@@ -896,8 +897,16 @@ def _topic_shortcuts_skyfit(gui):
         (c + " + S", "Save platepar &amp; state"),
         (c + " + SHIFT + S", "Install platepar into station folder"),
     ])
+    # On the Mask tab, CTRL + Z and CTRL + SHIFT + Z are the brush undo and redo instead of the fits
+    mask = _shortcut_table([
+        (c + " + Z", "Undo the last brush stroke"),
+        (c + " + SHIFT + Z", "Redo the undone brush stroke"),
+        ("SPACE / ENTER", "Close the polygon being drawn"),
+        ("SHIFT + SCROLL", "Brush size"),
+    ])
     body = ("<h3>Navigation</h3>" + nav + "<h3>Pointing &amp; distortion</h3>" + pointing
-            + "<h3>Display</h3>" + display + "<h3>Fitting &amp; files</h3>" + actions)
+            + "<h3>Display</h3>" + display + "<h3>Fitting &amp; files</h3>" + actions
+            + "<h3>On the Mask tab</h3>" + mask)
     return _page("Keyboard reference - SkyFit", body)
 
 

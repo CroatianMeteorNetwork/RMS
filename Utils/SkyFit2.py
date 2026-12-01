@@ -3353,6 +3353,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_brush_last_pos = None
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.mask_brush_max_undo = 50
 
         # Flat image for mask editing background
@@ -4761,7 +4762,7 @@ class PlateTool(QtWidgets.QMainWindow):
     STATION_ROLLBACK_ATTRIBUTES = (
         '_original_catalog_file', '_original_band_ratios', 'saturation_mask_img',
         'mask', 'mask_polygons', 'mask_current_polygon', 'mask_paint_layer',
-        'mask_brush_stroke_history', 'startup_mask',
+        'mask_brush_stroke_history', 'mask_brush_redo_history', 'startup_mask',
         'catalog_stars', 'cat_lim_mag', 'calstars',
         'platepar', 'platepar_file', 'platepar_fmt', 'platepar_modified',
         'paired_stars', 'pick_list', 'residuals'
@@ -7316,6 +7317,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_current_polygon = []
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setUndoEnabled(False)
 
         mask_path = os.path.join(self.dir_path, "mask.bmp")
@@ -7474,6 +7476,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_dragging_vertex = None
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setDrawMode(False)
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
@@ -7485,24 +7488,60 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_brush_radius = size
         self.brush_cursor.setRadius(size)
 
+    def _paintLayerSnapshot(self):
+        """ Take a compressed snapshot of the paint layer for the brush undo and redo history.
+
+        Return:
+            snapshot: [tuple] (shape, zlib-compressed bytes), or None when the paint layer doesn't exist yet,
+                so that restoring it gives a clean slate.
+        """
+
+        # No paint layer yet
+        if self.mask_paint_layer is None:
+            return None
+
+        # The compressed paint layer with its shape
+        return (self.mask_paint_layer.shape, zlib.compress(self.mask_paint_layer.tobytes()))
+
+    def _restorePaintLayerSnapshot(self, snapshot):
+        """ Restore the paint layer from a snapshot taken by _paintLayerSnapshot.
+
+        Arguments:
+            snapshot: [tuple] (shape, zlib-compressed bytes), or None for no paint layer.
+        """
+
+        # No paint layer in the snapshot
+        if snapshot is None:
+            self.mask_paint_layer = None
+
+        # Decompress the paint layer
+        else:
+            shape, data = snapshot
+            # frombuffer returns a read-only view, so .copy() is required
+            self.mask_paint_layer = np.frombuffer(
+                zlib.decompress(data), dtype=np.uint8).reshape(shape).copy()
+
     def brushStrokeBegin(self):
         """Save a compressed undo snapshot before a new brush stroke begins.
 
         Snapshots are stored as (shape, zlib-compressed bytes) tuples.
         None is stored when the paint layer doesn't exist yet, so undoing
         the very first stroke restores a clean slate.
+
+        A new stroke clears the redo history, as in any editor.
         """
-        if self.mask_paint_layer is not None:
-            snapshot = (self.mask_paint_layer.shape,
-                        zlib.compress(self.mask_paint_layer.tobytes()))
-        else:
-            snapshot = None
+
+        # The paint layer before the stroke
+        snapshot = self._paintLayerSnapshot()
 
         self.mask_brush_stroke_history.append(snapshot)
 
         # Drop oldest entry when the history depth limit is reached
         if len(self.mask_brush_stroke_history) > self.mask_brush_max_undo:
             self.mask_brush_stroke_history.pop(0)
+
+        # The undone strokes cannot be redone on top of the new one
+        self.mask_brush_redo_history = []
 
         self.tab.mask.setUndoEnabled(True)
 
@@ -7543,29 +7582,48 @@ class PlateTool(QtWidgets.QMainWindow):
         self.updateMaskOverlayImage()
 
     def undoBrushStroke(self):
-        """Undo the last brush stroke by restoring the previous snapshot."""
+        """Undo the last brush stroke by restoring the previous snapshot. The undone stroke can be redone
+        (see redoBrushStroke)."""
         if not self.mask_brush_stroke_history:
             return
 
         snapshot = self.mask_brush_stroke_history.pop()
 
-        if snapshot is None:
-            # The snapshot before the very first stroke: paint layer was empty
-            self.mask_paint_layer = None
-        else:
-            shape, data = snapshot
-            # frombuffer returns a read-only view, so .copy() is required
-            self.mask_paint_layer = np.frombuffer(
-                zlib.decompress(data), dtype=np.uint8).reshape(shape).copy()
+        # Keep the paint layer with the stroke, so the stroke can be redone
+        self.mask_brush_redo_history.append(self._paintLayerSnapshot())
+
+        # Restore the paint layer from before the stroke (None before the very first stroke: the paint layer
+        #   was empty)
+        self._restorePaintLayerSnapshot(snapshot)
 
         self.tab.mask.setUnsaved(True)
         self.tab.mask.setUndoEnabled(len(self.mask_brush_stroke_history) > 0)
+        self.updateMaskOverlayImage()
+
+    def redoBrushStroke(self):
+        """Redo the last undone brush stroke by restoring the snapshot taken when it was undone."""
+
+        # Nothing undone to redo
+        if not self.mask_brush_redo_history:
+            return
+
+        snapshot = self.mask_brush_redo_history.pop()
+
+        # The paint layer without the stroke goes back to the undo history, so the stroke can be undone again
+        self.mask_brush_stroke_history.append(self._paintLayerSnapshot())
+
+        # Restore the paint layer with the stroke
+        self._restorePaintLayerSnapshot(snapshot)
+
+        self.tab.mask.setUnsaved(True)
+        self.tab.mask.setUndoEnabled(True)
         self.updateMaskOverlayImage()
 
     def clearBrushStrokes(self):
         """Clear all brush paint strokes."""
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
         self.updateMaskDisplay()
@@ -7599,6 +7657,7 @@ class PlateTool(QtWidgets.QMainWindow):
         print(f"Mask inverted: {len(self.mask_polygons)} new polygon(s) created.")
 
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
         self.updateMaskDisplay()
@@ -8188,6 +8247,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # The undo history belongs to the previous mask, so it is always cleared on load
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         if paint_layer is not None:
             self.mask_paint_layer = paint_layer
             print(f"Loaded {len(self.mask_polygons)} polygon(s) + raster residuals from mask")
@@ -10944,6 +11004,8 @@ class PlateTool(QtWidgets.QMainWindow):
             self.mask_paint_layer = None
         if not hasattr(self, "mask_brush_stroke_history"):
             self.mask_brush_stroke_history = []
+        if not hasattr(self, "mask_brush_redo_history"):
+            self.mask_brush_redo_history = []
         if not hasattr(self, "mask_brush_max_undo"):
             self.mask_brush_max_undo = 50
 
@@ -11515,6 +11577,15 @@ class PlateTool(QtWidgets.QMainWindow):
             if self.isMaskTabCurrent():
                 if self.mask_brush_stroke_history:
                     self.undoBrushStroke()
+                return
+
+        # Handle brush redo - Ctrl+Shift+Z when on mask tab. Like the undo, it is always consumed on the Mask tab,
+        #   so it never goes on to the distortion reset and plate fit of the SkyFit mode
+        if event.key() == QtCore.Qt.Key.Key_Z and (modifiers == (QtCore.Qt.KeyboardModifier.ControlModifier
+                                                                 | QtCore.Qt.KeyboardModifier.ShiftModifier)):
+            if self.isMaskTabCurrent():
+                if self.mask_brush_redo_history:
+                    self.redoBrushStroke()
                 return
 
         # When no data is loaded, block all key actions

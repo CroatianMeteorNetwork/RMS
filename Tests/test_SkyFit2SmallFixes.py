@@ -1,0 +1,372 @@
+""" Tests of the smaller SkyFit2 fixes.
+
+- The mask brush had an undo (CTRL + Z on the Mask tab) but no redo, and CTRL + SHIFT + Z on the Mask tab reset the
+  distortion and fitted the plate. It is now the brush redo, with a redo history that a new stroke clears.
+
+The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI. The keyboard tests run
+offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import os
+import shutil
+import tarfile
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+
+# Image size (px) of the data in the mask editor tests
+IMG_WIDTH = 320
+IMG_HEIGHT = 180
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIONS_ARCHIVE = os.path.join(REPO_DIR, "Tests", "ExampleStationData", "stations.tar.bz2")
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    """ The offscreen QApplication shared by the tests, skipped when Qt or pyqtgraph are not available. """
+
+    pg = pytest.importorskip("pyqtgraph")
+
+    app = pg.Qt.QtWidgets.QApplication.instance()
+    if app is None:
+        try:
+            app = pg.Qt.QtWidgets.QApplication([])
+        except Exception as e:
+            pytest.skip("No Qt application could be created: {}".format(e))
+
+    return app
+
+
+@pytest.fixture(scope="module")
+def skyfit2(qapp):
+    """ The SkyFit2 module, skipped when it cannot import its Qt dependencies. """
+
+    try:
+        import Utils.SkyFit2 as SF
+    except SystemExit:
+        pytest.skip("SkyFit2 could not import its Qt dependencies")
+
+    return SF
+
+
+@pytest.fixture
+def brushEditor(skyfit2):
+    """ A stand-in with the mask brush methods of PlateTool and no GUI, on an image of IMG_WIDTH x IMG_HEIGHT. """
+
+    PlateTool = skyfit2.PlateTool
+
+    # The mask brush methods under test, taken from PlateTool
+    class BrushEditor(object):
+        brushStrokeBegin = PlateTool.brushStrokeBegin
+        brushPaintAt = PlateTool.brushPaintAt
+        undoBrushStroke = PlateTool.undoBrushStroke
+        redoBrushStroke = getattr(PlateTool, 'redoBrushStroke', None)
+        clearBrushStrokes = PlateTool.clearBrushStrokes
+
+        # The paint layer snapshots, if PlateTool has them as methods
+        if hasattr(PlateTool, '_paintLayerSnapshot'):
+            _paintLayerSnapshot = PlateTool._paintLayerSnapshot
+            _restorePaintLayerSnapshot = PlateTool._restorePaintLayerSnapshot
+
+        # The GUI updates are not needed
+        def updateMaskOverlayImage(self):
+            return None
+
+        def updateMaskDisplay(self):
+            return None
+
+        def _updateMaskStatus(self):
+            return None
+
+    pt = BrushEditor()
+    pt.mask_paint_layer = None
+    pt.mask_brush_stroke_history = []
+    pt.mask_brush_redo_history = []
+    pt.mask_brush_max_undo = 50
+    pt.mask_brush_radius = 10
+    pt.mask_brush_erasing = False
+    pt.mask_brush_last_pos = None
+
+    # The image data is indexed as (x, y)
+    pt.img = SimpleNamespace(data=np.zeros((IMG_WIDTH, IMG_HEIGHT), dtype=np.uint8))
+
+    # The Mask tab only records the state of the undo button
+    pt.tab = SimpleNamespace(mask=SimpleNamespace(undo_enabled=None, setUnsaved=lambda unsaved: None))
+    pt.tab.mask.setUndoEnabled = lambda enabled: setattr(pt.tab.mask, 'undo_enabled', enabled)
+
+    return pt
+
+
+def paintStroke(pt, points):
+    """ Paint a brush stroke through the given points, the way a mouse drag does.
+
+    Arguments:
+        pt: [BrushEditor] The brush editor.
+        points: [list] (x, y) image points of the stroke.
+    """
+
+    pt.mask_brush_last_pos = None
+    pt.brushStrokeBegin()
+    for x, y in points:
+        pt.brushPaintAt(x, y)
+
+    pt.mask_brush_last_pos = None
+
+
+def paintLayerCopy(pt):
+    """ A copy of the paint layer, or None if there is none.
+
+    Arguments:
+        pt: [BrushEditor] The brush editor.
+
+    Return:
+        [ndarray] Copy of the paint layer, or None.
+    """
+
+    if pt.mask_paint_layer is None:
+        return None
+
+    return pt.mask_paint_layer.copy()
+
+
+@pytest.fixture(scope="module")
+def stationArchive(tmp_path_factory):
+    """ The example station AU000A, extracted once per module. """
+
+    if not os.path.isfile(STATIONS_ARCHIVE):
+        pytest.skip("The example station archive is missing")
+
+    out_dir = str(tmp_path_factory.mktemp("stations"))
+    with tarfile.open(STATIONS_ARCHIVE, "r:bz2") as tar:
+        members = [m for m in tar.getmembers() if m.name.startswith("Stations/AU000A")]
+        tar.extractall(out_dir, members=members)
+
+    return os.path.join(out_dir, "Stations", "AU000A")
+
+
+@pytest.fixture
+def stationDir(stationArchive, tmp_path):
+    """ A fresh copy of the example station for each test. """
+
+    dir_path = str(tmp_path/"AU000A")
+    shutil.copytree(stationArchive, dir_path)
+
+    return dir_path
+
+
+@pytest.fixture
+def quietMessages(skyfit2, monkeypatch):
+    """ Do not show the SkyFit2 message boxes, and answer questions with Yes. Return the shown messages. """
+
+    import RMS.Routines.CustomPyqtgraphClasses as CPC
+    QtWidgets = skyfit2.QtWidgets
+
+    # Note the messages instead of showing them
+    messages = []
+    monkeypatch.setattr(skyfit2, "qmessagebox", lambda *a, **k: messages.append(k.get('message', a)))
+    monkeypatch.setattr(CPC, "qmessagebox", lambda *a, **k: messages.append(k.get('message', a)))
+
+    yes = QtWidgets.QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", staticmethod(lambda *a, **k: yes))
+    for name in ("warning", "information", "critical"):
+        monkeypatch.setattr(QtWidgets.QMessageBox, name, staticmethod(lambda *a, **k: None))
+
+    return messages
+
+
+@pytest.fixture
+def plateTool(qapp, skyfit2, stationDir, quietMessages):
+    """ A SkyFit2 PlateTool on a fresh copy of the example station, shown offscreen. """
+
+    import RMS.ConfigReader as cr
+
+    config = cr.loadConfigFromDirectory('.config', stationDir)
+    pt = skyfit2.PlateTool(stationDir, config)
+    pt.show()
+    qapp.processEvents()
+
+    yield pt
+
+    pt.close()
+    pt.deleteLater()
+    qapp.processEvents()
+
+
+def openMaskTab(pt):
+    """ Open the Mask tab the way a click on its tab does.
+
+    Arguments:
+        pt: [PlateTool] The plate tool.
+    """
+
+    mask_index = pt.tab.indexOf(pt.tab.mask)
+    pt.tab.setCurrentIndex(mask_index)
+    pt.tab.onTabBarClicked(mask_index)
+
+
+def pressKey(pt, monkeypatch, key, modifier=None):
+    """ Send a key press to the plate tool, with the given modifier held down.
+
+    Arguments:
+        pt: [PlateTool] The plate tool.
+        monkeypatch: [MonkeyPatch] Used to report the modifier, which keyPressEvent reads from the application.
+        key: [Qt.Key] Key to press.
+
+    Keyword arguments:
+        modifier: [Qt.KeyboardModifier] Modifier held down. None (default) for no modifier.
+    """
+
+    from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+
+    # No modifier by default
+    if modifier is None:
+        modifier = QtCore.Qt.KeyboardModifier.NoModifier
+
+    # keyPressEvent reads the modifiers from the application, not from the event
+    monkeypatch.setattr(QtWidgets.QApplication, "keyboardModifiers", staticmethod(lambda: modifier))
+    monkeypatch.setattr(QtWidgets.QApplication, "queryKeyboardModifiers", staticmethod(lambda: modifier))
+
+    # Press the key
+    event = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, modifier)
+    pt.keyPressEvent(event)
+
+
+###################################################################################################
+# MASK BRUSH REDO
+###################################################################################################
+
+def testBrushRedoRestoresTheUndoneStroke(brushEditor):
+    """ An undone brush stroke is redone, and can be undone again. """
+
+    pt = brushEditor
+    assert pt.redoBrushStroke is not None, "PlateTool has no brush redo"
+
+    # Two strokes
+    paintStroke(pt, [(40, 40), (60, 45)])
+    after_first = paintLayerCopy(pt)
+    paintStroke(pt, [(200, 100), (230, 120)])
+    after_second = paintLayerCopy(pt)
+
+    # Undo the second stroke, then redo it
+    pt.undoBrushStroke()
+    assert np.array_equal(pt.mask_paint_layer, after_first)
+
+    pt.redoBrushStroke()
+    assert np.array_equal(pt.mask_paint_layer, after_second)
+    assert pt.tab.mask.undo_enabled is True
+
+    # Undo both strokes and redo both, in order
+    pt.undoBrushStroke()
+    pt.undoBrushStroke()
+    assert pt.mask_paint_layer is None
+    assert pt.tab.mask.undo_enabled is False
+
+    pt.redoBrushStroke()
+    assert np.array_equal(pt.mask_paint_layer, after_first)
+    pt.redoBrushStroke()
+    assert np.array_equal(pt.mask_paint_layer, after_second)
+
+    # Nothing left to redo: the paint layer stays as it is
+    pt.redoBrushStroke()
+    assert np.array_equal(pt.mask_paint_layer, after_second)
+
+    # The redone strokes can be undone again
+    pt.undoBrushStroke()
+    assert np.array_equal(pt.mask_paint_layer, after_first)
+
+
+def testNewStrokeClearsTheRedo(brushEditor):
+    """ A new brush stroke after an undo clears the redo history, as in any editor. """
+
+    pt = brushEditor
+
+    # A stroke, undone
+    paintStroke(pt, [(40, 40), (60, 45)])
+    pt.undoBrushStroke()
+
+    # A new stroke
+    paintStroke(pt, [(200, 100), (230, 120)])
+    after_new = paintLayerCopy(pt)
+
+    # The undone stroke can no longer be redone over the new one
+    pt.redoBrushStroke()
+    assert np.array_equal(pt.mask_paint_layer, after_new)
+
+
+def testClearBrushStrokesClearsTheRedo(brushEditor):
+    """ Clearing the brush strokes also clears the redo history. """
+
+    pt = brushEditor
+
+    # A stroke, undone, then all strokes cleared
+    paintStroke(pt, [(40, 40), (60, 45)])
+    pt.undoBrushStroke()
+    pt.clearBrushStrokes()
+
+    # Nothing to redo
+    pt.redoBrushStroke()
+    assert pt.mask_paint_layer is None
+
+
+def testCtrlShiftZOnMaskTabIsTheBrushRedo(plateTool, monkeypatch):
+    """ CTRL + SHIFT + Z on the Mask tab redoes the undone brush stroke and never resets the distortion or fits the
+        plate, also with nothing to redo. Off the Mask tab it still resets the distortion and fits. """
+
+    QtCore = pytest.importorskip("pyqtgraph").Qt.QtCore
+
+    pt = plateTool
+    ctrl_shift = QtCore.Qt.KeyboardModifier.ControlModifier | QtCore.Qt.KeyboardModifier.ShiftModifier
+
+    # Note the fits and the distortion resets instead of running them
+    fits = []
+    resets = []
+    pt.fitPickedStars = lambda *args, **kwargs: fits.append(1)
+    pt.platepar.resetDistortionParameters = lambda *args, **kwargs: resets.append(1)
+
+    # A brush stroke on the Mask tab, undone with CTRL + Z
+    openMaskTab(pt)
+    pt.mask_brush_radius = 10
+    pt.mask_brush_last_pos = None
+    pt.brushStrokeBegin()
+    pt.brushPaintAt(50, 50)
+    pt.mask_brush_last_pos = None
+    painted = pt.mask_paint_layer.copy()
+
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier)
+    assert pt.mask_paint_layer is None
+
+    # CTRL + SHIFT + Z redoes the stroke
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_Z, ctrl_shift)
+    assert np.array_equal(pt.mask_paint_layer, painted)
+
+    # With nothing left to redo it is still taken by the Mask tab
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_Z, ctrl_shift)
+    assert np.array_equal(pt.mask_paint_layer, painted)
+
+    assert fits == []
+    assert resets == []
+
+    # Off the Mask tab, CTRL + SHIFT + Z still resets the distortion and fits the plate
+    pt.tab.showTab(pt.tab.indexOf(pt.tab.hist))
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_Z, ctrl_shift)
+
+    assert resets == [1]
+    assert fits == [1]
+
+
+def testKeyboardReferenceListsTheMaskKeys():
+    """ The SkyFit keyboard reference lists the brush undo and redo of the Mask tab. """
+
+    from RMS.Routines.SkyFitHelp import _topic_shortcuts_skyfit
+
+    page = _topic_shortcuts_skyfit(None)
+
+    assert "On the Mask tab" in page
+    assert "Redo the undone brush stroke" in page

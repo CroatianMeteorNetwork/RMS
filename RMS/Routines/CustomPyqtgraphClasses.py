@@ -4091,7 +4091,8 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
                 '&bull; Left-click drag to mask<br>'
                 '&bull; Right-click drag to erase<br>'
                 '&bull; Shift+scroll to resize brush<br>'
-                '&bull; Ctrl+Z to undo last stroke')
+                '&bull; Ctrl+Z to undo last stroke<br>'
+                '&bull; Ctrl+Shift+Z to redo it')
 
         elif hasattr(self, 'draw_button') and self.draw_button.isChecked():
             self.instructions.setText(
