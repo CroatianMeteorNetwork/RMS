@@ -668,7 +668,8 @@ from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
 from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
-from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySkyNoise, annulusSkyStd
+from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySkyNoise, annulusSkyStd, \
+    snrTotal, magnitudeError, FLUX_FLOOR_FF
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
 from RMS.Routines import RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
@@ -3167,6 +3168,48 @@ def centroidApertureIntensity(img, x, y, radius, gamma, bit_depth):
 
 
 
+# The systematic magnitude error of a star in the photometric fit (catalog magnitudes, colour terms, the band of
+#   the camera), added to the error of its measured magnitude in the fit weights
+PHOTOMETRY_SYSTEMATIC_MAG = 0.1
+
+
+def photometryWeights(intens_arr, snr_arr, flux_floor, systematic=None):
+    """ The weights of stars in the photometric fit, from the errors of their magnitudes.
+
+        The error of a magnitude is the one of the S/N of its flux (SkyNoise.snrTotal: the S/N against the sky
+        and the flux floor), with the systematic error added (PHOTOMETRY_SYSTEMATIC_MAG). photometryFit
+        minimizes the sum of the weighted absolute residuals, for which the weight of a star is the inverse of
+        its error (the inverse variance of a least-squares fit). A star without a S/N gets the median weight.
+
+    Arguments:
+        intens_arr: [array like] Intensities of the stars.
+        snr_arr: [array like] S/N of the stars against the sky (NaN where unknown).
+        flux_floor: [float] The flux floor of the night.
+
+    Keyword arguments:
+        systematic: [float] The systematic magnitude error. PHOTOMETRY_SYSTEMATIC_MAG if None (default).
+
+    Return:
+        [ndarray] The weights.
+    """
+
+    if systematic is None:
+        systematic = PHOTOMETRY_SYSTEMATIC_MAG
+
+    # The magnitude error of every star from the S/N of its flux, and the systematic error
+    intens_arr = np.array(intens_arr, dtype=np.float64)
+    snr_arr = np.array(snr_arr, dtype=np.float64)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        mag_err = magnitudeError(snrTotal(intens_arr, intens_arr/snr_arr, flux_floor=flux_floor))
+    weights = 1.0/np.sqrt(mag_err**2 + systematic**2)
+
+    # The stars without a S/N get the median weight (all of them the same weight)
+    valid = np.isfinite(weights)
+    weights[~valid] = np.median(weights[valid]) if np.any(valid) else 1.0
+
+    return weights
+
+
 class PlateTool(QtWidgets.QMainWindow):
     def __init__(self, input_path=None, config=None, beginning_time=None, fps=None, gamma=None,
         use_fr_files=False, geo_points_input=None, startUI=True, mask=None, nobg=False, peribg=False,
@@ -4968,6 +5011,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self._redetection_noise_cache = {}
         self.calstars_star_fit_settings = None
         self.calstars_snr_info = None
+
+        # The noise measured on the images of the previous station for the limiting magnitude and the photometry
+        self._lm_noise_factor_cache = None
         if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
             self.tab.star_detection.use_override_checkbox.setChecked(False)
             self.tab.star_detection.updateStatus(False)
@@ -9030,6 +9076,46 @@ class PlateTool(QtWidgets.QMainWindow):
         return list(snr_v2), CALSTARS.SNR_VERSION
 
 
+    def photometryFluxFloor(self):
+        """ The flux floor of the night for the magnitude errors of the photometry: the one measured for the night
+            in the CALSTARS file (version 2), else the floor measured with the noise factor of the limiting
+            magnitude on the image of the photometry (limitingMagnitudeNoiseFactor; the median if it was measured
+            for several star sizes or settings), else SkyNoise.FLUX_FLOOR_FF (e.g. only manual picks).
+
+        Return:
+            [float] The relative flux floor.
+        """
+
+        # The floor of the CALSTARS file
+        info = getattr(self, 'calstars_snr_info', None)
+        if (info is not None) and (info.get('flux_floor') is not None):
+            return info['flux_floor']
+
+        # The floors measured on the image of the photometry (the noise factors kept are those of one image)
+        cache = getattr(self, '_lm_noise_factor_cache', None)
+        img = self.limitingMagnitudeImage() if cache is not None else None
+        if (img is not None) and (cache[0] == self.limitingMagnitudeImageKey(img)):
+            floors = [floor for _, floor in cache[1].values() if np.isfinite(floor)]
+            if floors:
+                return float(np.median(floors))
+
+        return FLUX_FLOOR_FF
+
+
+    def limitingMagnitudeImageKey(self, img):
+        """ The key of the noise measured on an image for the limiting magnitude and the photometry (the noise
+            factors and the floors): the image and the mask.
+
+        Arguments:
+            img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
+
+        Return:
+            [tuple] The shape and the checksum of the image, and the mask part (limitingMagnitudeMaskKey).
+        """
+
+        return (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), self.limitingMagnitudeMaskKey(img))
+
+
     def calstarsSNRScoreFull(self):
         """ The mean S/N of a frame at which the S/N part of its score for the best frame is full, by the version
             of the S/N of the loaded CALSTARS file (AutoPlatepar.SNR_SCORE_FULL).
@@ -9341,7 +9427,8 @@ class PlateTool(QtWidgets.QMainWindow):
             S/N of the limiting magnitude (SkyNoise.extractorNoise).
 
             Measuring it fits a few hundred stars, so it is kept per star size and settings of the star fit for
-            the image and the mask until either changes (the photometry runs again on every fit).
+            the image and the mask until either changes (the photometry runs again on every fit), together with
+            the flux floor measured with it (for photometryFluxFloor).
 
         Arguments:
             img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
@@ -9363,14 +9450,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # The image and the mask (it limits the places of the test stars) identify the factors kept, one per star
         #   size and settings of the star fit
-        key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), self.limitingMagnitudeMaskKey(img))
+        key = self.limitingMagnitudeImageKey(img)
         sub_key = (round(float(fwhm), 2), segment_radius, roundness_threshold, max_feature_ratio, gamma)
         cache = getattr(self, '_lm_noise_factor_cache', None)
         if (cache is None) or (cache[0] != key):
             cache = (key, {})
             self._lm_noise_factor_cache = cache
         if sub_key in cache[1]:
-            return cache[1][sub_key]
+            return cache[1][sub_key][0]
 
         # Measure it away from the detected stars of the image and from the mask
         x_avoid = y_avoid = None
@@ -9378,14 +9465,15 @@ class PlateTool(QtWidgets.QMainWindow):
         if (star_data is not None) and (len(star_data) > 0):
             y_avoid, x_avoid = star_data[:, 0], star_data[:, 1]
         raw_img, dark, flat_struct = self.limitingMagnitudeRawImage(img)
-        noise = extractorNoise(img, fwhm/2.355, segment_radius, flat_noise=False, x_avoid=x_avoid,
+        noise = extractorNoise(img, fwhm/2.355, segment_radius, flat_noise=True, x_avoid=x_avoid,
             y_avoid=y_avoid, mask=getattr(self, 'mask', None), gamma=gamma,
             bit_depth=self.config.bit_depth, roundness_threshold=roundness_threshold,
             max_feature_ratio=max_feature_ratio, raw_img=raw_img, dark=dark, flat_struct=flat_struct)
         factor = noise['noise_factor']
 
-        # Keep it for the next photometry
-        cache[1][sub_key] = factor
+        # Keep it for the next photometry, with the floor of the image measured with it (for the magnitude errors
+        #   of the photometry, photometryFluxFloor)
+        cache[1][sub_key] = (factor, noise.get('flux_floor', np.nan))
 
         return factor
 
@@ -9512,16 +9600,23 @@ class PlateTool(QtWidgets.QMainWindow):
             fixed_vignetting = self.platepar.vignetting_coeff
 
         
-        # Set the fit weights so that everyting with SNR > 10 is weighted the maximum value
-        weights = np.clip(snr_list, 0, 10)/10.0
+        # The S/N of every pair against the sky (the noise of its own measurement on empty sky of the image) and the
+        #   error of its measured magnitude (the S/N of the flux with the flux floor of the night)
+        star_coords_arr = np.array(star_coords)
+        lm_snr = self.limitingMagnitudeSNR(star_coords_arr[:, 0], star_coords_arr[:, 1], px_intens_list,
+                                           fwhm_list, aperture_radii=aperture_radius_list, sources=source_list,
+                                           star_fit_settings=fit_settings_list,
+                                           aperture_gammas=aperture_gamma_list)
+        self.photom_snr = lm_snr
+        weights = photometryWeights(px_intens_list, lm_snr, self.photometryFluxFloor())
 
         # We need at least 3 stars for a robust photometry fit. Preferably, saturated and highly variable stars
         #   are excluded from the fit, as far as enough stars remain
         exclude_list = photometryExcludeList(saturation_list, variable_star_list)
 
         # Fit the photometric offset (disable vignetting fit if a flat is used)
-        # The fit is going to be weighted by the signal to noise ratio to reduce the influence of
-        #  faint stars with large errors
+        # The fit is weighted by the magnitude errors of the stars to reduce the influence of faint stars with
+        #  large errors
         photom_params, self.photom_fit_stddev, self.photom_fit_resids = photometryFit(
             px_intens_list, radius_list, catalog_mags, fixed_vignetting=fixed_vignetting,
             weights=weights, exclude_list=exclude_list)
@@ -9541,11 +9636,6 @@ class PlateTool(QtWidgets.QMainWindow):
         # picks counts the background level as noise). The stars at the S/N cap of the CALSTARS files and the
         # saturated ones are excluded, as in the report
         predicted_mags = np.array(catalog_mags) - np.array(self.photom_fit_resids)
-        star_coords_arr = np.array(star_coords)
-        lm_snr = self.limitingMagnitudeSNR(star_coords_arr[:, 0], star_coords_arr[:, 1], px_intens_list,
-                                           fwhm_list, aperture_radii=aperture_radius_list, sources=source_list,
-                                           star_fit_settings=fit_settings_list,
-                                           aperture_gammas=aperture_gamma_list)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
             exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list,
@@ -9564,7 +9654,7 @@ class PlateTool(QtWidgets.QMainWindow):
             std = np.std(self.photom_fit_resids)
             for star_x, star_y, fit_diff, star_mag, snr in zip(star_coords_x, star_coords_y,
                                                             self.photom_fit_resids, catalog_mags,
-                                                            self.paired_stars.snr()
+                                                            lm_snr
                                                             ):
 
                 photom_resid_txt = "{:.2f}".format(fit_diff)
@@ -9574,15 +9664,16 @@ class PlateTool(QtWidgets.QMainWindow):
                 # Determine the size of the residual text, larger the residual, larger the text
                 photom_resid_size = int(8 + np.abs(fit_diff)/(np.max(np.abs(self.photom_fit_resids))/5.0))
 
-                # Determine the RGB color of the SNR text.
-                # SNR > 10 is green, SNR < 10 is yellow, SNR < 5 is orange, SNR < 3 is red
-                if snr > 10:
+                # Determine the RGB color of the SNR text, on the scale of the S/N against the sky (2-5 times the
+                # S/N of the older CALSTARS files). S/N >= 20 is green, 10-20 yellow, 5-10 orange, below 5
+                # (around the limiting magnitude) or unknown red
+                if snr >= 20:
                     # Green
                     snr_color = QtGui.QColor(0, 255, 0)
-                elif (snr < 10) and (snr >= 5):
+                elif (snr < 20) and (snr >= 10):
                     # Yellow
                     snr_color = QtGui.QColor(255, 255, 0)
-                elif (snr < 5) and (snr >= 3):
+                elif (snr < 10) and (snr >= 5):
                     # Orange
                     snr_color = QtGui.QColor(255, 165, 0)
                 else:
@@ -9838,13 +9929,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
             catalog_mags_arr = np.array(catalog_mags)
 
-            # Plot catalog magnitude vs. fit residual, colored by SNR
-            snr_color = np.clip(snr_list, 0, 15)
+            # Plot catalog magnitude vs. fit residual, colored by the S/N against the sky
+            snr_color = np.clip(np.nan_to_num(self.photom_snr), 0, 40)
             sc_m = ax_m.scatter(catalog_mags_arr, self.photom_fit_resids, s=10, c=snr_color,
-                            cmap='viridis', vmin=0, vmax=15, alpha=0.7, zorder=3, picker=5)
+                            cmap='viridis', vmin=0, vmax=40, alpha=0.7, zorder=3, picker=5)
 
             # Add a colorbar for the SNR, with notches at the limiting-magnitude S/N targets
-            cbar_m = fig_p.colorbar(sc_m, ax=ax_m, ticks=[0, 5, 10, 15])
+            cbar_m = fig_p.colorbar(sc_m, ax=ax_m, ticks=[0, 5, 10, 20, 30, 40])
             cbar_m.set_label("S/N")
             for snr_notch in (5, 10):
                 cbar_m.ax.axhline(snr_notch, color='r', linewidth=1.2)
@@ -9980,7 +10071,6 @@ class PlateTool(QtWidgets.QMainWindow):
         g_mags = []
         bp_mags = []
         rp_mags = []
-        snr_list = []
         saturation_list = []
         variable_star_list = []
 
@@ -9991,7 +10081,12 @@ class PlateTool(QtWidgets.QMainWindow):
         i_mags = []
         bvri_indices = []  # indices into the main lists for stars with valid BVRI
 
-        for paired_star in self.paired_stars.allCoords():
+        # The pairs' positions, sizes and stored measurements, for their S/N against the sky
+        star_coords = []
+        fwhm_list = []
+        pair_objs = []
+
+        for paired_star, pair_entry in zip(self.paired_stars.allCoords(), self.paired_stars.paired_stars):
 
             img_star, catalog_star = paired_star
             star_x, star_y, fwhm, px_intens, snr, saturated = img_star
@@ -10036,6 +10131,9 @@ class PlateTool(QtWidgets.QMainWindow):
 
             cur_idx = len(radius_list)
 
+            star_coords.append([star_x, star_y])
+            fwhm_list.append(fwhm)
+            pair_objs.append(pair_entry[4])
             radius_list.append(np.hypot(star_x - self.platepar.X_res/2,
                                         star_y - self.platepar.Y_res/2))
             px_intens_list.append(px_intens)
@@ -10044,7 +10142,6 @@ class PlateTool(QtWidgets.QMainWindow):
             g_mags.append(g_val)
             bp_mags.append(bp_val)
             rp_mags.append(rp_val)
-            snr_list.append(snr)
             saturation_list.append(saturated)
             variable_star_list.append(is_variable)
 
@@ -10084,7 +10181,14 @@ class PlateTool(QtWidgets.QMainWindow):
         elif self.platepar.vignetting_fixed:
             fixed_vignetting = self.platepar.vignetting_coeff
 
-        weights = np.clip(snr_list, 0, 10) / 10.0
+        # The weights of the photometry: from the S/N of every pair against the sky and the flux floor
+        star_coords = np.array(star_coords)
+        band_snr = self.limitingMagnitudeSNR(star_coords[:, 0], star_coords[:, 1], px_intens_list, fwhm_list,
+            aperture_radii=[getattr(obj, 'aperture_radius', None) for obj in pair_objs],
+            sources=[getattr(obj, 'measured_by', None) for obj in pair_objs],
+            star_fit_settings=[getattr(obj, 'star_fit_settings', None) for obj in pair_objs],
+            aperture_gammas=[getattr(obj, 'aperture_gamma', None) for obj in pair_objs])
+        weights = photometryWeights(px_intens_list, band_snr, self.photometryFluxFloor())
 
         # Exclude the saturated and the variable stars as far as enough stars remain, the same as photometry()
         exclude_list = photometryExcludeList(saturation_list, variable_star_list)
