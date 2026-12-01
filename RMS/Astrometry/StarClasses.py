@@ -12,8 +12,12 @@ import numpy as np
 
 class CatalogStar(object):
 
-    # The aperture radius (px) SkyFit2's centroid measured the intensity of a manual pick with, kept with the pair
-    #   for the noise of that intensity; None if not known (automatic pairs, older states and pair files)
+    # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
+    #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) of centroid; None if not known (older
+    #   states and pair files)
+    measured_by = None
+    star_fit_settings = None
     aperture_radius = None
 
     def __init__(self, ra, dec, mag):
@@ -45,8 +49,12 @@ class CatalogStar(object):
 
 class GeoPoint(object):
 
-    # The aperture radius (px) SkyFit2's centroid measured the intensity of a manual pick with, kept with the pair
-    #   for the noise of that intensity; None if not known (automatic pairs, older states and pair files)
+    # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
+    #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) of centroid; None if not known (older
+    #   states and pair files)
+    measured_by = None
+    star_fit_settings = None
     aperture_radius = None
 
     def __init__(self, geo_points_obj, geo_point_index):
@@ -85,8 +93,12 @@ class GeoPoint(object):
 
 class PlanetPoint(object):
 
-    # The aperture radius (px) SkyFit2's centroid measured the intensity of a manual pick with, kept with the pair
-    #   for the noise of that intensity; None if not known (automatic pairs, older states and pair files)
+    # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
+    #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) of centroid; None if not known (older
+    #   states and pair files)
+    measured_by = None
+    star_fit_settings = None
     aperture_radius = None
 
     def __init__(self, name, ra, dec, mag):

@@ -774,3 +774,86 @@ def testSkyFitPickRadiusSavedWithStateAndPairsFile(plateTool):
     restored = SF.CatalogStar.__new__(SF.CatalogStar)
     restored.__dict__.update(state)
     assert restored.aperture_radius is None
+
+
+def testSkyFitAutomaticPairsStayExtractorPairsAfterRedetection(plateTool, monkeypatch):
+    """ The pairs of an automatic alignment keep that their intensity is the extractor's, with the settings of the
+        star fit at the time of pairing, when the stars are re-detected with other settings or the re-detection
+        is switched on: their S/N is measured with the extractor's noise factor for those settings. Pairs
+        without the stored measurement (older states and pair files) are inferred from the current detections. """
+
+    SF, pt = plateTool
+
+    # The automatic alignment pairs the detected stars
+    assert pt._runQuickAlignment(pointing_only=True)
+    n_pairs = len(pt.paired_stars)
+    assert n_pairs > 20
+    settings_at_pairing = tuple(pt.activeStarFitSettings())
+    for entry in pt.paired_stars.paired_stars:
+        assert entry[4].measured_by == 'extractor'
+        assert tuple(entry[4].star_fit_settings) == settings_at_pairing
+
+    # The stars are re-detected with other settings (moved by a pixel, other intensities) and the re-detection
+    #   is switched on
+    redetected = np.array(pt.getDetectedStars(), dtype=np.float64)
+    redetected[:, :2] += 1.0
+    redetected[:, 2] *= 1.3
+    ff_name = SF.convertFRNameToFF(pt.img_handle.name())
+    pt.star_detection_override_data = {ff_name: redetected}
+    pt.star_detection_override_enabled = True
+    pt.override_segment_radius = pt.config.segment_radius + 2
+    pt.override_roundness_threshold = 0.3
+    pt.override_max_feature_ratio = 0.9
+    pt.override_gamma = pt.config.gamma
+    assert tuple(pt.activeStarFitSettings()) != settings_at_pairing
+
+    # Record the extractor's S/N and the settings of its noise factors
+    snr_records = []
+    factor_settings = []
+    orig_factor = SF.PlateTool.limitingMagnitudeNoiseFactor
+
+    def recordFactor(self, img, fwhm, star_fit_settings=None):
+        factor_settings.append(star_fit_settings)
+        return orig_factor(self, img, fwhm, star_fit_settings=star_fit_settings)
+
+    monkeypatch.setattr(SF.PlateTool, "limitingMagnitudeNoiseFactor", recordFactor)
+    monkeypatch.setattr(SF, "backgroundLimitedSNR", recordBackgroundSNR(SF, snr_records))
+    pt.photometry()
+
+    # All pairs measured as extractor pairs, with the settings at the time of pairing
+    assert len(snr_records) == 1
+    assert len(snr_records[0]['x']) == n_pairs
+    assert snr_records[0]['kwargs']['segment_radius'] == settings_at_pairing[0]
+    assert factor_settings == [settings_at_pairing]
+
+    # Pairs without the stored measurement fall back to the current detections, which no longer have them
+    for entry in pt.paired_stars.paired_stars:
+        entry[4].measured_by = None
+        entry[4].star_fit_settings = None
+    assert not np.any(pt.pairsFromDetectedStars([e[0] for e in pt.paired_stars.paired_stars],
+                                                [e[1] for e in pt.paired_stars.paired_stars],
+                                                [e[3] for e in pt.paired_stars.paired_stars]))
+
+
+def testSkyFitPairMeasurementSavedWithThePairsFile(plateTool):
+    """ The measurement of the pairs (extractor with its settings, or manual pick with its radius) is saved with
+        the pairs file and loaded back; pairs of an older file have none. """
+
+    SF, pt = plateTool
+
+    # An automatic pair and a manual pick
+    star_data = np.array(pt.getDetectedStars())
+    pt.paired_stars = SF.PairedStars()
+    pt.paired_stars.addPair(star_data[0, 1], star_data[0, 0], star_data[0, 4], star_data[0, 2],
+                            pt.tagDetectedStarPair(SF.CatalogStar(10.0, 20.0, 3.0)))
+    manualPick(pt, star_data[20, 1], star_data[20, 0], 3.5, 5.0)
+
+    # The round trip
+    pt.savePairs()
+    pt.paired_stars = SF.PairedStars()
+    pt.loadPairs()
+    objs = [entry[4] for entry in pt.paired_stars.paired_stars]
+    assert [obj.measured_by for obj in objs] == ['extractor', 'aperture']
+    assert tuple(objs[0].star_fit_settings) == tuple(pt.activeStarFitSettings())
+    assert objs[1].star_fit_settings is None
+    assert [obj.aperture_radius for obj in objs] == [None, 3.5]
