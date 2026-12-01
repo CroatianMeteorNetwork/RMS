@@ -8638,8 +8638,8 @@ class PlateTool(QtWidgets.QMainWindow):
     def limitingMagnitudeApertureNoise(self, img, radius):
         """ The noise of the intensity centroid measures for manual picks (centroidApertureIntensity), per unit of
             the scatter of the sky pixels in its annulus (from the aperture radius to twice that), measured with the
-            same aperture at empty places of the image (SkyNoise.emptySkyNoise). It is kept for the image, the mask
-            and the aperture radius until one of them changes.
+            same aperture at empty places of the image (SkyNoise.emptySkyNoise). It is kept per aperture radius
+            for the image and the mask until one of them changes.
 
         Arguments:
             img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
@@ -8649,12 +8649,16 @@ class PlateTool(QtWidgets.QMainWindow):
             [float] The noise per unit of the annulus scatter, NaN if it could not be measured.
         """
 
-        # The image, the mask, the aperture radius and the gamma identify the noise
+        # The image, the mask and the gamma identify the noises kept, one per aperture radius (the picks may have
+        #   been measured with different radii)
         key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), self.limitingMagnitudeMaskKey(img),
-               float(radius), self.config.gamma, self.config.bit_depth)
+               self.config.gamma, self.config.bit_depth)
         cache = getattr(self, '_lm_aperture_noise_cache', None)
-        if (cache is not None) and (cache[0] == key):
-            return cache[1]
+        if (cache is None) or (cache[0] != key):
+            cache = (key, {})
+            self._lm_aperture_noise_cache = cache
+        if float(radius) in cache[1]:
+            return cache[1][float(radius)]
 
         # The gamma corrected image for the scatter of the sky pixels around each place
         img_corr = gammaCorrectionImage(img.astype(np.float32), self.config.gamma, bp=0,
@@ -8672,12 +8676,12 @@ class PlateTool(QtWidgets.QMainWindow):
             normalize=lambda im, x, y: annulusSkyStd(img_corr, x, y, radius, 2*radius))
 
         # Keep it for the next photometry
-        self._lm_aperture_noise_cache = (key, noise)
+        cache[1][float(radius)] = noise
 
         return noise
 
 
-    def limitingMagnitudeSNR(self, x_arr, y_arr, intens_arr, fwhm_arr):
+    def limitingMagnitudeSNR(self, x_arr, y_arr, intens_arr, fwhm_arr, aperture_radii=None):
         """ The S/N of the pairs against the noise their own measurement has on empty sky of the image, for the
             limiting magnitude: the pairs with the intensity of a detected star against the noise of the star
             extractor (SkyNoise.backgroundLimitedSNR), the manual picks against the noise of the aperture of
@@ -8688,6 +8692,11 @@ class PlateTool(QtWidgets.QMainWindow):
             y_arr: [ndarray] Y coordinates of the pairs.
             intens_arr: [ndarray] Intensities of the pairs.
             fwhm_arr: [ndarray] FWHM of the pairs (px).
+
+        Keyword arguments:
+            aperture_radii: [list] The aperture radius each manual pick was measured with (the aperture_radius of
+                its sky object), None where it is not known (pairs of older states and pair files), which then
+                takes the current star_aperture_radius. None by default (all current).
 
         Return:
             [ndarray] S/N per pair, NaN where the noise could not be measured.
@@ -8716,13 +8725,18 @@ class PlateTool(QtWidgets.QMainWindow):
                 intens_arr[from_detected], fwhm_det, gamma=gamma, bit_depth=self.config.bit_depth,
                 segment_radius=segment_radius, noise_factor=noise_factor)
 
-        # The manual picks: the noise of the aperture of centroid at the sky of each pick
+        # The manual picks: the noise of the aperture of centroid, with the radius each pick was measured with
+        #   (the current one where it is not known), at the sky of each pick
         if np.any(~from_detected):
-            radius = self.star_aperture_radius
-            aperture_noise = self.limitingMagnitudeApertureNoise(lm_img, radius)
+            if aperture_radii is None:
+                aperture_radii = [None]*len(x_arr)
             img_corr = gammaCorrectionImage(lm_img.astype(np.float32), self.config.gamma, bp=0,
                 wp=(2**self.config.bit_depth - 1), out_type=np.float32)
             for i in np.nonzero(~from_detected)[0]:
+                radius = aperture_radii[i]
+                if (radius is None) or (not np.isfinite(radius)) or (radius <= 0):
+                    radius = self.star_aperture_radius
+                aperture_noise = self.limitingMagnitudeApertureNoise(lm_img, radius)
                 sky_std = annulusSkyStd(img_corr, x_arr[i], y_arr[i], radius, 2*radius)
                 snr_arr[i] = intens_arr[i]/(aperture_noise*sky_std)
 
@@ -8807,7 +8821,9 @@ class PlateTool(QtWidgets.QMainWindow):
         fwhm_list = []
         variable_star_list = []  # Track highly variable stars to exclude from photometry
 
-        for paired_star in self.paired_stars.allCoords():
+        aperture_radius_list = []
+
+        for paired_star, pair_entry in zip(self.paired_stars.allCoords(), self.paired_stars.paired_stars):
 
             img_star, catalog_star = paired_star
 
@@ -8828,6 +8844,9 @@ class PlateTool(QtWidgets.QMainWindow):
             snr_list.append(snr)
             saturation_list.append(saturated)
             fwhm_list.append(fwhm)
+
+            # The aperture radius of a manual pick (kept with its sky object), None if not known
+            aperture_radius_list.append(getattr(pair_entry[4], 'aperture_radius', None))
 
             # Check if this is a highly variable star that should be excluded from photometry
             is_variable = False
@@ -8927,7 +8946,7 @@ class PlateTool(QtWidgets.QMainWindow):
         predicted_mags = np.array(catalog_mags) - np.array(self.photom_fit_resids)
         star_coords_arr = np.array(star_coords)
         lm_snr = self.limitingMagnitudeSNR(star_coords_arr[:, 0], star_coords_arr[:, 1], px_intens_list,
-                                           fwhm_list)
+                                           fwhm_list, aperture_radii=aperture_radius_list)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
             exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list))
@@ -9371,7 +9390,9 @@ class PlateTool(QtWidgets.QMainWindow):
         i_mags = []
         bvri_indices = []  # indices into the main lists for stars with valid BVRI
 
-        for paired_star in self.paired_stars.allCoords():
+        aperture_radius_list = []
+
+        for paired_star, pair_entry in zip(self.paired_stars.allCoords(), self.paired_stars.paired_stars):
 
             img_star, catalog_star = paired_star
             star_x, star_y, fwhm, px_intens, snr, saturated = img_star
@@ -10622,6 +10643,10 @@ class PlateTool(QtWidgets.QMainWindow):
                     'ra': float(ra), 'dec': float(dec), 'mag': float(mag),
                     'type': getattr(obj, 'pick_type', 'star')}
 
+            # The aperture radius of a manual pick, for the noise of its intensity
+            if getattr(obj, 'aperture_radius', None) is not None:
+                pair['aperture_radius'] = float(obj.aperture_radius)
+
             # A solar system body keeps its name and the frame of its direction: the marker is only set
             #   when the direction is in the catalog frame, so loadPairs converts any that is not
             if pair['type'] == 'planet':
@@ -10733,6 +10758,9 @@ class PlateTool(QtWidgets.QMainWindow):
             # Catalog stars as saved
             else:
                 star = CatalogStar(p['ra'], p['dec'], p['mag'])
+
+            # The aperture radius of a manual pick, if saved (None: the current radius is used)
+            star.aperture_radius = p.get('aperture_radius')
 
             new_pairs.addPair(p['x'], p['y'], p['fwhm'], p['intens_acc'], star,
                               snr=p.get('snr', 0), saturated=p.get('saturated', False))
@@ -12435,8 +12463,12 @@ class PlateTool(QtWidgets.QMainWindow):
                             self.closest_geo_point_indx = None
 
 
-                        # Add the image/catalog pair to the list
+                        # Add the image/catalog pair to the list, the pair's sky object keeping the aperture
+                        #   radius centroid measured the pick with (it moves with the pair when pairs are
+                        #   removed, and is saved with the state and the pairs file)
                         if not unsuitable:
+                            pair_obj.aperture_radius = getattr(self, 'centroid_aperture_radius',
+                                                               self.star_aperture_radius)
                             self.paired_stars.addPair(self.x_centroid, self.y_centroid, self.star_fwhm,
                                     self.star_intensity, pair_obj,
                                     snr=self.star_snr, saturated=self.star_saturated)
@@ -16428,6 +16460,10 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Outer circle radius
         outer_radius = self.star_aperture_radius*2
+
+        # Keep the aperture radius of this measurement, for the noise of a pick made with it (the radius can be
+        #   changed with the mouse wheel before the next pick)
+        self.centroid_aperture_radius = self.star_aperture_radius
 
         x_min = int(round(mouse_x - outer_radius))
         if x_min < 0: x_min = 0

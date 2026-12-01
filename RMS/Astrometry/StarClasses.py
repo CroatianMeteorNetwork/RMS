@@ -11,6 +11,11 @@ import numpy as np
 
 
 class CatalogStar(object):
+
+    # The aperture radius (px) SkyFit2's centroid measured the intensity of a manual pick with, kept with the pair
+    #   for the noise of that intensity; None if not known (automatic pairs, older states and pair files)
+    aperture_radius = None
+
     def __init__(self, ra, dec, mag):
         """ Container for a catalog star.
 
@@ -39,6 +44,11 @@ class CatalogStar(object):
 
 
 class GeoPoint(object):
+
+    # The aperture radius (px) SkyFit2's centroid measured the intensity of a manual pick with, kept with the pair
+    #   for the noise of that intensity; None if not known (automatic pairs, older states and pair files)
+    aperture_radius = None
+
     def __init__(self, geo_points_obj, geo_point_index):
         """ Container for a geo point.
 
@@ -74,6 +84,11 @@ class GeoPoint(object):
 
 
 class PlanetPoint(object):
+
+    # The aperture radius (px) SkyFit2's centroid measured the intensity of a manual pick with, kept with the pair
+    #   for the noise of that intensity; None if not known (automatic pairs, older states and pair files)
+    aperture_radius = None
+
     def __init__(self, name, ra, dec, mag):
         """ Container for a solar system body (planet, Moon, Sun).
 

@@ -639,3 +639,138 @@ def testSkyFitPairsFromDetectedStars(plateTool):
                                                       prev_y_cent=star_data[0, 0])[3], 100.0]
 
     assert list(pt.pairsFromDetectedStars(x_arr, y_arr, intens_arr)) == [True, True, True, False, False]
+
+
+def manualPick(pt, x, y, radius_pick, radius_pair):
+    """ Make a manual pick as with the mouse and the keyboard: click on the star with one aperture radius, change
+        the radius (as with the mouse wheel), and pair the pick with the closest catalog star (Return).
+
+    Arguments:
+        pt: [PlateTool] The tool.
+        x: [float] X coordinate of the star.
+        y: [float] Y coordinate of the star.
+        radius_pick: [float] The aperture radius when the star is clicked.
+        radius_pair: [float] The aperture radius when the pair is made.
+
+    Return:
+        [list] The new pair entry.
+    """
+
+    from pyqtgraph.Qt import QtCore, QtGui
+
+    # Click on the star in the star picking mode
+    pt.star_pick_mode = True
+    pt.star_aperture_radius = radius_pick
+    pt.mouse_x, pt.mouse_y = x + 0.5, y + 0.5
+    pt.handleStarPick(QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.KeyboardModifier.NoModifier)
+
+    # Another radius, then pair it
+    pt.star_aperture_radius = radius_pair
+    pt.keyPressEvent(QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Return,
+                                     QtCore.Qt.KeyboardModifier.NoModifier))
+
+    return pt.paired_stars.paired_stars[-1]
+
+
+def testSkyFitManualPicksKeepTheirApertureRadius(plateTool):
+    """ A manual pick keeps the aperture radius centroid measured it with, also when the radius is changed before
+        the pair is made and when other pairs are removed. """
+
+    SF, pt = plateTool
+
+    star_data = np.array(pt.getDetectedStars())
+    pt.paired_stars = SF.PairedStars()
+    first = manualPick(pt, star_data[20, 1], star_data[20, 0], 3.0, 6.0)
+    second = manualPick(pt, star_data[21, 1], star_data[21, 0], 6.0, 4.0)
+    assert first[4].aperture_radius == 3.0
+    assert second[4].aperture_radius == 6.0
+
+    # The intensity of the pick is the one measured with its radius
+    pt.star_aperture_radius = 3.0
+    assert first[3] == pytest.approx(pt.centroid(prev_x_cent=first[0], prev_y_cent=first[1])[3], rel=1e-6)
+
+    # Removing the first pair leaves the radius of the second with it
+    pt.paired_stars.removeClosestPair(first[0], first[1])
+    assert len(pt.paired_stars) == 1
+    assert pt.paired_stars.paired_stars[0][4].aperture_radius == 6.0
+
+
+def testSkyFitManualPickSNRWithItsOwnRadius(plateTool, monkeypatch):
+    """ The S/N of each manual pick in the limiting magnitude is measured with the noise of the aperture radius it
+        was measured with; a pick without a known radius (older states and pair files) takes the current one. """
+
+    SF, pt = plateTool
+    from RMS.Routines.SkyNoise import annulusSkyStd
+
+    # 12 detected stars, and manual picks measured with the radii 3 and 6 px and one without a radius
+    pt.paired_stars = SF.PairedStars()
+    pairDetectedStars(SF, pt, list(range(12)))
+    picks = []
+    for (y, x), (ra, dec), radius in zip(np.array(pt.getDetectedStars())[12:15, :2],
+                                         np.array(pt.platepar.star_list)[12:15, 4:6], (3.0, 6.0, None)):
+        pt.star_aperture_radius = 5.0 if radius is None else radius
+        x_c, y_c, fwhm, intens, snr, saturated = pt.centroid(prev_x_cent=x, prev_y_cent=y)
+        star = SF.CatalogStar(ra, dec, 12 - 2.5*np.log10(intens))
+        if radius is not None:
+            star.aperture_radius = radius
+        pt.paired_stars.addPair(x_c, y_c, fwhm, intens, star, snr=snr, saturated=saturated)
+        picks.append((x_c, y_c, intens, 5.0 if radius is None else radius))
+
+    # The current radius is 5 px; record the limiting magnitude fit
+    pt.star_aperture_radius = 5.0
+    records = []
+    monkeypatch.setattr(SF, "limitingMagnitude", recordLimitingMagnitude(records))
+    pt.photometry()
+
+    # Each pick against the aperture noise of its own radius
+    img = pt.limitingMagnitudeImage()
+    for (x, y, intens, radius), snr in zip(picks, records[0]['snr'][12:]):
+        noise = pt.limitingMagnitudeApertureNoise(img, radius)
+        assert snr == pytest.approx(intens/(noise*annulusSkyStd(img.astype(np.float32), x, y, radius, 2*radius)))
+
+    # The noise of each radius is kept for the image
+    assert sorted(pt._lm_aperture_noise_cache[1].keys()) == [3.0, 5.0, 6.0]
+
+
+def testSkyFitPickRadiusSavedWithStateAndPairsFile(plateTool):
+    """ The aperture radius of a manual pick is saved with the pairs file and the state (a pickle of the pairs),
+        and pairs of older files and states, which do not have it, give None (the current radius is used). """
+
+    import json
+    import pickle
+
+    SF, pt = plateTool
+
+    # A manual pick with a radius and a pair without one
+    star_data = np.array(pt.getDetectedStars())
+    pt.paired_stars = SF.PairedStars()
+    manualPick(pt, star_data[20, 1], star_data[20, 0], 3.5, 5.0)
+    pairDetectedStars(SF, pt, [0])
+
+    # The pairs file round trip
+    pt.savePairs()
+    pt.paired_stars = SF.PairedStars()
+    pt.loadPairs()
+    assert [entry[4].aperture_radius for entry in pt.paired_stars.paired_stars] == [3.5, None]
+
+    # A pairs file written before the radius was saved
+    path = pt._pairsFilePath()
+    with open(path) as f:
+        data = json.load(f)
+    for pairs in data['images'].values():
+        for pair in pairs['pairs']:
+            pair.pop('aperture_radius', None)
+    with open(path, 'w') as f:
+        json.dump(data, f)
+    pt.loadPairs()
+    assert [entry[4].aperture_radius for entry in pt.paired_stars.paired_stars] == [None, None]
+
+    # The pickle of the state keeps the radius, and an object pickled before the radius existed has none
+    star = SF.CatalogStar(10.0, 20.0, 3.0)
+    star.aperture_radius = 4.5
+    assert pickle.loads(pickle.dumps(star)).aperture_radius == 4.5
+    old_star = SF.CatalogStar(10.0, 20.0, 3.0)
+    state = old_star.__dict__.copy()
+    restored = SF.CatalogStar.__new__(SF.CatalogStar)
+    restored.__dict__.update(state)
+    assert restored.aperture_radius is None
