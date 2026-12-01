@@ -138,8 +138,8 @@ LOGGER_PROBLEM_KEYS = ("log records were dropped", "Logging pipeline restarted b
 # Every text the log messages are looked at for: one search for all of them first skips the many other messages
 LOG_KEYS_RE = re.compile("|".join(re.escape(key) for key in
     [key for key, _ in LOG_PHASES] + list(CAMERA_PROBLEM_KEYS) + list(LOGGER_PROBLEM_KEYS)
-    + [CAMERA_RECONNECT_KEY, WATCHDOG_RESTART_KEY, "Data directory:", "New data directory:", "Buffer fill:", "Compression time:",
-       "Saving time:", "Detected stars:", " detected meteors:", "Upload successful", "Uploading failed",
+    + [CAMERA_RECONNECT_KEY, WATCHDOG_RESTART_KEY, "Data directory:", "New data directory:", "Buffer fill:",
+       "Compression time:", "Saving time:", "Detected stars:", " detected meteors:", "Upload successful", "Uploading failed",
        "Exception during SFTP upload", "Failed to open SFTP connection", "SSH connection failed", "Upload delayed",
        "GB for next night", "Traceback (most recent call last)"]))
 
@@ -380,6 +380,9 @@ class LogTail(object):
         self.program_start = None
         self.phase = None
         self.phase_time = None
+        self.capture_active = False
+        self.capture_phase = None
+        self.next_night_opened = False
         self.data_dir_name = None
         self.capture_start = None
         self.capture_hours = None
@@ -572,6 +575,37 @@ class LogTail(object):
                            "Traceback: {:s}".format(last)))
 
 
+    def _captureActive(self, msg):
+        """ Whether a capture records now, apart from the phase: a continuous capture which doesn't reboot starts
+            the next night's recording ("New data directory") before it ends and processes the previous night,
+            and logs the next capture phase only once that processing is done. """
+
+        # A capture phase starts a recording
+        for key, phase in LOG_PHASES:
+            if (key in msg) and (phase in CAPTURE_PHASES):
+                self.capture_active = True
+                self.capture_phase = phase
+                self.next_night_opened = False
+                return
+
+        # The next night's directory opened during a recording: it records on after the previous night ends
+        if msg.startswith("New data directory:") and self.capture_active:
+            self.next_night_opened = True
+
+        # The end of a recording, unless the next night already records
+        elif msg.startswith("Ending capture before reboot"):
+            self.capture_active = False
+
+        elif msg.startswith("Ending capture"):
+            self.capture_active = self.next_night_opened
+            self.next_night_opened = False
+
+        # Waiting, a reboot or a full disk: nothing records
+        elif any(key in msg for key in ("Next start time:", "to start recording for", "before capture start",
+                                        "Rebooting now!", "No more disk space can be freed up!")):
+            self.capture_active = False
+            self.next_night_opened = False
+
     def _phase(self, line_time, msg):
         """ Update the phase and the capture window from a log message. """
 
@@ -581,6 +615,8 @@ class LogTail(object):
                 self.phase = phase
                 self.phase_time = line_time
                 break
+
+        self._captureActive(msg)
 
         # The night directory of the capture (only its name: the screen may run on a copy of the data). A
         #   continuous capture moves on to the next night's directory without a restart
@@ -1014,6 +1050,22 @@ def isCaptureCommand(cmdline):
     return False
 
 
+def _parentPid(proc_dir, pid):
+    """ The parent PID of a process from /proc/<pid>/stat, None if it can't be read. """
+
+    try:
+        with open(os.path.join(proc_dir, str(pid), "stat"), "rb") as f:
+            stat = f.read()
+    except (IOError, OSError):
+        return None
+
+    # The name of the program is in parentheses and may contain spaces: the state and the parent PID follow it
+    try:
+        return int(stat.rsplit(b")", 1)[1].split()[1])
+    except (IndexError, ValueError):
+        return None
+
+
 def findCapturePid(station_id, proc_dir="/proc", lock_dir=None, single_camera=True):
     """ The PID of the running capture of the station. The lock file of StartCapture holds the PID (it is only
         read here, never locked); if it can't be seen (e.g. a private /tmp of a service), the process list is
@@ -1074,6 +1126,11 @@ def findCapturePid(station_id, proc_dir="/proc", lock_dir=None, single_camera=Tr
         cmdline = _cmdline(name)
         if (cmdline is not None) and isCaptureCommand(cmdline):
             found.append((int(name), cmdline))
+
+    # A capture forks its workers (logging, capture, detection), which have the same command line: only the top
+    #   process of each capture counts
+    found_pids = set(pid for pid, _ in found)
+    found = [(pid, cmdline) for pid, cmdline in found if _parentPid(proc_dir, pid) not in found_pids]
 
     named = [pid for pid, cmdline in found if station_id.encode() in cmdline]
     if named:
@@ -1458,8 +1515,8 @@ class StationMonitor(object):
         # FF files expected from the start to now (or the end of the capture). The daytime capture of a
         #   continuous capture writes no FF files
         snap['ff_expected'] = None
-        snap['daytime'] = self.log.phase == "capturing (day, no FF files)"
-        capturing = self.log.phase in CAPTURE_PHASES
+        capturing = self.log.capture_active
+        snap['daytime'] = capturing and (self.log.capture_phase == "capturing (day, no FF files)")
         # Expected only while capturing or for a capture with a known end
         if (start is not None) and (now > start) and (not snap['daytime']) \
                 and (capturing or (snap['capture_end'] is not None)):
@@ -1968,8 +2025,10 @@ def screenValues(snap):
     # Running (True), not running (False) or unknown on this system (None), and what it does
     v['running'] = True if pid else (None if pid == 0 else False)
     v['phase'] = log.phase
-    v['capturing'] = bool(pid) and (log.phase in CAPTURE_PHASES)
-    v['night_capture'] = bool(pid) and (log.phase == "capturing (night)")
+    # A capture may record while the previous night is processed (a continuous capture without reboots), so the
+    #   recording is tracked apart from the phase
+    v['capturing'] = bool(pid) and log.capture_active
+    v['night_capture'] = v['capturing'] and (log.capture_phase == "capturing (night)")
     v['sky'] = snap['sky']['verdict']
 
     # The images and the time without a new one while capturing at night (from the start of the night capture

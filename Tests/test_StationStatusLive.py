@@ -701,6 +701,67 @@ def test_capture_started_through_the_launcher_and_lone_captures(tmp_path):
     assert not monitor.single_camera
 
 
+def test_capture_workers_count_as_one_capture(tmp_path):
+    """ A capture forks its workers with the same command line: the process tree is one capture, so a lone capture
+        found in the process list (without the lock file) is still recognised. """
+
+    config, paths = makeStation(tmp_path)
+    os.remove(os.path.join(paths['lock'], "rms_startcapture_{:s}.lock".format(STATION)))
+
+    # The capture started through the launcher, its two workers and a worker of a worker
+    for pid, ppid in ((4242, 1), (4300, 4242), (4301, 4242), (4400, 4300)):
+        proc = os.path.join(paths['proc'], str(pid))
+        if not os.path.isdir(proc):
+            os.makedirs(proc)
+        with open(os.path.join(proc, "cmdline"), "wb") as f:
+            f.write(b"python3\0-m\0RMS\0start\0")
+        with open(os.path.join(proc, "stat"), "wb") as f:
+            f.write("{:d} (python3 x) S {:d} 1 1 0 -1".format(pid, ppid).encode())
+
+    assert live.findCapturePid(STATION, proc_dir=paths['proc'], lock_dir=paths['lock']) == (4242, "process list")
+
+    # Two separate captures without station names are not taken for this camera's
+    with open(os.path.join(paths['proc'], "4300", "stat"), "wb") as f:
+        f.write(b"4300 (python3) S 1 1 1 0 -1")
+    assert live.findCapturePid(STATION, proc_dir=paths['proc'], lock_dir=paths['lock']) == (None, None)
+
+
+def test_capture_records_while_the_previous_night_is_processed(tmp_path):
+    """ A continuous capture without reboots opens the next night's directory and records on while it ends and
+        processes the previous night: the capture stays active through that processing; a plain end of the
+        capture, a reboot or waiting stop it. """
+
+    split = [(NOW - datetime.timedelta(minutes=5), "INFO", "StartCapture",
+              "New data directory: /home/rms/RMS_data/CapturedFiles/{:s}_20261201_210000_000000".format(STATION)),
+             (NOW - datetime.timedelta(minutes=4), "INFO", "StartCapture", "Ending capture..."),
+             (NOW - datetime.timedelta(minutes=3), "INFO", "StartCapture", "Collecting results...")]
+    config, paths = makeStation(tmp_path, log_extra=split)
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+    assert tail.phase == "collecting the results"
+    assert tail.capture_active
+    assert tail.capture_phase == "capturing (night)"
+
+    # The screen still watches the recording
+    monitor = _monitor(config, paths)
+    snap = monitor.refresh(now=NOW, now_ts=_ts(NOW), force_slow=True)
+    values = live.screenValues(snap)
+    assert values['capturing'] and values['night_capture']
+
+    # Without the next night's directory the end of the capture stops it
+    config, paths = makeStation(tmp_path/"plain", log_extra=split[1:])
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+    assert not tail.capture_active
+
+    # A reboot stops it too
+    config, paths = makeStation(tmp_path/"reboot", log_extra=split + [
+        (NOW - datetime.timedelta(minutes=1), "INFO", "StartCapture", "Rebooting now!")])
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+    assert not tail.capture_active
+
+
 def test_not_running_screen(tmp_path):
     """ Without a running capture the screen says so, with the last phase of the log. """
 
