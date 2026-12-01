@@ -2377,7 +2377,9 @@ class Platepar(object):
                     # Get detected star positions (used for radial distance computation)
                     img_x_all, img_y_all, _ = img_stars.T
 
-                    # Initial radial_scale using image center (updated in loop with distortion center)
+                    # Radial weight of the outlier threshold, computed once from the image centre. The fitted
+                    #   distortion centre is not used on purpose: it moves between iterations, while a fixed
+                    #   weight keeps the outlier masks of the iterations comparable for the early exit below
                     cx_init, cy_init = self.X_res / 2.0, self.Y_res / 2.0
                     r_init = np.sqrt((img_x_all - cx_init)**2 + (img_y_all - cy_init)**2)
                     r_max = np.sqrt(cx_init**2 + cy_init**2)  # Corner distance

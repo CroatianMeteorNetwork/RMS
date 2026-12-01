@@ -33,6 +33,18 @@ from RMS.Astrometry.CyFunctions import subsetCatalog
 log = getLogger('rmslogger')
 
 
+# Range of the catalog limiting magnitude inferred from the photometric calibration (mag). The floor keeps a
+#   few bright detections from giving a uselessly shallow catalog, the cap keeps a wrong zero point from
+#   pulling in a deep catalog which cannot be matched
+INFERRED_LM_MIN = 4.0
+INFERRED_LM_MAX = 12.0
+
+# Percentile of the estimated catalog magnitudes of the detected stars taken as the limiting magnitude, and the
+#   margin added to it so the catalog covers all detections (mag)
+INFERRED_LM_PERCENTILE = 95
+INFERRED_LM_MARGIN = 1.0
+
+
 def alignPlatepar(config, platepar, calstars_time, calstars_coords, scale_update=False, show_plot=False,
                   lm_callback=None):
     """ Align the platepar using nearest-neighbor optimization.
@@ -94,9 +106,10 @@ def alignPlatepar(config, platepar, calstars_time, calstars_coords, scale_update
                 inst_mags = -2.5 * np.log10(valid_intens)
                 est_cat_mags = inst_mags + platepar.mag_lev
 
-                # Use 95th percentile + margin to ensure catalog covers all detections
-                inferred_lim_mag = min(np.percentile(est_cat_mags, 95) + 1.0, 12.0)
-                inferred_lim_mag = max(inferred_lim_mag, 4.0)  # Floor at 4.0
+                # Take a high percentile plus a margin so the catalog covers all detections, kept within the
+                #   plausible range
+                inferred_lim_mag = np.percentile(est_cat_mags, INFERRED_LM_PERCENTILE) + INFERRED_LM_MARGIN
+                inferred_lim_mag = min(max(inferred_lim_mag, INFERRED_LM_MIN), INFERRED_LM_MAX)
 
                 log.info("alignPlatepar: Inferred LM={:.1f} from {} detected stars (mag_lev={:.1f})".format(
                     inferred_lim_mag, len(valid_intens), platepar.mag_lev))
