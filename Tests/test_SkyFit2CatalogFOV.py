@@ -71,7 +71,10 @@ def testCatalogLMTuningIgnoresStarsBeyondTheField(skyfit2, monkeypatch):
     monkeypatch.setattr(skyfit2, 'getCatalogStarsImagePositions', foldingProjection)
 
     # The plate tool reads only the platepar, the mask and the catalog of the probed LM
-    plate_tool = SimpleNamespace(platepar=pp, mask=None, loadCatalogStars=lambda lim_mag: far_catalog.copy())
+    # The tuning reads its probe catalogs with readCatalogStars (it leaves the loaded catalog as it is); the
+    #   stand-in gives the same catalog through both methods
+    plate_tool = SimpleNamespace(platepar=pp, mask=None, loadCatalogStars=lambda lim_mag: far_catalog.copy(),
+                                 readCatalogStars=lambda lim_mag: far_catalog.copy())
 
     # Tune the catalog LM for the ten detections
     optimal_lm = skyfit2.PlateTool._findOptimalCatalogLM(plate_tool, jd, det_x, det_y, 10)
