@@ -18,7 +18,7 @@ COMMANDS = [
         ("start", "RMS.StartCapture", "Start the capture pipeline (recording, detection, upload)"),
         ("reprocess", "RMS.Reprocess", "Reprocess a night directory from raw FF files"),
         ("detect", "RMS.DetectStarsAndMeteors", "Detect the stars and meteors in a directory of FF files"),
-        ("status", "Utils.StationStatus", "Show the station health report from the last night"),
+        ("status", "Utils.StationStatus", "Station health report; --live for a live view"),
         ("capture-duration", "RMS.CaptureDuration", "Print the capture start time and duration for tonight"),
         ("delete-old", "RMS.DeleteOldObservations", "Free up disk space by deleting old observations"),
     ]),

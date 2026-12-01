@@ -9,6 +9,9 @@ run over SSH on stations without a display:
 or through the umbrella launcher:
 
     python -m RMS status
+
+With --live (-l) it shows a full-screen view of the station which refreshes every few seconds (see
+Utils/StationStatusLive.py).
 """
 
 from __future__ import print_function, division, absolute_import
@@ -27,11 +30,16 @@ from RMS.CLITools import addConfigArgument, loadConfig
 from RMS.Formats.ObservationSummary import OBSERVATION_DB_FILE_NAME, getLatestObservationRecord, pingOnce
 
 
-def readObservationRecords(config):
+def readObservationRecords(config, lock=True):
     """ Read the last finalized night and the latest unfinished night from the observation summary database.
 
     Arguments:
         config: [Config] The station configuration (its data directory holds the database).
+
+    Keyword arguments:
+        lock: [bool] Read with the usual shared lock of SQLite. False reads the database as an immutable file,
+            without any lock, so a writer is never kept waiting (used by the live screen, which reads it every
+            minute); a read which meets a half-written database then fails and gives no night. True by default.
 
     Return:
         (last_night, unfinished): [tuple]
@@ -51,7 +59,8 @@ def readObservationRecords(config):
     # Open the database read-only, without creating its tables. A database being written by the capture may stay
     #   locked longer than the timeout: the report then has no night instead of failing
     try:
-        conn = sqlite3.connect("file:{:s}?mode=ro".format(db_path), uri=True, timeout=2)
+        uri = "file:{:s}?mode=ro{:s}".format(db_path, "" if lock else "&immutable=1")
+        conn = sqlite3.connect(uri, uri=True, timeout=2)
     except sqlite3.Error:
         return None, None
 
@@ -240,7 +249,47 @@ camera, next capture). Works over SSH, no display needed.""")
     arg_parser.add_argument('-j', '--json', action="store_true",
         help="Output the report as JSON for use in scripts.")
 
+    arg_parser.add_argument('-l', '--live', action="store_true",
+        help="""Show a live full-screen view of the station (what it does now, the sky conditions, capture, \
+detection, upload, system, log), refreshed every few seconds; q quits. Without -c on a multi-camera station \
+(~/source/Stations/*) it shows one row per camera. It only reads files and never takes a lock.""")
+
+    arg_parser.add_argument('-i', '--interval', metavar='SECONDS', type=float, default=None,
+        help="Refresh interval of the live view in seconds. 5 by default.")
+
+    arg_parser.add_argument('--once', action="store_true",
+        help="With --live, print the screen once as plain text and exit (e.g. into a file).")
+
+    arg_parser.add_argument('--no-colour', '--no-color', dest='no_colour', action="store_true",
+        help="Live view without colours.")
+
     cml_args = arg_parser.parse_args()
+
+
+    ### The live view ###
+
+    if cml_args.live:
+
+        from Utils import StationStatusLive
+
+        # The cameras: the given config, else every camera of a multi-camera station, else the default config
+        config_paths = [cml_args.config] if cml_args.config else StationStatusLive.stationConfigs()
+        if config_paths:
+            configs = [loadConfig(path) for path in config_paths]
+        else:
+            configs = [loadConfig(None)]
+
+        # Without a terminal (e.g. into a file) the screen is printed once
+        if cml_args.once or (not sys.stdout.isatty()):
+            print(StationStatusLive.renderOnce(configs, colour=(not cml_args.no_colour) and sys.stdout.isatty()))
+
+        else:
+            colour = (not cml_args.no_colour) and sys.stdout.isatty() and (os.environ.get('TERM') != "dumb") \
+                and ('NO_COLOR' not in os.environ)
+            StationStatusLive.runLive(configs, interval=cml_args.interval or StationStatusLive.REFRESH_INTERVAL,
+                                      colour=colour)
+
+        sys.exit(0)
 
     ### Load the config and collect the report ###
 
