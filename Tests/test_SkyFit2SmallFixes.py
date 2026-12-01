@@ -12,6 +12,7 @@
 - The geo point marker size used the aspect of the frame size in the config instead of the displayed image.
 - The pointing indicator changed its bounds before notifying Qt (prepareGeometryChange), in setData and on every
   zoom, so Qt could keep stale bounds in its scene index.
+- Turning the auto levels off raised if no manual levels were saved before they were turned on.
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -728,3 +729,25 @@ def testPointingIndicatorBoundsChangeOnlyOnRefresh(qapp):
     widget.close()
     widget.deleteLater()
     qapp.processEvents()
+
+
+###################################################################################################
+# LEVELS
+###################################################################################################
+
+def testAutoLevelsOffWithoutSavedManualLevels(qapp):
+    """ Turning the auto levels off without saved manual levels keeps the current levels instead of raising. """
+
+    from RMS.Routines.CustomPyqtgraphClasses import HistogramLUTItem
+
+    hist = HistogramLUTItem()
+    hist.setLevels(10, 200)
+
+    # Auto levels on, without the toggle which saves the manual levels
+    hist.auto_levels = True
+    hist.saved_manual_levels = None
+
+    hist.toggleAutoLevels()
+
+    assert hist.auto_levels is False
+    assert tuple(hist.getLevels()) == pytest.approx((10, 200))

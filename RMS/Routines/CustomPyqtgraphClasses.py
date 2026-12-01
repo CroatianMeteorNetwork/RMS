@@ -1316,11 +1316,16 @@ class HistogramLUTItem(pg.HistogramLUTItem):
         """
         Switch between auto levels and manual levels
         """
+        # Save the manual levels and switch to the auto levels
         if not self.auto_levels:
             self.saved_manual_levels = self.getLevels()
             self.setLevels(*self.imageItem().getAutolevels())
-        else:
+
+        # Back to the saved manual levels (none are saved if the auto levels were set without this toggle, then
+        #   the current levels are kept)
+        elif self.saved_manual_levels is not None:
             self.setLevels(*self.saved_manual_levels)
+
         self.auto_levels = not self.auto_levels
 
     def exitAutoLevels(self):
