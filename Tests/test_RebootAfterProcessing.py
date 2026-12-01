@@ -4,8 +4,10 @@
     daytime capture used to be stopped before that wait, so the station captured nothing in daylight for as
     long as the reboot was delayed. The capture now keeps running until right before the reboot command, and is
     stopped earlier only when the night starts during the wait (there is no compressor for its frames), or when
-    no reboot happens, before the capture is started again. The tests run the reboot loop on stand-ins for the
-    clock, the capture, the upload manager, the reboot lock file and the reboot command.
+    no reboot happens, before the capture is started again. Ctrl+C during the wait ends it within a second,
+    without a reboot (the loop used to go on for up to 4 hours, with the daytime capture running). The tests run
+    the reboot loop on stand-ins for the clock, the capture, the upload manager, the reboot lock file, Ctrl+C and
+    the reboot command.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -32,9 +34,9 @@ if not hasattr(sc, 'log'):
 
 
 class StationStandIn(object):
-    """ Clock, capture, upload manager, reboot lock file and reboot command of a station waiting to reboot.
-        The clock counts minutes from the start of the wait and only moves when the loop sleeps. The upload and
-        the lock file end, and the night starts, at given minutes.
+    """ Clock, capture, upload manager, reboot lock file, Ctrl+C and reboot command of a station waiting to
+        reboot. The clock counts minutes from the start of the wait and only moves when the loop sleeps. The
+        upload and the lock file end, the night starts and Ctrl+C is pressed, at given minutes.
 
     Arguments:
         config: [Config] Configuration object, its data directory holds the reboot lock file.
@@ -45,16 +47,21 @@ class StationStandIn(object):
         dusk_at: [float] Minute at which the capture mode switcher turns to night mode, None for never. None
             by default.
         reboot_status: [int] Wait status the reboot command returns. 0 (accepted) by default.
+        ctrl_c_at: [float] Minute at which Ctrl+C is pressed (STOP_CAPTURE is set), None for never. None by
+            default.
     """
 
-    def __init__(self, config, upload_until=0, lock_until=0, dusk_at=None, reboot_status=0):
+    def __init__(self, config, upload_until=0, lock_until=0, dusk_at=None, reboot_status=0, ctrl_c_at=None):
 
         self.config = config
         self.upload_until = upload_until
         self.lock_until = lock_until
         self.dusk_at = dusk_at
         self.reboot_status = reboot_status
+        self.ctrl_c_at = ctrl_c_at
 
+        # The clock is kept in seconds, so that the minutes of many short sleeps add up exactly
+        self.seconds = 0.0
         self.minute = 0.0
 
         # What happened and when: (minute, event)
@@ -73,7 +80,7 @@ class StationStandIn(object):
 
 
     def update(self):
-        """ Set the upload, the lock file and the day/night flag for the current minute. """
+        """ Set the upload, the lock file, the day/night flag and Ctrl+C for the current minute. """
 
         if self.minute < self.upload_until:
             self.upload_manager.upload_in_progress.set()
@@ -88,11 +95,16 @@ class StationStandIn(object):
         if (self.dusk_at is not None) and (self.minute >= self.dusk_at):
             self.daytime_mode.value = False
 
+        # Ctrl+C runs the SIGINT handler of StartCapture
+        if (self.ctrl_c_at is not None) and (self.minute >= self.ctrl_c_at) and (not sc.STOP_CAPTURE):
+            sc.breakHandler(None, None)
+
 
     def sleep(self, seconds):
         """ Stand-in for time.sleep: move the clock. """
 
-        self.minute += seconds/60.0
+        self.seconds += seconds
+        self.minute = self.seconds/60.0
         self.update()
 
 
@@ -135,6 +147,9 @@ def station(monkeypatch, tmp_path):
         # The observation summary of the night is not under test here
         monkeypatch.setattr(sc, 'getObservationSummaryDict', lambda *a, **k: {})
         monkeypatch.setattr(sc, 'addObsParam', lambda *a, **k: None)
+
+        # Ctrl+C not pressed yet
+        monkeypatch.setattr(sc, 'STOP_CAPTURE', False)
 
         # Daytime capture left running by runCapture
         night_dir = tmp_path/'night'
@@ -193,6 +208,49 @@ def testCaptureStoppedOnceWhenTheRebootCommandFails(station):
     runRebootLoop(st)
 
     assert st.events == [(5.5, 'capture stopped'), (5.5, 'reboot command')]
+
+
+def testCtrlCEndsTheWait(station):
+    """ Ctrl+C while the reboot waits for an upload: the wait ends within a second, the capture is stopped and
+        the computer is not rebooted. """
+
+    st = station(upload_until=10000, ctrl_c_at=90.2)
+    runRebootLoop(st)
+
+    assert len(st.events) == 1
+    minute, event = st.events[0]
+    assert event == 'capture stopped'
+    assert 90.2 <= minute <= 90.2 + 1/60.0
+    assert sc.REBOOT_PENDING_CAPTURE is None
+
+
+def testCtrlCBeforeTheFirstTryDoesNotReboot(station):
+    """ Ctrl+C in the 30 s before the first try, with nothing delaying the reboot: no reboot. """
+
+    st = station(ctrl_c_at=0.25)
+    runRebootLoop(st)
+
+    assert st.events == [(0.25, 'capture stopped')]
+
+
+def testCtrlCInStandardMode(station, monkeypatch):
+    """ Ctrl+C while the reboot waits in standard mode (no capture left running): the wait ends within a second,
+        without a reboot, long before the capture start. """
+
+    st = station(upload_until=10000, ctrl_c_at=30.0)
+    st.config.continuous_capture = False
+    monkeypatch.setattr(sc, 'REBOOT_PENDING_CAPTURE', None)
+
+    # The capture starts 3 hours into the wait
+    start = datetime(2026, 11, 30, 21, 0)
+    clock = type('RmsDateTimeStandIn', (object,), {
+        'utcnow': staticmethod(lambda: start + timedelta(minutes=st.minute - 180))})
+    monkeypatch.setattr(sc, 'RmsDateTime', clock)
+
+    runRebootLoop(st, start_time=start)
+
+    assert st.events == []
+    assert 30.0 <= st.minute <= 30.0 + 1/60.0
 
 
 def testStandardModeStopsTryingAtTheCaptureStart(station, monkeypatch):
