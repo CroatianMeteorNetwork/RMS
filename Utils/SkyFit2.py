@@ -3006,6 +3006,58 @@ class GeoPoints(object):
             platepar, refraction_fraction=0.0)
 
 
+def decomposeMaskImage(mask_img):
+    """ Split a binary mask image into editable polygons and a paint layer with the pixels the polygons don't
+        reproduce (e.g. prior brush strokes, or boundary pixels lost to the approxPolyDP simplification), so
+        drawing both gives the mask image back exactly.
+
+    Arguments:
+        mask_img: [ndarray] Binary mask image (0 = masked, 255 = unmasked).
+
+    Return:
+        (polygons, paint_layer): [tuple] List of polygons as lists of (x, y) points, and the paint layer
+            (1 = masked, 2 = unmasked, 0 = as the polygons), None if the polygons reproduce the image.
+    """
+
+    polygons = []
+
+    # Find contours of masked (black, value=0) regions and convert to polygons.
+    # approxPolyDP reduces vertex count while keeping contour fidelity within epsilon.
+    inverted = cv2.bitwise_not(mask_img)
+    contours, _ = cv2.findContours(inverted, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    for contour in contours:
+        epsilon = 0.002*cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour, epsilon, True)
+        points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
+        if len(points) >= 3:
+            polygons.append(points)
+
+    # Detect raster residuals: pixels that differ between the original mask
+    # and what the simplified polygons would reproduce.  These arise from
+    # prior brush strokes or from boundary pixels rounded away by approxPolyDP.
+    # They are stored in the paint layer so they are preserved on next save.
+    polygon_mask = np.full_like(mask_img, 255)
+    for polygon in polygons:
+        pts = np.array(polygon, dtype=np.int32)
+        cv2.fillPoly(polygon_mask, [pts], 0)
+
+    img_height, img_width = mask_img.shape[:2]
+    paint_layer = np.zeros((img_height, img_width), dtype=np.uint8)
+
+    # Pixels masked in file but not covered by any polygon → paint (value=1)
+    paint_layer[(mask_img == 0) & (polygon_mask == 255)] = 1
+
+    # Pixels unmasked in file but inside a polygon → erase (value=2)
+    paint_layer[(mask_img == 255) & (polygon_mask == 0)] = 2
+
+    # No paint layer is needed if the polygons reproduce the image
+    if not np.any(paint_layer != 0):
+        paint_layer = None
+
+    return polygons, paint_layer
+
+
 # CatalogStar, GeoPoint, and PairedStars are now imported from RMS.Astrometry.StarClasses
 
 
@@ -4320,6 +4372,9 @@ class PlateTool(QtWidgets.QMainWindow):
             self.image_navigation_slider.hide()
             self.image_navigation_label.hide()
 
+            # The manual reduction needs an image, changeMode enables the button once data is loaded
+            self.manualreduction_button.setDisabled(True)
+
         self.updateFileManagerButton()
 
         # Auto-open File Manager when starting empty
@@ -4339,11 +4394,26 @@ class PlateTool(QtWidgets.QMainWindow):
             new_mode [str]: either 'skyfit' or 'manualreduction'
 
         """
+
+        # The manual reduction works on the loaded images, so it cannot be entered without data (the mode would
+        #   be switched with half of the GUI failing on the missing image)
+        if (new_mode == 'manualreduction') and (not self.hasData()):
+            self.status_bar.showMessage("Load data before switching to the manual reduction")
+            return
+
         # Won't update image if not necessary
         if self.mode == new_mode:
             first_time = True
         else:
             first_time = False
+
+        # Leave the mask brush and drawing modes when the mode changes, so the brush painting and the panning
+        #   lock don't carry over into the other mode
+        if not first_time:
+            if getattr(self, 'mask_brush_mode', False):
+                self._exitBrushMode()
+            if getattr(self, 'mask_draw_mode', False):
+                self.closeMaskPolygon()
 
 
         if new_mode == 'skyfit':
@@ -4459,6 +4529,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Update the great circle
             self.updateGreatCircle()
+
+        # The mode change shows the overlays of the mode and reloads the image. If the Mask tab stays open, apply
+        #   its entering logic again (hide the picks and the fit overlays, show the flat if it is the background)
+        if (not first_time) and self.isMaskTabCurrent():
+            self.onTabChanged(-1, self.tab.indexOf(self.tab.mask))
+
+        # Check the panning lock again, now that the tabs of the new mode decide which tab is open
+        self.updatePanningEnabled()
 
 
     def changeStation(self, dir_path=None, config_override=None):
@@ -7483,39 +7561,23 @@ class PlateTool(QtWidgets.QMainWindow):
                                     has_brush_strokes=self._hasBrushStrokes())
 
     def invertMaskPolygons(self):
-        """ Invert the current mask polygons using the mask image. """
+        """ Invert the current mask exactly: the mask image is inverted and converted to new polygons, with the
+            pixels the polygons don't reproduce in the paint layer. The brush undo history is dropped, as the
+            strokes are part of the new polygons and paint layer. """
 
         if self.img.data is None:
             return
 
-        # Generate current binary mask
-        current_mask_img = self.generateMaskImage()
+        # Invert the mask image (0 = masked, 255 = unmasked), so the masked and the unmasked pixels swap
+        #   exactly, including the holes of the masked regions and the brush strokes
+        inverted_mask_img = 255 - self.generateMaskImage()
 
-        # Find contours of the currently unmasked regions
-        # current_mask_img has 0 for masked, 255 for unmasked. 
-        # findContours finds the contours of regions with value 255.
-        contours, _ = cv2.findContours(current_mask_img, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-
-        self.mask_polygons = []
+        # Convert it to editable polygons, with the pixels the polygons don't reproduce in the paint layer
+        self.mask_polygons, self.mask_paint_layer = decomposeMaskImage(inverted_mask_img)
         self.mask_current_polygon = []
-
-        for contour in contours:
-            
-            # Approximate the contour to a polygon to reduce the number of vertices.
-            # epsilon is the maximum distance from contour to approximated contour.
-            epsilon = 0.002*cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, epsilon, True)
-            
-            # Extract the points into a flat list of (x, y) coordinate tuples
-            points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
-            
-            # Only add to mask polygons if it has at least 3 points (a valid polygon)
-            if len(points) >= 3:
-                self.mask_polygons.append(points)
 
         print(f"Mask inverted: {len(self.mask_polygons)} new polygon(s) created.")
 
-        self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
@@ -8073,6 +8135,8 @@ class PlateTool(QtWidgets.QMainWindow):
         pixels lost to approxPolyDP simplification) are captured in the paint layer, so the full mask survives
         a round trip through save and load without any pixel loss.
 
+        A mask of another size than the image is resized to the image size first.
+
         Arguments:
             mask_img: [ndarray] Grayscale mask image (0 = masked, 255 = unmasked).
         """
@@ -8080,39 +8144,31 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_polygons = []
         self.mask_current_polygon = []
 
-        # Find contours of masked (black, value=0) regions and convert to polygons.
-        # approxPolyDP reduces vertex count while keeping contour fidelity within epsilon.
-        inverted = cv2.bitwise_not(mask_img)
-        contours, _ = cv2.findContours(inverted, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Resize a mask of another size to the image size (nearest neighbour, as the paint layer is resampled
+        #   when drawn) before anything is derived from it. Otherwise the polygons stay in the pixel coordinates
+        #   of the file, and the overlay, the saved mask and the mask used by the star detection disagree
+        if self.img.data is not None:
 
-        for contour in contours:
-            epsilon = 0.002 * cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, epsilon, True)
-            points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
-            if len(points) >= 3:
-                self.mask_polygons.append(points)
+            # The image data is indexed as (x, y), the mask image as (y, x)
+            img_width, img_height = self.img.data.shape[:2]
+            mask_height, mask_width = mask_img.shape[:2]
 
-        # Detect raster residuals: pixels that differ between the original mask
-        # and what the simplified polygons would reproduce.  These arise from
-        # prior brush strokes or from boundary pixels rounded away by approxPolyDP.
-        # They are stored in the paint layer so they are preserved on next save.
-        polygon_mask = np.full_like(mask_img, 255)
-        for polygon in self.mask_polygons:
-            pts = np.array(polygon, dtype=np.int32)
-            cv2.fillPoly(polygon_mask, [pts], 0)
+            if (mask_width, mask_height) != (img_width, img_height):
+                print("Mask size {:d}x{:d} != image size {:d}x{:d}, resizing the mask to the image".format(
+                    mask_width, mask_height, img_width, img_height))
+                mask_img = cv2.resize(mask_img, (img_width, img_height), interpolation=cv2.INTER_NEAREST)
 
-        img_height, img_width = mask_img.shape[:2]
-        paint_layer = np.zeros((img_height, img_width), dtype=np.uint8)
+        # RMS masks only the pixels equal to 0 (see RMS.Routines.MaskImage.maskImage), so every other value is
+        #   unmasked (e.g. the gray pixels of a mask edited in an image editor)
+        mask_img = np.where(mask_img > 0, 255, 0).astype(np.uint8)
 
-        # Pixels masked in file but not covered by any polygon → paint (value=1)
-        paint_layer[(mask_img == 0) & (polygon_mask == 255)] = 1
-
-        # Pixels unmasked in file but inside a polygon → erase (value=2)
-        paint_layer[(mask_img == 255) & (polygon_mask == 0)] = 2
+        # Convert the masked regions to editable polygons, with the pixels the polygons don't reproduce in the
+        #   paint layer
+        self.mask_polygons, paint_layer = decomposeMaskImage(mask_img)
 
         # The undo history belongs to the previous mask, so it is always cleared on load
         self.mask_brush_stroke_history = []
-        if np.any(paint_layer != 0):
+        if paint_layer is not None:
             self.mask_paint_layer = paint_layer
             print(f"Loaded {len(self.mask_polygons)} polygon(s) + raster residuals from mask")
         else:
@@ -8122,7 +8178,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.setUndoEnabled(False)
         self.updateMaskDisplay()
 
-        # Rebuild the MaskStructure used by star detection from the raw pixel data
+        # Rebuild the MaskStructure used by star detection from the same mask image
         self.mask = MaskStructure(mask_img)
         print("Mask updated for star detection")
 
@@ -9991,6 +10047,10 @@ class PlateTool(QtWidgets.QMainWindow):
             self.img_zoom.loadImage(self.mode, self.img_type_flag)
             self.img.loadImage(self.mode, self.img_type_flag)
 
+            # On the Mask tab with the flat as the background, keep showing the flat
+            if self.isMaskTabCurrent() and self.mask_use_flat_background and (self.flat_image_data is not None):
+                self.img.setImage(self.flat_image_data.T)
+
             # remove markers
             self.calstar_markers.setData(pos=[])
             self.calstar_markers2.setData(pos=[])
@@ -10963,9 +11023,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Intercept arrow keys (for image navigation and scale adjustment)
             elif key in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Right, QtCore.Qt.Key.Key_Up, QtCore.Qt.Key.Key_Down):
-                # Don't intercept if focus is on a spinbox (arrows change values)
-                if not isinstance(obj, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox,
-                                       QtWidgets.QAbstractSpinBox)):
+                # Don't intercept if focus is on a widget which the arrows operate (they change the value or the
+                #   selection): spin boxes, sliders, combo boxes and lists (e.g. the popup of a combo box), or on a
+                #   child of one
+                arrow_widgets = (QtWidgets.QAbstractSpinBox, QtWidgets.QAbstractSlider, QtWidgets.QComboBox,
+                    QtWidgets.QAbstractItemView)
+                parent = obj.parent() if isinstance(obj, QtCore.QObject) else None
+                if not (isinstance(obj, arrow_widgets) or isinstance(parent, arrow_widgets)):
                     should_intercept = True
 
             # Intercept Escape key to return focus to image
@@ -11427,10 +11491,12 @@ class PlateTool(QtWidgets.QMainWindow):
                     self.closeMaskPolygon()
                     return
 
-        # Handle brush undo - Ctrl+Z when on mask tab
+        # Handle brush undo - Ctrl+Z when on mask tab. On the Mask tab Ctrl+Z always means undo, so it is consumed
+        #   even with nothing to undo, instead of going on to the plate fit of the SkyFit mode
         if event.key() == QtCore.Qt.Key.Key_Z and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-            if self.isMaskTabCurrent() and self.mask_brush_stroke_history:
-                self.undoBrushStroke()
+            if self.isMaskTabCurrent():
+                if self.mask_brush_stroke_history:
+                    self.undoBrushStroke()
                 return
 
         # When no data is loaded, block all key actions
@@ -13134,10 +13200,9 @@ class PlateTool(QtWidgets.QMainWindow):
         help_index = self.tab.indexOf(self.tab.help)
         if help_index == -1:
             return False
-        self.tab.setCurrentIndex(help_index)
-        self.tab.index = help_index
-        self.tab.maximized = True
-        self.tab.applyTabWidth()
+
+        # Go through the normal tab change, so e.g. leaving the Mask tab leaves the brush mode
+        self.tab.showTab(help_index)
         return True
 
 

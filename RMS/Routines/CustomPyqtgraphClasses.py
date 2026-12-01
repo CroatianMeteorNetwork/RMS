@@ -1418,15 +1418,33 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         else:
             self.setFixedWidth(self.minimizedWidth())
 
-    def onTabBarClicked(self, index):
+    def showTab(self, index):
+        """ Open the tab at the given index, maximized, and run the tab change logic of the GUI (e.g. leaving the
+        Mask tab) through sigTabChanged. Unlike a click on the open tab, this never collapses the panel.
+
+        Arguments:
+            index: [int] Index of the tab to open.
+        """
+
         old_index = self.index
-        if index != self.index:
-            self.index = index
-            self.maximized = True
-            # Wider for Help, normal for everything else
-            self.applyTabWidth()
-            # Emit signal for tab change
+
+        # Open the tab maximized, and keep the index of the open tab in sync
+        self.setCurrentIndex(index)
+        self.index = index
+        self.maximized = True
+
+        # Wider for Help, normal for everything else
+        self.applyTabWidth()
+
+        # Emit signal for tab change
+        if index != old_index:
             self.sigTabChanged.emit(old_index, index)
+
+    def onTabBarClicked(self, index):
+
+        # Clicking another tab opens it, clicking the open tab collapses or expands the panel
+        if index != self.index:
+            self.showTab(index)
         else:
             self.maximized = not self.maximized
             self.applyTabWidth()
@@ -1435,7 +1453,31 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.gui.view_widget.setFocus()
 
 
+    def _showWidgetAfterRebuild(self, widget):
+        """ Open the given tab page again after the tabs were rebuilt for another mode.
+
+        The indices of the tabs change when the tabs of a mode are removed or inserted, so the page is looked up
+        by its widget. Reopening the old index would open another tab without its tab change logic (e.g. leaving
+        the Mask tab). The first tab is opened if the page is not in the new mode.
+
+        Arguments:
+            widget: [QWidget] The page which was open before the rebuild, or None.
+        """
+
+        # Find the page in the new tabs, or fall back to the first tab
+        index = self.indexOf(widget) if widget is not None else -1
+        if index < 0:
+            index = 0
+
+        # Open it and keep the index of the open tab in sync
+        self.index = index
+        self.setCurrentIndex(index)
+        self.applyTabWidth()
+
     def onSkyFit(self):
+
+        # The page open before the tabs are rebuilt
+        current_widget = self.currentWidget()
 
         # Remove ManualReduction-specific tabs
         self.removeTabText('Debruijn')
@@ -1445,9 +1487,13 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.insertTab(2, self.geolocation, "Station")
         self.settings.onSkyFit()
 
-        self.setCurrentIndex(self.index)
+        # Keep the same page open
+        self._showWidgetAfterRebuild(current_widget)
 
     def onManualReduction(self):
+
+        # The page open before the tabs are rebuilt
+        current_widget = self.currentWidget()
 
         # Remove Skyfit-specific tabs
         self.removeTabText("Fit Parameters")
@@ -1458,7 +1504,8 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         if self.gui.img.img_handle.input_type == 'dfn':
             self.insertTab(1, self.debruijn, 'Debruijn')
 
-        self.setCurrentIndex(self.index)
+        # Keep the same page open
+        self._showWidgetAfterRebuild(current_widget)
 
     def removeTabText(self, text):
         """
