@@ -7,6 +7,8 @@
   their magnitudes.
 - The pointing indicator hid itself on any error without saying why.
 - The mouse release position was read with QMouseEvent.pos(), which Qt6 deprecates in favour of position().
+- A held key was tracked once per auto-repeated press but untracked by one release, so e.g. a released 0 key still
+  counted as held for the manual reduction clicks.
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -594,3 +596,30 @@ def testMouseEventPosOnTheInstalledQt(qapp):
         QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.KeyboardModifier.NoModifier)
 
     assert mouseEventPos(event) == QtCore.QPoint(12, 8)
+
+
+###################################################################################################
+# HELD KEYS
+###################################################################################################
+
+def testAutoRepeatedKeyIsUntrackedOnRelease(plateTool, monkeypatch):
+    """ A key held down with auto-repeat (several presses, one release) is no longer tracked as held after its
+        release. """
+
+    pg = pytest.importorskip("pyqtgraph")
+    QtCore, QtGui = pg.Qt.QtCore, pg.Qt.QtGui
+
+    pt = plateTool
+    no_modifier = QtCore.Qt.KeyboardModifier.NoModifier
+
+    # The 0 key held down: a press and two auto-repeated presses
+    pressKey(pt, monkeypatch, QtCore.Qt.Key.Key_0)
+    for _ in range(2):
+        pt.keyPressEvent(QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_0, no_modifier, "0", True))
+
+    assert QtCore.Qt.Key.Key_0 in pt.keys_pressed
+
+    # Released once
+    pt.keyReleaseEvent(QtGui.QKeyEvent(QtCore.QEvent.Type.KeyRelease, QtCore.Qt.Key.Key_0, no_modifier))
+
+    assert QtCore.Qt.Key.Key_0 not in pt.keys_pressed

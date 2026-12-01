@@ -11650,7 +11650,10 @@ class PlateTool(QtWidgets.QMainWindow):
         modifiers &= ~group_switch
         qmodifiers &= ~group_switch
 
-        self.keys_pressed.append(event.key())
+        # Track the held keys without duplicates: key auto-repeat delivers many presses for one release, and the
+        #   release removes one entry, so a held key would otherwise stay tracked after it is released
+        if event.key() not in self.keys_pressed:
+            self.keys_pressed.append(event.key())
 
         # Handle mask drawing - Space or Enter to close polygon
         if self.mask_draw_mode and len(self.mask_current_polygon) >= 3:
