@@ -285,7 +285,8 @@ def _monitor(config, paths, ping=True):
     """ A monitor of the fake station, which pings nothing and runs no command. """
 
     return live.StationMonitor(config, proc_dir=paths['proc'], lock_dir=paths['lock'], ping=lambda host: ping,
-                               run=_chrony, thermal_path=paths['thermal'])
+                               run=_chrony, thermal_path=paths['thermal'],
+                               stations_dir=os.path.join(paths['proc'], "no_stations"))
 
 
 def _render(config, paths, width=80, height=24, now=NOW, **kwargs):
@@ -644,6 +645,46 @@ def test_capture_pid_from_lock_file_and_process_list(tmp_path):
                     .format(station).encode())
     assert live.findCapturePid(STATION, proc_dir=paths['proc'], lock_dir=paths['lock']) == (5001, "process list")
     assert live.findCapturePid("XX0003", proc_dir=paths['proc'], lock_dir=paths['lock']) == (None, None)
+
+
+def test_capture_started_through_the_launcher_and_lone_captures(tmp_path):
+    """ A capture started with the launcher (python -m RMS start) is recognised, from the lock file and from the
+        process list; a lone capture which doesn't name the station counts only on a computer with one camera. """
+
+    config, paths = makeStation(tmp_path)
+
+    # The lock file's PID is a capture started through the launcher
+    with open(os.path.join(paths['proc'], "4242", "cmdline"), "wb") as f:
+        f.write(b"python3\0-m\0RMS\0start\0")
+    assert live.findCapturePid(STATION, proc_dir=paths['proc'], lock_dir=paths['lock']) == (4242, "lock file")
+
+    # Other processes are not captures
+    assert not live.isCaptureCommand(b"python3\0-m\0RMS\0status\0--live\0")
+    assert not live.isCaptureCommand(b"less\0StartCapture.log\0")
+    assert live.isCaptureCommand(b"python\0/home/rms/source/RMS/RMS/StartCapture.py\0")
+
+    # Without the lock file only one capture runs and it doesn't name a station
+    os.remove(os.path.join(paths['lock'], "rms_startcapture_{:s}.lock".format(STATION)))
+    assert live.findCapturePid(STATION, proc_dir=paths['proc'], lock_dir=paths['lock']) == (4242, "process list")
+
+    # On a multi-camera station it may be another camera's: not running
+    assert live.findCapturePid(STATION, proc_dir=paths['proc'], lock_dir=paths['lock'],
+                               single_camera=False) == (None, None)
+
+    # A stopped camera of a multi-camera station, while another camera's capture names its own station
+    with open(os.path.join(paths['proc'], "4242", "cmdline"), "wb") as f:
+        f.write(b"python3\0-m\0RMS\0start\0-c\0/home/rms/source/Stations/XX0002/.config\0")
+    assert live.findCapturePid(STATION, proc_dir=paths['proc'], lock_dir=paths['lock'],
+                               single_camera=False) == (None, None)
+
+    # A monitor on a station folder with several cameras
+    stations = tmp_path/"Stations"
+    for station in (STATION, "XX0002"):
+        (stations/station).mkdir(parents=True)
+        (stations/station/".config").write_text(u"")
+    monitor = live.StationMonitor(config, proc_dir=paths['proc'], lock_dir=paths['lock'],
+                                  stations_dir=str(stations))
+    assert not monitor.single_camera
 
 
 def test_not_running_screen(tmp_path):

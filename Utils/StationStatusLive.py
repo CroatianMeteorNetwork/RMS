@@ -983,7 +983,33 @@ class FrameTimes(object):
 
 ### Process, system and time sync probes ###
 
-def findCapturePid(station_id, proc_dir="/proc", lock_dir=None):
+def isCaptureCommand(cmdline):
+    """ Whether a command line (the raw /proc/<pid>/cmdline, arguments separated by zero bytes) starts the capture:
+        StartCapture.py, python -m RMS.StartCapture, or the launcher, python -m RMS start.
+
+    Arguments:
+        cmdline: [bytes] The command line.
+
+    Return:
+        [bool] True if the process is a capture.
+    """
+
+    args = [arg for arg in cmdline.split(b"\0") if arg]
+
+    for i, arg in enumerate(args):
+
+        # The capture module run directly
+        if (arg == b"RMS.StartCapture") or (os.path.basename(arg) == b"StartCapture.py"):
+            return True
+
+        # The launcher runs the capture in the same process
+        if (arg == b"-m") and (args[i + 1:i + 3] == [b"RMS", b"start"]):
+            return True
+
+    return False
+
+
+def findCapturePid(station_id, proc_dir="/proc", lock_dir=None, single_camera=True):
     """ The PID of the running capture of the station. The lock file of StartCapture holds the PID (it is only
         read here, never locked); if it can't be seen (e.g. a private /tmp of a service), the process list is
         searched.
@@ -994,6 +1020,9 @@ def findCapturePid(station_id, proc_dir="/proc", lock_dir=None):
     Keyword arguments:
         proc_dir: [str] The /proc folder. /proc by default.
         lock_dir: [str] Folder of the lock file. The temporary folder by default.
+        single_camera: [bool] The computer runs one camera. Only then a single capture in the process list which
+            doesn't name the station counts as this station's; on a multi-camera station it may be another
+            camera's. True by default.
 
     Return:
         (pid, source): [tuple] The PID (None if the capture doesn't run, or 0 if it can't be told on this system)
@@ -1004,12 +1033,12 @@ def findCapturePid(station_id, proc_dir="/proc", lock_dir=None):
         lock_dir = tempfile.gettempdir()
 
     def _cmdline(pid):
-        """ The command line of a process, None if it doesn't exist. """
+        """ The raw command line of a process, None if it doesn't exist. """
 
         # The process is gone if it has no command line
         try:
             with open(os.path.join(proc_dir, str(pid), "cmdline"), "rb") as f:
-                return f.read().replace(b"\0", b" ")
+                return f.read()
         except (IOError, OSError):
             return None
 
@@ -1021,11 +1050,11 @@ def findCapturePid(station_id, proc_dir="/proc", lock_dir=None):
     lock_text = readTextFile(os.path.join(lock_dir, "rms_startcapture_{:s}.lock".format(station_id)))
     if lock_text and lock_text.strip().isdigit():
         cmdline = _cmdline(int(lock_text.strip()))
-        if (cmdline is not None) and (b"StartCapture" in cmdline):
+        if (cmdline is not None) and isCaptureCommand(cmdline):
             return int(lock_text.strip()), "lock file"
 
-    # Search the process list. With several captures (a multi-camera station) only one which names this station
-    #   in its command line (e.g. the path of its config) counts
+    # Search the process list. A capture which names this station in its command line (e.g. the path of its
+    #   config) counts; one which doesn't only on a computer with a single camera
     found = []
     try:
         names = os.listdir(proc_dir)
@@ -1038,14 +1067,15 @@ def findCapturePid(station_id, proc_dir="/proc", lock_dir=None):
             continue
 
         cmdline = _cmdline(name)
-        if (cmdline is not None) and ((b"RMS.StartCapture" in cmdline) or (b"StartCapture.py" in cmdline)):
+        if (cmdline is not None) and isCaptureCommand(cmdline):
             found.append((int(name), cmdline))
 
     named = [pid for pid, cmdline in found if station_id.encode() in cmdline]
     if named:
         return min(named), "process list"
 
-    if len(found) == 1:
+    # A lone capture is this station's only if the computer has no other camera
+    if single_camera and (len(found) == 1):
         return found[0][0], "process list"
 
     return None, None
@@ -1182,7 +1212,7 @@ def sunAltitude(config, when):
 
 class StationMonitor(object):
     def __init__(self, config, proc_dir="/proc", lock_dir=None, ping=pingOnce, run=_runQuiet,
-                 thermal_path="/sys/class/thermal/thermal_zone0/temp"):
+                 thermal_path="/sys/class/thermal/thermal_zone0/temp", stations_dir=None):
         """ Gathers what the screen shows for one camera. Each refresh only reads what is new.
 
         Arguments:
@@ -1194,6 +1224,7 @@ class StationMonitor(object):
             ping: [function] Pings a host, gives True if it answers. ObservationSummary.pingOnce by default.
             run: [function] Runs a local command and gives its output. _runQuiet by default.
             thermal_path: [str] The CPU temperature file.
+            stations_dir: [str] The folder of the cameras of a multi-camera station. STATIONS_DIR by default.
         """
 
         self.config = config
@@ -1202,6 +1233,11 @@ class StationMonitor(object):
         self.ping = ping
         self.run = run
         self.thermal_path = thermal_path
+
+        # A multi-camera station has more than one camera folder
+        if stations_dir is None:
+            stations_dir = STATIONS_DIR
+        self.single_camera = len(stationConfigs(stations_dir)) <= 1
 
         self.data_dir = os.path.expanduser(config.data_dir)
         self.captured_dir = os.path.join(self.data_dir, config.captured_dir)
@@ -1363,7 +1399,8 @@ class StationMonitor(object):
 
         # Is the capture running
         snap['pid'], snap['pid_source'] = findCapturePid(config.stationID, proc_dir=self.proc_dir,
-                                                         lock_dir=self.lock_dir)
+                                                         lock_dir=self.lock_dir,
+                                                         single_camera=self.single_camera)
 
         ### The night ###
 
