@@ -648,6 +648,29 @@ def test_sky_from_the_log_uses_the_image_times(tmp_path):
     assert snap['sky']['source'] == "log"
 
 
+def test_log_star_counts_of_parallel_detections_are_never_later(tmp_path):
+    """ Several detections in parallel may finish out of order: a count then gets the time of the oldest file
+        without a count, never a time later than its own image's. """
+
+    t_a = NIGHT_START + datetime.timedelta(minutes=30)
+    t_b = t_a + datetime.timedelta(seconds=10)
+    extra = [(NOW - datetime.timedelta(seconds=30), "INFO", "DetectStarsAndMeteors",
+              "Running detection on file: " + _ffName(t_a, 0)),
+             (NOW - datetime.timedelta(seconds=29), "INFO", "DetectStarsAndMeteors",
+              "Running detection on file: " + _ffName(t_b, 256)),
+             # B finishes first
+             (NOW - datetime.timedelta(seconds=20), "INFO", "DetectStarsAndMeteors", "Detected stars: 7"),
+             (NOW - datetime.timedelta(seconds=10), "INFO", "DetectStarsAndMeteors", "Detected stars: 9")]
+    config, paths = makeStation(tmp_path, n_backups=0, log_extra=extra)
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+
+    # B's count (7) got A's time, which is earlier than B's image; A's count got B's time, A's image is earlier
+    #   still, so the latest time kept is never later than the latest image detected
+    assert list(tail.star_counts)[-2:] == [(t_a, 7), (t_b, 9)]
+    assert max(t for t, _ in tail.star_counts) <= t_b
+
+
 def test_continuous_capture_switches_to_day_while_processing(tmp_path):
     """ A continuous capture switches the camera to the day while it still processes the night: the capture is
         then a daytime capture (no FF files expected). """

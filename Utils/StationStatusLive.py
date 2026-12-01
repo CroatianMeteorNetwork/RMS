@@ -700,8 +700,13 @@ class LogTail(object):
             self.saving = float(match.group(1))
 
         # The detection: stars and meteors of each FF file. The star counts are kept with the time of their FF file
-        #   (the detection may run long after the capture); the files go into the detection in order, so the
-        #   oldest file which started the detection is the one counted. A count whose file isn't known is not kept
+        #   (the detection may run long after the capture). The log doesn't say which file a count belongs to:
+        #   it gets the time of the oldest file whose detection started and has no count yet. With one detection
+        #   at a time that is its own file; with several in parallel the counts of neighbouring files may swap,
+        #   but every time kept is the time of an image whose detection finished by then, so the newest time
+        #   kept is never later than the newest image detected (old images are never taken for the sky of now),
+        #   and the medians of the sky verdict don't depend on the order. A count whose file isn't known is not
+        #   kept
         if msg.startswith("Running detection on file:"):
             ff_name = os.path.basename(msg.split(":", 1)[1].strip())
             self.detecting.append(filenameToDatetime(ff_name) if validFFName(ff_name) else None)
