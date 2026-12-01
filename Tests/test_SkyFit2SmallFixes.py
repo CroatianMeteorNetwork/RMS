@@ -6,6 +6,7 @@
   and rebuilt the catalog stars from the saved values, so e.g. a band ratio change since the save was not applied to
   their magnitudes.
 - The pointing indicator hid itself on any error without saying why.
+- The mouse release position was read with QMouseEvent.pos(), which Qt6 deprecates in favour of position().
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -528,3 +529,68 @@ def testPointingIndicatorErrorIsReported(skyfit2, capsys):
     output = capsys.readouterr().out
     assert pt.pointing_indicator.shown is False
     assert output.count("no optical axis") == 1
+
+
+###################################################################################################
+# QT6 MOUSE POSITION
+###################################################################################################
+
+class Qt6MouseRelease(object):
+    """ A mouse release event with the Qt6 position() and without the deprecated pos(). """
+
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def type(self):
+        QtCore = pytest.importorskip("pyqtgraph").Qt.QtCore
+        return QtCore.QEvent.Type.MouseButtonRelease
+
+    def button(self):
+        QtCore = pytest.importorskip("pyqtgraph").Qt.QtCore
+        return QtCore.Qt.MouseButton.LeftButton
+
+    def position(self):
+        QtCore = pytest.importorskip("pyqtgraph").Qt.QtCore
+        return QtCore.QPointF(self.x, self.y)
+
+
+def testMouseReleaseUsesQt6Position(skyfit2):
+    """ The mouse release on the image is handled from the Qt6 position(), without the deprecated pos(). """
+
+    QtCore = pytest.importorskip("pyqtgraph").Qt.QtCore
+
+    PlateTool = skyfit2.PlateTool
+
+    # The event filter under test, taken from PlateTool, on a view which maps the widget position to the scene by
+    #   an offset
+    class ReleaseFilter(object):
+        eventFilter = PlateTool.eventFilter
+
+    viewport = object()
+    pt = ReleaseFilter()
+    pt.view_widget = SimpleNamespace(viewport=lambda: viewport,
+                                     mapToScene=lambda p: QtCore.QPointF(p.x() + 100, p.y() + 200))
+
+    # Note the handled releases
+    releases = []
+    pt.handleMouseRelease = lambda button, x, y: releases.append((button, x, y))
+
+    # The release is handled at the scene position of the rounded widget position, and not consumed
+    assert pt.eventFilter(viewport, Qt6MouseRelease(12.4, 7.6)) is False
+    assert releases == [(QtCore.Qt.MouseButton.LeftButton, 112, 208)]
+
+
+def testMouseEventPosOnTheInstalledQt(qapp):
+    """ mouseEventPos gives the widget position of a mouse event of the installed Qt binding. """
+
+    pg = pytest.importorskip("pyqtgraph")
+    QtCore, QtGui = pg.Qt.QtCore, pg.Qt.QtGui
+
+    from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
+
+    # A mouse release at (12, 8) in its widget
+    event = QtGui.QMouseEvent(QtCore.QEvent.Type.MouseButtonRelease, QtCore.QPointF(12, 8), QtCore.QPointF(12, 8),
+        QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.KeyboardModifier.NoModifier)
+
+    assert mouseEventPos(event) == QtCore.QPoint(12, 8)

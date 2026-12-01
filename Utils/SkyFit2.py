@@ -617,6 +617,7 @@ from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
 from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
+from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
 from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
@@ -11163,7 +11164,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Only handle if obj is the view_widget viewport
             if obj == self.view_widget.viewport():
                 # Convert widget coords to scene coords
-                scene_pos = self.view_widget.mapToScene(event.pos())
+                scene_pos = self.view_widget.mapToScene(mouseEventPos(event))
                 self.handleMouseRelease(event.button(), scene_pos.x(), scene_pos.y())
             return False  # Don't consume the event
 

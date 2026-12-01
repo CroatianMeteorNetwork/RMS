@@ -143,6 +143,27 @@ def qmessagebox(message="", title="Error", message_type="warning"):
     msg.exec()
 
 
+def mouseEventPos(event):
+    """ Position of a mouse event in the coordinates of its widget.
+
+    Qt6 deprecates QMouseEvent.pos() in favour of position(), which the Qt5 bindings don't have, so position() is
+    used when it is available.
+
+    Arguments:
+        event: [QMouseEvent] Mouse event.
+
+    Return:
+        [QPoint] Position of the event in the widget (px).
+    """
+
+    # Qt6 position (QPointF), rounded to the widget pixel as pos() gives it
+    if hasattr(event, 'position'):
+        return event.position().toPoint()
+
+    # Qt5 position
+    return event.pos()
+
+
 class QHSeparationLine(QtWidgets.QFrame):
   """ A horizontal separation line """
   def __init__(self):
@@ -1231,7 +1252,7 @@ class HistogramLUTWidget(pg.HistogramLUTWidget):
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
         modifier = QtWidgets.QApplication.keyboardModifiers()
-        pos = self.vb.mapSceneToView(event.pos())
+        pos = self.vb.mapSceneToView(mouseEventPos(event))
         if self.item.region.movable and modifier == QtCore.Qt.KeyboardModifier.ControlModifier:
             self.item.exitAutoLevels()
             if event.button() == QtCore.Qt.MouseButton.LeftButton:
