@@ -533,17 +533,47 @@ def testSkyFitLimitingMagnitudeExcludesCappedAndSaturatedStars(plateTool, monkey
     assert list(records[0]['exclude']) == [True]*4 + [False]*8
 
 
+def pairDetectedStars(SF, pt, indices):
+    """ Pair detected stars of the current image, as the automatic pairing does (their position, intensity and
+        FWHM), with catalog stars whose magnitudes follow the intensities (12 - 2.5*log10(I)).
+
+    Arguments:
+        SF: [module] Utils.SkyFit2.
+        pt: [PlateTool] The tool.
+        indices: [list] Indices of the detected stars.
+
+    Return:
+        [ndarray] The paired detected stars (CALSTARS columns).
+    """
+
+    star_data = np.array(pt.getDetectedStars())[indices]
+    ra_dec = np.array(pt.platepar.star_list)[:len(indices), 4:6]
+    for (y, x, intens, _, fwhm, _, snr, nsat), (ra, dec) in zip(star_data, ra_dec):
+        pt.paired_stars.addPair(x, y, fwhm, intens, SF.CatalogStar(ra, dec, 12 - 2.5*np.log10(intens)),
+                                snr=snr, saturated=(nsat > 0))
+
+    return star_data
+
+
 def testSkyFitLimitingMagnitudeFromSkyNoise(plateTool, monkeypatch):
-    """ SkyFit2 measures the S/N of its limiting magnitude against the sky noise of the FF file, like the
-        calibration report. """
+    """ SkyFit2 measures the S/N of its limiting magnitude against the noise of each pair's own measurement: the
+        pairs of detected stars against the extractor's noise on the FF file, like the calibration report, and
+        the manual picks, whose intensity centroid measures in an aperture, against the noise of that aperture on
+        empty sky. """
 
     SF, pt = plateTool
+    from RMS.Routines.SkyNoise import annulusSkyStd
 
-    # Pair 12 stars of the platepar
-    star_list = np.array(pt.platepar.star_list)[:12, 1:]
+    # 12 detected stars paired as by the automatic pairing, and 3 manual picks on other detected stars
     pt.paired_stars = SF.PairedStars()
-    for x, y, intens, ra, dec, mag in star_list:
-        pt.paired_stars.addPair(x, y, 2.0, intens, SF.CatalogStar(ra, dec, mag), snr=5.0, saturated=False)
+    star_data = pairDetectedStars(SF, pt, list(range(12)))
+    picks = []
+    for (y, x), (ra, dec) in zip(np.array(pt.getDetectedStars())[12:15, :2],
+                                 np.array(pt.platepar.star_list)[12:15, 4:6]):
+        x_c, y_c, fwhm, intens, snr, saturated = pt.centroid(prev_x_cent=x, prev_y_cent=y)
+        pt.paired_stars.addPair(x_c, y_c, fwhm, intens, SF.CatalogStar(ra, dec, 12 - 2.5*np.log10(intens)),
+                                snr=snr, saturated=saturated)
+        picks.append((x_c, y_c, intens))
 
     # Run the photometry and record its limiting magnitude fit and its S/N measurement
     records = []
@@ -552,20 +582,60 @@ def testSkyFitLimitingMagnitudeFromSkyNoise(plateTool, monkeypatch):
     monkeypatch.setattr(SF, "backgroundLimitedSNR", recordBackgroundSNR(SF, snr_records))
     pt.photometry()
 
-    # One fit, with the S/N measured on the average pixel of the FF file at the paired stars
+    # One fit; the extractor's S/N measured on the average pixel of the FF file at the detected stars only
     assert len(records) == 1
     assert len(snr_records) == 1
-    assert np.array_equal(records[0]['snr'], snr_records[0]['snr'], equal_nan=True)
     assert np.array_equal(snr_records[0]['img'], pt.img_handle.ff.avepixel)
-    assert np.allclose(snr_records[0]['x'], star_list[:, 0])
-    assert np.allclose(snr_records[0]['y'], star_list[:, 1])
-    assert np.allclose(snr_records[0]['intens'], star_list[:, 2])
+    assert np.allclose(snr_records[0]['x'], star_data[:, 1])
+    assert np.allclose(snr_records[0]['y'], star_data[:, 0])
+    assert np.allclose(snr_records[0]['intens'], star_data[:, 2])
+    assert np.array_equal(records[0]['snr'][:12], snr_records[0]['snr'], equal_nan=True)
 
     # The noise factor was measured on the image with the settings of the star fit
     assert np.isfinite(snr_records[0]['kwargs']['noise_factor'])
     assert snr_records[0]['kwargs']['segment_radius'] == pt.config.segment_radius
 
+    # The manual picks: their intensity over the noise of the aperture of centroid at their sky
+    img = pt.limitingMagnitudeImage()
+    radius = pt.star_aperture_radius
+    aperture_noise = pt.limitingMagnitudeApertureNoise(img, radius)
+    assert np.isfinite(aperture_noise) and (aperture_noise > 0)
+    img_corr = img.astype(np.float32)
+    for (x, y, intens), snr in zip(picks, records[0]['snr'][12:]):
+        assert snr == pytest.approx(intens/(aperture_noise*annulusSkyStd(img_corr, x, y, radius, 2*radius)))
+
     # The paired stars were detected, so 90 % of them are brighter than the S/N = 5 limit
     result = records[0]['result']
     assert result is not None
     assert result['lm'][5] > np.percentile(records[0]['mags'], 90)
+
+
+def testCentroidApertureIntensityRepeatsCentroid(plateTool):
+    """ The measurement of the manual picks' noise is the intensity centroid measures, on stars and on empty
+        sky, so the noise is that of the picks' own measurement. """
+
+    SF, pt = plateTool
+
+    img = pt.limitingMagnitudeImage()
+    places = [tuple(row) for row in np.array(pt.getDetectedStars())[:5, [1, 0]]] \
+        + [(300.3, 200.7), (640.0, 360.5), (900.6, 500.2)]
+    for x, y in places:
+        intens = pt.centroid(prev_x_cent=x, prev_y_cent=y)[3]
+        expected = SF.centroidApertureIntensity(img, x, y, pt.star_aperture_radius, pt.config.gamma,
+                                                pt.config.bit_depth)
+        assert expected == pytest.approx(intens, rel=1e-4, abs=1e-3)
+
+
+def testSkyFitPairsFromDetectedStars(plateTool):
+    """ The pairs with the position and the intensity of a detected star are told apart from the manual picks,
+        also from a pick placed on a detected star (centroid measures its own intensity there). """
+
+    SF, pt = plateTool
+
+    star_data = np.array(pt.getDetectedStars())[:3]
+    x_arr = list(star_data[:, 1]) + [star_data[0, 1], 400.0]
+    y_arr = list(star_data[:, 0]) + [star_data[0, 0], 300.0]
+    intens_arr = list(star_data[:, 2]) + [pt.centroid(prev_x_cent=star_data[0, 1],
+                                                      prev_y_cent=star_data[0, 0])[3], 100.0]
+
+    assert list(pt.pairsFromDetectedStars(x_arr, y_arr, intens_arr)) == [True, True, True, False, False]

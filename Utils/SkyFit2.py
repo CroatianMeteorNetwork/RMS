@@ -621,7 +621,7 @@ from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList,
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
 from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
-from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoiseFactor
+from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoiseFactor, emptySkyNoise, annulusSkyStd
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
 from RMS.Routines import RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
@@ -3008,6 +3008,54 @@ class GeoPoints(object):
 
 
 # CatalogStar, GeoPoint, and PairedStars are now imported from RMS.Astrometry.StarClasses
+
+
+def centroidApertureIntensity(img, x, y, radius, gamma, bit_depth):
+    """ The intensity PlateTool.centroid measures for a manual pick at a given position: the sum of the gamma
+        corrected pixels within the aperture radius minus the median of the annulus out to twice that radius,
+        both centred on the cut-out around the position.
+
+        It repeats the steps of centroid, so that the same measurement can be made at empty places of the image
+        for the noise of the picks (SkyNoise.emptySkyNoise).
+
+    Arguments:
+        img: [ndarray] Image (rows, columns), as centroid measures on (the average pixel of the FF file with the
+            dark and the flat, or the current image).
+        x: [float] X (column) coordinate of the pick.
+        y: [float] Y (row) coordinate of the pick.
+        radius: [float] Aperture radius (px), PlateTool.star_aperture_radius.
+        gamma: [float] Gamma of the camera (config.gamma).
+        bit_depth: [int] Bit depth (config.bit_depth), for the white point of the gamma correction.
+
+    Return:
+        [float] The background subtracted intensity, NaN if the cut-out has no annulus pixels.
+    """
+
+    # The annulus reaches out to twice the aperture radius
+    nrows, ncols = img.shape
+    outer_radius = 2*radius
+
+    # The cut-out around the position, as in centroid (the upper ends are exclusive and capped one pixel inside
+    #   the image)
+    x_min = max(int(round(x - outer_radius)), 0)
+    x_max = min(int(round(x + outer_radius)), ncols - 1)
+    y_min = max(int(round(y - outer_radius)), 0)
+    y_max = min(int(round(y + outer_radius)), nrows - 1)
+    crop = gammaCorrectionImage(img[y_min:y_max, x_min:x_max], gamma, bp=0, wp=(2**bit_depth - 1),
+        out_type=np.float32)
+
+    # The aperture and the annulus, centred on the middle of the cut-out
+    y_ind, x_ind = np.indices(crop.shape)
+    dist = np.hypot(y_ind - crop.shape[0]/2, x_ind - crop.shape[1]/2)
+    annulus = (dist <= outer_radius) & (dist > radius)
+    if not np.any(annulus):
+        return np.nan
+
+    # The sum of the aperture pixels minus the median of the annulus
+    bg_median = np.median(crop[annulus])
+
+    return float(np.sum(crop[dist <= radius] - bg_median))
+
 
 
 class PlateTool(QtWidgets.QMainWindow):
@@ -8552,6 +8600,135 @@ class PlateTool(QtWidgets.QMainWindow):
         return (mask_img.shape, zlib.crc32(np.ascontiguousarray(mask_img).tobytes()))
 
 
+    def pairsFromDetectedStars(self, x_arr, y_arr, intens_arr):
+        """ Which pairs have the intensity of a detected star (the star extractor's), and which one measured by
+            centroid (manual picks, also those placed on a detected star, measure the aperture of centroid).
+
+            A pair is taken as a detected star if a detected star of the image is at its position (within 0.01 px)
+            with the same intensity: the automatic pairing copies both from the detected stars. Pairs of saved
+            states or pair files carry no tag; they are told apart the same way, and a pair with no such detected
+            star counts as a manual pick.
+
+        Arguments:
+            x_arr: [ndarray] X coordinates of the pairs.
+            y_arr: [ndarray] Y coordinates of the pairs.
+            intens_arr: [ndarray] Intensities of the pairs.
+
+        Return:
+            [ndarray] True for the pairs with the intensity of a detected star.
+        """
+
+        from_detected = np.zeros(len(x_arr), dtype=bool)
+
+        # The detected stars of the image (Y, X, IntensSum columns)
+        star_data = self.getDetectedStars()
+        if (star_data is None) or (len(star_data) == 0):
+            return from_detected
+        star_data = np.array(star_data, dtype=np.float64)
+
+        # A detected star at the position with the same intensity
+        for i, (x, y, intens) in enumerate(zip(x_arr, y_arr, intens_arr)):
+            same = (np.hypot(star_data[:, 1] - x, star_data[:, 0] - y) < 0.01) \
+                & np.isclose(star_data[:, 2], intens, rtol=1e-4, atol=1e-6)
+            from_detected[i] = bool(np.any(same))
+
+        return from_detected
+
+
+    def limitingMagnitudeApertureNoise(self, img, radius):
+        """ The noise of the intensity centroid measures for manual picks (centroidApertureIntensity), per unit of
+            the scatter of the sky pixels in its annulus (from the aperture radius to twice that), measured with the
+            same aperture at empty places of the image (SkyNoise.emptySkyNoise). It is kept for the image, the mask
+            and the aperture radius until one of them changes.
+
+        Arguments:
+            img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
+            radius: [float] The aperture radius (px).
+
+        Return:
+            [float] The noise per unit of the annulus scatter, NaN if it could not be measured.
+        """
+
+        # The image, the mask, the aperture radius and the gamma identify the noise
+        key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), self.limitingMagnitudeMaskKey(img),
+               float(radius), self.config.gamma, self.config.bit_depth)
+        cache = getattr(self, '_lm_aperture_noise_cache', None)
+        if (cache is not None) and (cache[0] == key):
+            return cache[1]
+
+        # The gamma corrected image for the scatter of the sky pixels around each place
+        img_corr = gammaCorrectionImage(img.astype(np.float32), self.config.gamma, bp=0,
+            wp=(2**self.config.bit_depth - 1), out_type=np.float32)
+
+        # The measurement of centroid at empty places away from the detected stars and the mask, each over the
+        #   scatter of the sky in its annulus
+        x_avoid = y_avoid = None
+        star_data = self.getDetectedStars()
+        if (star_data is not None) and (len(star_data) > 0):
+            y_avoid, x_avoid = star_data[:, 0], star_data[:, 1]
+        noise, _ = emptySkyNoise(img,
+            lambda im, x, y: centroidApertureIntensity(im, x, y, radius, self.config.gamma, self.config.bit_depth),
+            2*radius + 2, x_avoid=x_avoid, y_avoid=y_avoid, mask=getattr(self, 'mask', None),
+            normalize=lambda im, x, y: annulusSkyStd(img_corr, x, y, radius, 2*radius))
+
+        # Keep it for the next photometry
+        self._lm_aperture_noise_cache = (key, noise)
+
+        return noise
+
+
+    def limitingMagnitudeSNR(self, x_arr, y_arr, intens_arr, fwhm_arr):
+        """ The S/N of the pairs against the noise their own measurement has on empty sky of the image, for the
+            limiting magnitude: the pairs with the intensity of a detected star against the noise of the star
+            extractor (SkyNoise.backgroundLimitedSNR), the manual picks against the noise of the aperture of
+            centroid (limitingMagnitudeApertureNoise) times the scatter of the sky in the annulus of each pick.
+
+        Arguments:
+            x_arr: [ndarray] X coordinates of the pairs.
+            y_arr: [ndarray] Y coordinates of the pairs.
+            intens_arr: [ndarray] Intensities of the pairs.
+            fwhm_arr: [ndarray] FWHM of the pairs (px).
+
+        Return:
+            [ndarray] S/N per pair, NaN where the noise could not be measured.
+        """
+
+        # The pair columns as arrays, no S/N where the noise cannot be measured, and the image of the measurements
+        x_arr = np.array(x_arr, dtype=np.float64)
+        y_arr = np.array(y_arr, dtype=np.float64)
+        intens_arr = np.array(intens_arr, dtype=np.float64)
+        fwhm_arr = np.array(fwhm_arr, dtype=np.float64)
+        snr_arr = np.full(len(x_arr), np.nan)
+        lm_img = self.limitingMagnitudeImage()
+
+        # Tell the measurements apart
+        from_detected = self.pairsFromDetectedStars(x_arr, y_arr, intens_arr)
+
+        # The pairs of detected stars: the noise factor of the extractor for their median size (no S/N without
+        #   any star size)
+        if np.any(from_detected):
+            fwhm_det = fwhm_arr[from_detected]
+            fwhm_valid = fwhm_det[np.isfinite(fwhm_det) & (fwhm_det > 0)]
+            noise_factor = self.limitingMagnitudeNoiseFactor(lm_img, np.median(fwhm_valid)) \
+                if len(fwhm_valid) else np.nan
+            segment_radius, _, _, gamma = self.activeStarFitSettings()
+            snr_arr[from_detected] = backgroundLimitedSNR(lm_img, x_arr[from_detected], y_arr[from_detected],
+                intens_arr[from_detected], fwhm_det, gamma=gamma, bit_depth=self.config.bit_depth,
+                segment_radius=segment_radius, noise_factor=noise_factor)
+
+        # The manual picks: the noise of the aperture of centroid at the sky of each pick
+        if np.any(~from_detected):
+            radius = self.star_aperture_radius
+            aperture_noise = self.limitingMagnitudeApertureNoise(lm_img, radius)
+            img_corr = gammaCorrectionImage(lm_img.astype(np.float32), self.config.gamma, bp=0,
+                wp=(2**self.config.bit_depth - 1), out_type=np.float32)
+            for i in np.nonzero(~from_detected)[0]:
+                sky_std = annulusSkyStd(img_corr, x_arr[i], y_arr[i], radius, 2*radius)
+                snr_arr[i] = intens_arr[i]/(aperture_noise*sky_std)
+
+        return snr_arr
+
+
     def limitingMagnitudeNoiseFactor(self, img, fwhm):
         """ The factor by which the star extractor's intensity on the image is noisier than white noise, for the
             S/N of the limiting magnitude (SkyNoise.extractorNoiseFactor).
@@ -8743,24 +8920,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Compute the limiting magnitude from the calibrated (vignetting + extinction corrected) apparent
         # magnitudes, as in the calibration report. The predicted magnitude per star equals the catalog
-        # magnitude minus the fit residual. The S/N is measured against the noise the extractor's intensity
-        # has on empty sky of the image (the S/N of the CALSTARS files and of the picks counts the background
-        # level as noise). The stars at the S/N cap of the CALSTARS files and the saturated ones are excluded,
-        # as in the report
+        # magnitude minus the fit residual. The S/N is measured against the noise each pair's measurement (the
+        # extractor's or centroid's) has on empty sky of the image (the S/N of the CALSTARS files and of the
+        # picks counts the background level as noise). The stars at the S/N cap of the CALSTARS files and the
+        # saturated ones are excluded, as in the report
         predicted_mags = np.array(catalog_mags) - np.array(self.photom_fit_resids)
         star_coords_arr = np.array(star_coords)
-        # The noise factor of the image for the median star size (no S/N without any star size)
-        lm_img = self.limitingMagnitudeImage()
-        fwhm_arr = np.array(fwhm_list, dtype=np.float64)
-        fwhm_valid = fwhm_arr[np.isfinite(fwhm_arr) & (fwhm_arr > 0)]
-        lm_noise_factor = self.limitingMagnitudeNoiseFactor(lm_img, np.median(fwhm_valid)) \
-            if len(fwhm_valid) else np.nan
-        lm_segment_radius, _, _, lm_gamma = self.activeStarFitSettings()
-        lm_snr = backgroundLimitedSNR(lm_img, star_coords_arr[:, 0],
-                                      star_coords_arr[:, 1], px_intens_list, fwhm_list,
-                                      gamma=lm_gamma, bit_depth=self.config.bit_depth,
-                                      segment_radius=lm_segment_radius,
-                                      noise_factor=lm_noise_factor)
+        lm_snr = self.limitingMagnitudeSNR(star_coords_arr[:, 0], star_coords_arr[:, 1], px_intens_list,
+                                           fwhm_list)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
             exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list))

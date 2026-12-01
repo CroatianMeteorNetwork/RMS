@@ -214,11 +214,15 @@ def emptySkyPositions(img_shape, n_positions, margin, x_avoid=None, y_avoid=None
 
 
 
-def emptySkyNoise(img, measure, margin, x_avoid=None, y_avoid=None, mask=None, n_positions=300, seed=0):
+def emptySkyNoise(img, measure, margin, x_avoid=None, y_avoid=None, mask=None, n_positions=300, seed=0,
+        normalize=None):
     """ The noise of a measurement, from the same measurement at random empty places of the image.
 
         This holds whatever the noise is like (correlated between pixels or not), as long as the measurement
-        is the one used for the objects, e.g. apertureIntensity with the same radii.
+        is the one used for the objects, e.g. apertureIntensity with the same radii. With normalize, each
+        measurement is divided by a local scale of the noise at its place (e.g. the scatter of the sky pixels
+        around it, annulusSkyStd), so the result is the noise per unit of that scale and holds across an image
+        whose sky is brighter in some parts: the noise at an object is then the result times its own scale.
 
     Arguments:
         img: [ndarray] Image (rows, columns), as the objects are measured on.
@@ -232,17 +236,21 @@ def emptySkyNoise(img, measure, margin, x_avoid=None, y_avoid=None, mask=None, n
         mask: [ndarray or MaskStructure] Mask image, 0 where masked. None by default.
         n_positions: [int] Number of places (300 measure the noise to about 5 %).
         seed: [int] Seed of the random places, so the result is repeatable.
+        normalize: [function] normalize(img, x, y) returns the local scale of the noise at (x, y), by which
+            each measurement is divided. None by default (the measurements as they are).
 
     Return:
-        (noise, n_used): [tuple] The robust standard deviation of the measurements (NaN if fewer than 30 places
-            could be measured) and the number of places used.
+        (noise, n_used): [tuple] The robust standard deviation of the (normalized) measurements (NaN if fewer
+            than 30 places could be measured) and the number of places used.
     """
 
     x_arr, y_arr = emptySkyPositions(img.shape, n_positions, margin, x_avoid=x_avoid, y_avoid=y_avoid,
         mask=mask, seed=seed)
 
-    # Measure at every place, and keep the measurements inside the image
+    # Measure at every place, divided by the local scale if given, and keep the measurements inside the image
     values = np.array([measure(img, x, y) for x, y in zip(x_arr, y_arr)], dtype=np.float64)
+    if normalize is not None:
+        values = values/np.array([normalize(img, x, y) for x, y in zip(x_arr, y_arr)], dtype=np.float64)
     values = values[np.isfinite(values)]
     if len(values) < 30:
         return np.nan, len(values)

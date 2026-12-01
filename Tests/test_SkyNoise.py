@@ -268,3 +268,30 @@ def testSnrTotalAndMagnitudeError():
     assert snr.shape == (2,)
     assert SkyNoise.magnitudeError(10.0) == pytest.approx(0.10857, rel=1e-3)
     assert np.isnan(SkyNoise.magnitudeError(0.0))
+
+
+def testEmptySkyNoiseNormalizedByTheLocalSky():
+    """ With the measurements divided by the scatter of the sky around them, the empty-sky noise times the local
+        scatter is the true noise of a measurement on a darker and on a brighter part of the sky. """
+
+    def measure(img, x, y):
+        return SkyNoise.apertureIntensity(img, x, y, 3.0, 8.0, 14.0)
+
+    def localScatter(img, x, y):
+        return SkyNoise.annulusSkyStd(img, x, y, 8.0, 14.0)
+
+    # The noise is 1 count on the left half of the image and 3 counts on the right half
+    img = noiseImage((400, 800), 1.0, True, seed=1000)
+    img[:, 400:] = 40.0 + 3.0*(img[:, 400:] - 40.0)
+    noise, n_used = SkyNoise.emptySkyNoise(img, measure, 15, n_positions=400, normalize=localScatter)
+    assert n_used == 400
+
+    # The truth on each half: the measurement on 300 noise images with the noise of that half
+    rng = np.random.RandomState(12)
+    for sky_noise, x_place in ((1.0, 200), (3.0, 600)):
+        values = []
+        for seed in range(300):
+            sky = 40.0 + sky_noise*(noiseImage((40, 40), 1.0, True, seed) - 40.0)
+            values.append(measure(sky, 20 + rng.uniform(-0.5, 0.5), 20 + rng.uniform(-0.5, 0.5)))
+        predicted = noise*np.median([localScatter(img, x_place, y) for y in range(50, 350, 30)])
+        assert abs(predicted/SkyNoise.robustStd(values) - 1) < 0.15
