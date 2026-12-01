@@ -88,3 +88,62 @@ def test_only_getDetectedStars_chooses_between_override_and_calstars():
             choosers.append(node.name)
 
     assert choosers == ["getDetectedStars"]
+
+
+def _settingsTool(override_enabled, override_data):
+    """ A stand-in with the attributes which activeStarFitSettings and limitingMagnitudeNoiseFactor read. """
+
+    skyfit2 = pytest.importorskip("Utils.SkyFit2")
+    pt = makePlateTool(FF_NAME, override_enabled, override_data, {FF_NAME: CALSTARS_STARS})
+    pt.config = SimpleNamespace(segment_radius=4, roundness_threshold=0.5, max_feature_ratio=0.8, gamma=1.0,
+                                bit_depth=8)
+    pt.override_segment_radius = 7
+    pt.override_roundness_threshold = 0.3
+    pt.override_max_feature_ratio = 0.9
+    pt.override_gamma = 0.8
+    pt.getDetectedStars = lambda: skyfit2.PlateTool.getDetectedStars(pt)
+    pt.activeStarFitSettings = lambda: skyfit2.PlateTool.activeStarFitSettings(pt)
+
+    return skyfit2, pt
+
+
+def test_star_fit_settings_follow_the_detections():
+    """ The settings of the star fit are the re-detection's while its stars are used, else the config's. """
+
+    skyfit2, pt = _settingsTool(True, {FF_NAME: OVERRIDE_STARS})
+    assert skyfit2.PlateTool.activeStarFitSettings(pt) == (7, 0.3, 0.9, 0.8)
+
+    skyfit2, pt = _settingsTool(False, {FF_NAME: OVERRIDE_STARS})
+    assert skyfit2.PlateTool.activeStarFitSettings(pt) == (4, 0.5, 0.8, 1.0)
+
+    skyfit2, pt = _settingsTool(True, {})
+    assert skyfit2.PlateTool.activeStarFitSettings(pt) == (4, 0.5, 0.8, 1.0)
+
+
+def test_noise_factor_measured_with_the_settings_of_the_detections(monkeypatch):
+    """ The test stars of the limiting magnitude's noise factor are measured with the settings the detected stars
+        were measured with, and a change of those settings measures the factor again. """
+
+    skyfit2, pt = _settingsTool(True, {FF_NAME: OVERRIDE_STARS})
+
+    calls = []
+
+    def fakeFactor(img, sigma, segment_radius, **kwargs):
+        calls.append((segment_radius, kwargs['roundness_threshold'], kwargs['max_feature_ratio'],
+                      kwargs['gamma']))
+        return 1.5, None
+
+    monkeypatch.setattr(skyfit2, "extractorNoiseFactor", fakeFactor)
+    img = np.zeros((50, 60))
+
+    assert skyfit2.PlateTool.limitingMagnitudeNoiseFactor(pt, img, 2.5) == 1.5
+    assert calls == [(7, 0.3, 0.9, 0.8)]
+
+    # Cached for the same settings
+    skyfit2.PlateTool.limitingMagnitudeNoiseFactor(pt, img, 2.5)
+    assert len(calls) == 1
+
+    # The override is switched off: measured again with the config's settings
+    pt.star_detection_override_enabled = False
+    skyfit2.PlateTool.limitingMagnitudeNoiseFactor(pt, img, 2.5)
+    assert calls[-1] == (4, 0.5, 0.8, 1.0)

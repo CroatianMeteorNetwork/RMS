@@ -8512,6 +8512,25 @@ class PlateTool(QtWidgets.QMainWindow):
         return img_data.T
 
 
+    def activeStarFitSettings(self):
+        """ The settings of the star fit the detected stars of the current image were measured with: those of
+            the re-detection in the Star Detection tab while its override is used for the image, else the
+            config's.
+
+        Return:
+            (segment_radius, roundness_threshold, max_feature_ratio, gamma): [tuple]
+        """
+
+        ff_name = convertFRNameToFF(self.img_handle.name())
+        if getattr(self, 'star_detection_override_enabled', False) \
+                and (ff_name in getattr(self, 'star_detection_override_data', {})):
+            return (self.override_segment_radius, self.override_roundness_threshold,
+                    self.override_max_feature_ratio, self.override_gamma)
+
+        return (self.config.segment_radius, self.config.roundness_threshold, self.config.max_feature_ratio,
+                self.config.gamma)
+
+
     def limitingMagnitudeNoiseFactor(self, img, fwhm):
         """ The factor by which the star extractor's intensity on the image is noisier than white noise, for the
             S/N of the limiting magnitude (SkyNoise.extractorNoiseFactor).
@@ -8529,8 +8548,11 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # The image, the star size and the settings of the star fit identify the factor, which is kept until
         #   one of them changes
+        #   one of them changes. The settings are those the detected stars were measured with, so the test stars
+        #   are measured like them
+        segment_radius, roundness_threshold, max_feature_ratio, gamma = self.activeStarFitSettings()
         key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), round(float(fwhm), 2),
-               self.config.segment_radius, self.config.gamma)
+               segment_radius, roundness_threshold, max_feature_ratio, gamma)
         cache = getattr(self, '_lm_noise_factor_cache', None)
         if (cache is not None) and (cache[0] == key):
             return cache[1]
@@ -8540,10 +8562,10 @@ class PlateTool(QtWidgets.QMainWindow):
         star_data = self.getDetectedStars()
         if (star_data is not None) and (len(star_data) > 0):
             y_avoid, x_avoid = star_data[:, 0], star_data[:, 1]
-        factor, _ = extractorNoiseFactor(img, fwhm/2.355, self.config.segment_radius, x_avoid=x_avoid,
-            y_avoid=y_avoid, mask=getattr(self, 'mask', None), gamma=self.config.gamma,
-            bit_depth=self.config.bit_depth, roundness_threshold=self.config.roundness_threshold,
-            max_feature_ratio=self.config.max_feature_ratio)
+        factor, _ = extractorNoiseFactor(img, fwhm/2.355, segment_radius, x_avoid=x_avoid,
+            y_avoid=y_avoid, mask=getattr(self, 'mask', None), gamma=gamma,
+            bit_depth=self.config.bit_depth, roundness_threshold=roundness_threshold,
+            max_feature_ratio=max_feature_ratio)
 
         # Keep it for the next photometry
         self._lm_noise_factor_cache = (key, factor)
@@ -8713,10 +8735,11 @@ class PlateTool(QtWidgets.QMainWindow):
         fwhm_valid = fwhm_arr[np.isfinite(fwhm_arr) & (fwhm_arr > 0)]
         lm_noise_factor = self.limitingMagnitudeNoiseFactor(lm_img, np.median(fwhm_valid)) \
             if len(fwhm_valid) else np.nan
+        lm_segment_radius, _, _, lm_gamma = self.activeStarFitSettings()
         lm_snr = backgroundLimitedSNR(lm_img, star_coords_arr[:, 0],
                                       star_coords_arr[:, 1], px_intens_list, fwhm_list,
-                                      gamma=self.config.gamma, bit_depth=self.config.bit_depth,
-                                      segment_radius=self.config.segment_radius,
+                                      gamma=lm_gamma, bit_depth=self.config.bit_depth,
+                                      segment_radius=lm_segment_radius,
                                       noise_factor=lm_noise_factor)
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
