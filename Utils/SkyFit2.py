@@ -4295,6 +4295,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         self.tab.param_manager.sigRefractionToggled.connect(self.onRefractionChanged)
         self.tab.param_manager.sigEqAspectToggled.connect(self.onFitParametersChanged)
+        self.tab.param_manager.sigAsymmetryCorrToggled.connect(self.onFitParametersChanged)
         self.tab.param_manager.sigForceDistortionToggled.connect(self.onFitParametersChanged)
         self.tab.param_manager.sigDecenteringCorrToggled.connect(self.onFitParametersChanged)
         self.tab.param_manager.sigExactReverseToggled.connect(self.onFitParametersChanged)
@@ -4309,6 +4310,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.param_manager.sigPhotometryPressed.connect(lambda: self.photometry(show_plot=True))
         self.tab.param_manager.sigAstrometryPressed.connect(self.showAstrometryFitPlots)
         self.tab.param_manager.sigResetDistortionPressed.connect(self.resetDistortion)
+        self.tab.param_manager.sigRestoreDefaultsPressed.connect(self.onFitParametersChanged)
 
         self.tab.geolocation.sigLocationChanged.connect(self.onAzAltChanged)
         self.tab.geolocation.sigReloadGeoPoints.connect(self.reloadGeoPoints)
@@ -4945,12 +4947,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
     def onScaleChanged(self):
         self.platepar_modified = True
+        self.syncRotationWrtHorizon()
         self.updateFitResiduals()
         self.updateStars()
         self.updateLeftLabels()
 
     def onFitParametersChanged(self):
         self.platepar_modified = True
+        self.syncRotationWrtHorizon()
         self.updateDistortion()
         self.updateStars()
         self.updateLeftLabels()
@@ -4981,6 +4985,26 @@ class PlateTool(QtWidgets.QMainWindow):
                                                                    self.platepar.rotation_from_horiz)
         self.updateStars()
         self.updateLeftLabels()
+
+    def syncRotationWrtHorizon(self):
+        """ Take the rotation w.r.t. the horizon stored in the platepar, and shown in the Rot horiz box, from the
+            plate as it is now. An edit of the distortion or of the scale turns the image w.r.t. the horizon too,
+            and the stored value is applied again whenever the pointing is moved with the rotation kept (the jump to
+            the next star, WASD, the az/alt boxes, the station location), so a value left from before the edit
+            would rotate the plate.
+        """
+
+        # Nothing to update without a platepar
+        if getattr(self, 'platepar', None) is None:
+            return
+
+        # The rotation of the plate as it is now
+        self.platepar.rotation_from_horiz = rotationWrtHorizon(self.platepar)
+
+        # Show it in the Rot horiz box, as its arrows step from the value shown (setValue does not emit
+        #   valueModified, so the plate is not turned again)
+        if hasattr(self, 'tab') and hasattr(self.tab, 'param_manager'):
+            self.tab.param_manager.rotation_from_horiz.setValue(self.platepar.rotation_from_horiz)
 
     def onFrameResize(self):
         """ What happens when the window is resized. """
@@ -10823,6 +10847,10 @@ class PlateTool(QtWidgets.QMainWindow):
             # Update the array length if an old platepar version was loaded which was shorter
             self.platepar.padDictParams()
 
+            # A state saved by an older version may hold the rotation w.r.t. the horizon from before an edit of the
+            #   plate, so it is taken from the plate
+            self.syncRotationWrtHorizon()
+
 
 
         # Update the platepar path
@@ -11773,6 +11801,7 @@ class PlateTool(QtWidgets.QMainWindow):
         #   tab only mark the values edited in them, not the ones the shortcuts put in
         platepar = getattr(self, 'platepar', None)
         before = self._plateparFingerprint()
+        rotation_before = getattr(platepar, 'rotation_from_horiz', None)
 
         # Run the shortcut
         self._handleKeyPress(event)
@@ -11782,6 +11811,12 @@ class PlateTool(QtWidgets.QMainWindow):
             if self._plateparFingerprintsDiffer(before, self._plateparFingerprint()):
                 self.platepar_modified = True
                 self.updateFileManagerButton()
+
+                # A shortcut which edited the plate without setting its rotation w.r.t. the horizon (the scale,
+                #   the digit keys, the distortion type and flags) left the stored rotation from before the edit.
+                #   The shortcuts which set it (WASD, Q/E, V) keep theirs
+                if self.platepar.rotation_from_horiz == rotation_before:
+                    self.syncRotationWrtHorizon()
 
 
     def _handleKeyPress(self, event):
