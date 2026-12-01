@@ -170,7 +170,10 @@ def _earlyStationLock():
     return _takeStationLock(station_id)
 
 
-# Keep a reference for the process lifetime - the kernel releases the flock on process death
+# Taken at import time on purpose, and only when run as a script (see _earlyStationLock): a second
+#   instance for the same station is refused before the heavy imports below cost hundreds of MB and
+#   seconds of start-up. -h/--help is let through. Keep a reference for the process lifetime - the
+#   kernel releases the flock on process death
 _early_station_lock = _earlyStationLock()
 
 

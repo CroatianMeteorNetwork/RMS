@@ -53,8 +53,7 @@ from RMS.Misc import runGitCommand, GitCommandTimeout, hostReachable, gitProxyCo
 from RMS.Logger import getLogger
 from RMS.Formats.FFfits import filenameToDatetimeStr
 from RMS.Formats.Platepar import Platepar
-from RMS.CaptureDuration import captureDuration
-from RMS.CaptureModeSwitcher import SWITCH_HORIZON_DEG
+from RMS.CaptureDuration import captureDuration, SWITCH_HORIZON_DEG
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile, readFTPdetectinfo
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -1918,6 +1917,12 @@ def saveObservationSummaryDict(d, night_dir=None):
         return
 
     observation_summary_json_path = getRMSStyleFileName(night_dir, OBSERVATION_SUMMARY_WORKING_NAME_JSON)
+
+    # The empty lock file is never removed, on purpose. A writer blocked in flock() holds the old file open,
+    #   so if the file were deleted after a write, it would get the lock on the deleted file while the next
+    #   writer creates and locks a new one, and the two would write at the same time. There is also no last
+    #   write to remove it after (capture, its child processes and Reprocess all write). It has 0 bytes, is
+    #   not archived or uploaded, and goes away with the night directory.
     lock_path = observation_summary_json_path + ".lock"
 
     lock_f = open(lock_path, "w")
