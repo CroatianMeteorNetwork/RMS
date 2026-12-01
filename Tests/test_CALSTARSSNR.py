@@ -32,6 +32,10 @@ STARS = [(100.0, 200.0, 5000, 300, 2.5, 40, 123.45, 0), (150.0, 250.0, 3000, 200
 FF_NAME = "FF_XX0001_20261021_201500_123_0000512.fits"
 
 
+# The Qt application of the SkyFit2 tests, kept for the whole session (the widgets of later tests need it alive)
+QT_APPLICATIONS = []
+
+
 @pytest.fixture(scope="module")
 def stationArchive(tmp_path_factory):
     """ The example station AU000A, extracted once per module. """
@@ -298,6 +302,7 @@ def testSkyFitReadsTheSNRVersion(stationDir, monkeypatch):
     import RMS.Routines.CustomPyqtgraphClasses as CPC
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    QT_APPLICATIONS.append(app)
     monkeypatch.setattr(SF, "qmessagebox", lambda *a, **k: None)
     monkeypatch.setattr(CPC, "qmessagebox", lambda *a, **k: None)
 
@@ -312,3 +317,152 @@ def testSkyFitReadsTheSNRVersion(stationDir, monkeypatch):
         pt.close()
         pt.deleteLater()
         app.processEvents()
+
+
+def skyFitPlateTool(stationDir, monkeypatch):
+    """ SkyFit2's PlateTool on the station offscreen (skipped without Qt), with the application. """
+
+    pytest.importorskip("pyqtgraph")
+    try:
+        import Utils.SkyFit2 as SF
+    except SystemExit:
+        pytest.skip("SkyFit2 could not import its Qt dependencies")
+    from pyqtgraph.Qt import QtWidgets
+    import RMS.Routines.CustomPyqtgraphClasses as CPC
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    QT_APPLICATIONS.append(app)
+    monkeypatch.setattr(SF, "qmessagebox", lambda *a, **k: None)
+    monkeypatch.setattr(CPC, "qmessagebox", lambda *a, **k: None)
+    pt = SF.PlateTool(stationDir, cr.loadConfigFromDirectory('.config', stationDir))
+    app.processEvents()
+
+    return SF, pt, app
+
+
+def testSkyFitRedetectionOnTheScaleOfTheCalstars(stationDir, monkeypatch):
+    """ The stars re-detected in SkyFit2 get the S/N of the loaded CALSTARS file: against the sky over the noise
+        factor of the night for a file with it (the factor of the header with the settings of the CALSTARS, else
+        measured once for the settings), the CCD equation for an older file. The best frame and the cap of the
+        limiting magnitude use only detections on the scale of the CALSTARS. """
+
+    rewriteAsVersion2(stationDir, noise_factor=2.0)
+    SF, pt, app = skyFitPlateTool(stationDir, monkeypatch)
+
+    # Record the extraction of the re-detections
+    extractions = []
+    orig_extract = SF.extractStarsFF
+
+    def recordExtraction(*args, **kwargs):
+        result = orig_extract(*args, **kwargs)
+        extractions.append((result, dict(kwargs.get('extra_info') or {})))
+        return result
+
+    monkeypatch.setattr(SF, "extractStarsFF", recordExtraction)
+
+    # The noise of the night for other settings, measured once
+    measured = []
+
+    def measureNoise(*args, **kwargs):
+        measured.append(args[2].segment_radius)
+        return {'noise_factor': 3.0, 'flux_floor': 0.02, 'n_ff': 1}
+
+    monkeypatch.setattr(SF, "measureNightSkyNoise", measureNoise)
+
+    # Re-detection with the settings of the CALSTARS: the factor of the header
+    ff_name = pt.img_handle.name()
+    segment_radius, roundness_threshold, max_feature_ratio, gamma = pt.calstarsStarFitSettings()
+    pt.override_segment_radius = segment_radius
+    pt.override_roundness_threshold = roundness_threshold
+    pt.override_max_feature_ratio = max_feature_ratio
+    pt.override_gamma = gamma
+    pt.redetectStars()
+    result, extra_info = extractions[-1]
+    snr_sky = np.array(extra_info['snr_sky'])
+    snr = np.array(pt.star_detection_override_data[ff_name])[:, 6]
+    assert pt.star_detection_override_snr_version[ff_name] == CALSTARS.SNR_VERSION
+    assert np.allclose(snr, np.clip(np.nan_to_num(snr_sky/2.0), 0, CALSTARS.SNR_CAP_V2))
+    assert not np.allclose(snr, result[7])
+    assert not measured
+
+    # Other settings: the factor measured for them, once
+    pt.override_segment_radius = segment_radius + 1
+    pt.redetectStars()
+    pt.redetectStars()
+    assert measured == [segment_radius + 1]
+    snr_sky = np.array(extractions[-1][1]['snr_sky'])
+    snr = np.array(pt.star_detection_override_data[ff_name])[:, 6]
+    assert np.allclose(snr, np.clip(np.nan_to_num(snr_sky/3.0), 0, CALSTARS.SNR_CAP_V2))
+
+    # The cap of the limiting magnitude of the image follows the version of its detections
+    assert pt.detectionsSNRCap(ff_name) == CALSTARS.SNR_CAP_V2
+
+    # The best frame takes the re-detection on the scale of the CALSTARS, not one of an older state
+    merged = []
+
+    class Stop(Exception):
+        """ Ends the search of the best frame once the merged detections are recorded. """
+
+    def recordMerged(calstars_dict, *args, **kwargs):
+        merged.append(dict(calstars_dict))
+        raise Stop()
+
+    monkeypatch.setattr(SF, "selectBestFrame", recordMerged)
+    with pytest.raises(Stop):
+        pt.findBestFrame()
+    assert merged[-1][ff_name] is pt.star_detection_override_data[ff_name]
+    pt.star_detection_override_snr_version[ff_name] = 1
+    with pytest.raises(Stop):
+        pt.findBestFrame()
+    assert merged[-1][ff_name] is pt.calstars[ff_name]
+    assert pt.detectionsSNRCap(ff_name) == CALSTARS.SNR_CAP_V1
+
+    pt.close()
+    pt.deleteLater()
+    app.processEvents()
+
+
+def testSkyFitRedetectionWithAnOlderCalstars(stationDir, monkeypatch):
+    """ With an older CALSTARS file the re-detected stars keep the S/N of the CCD equation, as the file. """
+
+    SF, pt, app = skyFitPlateTool(stationDir, monkeypatch)
+    extractions = []
+    orig_extract = SF.extractStarsFF
+
+    def recordExtraction(*args, **kwargs):
+        result = orig_extract(*args, **kwargs)
+        extractions.append(result)
+        return result
+
+    monkeypatch.setattr(SF, "extractStarsFF", recordExtraction)
+
+    ff_name = pt.img_handle.name()
+    pt.redetectStars()
+    assert pt.star_detection_override_snr_version[ff_name] == 1
+    assert np.allclose(np.array(pt.star_detection_override_data[ff_name])[:, 6], extractions[-1][7])
+    assert pt.detectionsSNRCap(ff_name) == CALSTARS.SNR_CAP_V1
+
+    pt.close()
+    pt.deleteLater()
+    app.processEvents()
+
+
+def testSkyFitReadsTheVersionOfAGeneratedCalstars(stationDir, monkeypatch):
+    """ Without a CALSTARS file SkyFit2 extracts the stars and writes one; it reads which S/N the written file
+        has. """
+
+    from RMS import ExtractStars
+
+    os.remove(os.path.join(stationDir, calstarsName(stationDir)))
+    monkeypatch.setattr(ExtractStars, "measureNightSkyNoise",
+                        lambda *a, **k: {'noise_factor': 2.5, 'flux_floor': 0.02, 'n_ff': 1})
+
+    SF, pt, app = skyFitPlateTool(stationDir, monkeypatch)
+    assert pt.calstars
+    assert pt.calstars_snr_info['version'] == CALSTARS.SNR_VERSION
+    assert pt.calstars_snr_info['noise_factor'] == pytest.approx(2.5)
+    assert pt.calstarsSNRScoreFull() == 30.0
+
+    pt.close()
+    pt.deleteLater()
+    app.processEvents()

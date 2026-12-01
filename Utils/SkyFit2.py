@@ -604,7 +604,7 @@ from RMS.Astrometry.AutoPlatepar import selectBestFrame, autoFitPlatepar, platep
     SNR_SCORE_FULL
 from RMS.Astrometry.NNalign import alignPlatepar
 import RMS.ConfigReader as cr
-from RMS.ExtractStars import extractStarsAndSave, extractStarsFF
+from RMS.ExtractStars import extractStarsAndSave, extractStarsFF, measureNightSkyNoise
 import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.Platepar import Platepar, getCatalogStarsImagePositions
 from RMS.Formats.FFfile import convertFRNameToFF, constructFFName, ffStructFromImage, filenameToDatetime, \
@@ -3333,6 +3333,11 @@ class PlateTool(QtWidgets.QMainWindow):
         # The settings of the star fit each re-detection was made with (segment_radius, roundness_threshold,
         #   max_feature_ratio, gamma), per FF file
         self.star_detection_override_settings = {}
+        # The version of the S/N of the re-detected stars of each FF file (CALSTARS.SNR_VERSION: the S/N against
+        #   the sky as in the loaded CALSTARS file, 1: the CCD equation; states saved before it was kept have 1),
+        #   and the noise factors of the night measured for other settings of the star fit than the CALSTARS
+        self.star_detection_override_snr_version = {}
+        self._redetection_noise_cache = {}
         self.override_intensity_threshold = 18
         self.override_neighborhood_size = 10
         self.override_max_stars = 200
@@ -4735,7 +4740,7 @@ class PlateTool(QtWidgets.QMainWindow):
     STATION_STATE_ATTRIBUTES = (
         'catalog_lm_tuned', 'tuned_cat_lim_mag', 'star_detection_override_enabled',
         'star_detection_override_data', 'star_detection_override_settings', 'calstars_star_fit_settings',
-        'calstars_snr_info',
+        'calstars_snr_info', 'star_detection_override_snr_version', '_redetection_noise_cache',
         'first_platepar_fit',
         'flat_struct', 'flat_source_path', 'dark', 'dark_source_path',
         'flat_image_data', 'mask_use_flat_background', 'mask_source_path',
@@ -4823,6 +4828,8 @@ class PlateTool(QtWidgets.QMainWindow):
         self.star_detection_override_enabled = False
         self.star_detection_override_data = {}
         self.star_detection_override_settings = {}
+        self.star_detection_override_snr_version = {}
+        self._redetection_noise_cache = {}
         self.calstars_star_fit_settings = None
         self.calstars_snr_info = None
         if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
@@ -5967,14 +5974,20 @@ class PlateTool(QtWidgets.QMainWindow):
                 # extractStarsFF returns: ff_name, x_arr, y_arr, amplitude, intensity, fwhm, background, snr, saturated_count
                 ff_name_ret, x_arr, y_arr, amplitude, intensity, fwhm, background, snr, saturated_count = star_list
 
+                # The S/N on the scale of the loaded CALSTARS file
+                settings = (self.override_segment_radius, self.override_roundness_threshold,
+                    self.override_max_feature_ratio, self.override_gamma)
+                snr, snr_version = self.redetectionSNR(snr, extra_info, settings)
+
                 # Construct star data in CALSTARS format: Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7)
                 # Note: intensity=IntensSum (integrated), amplitude=Ampltd (peak)
                 star_data = list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))
 
-                # Store the override detected stars and the settings of the star fit they were made with
+                # Store the override detected stars, the settings of the star fit they were made with and the
+                #   version of their S/N
                 self.star_detection_override_data[ff_name] = star_data
-                self.star_detection_override_settings[ff_name] = (self.override_segment_radius,
-                    self.override_roundness_threshold, self.override_max_feature_ratio, self.override_gamma)
+                self.star_detection_override_settings[ff_name] = settings
+                self.star_detection_override_snr_version[ff_name] = snr_version
                 original_count = len(self.calstars.get(ff_name, []))
                 print(f"  Detected {len(star_data)} stars (original: {original_count})")
 
@@ -6069,14 +6082,19 @@ class PlateTool(QtWidgets.QMainWindow):
 
                     if star_list:
                         ff_name_ret, x_arr, y_arr, amplitude, intensity, fwhm, background, snr, saturated_count = star_list
+
+                        # The S/N on the scale of the loaded CALSTARS file
+                        settings = (self.override_segment_radius, self.override_roundness_threshold,
+                            self.override_max_feature_ratio, self.override_gamma)
+                        snr, snr_version = self.redetectionSNR(snr, extra_info, settings)
+
                         # CALSTARS format: Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7)
                         star_data = list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))
                         self.star_detection_override_data[ff_name] = star_data
 
-                        # The settings of the star fit the stars were detected with
-                        self.star_detection_override_settings[ff_name] = (self.override_segment_radius,
-                            self.override_roundness_threshold, self.override_max_feature_ratio,
-                            self.override_gamma)
+                        # The settings of the star fit the stars were detected with, and the version of their S/N
+                        self.star_detection_override_settings[ff_name] = settings
+                        self.star_detection_override_snr_version[ff_name] = snr_version
                         
                         # Store candidate count in star data if needed, or handle separately. 
                         # For redetectAllImages, we usually just update the main status for the last one
@@ -8602,6 +8620,142 @@ class PlateTool(QtWidgets.QMainWindow):
         return self.calstarsStarFitSettings()
 
 
+    def calstarsSNRVersion(self):
+        """ The version of the S/N of the loaded CALSTARS file (CALSTARS.readCALSTARSSNRInfo), 1 if none was read.
+
+        Return:
+            [int] The version.
+        """
+
+        info = getattr(self, 'calstars_snr_info', None)
+
+        return info['version'] if info is not None else 1
+
+
+    def detectionsSNRVersion(self, ff_name):
+        """ The version of the S/N of the detected stars of an image: of its re-detection if the re-detections
+            are used and it has one, else of the loaded CALSTARS file.
+
+        Arguments:
+            ff_name: [str] Name of the FF file.
+
+        Return:
+            [int] The version.
+        """
+
+        # The re-detection of the image if it is used (re-detections of older states have the CCD equation)
+        if getattr(self, 'star_detection_override_enabled', False) \
+                and (ff_name in getattr(self, 'star_detection_override_data', {})):
+            return getattr(self, 'star_detection_override_snr_version', {}).get(ff_name, 1)
+
+        return self.calstarsSNRVersion()
+
+
+    def detectionsSNRCap(self, ff_name):
+        """ The cap of the S/N of the detected stars of an image, by their version (detectionsSNRVersion): the
+            stars at it are left out of the limiting magnitude.
+
+        Arguments:
+            ff_name: [str] Name of the FF file.
+
+        Return:
+            [float] The cap.
+        """
+
+        if self.detectionsSNRVersion(ff_name) >= CALSTARS.SNR_VERSION:
+            return CALSTARS.SNR_CAP_V2
+
+        return CALSTARS.SNR_CAP_V1
+
+
+    def redetectionNoiseFactor(self, settings):
+        """ The noise factor of the night for stars re-detected with the given settings of the star fit, for their
+            S/N against the sky on the scale of the loaded CALSTARS file: the factor of its header if the settings
+            are those of the CALSTARS, else measured on the FF files of the night like it
+            (ExtractStars.measureNightSkyNoise with these settings), once per settings and mask.
+
+        Arguments:
+            settings: [tuple] (segment_radius, roundness_threshold, max_feature_ratio, gamma) of the star fit.
+
+        Return:
+            [float] The factor (the one of the CALSTARS header if it could not be measured).
+        """
+
+        info = self.calstars_snr_info
+
+        # The settings of the CALSTARS: their factor
+        if tuple(settings) == tuple(self.calstarsStarFitSettings()):
+            return info['noise_factor']
+
+        # Measured once per settings and mask
+        mask_img = getattr(getattr(self, 'mask', None), 'img', None)
+        mask_key = None if mask_img is None else zlib.crc32(np.ascontiguousarray(mask_img).tobytes())
+        key = (tuple(settings), mask_key)
+        cache = getattr(self, '_redetection_noise_cache', None)
+        if cache is None:
+            cache = self._redetection_noise_cache = {}
+        if key in cache:
+            return cache[key]
+
+        # The noise of the night with these settings, on the FF files of the CALSTARS file
+        config = copy.copy(self.config)
+        config.segment_radius, config.roundness_threshold, config.max_feature_ratio, config.gamma = settings
+        if hasattr(self, 'status_bar'):
+            self.status_bar.showMessage("Measuring the noise of the night for the S/N of the re-detected stars...")
+            QtWidgets.QApplication.processEvents()
+        try:
+            noise = measureNightSkyNoise(self.dir_path, [[ff, stars] for ff, stars in self.calstars.items()],
+                config, flat_struct=getattr(self, 'flat_struct', None), dark=getattr(self, 'dark', None),
+                mask=getattr(self, 'mask', None))
+        except Exception as e:
+            print("  The noise of the night could not be measured: {:s}".format(repr(e)))
+            noise = None
+
+        # Without a measurement, the factor of the CALSTARS
+        if noise is None:
+            print("  The S/N of the re-detected stars uses the noise factor of the CALSTARS file")
+            factor = info['noise_factor']
+        else:
+            factor = noise['noise_factor']
+            print("  Noise factor of the night for the re-detection: {:.3f}".format(factor))
+        cache[key] = factor
+
+        return factor
+
+
+    def redetectionSNR(self, snr, extra_info, settings):
+        """ The S/N of re-detected stars on the scale of the loaded CALSTARS file, so that the detected stars of
+            all images have one scale (the best frame, the limiting magnitude): for a CALSTARS file with the S/N
+            against the sky, the S/N against the sky of the extraction (extra_info['snr_sky'] of extractStarsFF)
+            over the noise factor of the night for the settings (redetectionNoiseFactor), capped as in the file;
+            else the S/N of the CCD equation of the extraction.
+
+        Arguments:
+            snr: [array like] The S/N of the CCD equation of the extraction.
+            extra_info: [dict] The extra information of extractStarsFF.
+            settings: [tuple] (segment_radius, roundness_threshold, max_feature_ratio, gamma) of the star fit.
+
+        Return:
+            (snr, version): [tuple] The S/N (list) and its version (CALSTARS.SNR_VERSION or 1).
+        """
+
+        # An older CALSTARS file (or none): the S/N of the CCD equation, as in it
+        info = getattr(self, 'calstars_snr_info', None)
+        snr_sky = (extra_info or {}).get('snr_sky')
+        if (info is None) or (info['version'] < CALSTARS.SNR_VERSION) or (snr_sky is None) \
+                or (len(snr_sky) != len(snr)):
+            return list(snr), 1
+
+        # The S/N against the sky over the noise factor of the night (0 where the sky could not be measured, as
+        #   in the CALSTARS files), capped as in the file
+        factor = self.redetectionNoiseFactor(settings)
+        snr_sky = np.array(snr_sky, dtype=np.float64)
+        snr_v2 = np.where(np.isfinite(snr_sky), snr_sky/factor, 0.0)
+        snr_v2 = np.clip(snr_v2, 0.0, info['snr_cap'])
+
+        return list(snr_v2), CALSTARS.SNR_VERSION
+
+
     def calstarsSNRScoreFull(self):
         """ The mean S/N of a frame at which the S/N part of its score for the best frame is full, by the version
             of the S/N of the loaded CALSTARS file (AutoPlatepar.SNR_SCORE_FULL).
@@ -8610,10 +8764,7 @@ class PlateTool(QtWidgets.QMainWindow):
             [float] The mean S/N.
         """
 
-        info = getattr(self, 'calstars_snr_info', None)
-        version = info['version'] if info is not None else 1
-
-        return SNR_SCORE_FULL.get(version, SNR_SCORE_FULL[1])
+        return SNR_SCORE_FULL.get(self.calstarsSNRVersion(), SNR_SCORE_FULL[1])
 
 
     def calstarsSNRCap(self):
@@ -9140,7 +9291,8 @@ class PlateTool(QtWidgets.QMainWindow):
         self.limiting_mag_info = limitingMagnitude(
             predicted_mags, lm_snr, snr_targets=(5, 10),
             exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list,
-                                                      snr_cap=self.calstarsSNRCap()))
+                                                      snr_cap=self.detectionsSNRCap(
+                                                          convertFRNameToFF(self.img_handle.name()))))
 
         # Update the values in the platepar tab in the GUI
         self.tab.param_manager.updatePlatepar()
@@ -11344,6 +11496,12 @@ class PlateTool(QtWidgets.QMainWindow):
         # States saved before the settings of the re-detections were kept: the current override values are used
         if not hasattr(self, "star_detection_override_settings"):
             self.star_detection_override_settings = {}
+
+        # States saved before the version of the S/N of the re-detections was kept: they have the CCD equation
+        if not hasattr(self, "star_detection_override_snr_version"):
+            self.star_detection_override_snr_version = {}
+        if not hasattr(self, "_redetection_noise_cache"):
+            self._redetection_noise_cache = {}
 
         # If the paired stars are a list (old version), reset it to a new version where it's an object
         if isinstance(self.paired_stars, list):
@@ -14778,11 +14936,15 @@ class PlateTool(QtWidgets.QMainWindow):
         img_width = self.config.width
         img_height = self.config.height
 
-        # Merge star data: start with original CALSTARS, override per-image
-        # where re-detected data exists
+        # Merge star data: start with original CALSTARS, override per-image where re-detected data exists with
+        #   the S/N on the scale of the CALSTARS (re-detections of states saved before the S/N against the sky
+        #   have the S/N of the CCD equation, and their images keep the CALSTARS stars here)
         merged_calstars = dict(self.calstars) if has_calstars else {}
         if has_overrides:
-            merged_calstars.update(self.star_detection_override_data)
+            calstars_version = self.calstarsSNRVersion()
+            for ff_name, star_data in self.star_detection_override_data.items():
+                if self.star_detection_override_snr_version.get(ff_name, 1) == calstars_version:
+                    merged_calstars[ff_name] = star_data
 
         # Build set of available image filenames (basenames only), excluding placeholders
         available_images = set()
@@ -15816,6 +15978,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self.calstars_star_fit_settings = (self.config.segment_radius, self.config.roundness_threshold,
             self.config.max_feature_ratio, self.config.gamma)
 
+        # Which S/N they have is known once a file is read or written
+        self.calstars_snr_info = None
+
         # Find the CALSTARS file in the given folder
         calstars_file = None
         for cal_file in os.listdir(self.dir_path):
@@ -15845,6 +16010,12 @@ class PlateTool(QtWidgets.QMainWindow):
                 except Exception as e:
                     print("ERROR: Star extraction failed: {:s}".format(str(e)))
                     calstars_list = []
+
+                # Which S/N the written file has (its stars are those of calstars_list)
+                for cal_file in sorted(os.listdir(self.dir_path)):
+                    if ('CALSTARS' in cal_file) and ('.txt' in cal_file):
+                        self.calstars_snr_info = CALSTARS.readCALSTARSSNRInfo(self.dir_path, cal_file)
+                        break
 
 
         else:
