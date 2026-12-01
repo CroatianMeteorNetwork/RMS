@@ -1854,6 +1854,25 @@ def processIncompleteCaptures(config, upload_manager):
 
 
 
+def sleepUnlessStopped(seconds):
+    """ Sleep for the given time, but return within a second once Ctrl+C has set STOP_CAPTURE. The SIGINT
+        handler (breakHandler) only sets the flag, and time.sleep goes on after it, so a plain sleep would not
+        notice it.
+
+    Arguments:
+        seconds: [float] Time to sleep (s).
+    """
+
+    # Sleep in steps of up to a second, until the time is up or the capture is stopped
+    remaining = seconds
+    while (remaining > 0) and (not STOP_CAPTURE):
+
+        step = min(1.0, remaining)
+        time.sleep(step)
+        remaining -= step
+
+
+
 def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=None):
     """ Reboot the computer after the night was processed, waiting (up to 4 hours) while an upload is in
         progress or the reboot lock file exists.
@@ -1863,6 +1882,9 @@ def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=No
         during the wait. If no reboot happens (the reboot command fails, the retries run out or, in standard
         mode, the capture should start), it is stopped before returning, so the main loop never starts a
         second capture next to it.
+
+        Ctrl+C (STOP_CAPTURE) during the wait ends it within a second, without rebooting; the main loop then
+        exits.
 
     Arguments:
         config: [Config] Configuration object.
@@ -1875,10 +1897,15 @@ def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=No
     """
 
     log.info("Trying to reboot after processing in 30 seconds...")
-    time.sleep(30)
+    sleepUnlessStopped(30)
 
     # Try rebooting for 4 hours, stop if capture should run
     for reboot_try in range(4*60):
+
+        # Ctrl+C: no reboot, and the capture left running for it is stopped below
+        if STOP_CAPTURE:
+            log.info("Ctrl+C pressed while waiting to reboot, not rebooting")
+            break
 
         # Continuous mode: the daytime capture goes on while the reboot waits, but once the capture mode
         #   switcher turns to night mode there is no compressor for its frames, so it is stopped then
@@ -1910,6 +1937,11 @@ def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=No
 
             # Continuous mode: the capture only stops now, right before the reboot
             stopPendingCapture()
+
+            # Stopping the capture can take a minute, Ctrl+C during it must still prevent the reboot
+            if STOP_CAPTURE:
+                log.info("Ctrl+C pressed while stopping the capture, not rebooting")
+                break
 
             # Reboot the computer (script needs sudo privileges, works only on Linux)
             try:
@@ -1944,8 +1976,8 @@ def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=No
 
         else:
 
-            # Wait one more minute and try again to reboot
-            time.sleep(60)
+            # Wait one more minute and try again to reboot (less if Ctrl+C is pressed)
+            sleepUnlessStopped(60)
 
 
         ### Stop reboot tries if it's time to capture ###
@@ -2193,6 +2225,10 @@ if __name__ == "__main__":
         if ran_once and config.reboot_after_processing:
 
             tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=daytime_mode)
+
+            # Ctrl+C during the wait: exit without starting the capture again
+            if STOP_CAPTURE:
+                break
 
             # If reboot didn't happen in continuous capture mode, reset so capture resumes normally (the old
             #   capture was stopped by tryRebootAfterProcessing)
