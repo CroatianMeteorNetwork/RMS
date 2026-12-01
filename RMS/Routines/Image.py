@@ -1042,6 +1042,101 @@ def signalToNoise(source_intens, source_px_count, bg_median, bg_std):
 
 
 
+def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit_depth=8):
+    """ Compute the signal to noise ratio of stars against the measured noise of the sky pixels around them.
+
+        signalToNoise is the CCD equation in electrons, but the image is in counts of an averaged frame, so it
+        counts the background level and the star intensity as Poisson variances. On FF averages that makes the
+        S/N several times too low, by a factor which changes with the brightness of the sky and of the star.
+        Here the noise is the scatter of the sky pixels in an annulus around each star, summed over the star
+        area of the star extractor's S/N (the 3 sigma ellipse), so the S/N is proportional to the star
+        intensity. This is the S/N the limiting magnitude needs (see ApplyAstrometry.limitingMagnitude).
+
+    Arguments:
+        img: [ndarray] The image the intensities were measured on (rows, columns), e.g. the average pixel of an
+            FF file with the dark and the flat applied.
+        x_arr: [ndarray] X (column) image coordinates of the stars.
+        y_arr: [ndarray] Y (row) image coordinates of the stars.
+        intens_arr: [ndarray] Background subtracted intensities of the stars (sums of the gamma corrected
+            pixels, like IntensSum of CALSTARS).
+        fwhm_arr: [ndarray] FWHM of the stars (px). A star without a positive FWHM gets the median of the others.
+
+    Keyword arguments:
+        gamma: [float] Gamma of the camera. The sky pixels are gamma corrected like the stars by the extractor.
+        bit_depth: [int] Bit depth of the image, for the white point of the gamma correction.
+
+    Return:
+        snr_arr: [ndarray] Signal to noise ratio per star, NaN where the noise could not be measured.
+    """
+
+    img = np.asarray(img)
+    x_arr = np.atleast_1d(np.array(x_arr, dtype=np.float64))
+    y_arr = np.atleast_1d(np.array(y_arr, dtype=np.float64))
+    intens_arr = np.atleast_1d(np.array(intens_arr, dtype=np.float64))
+    fwhm_arr = np.atleast_1d(np.array(fwhm_arr, dtype=np.float64))
+
+    snr_arr = np.full(len(x_arr), np.nan)
+
+    # Give the stars without a valid FWHM the median FWHM of the others
+    fwhm_valid = np.isfinite(fwhm_arr) & (fwhm_arr > 0)
+    if not np.any(fwhm_valid):
+        return snr_arr
+    fwhm_arr = np.where(fwhm_valid, fwhm_arr, np.median(fwhm_arr[fwhm_valid]))
+
+    # White point of the gamma correction, as in the star extractor
+    gamma_wp = 2**effectiveBitDepth(img, bit_depth) - 1
+
+    nrows, ncols = img.shape
+
+    for i, (x, y, intens, fwhm) in enumerate(zip(x_arr, y_arr, intens_arr, fwhm_arr)):
+
+        # Skip the stars without a position or an intensity
+        if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(intens)):
+            continue
+
+        # The annulus with the sky around the star: from 3 FWHM (at least 5 px) out, 5 px wide
+        r_inner = max(3*fwhm, 5.0)
+        r_outer = r_inner + 5.0
+
+        # Cut out the square around the annulus
+        x_min = max(int(np.floor(x - r_outer)), 0)
+        x_max = min(int(np.ceil(x + r_outer)) + 1, ncols)
+        y_min = max(int(np.floor(y - r_outer)), 0)
+        y_max = min(int(np.ceil(y + r_outer)) + 1, nrows)
+        if (x_min >= x_max) or (y_min >= y_max):
+            continue
+
+        # Gamma correct the sky pixels like the star pixels
+        cutout = gammaCorrectionImage(img[y_min:y_max, x_min:x_max].astype(np.float32), gamma, wp=gamma_wp,
+                                      out_type=np.float32)
+
+        # Take the pixels of the annulus (pixel centres at integer coordinates, as the star positions)
+        y_ind, x_ind = np.indices(cutout.shape)
+        dist = np.hypot(x_ind + x_min - x, y_ind + y_min - y)
+        sky = cutout[(dist >= r_inner) & (dist < r_outer)].astype(np.float64)
+
+        # Leave out other stars and hot pixels in the annulus: 3 sigma clipping around the median
+        for _ in range(3):
+            if len(sky) < 10:
+                break
+            sky = sky[np.abs(sky - np.median(sky)) <= 3*np.std(sky)]
+
+        # Too few sky pixels (e.g. at the image edge) or no scatter: the noise is unknown
+        if len(sky) < 10:
+            continue
+        noise = np.std(sky)
+        if noise <= 0:
+            continue
+
+        # The noise of the sum over the star area of the extractor's S/N (the 3 sigma ellipse)
+        sigma = fwhm/2.355
+        star_px_area = np.pi*(3*sigma)**2
+        snr_arr[i] = intens/(noise*np.sqrt(star_px_area))
+
+    return snr_arr
+
+
+
 if __name__ == "__main__":
 
     import time

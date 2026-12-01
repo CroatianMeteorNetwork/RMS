@@ -268,9 +268,10 @@ def limitingMagnitudeExcludeMask(snr_arr, saturated=None):
     """ Flag the stars whose S/N does not follow their flux, to leave them out of the limiting magnitude fit.
 
         The S/N saved in the CALSTARS files is capped at CALSTARS_SNR_CAP, so the brightest stars all have the
-        same S/N, and the flux of saturated stars is clipped. Both flatten the log10(S/N) vs magnitude line at
-        the bright end. SkyFit2 and the calibration report use the same exclusion, so they report the same
-        limiting magnitude for the same stars.
+        same S/N, and the flux of saturated stars is clipped and their measured size grows. The S/N and the
+        magnitude of these stars do not follow each other like those of the other stars. SkyFit2 and the
+        calibration report use the same exclusion, so they report the same limiting magnitude for the same
+        stars.
 
     Arguments:
         snr_arr: [ndarray] Signal-to-noise ratio per star.
@@ -295,14 +296,20 @@ def limitingMagnitudeExcludeMask(snr_arr, saturated=None):
 
 
 def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
-    """ Fit log10(S/N) = a*mag + b and return limiting magnitudes at given S/N targets.
+    """ Compute the limiting magnitudes at given S/N targets from the magnitudes and the S/N of stars.
 
-        Physical basis: in the background-limited regime S/N is proportional to flux and
-        flux = 10**(-0.4*mag), so log10(S/N) is linear in magnitude.
+        With the S/N against the noise of the sky (Image.backgroundLimitedSNR), the S/N is proportional to the
+        flux, flux = 10**(-0.4*mag), so log10(S/N) = -0.4*mag + b, with the slope set by physics. Every star
+        gives the magnitude a star like it would have at the target S/N, mag + 2.5*log10(S/N/target), and the
+        limiting magnitude is the median of these. The slope is not fitted: the stars span only a few
+        magnitudes and their S/N scatters with the noise and the star size, so a fitted slope comes out too
+        flat, and the target S/N, which lies at or beyond the faintest stars, then lands far too bright.
 
     Arguments:
         mags: [ndarray] Apparent (vignetting + extinction corrected) magnitudes per star.
-        snr_arr: [ndarray] Signal-to-noise ratio per star.
+        snr_arr: [ndarray] Signal-to-noise ratio per star, against the noise of the sky (see
+            Image.backgroundLimitedSNR; the S/N of the CALSTARS files counts the background level as noise
+            and is too low).
 
     Keyword arguments:
         snr_targets: [tuple] S/N values at which to report the limiting magnitude.
@@ -310,9 +317,10 @@ def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
             limitingMagnitudeExcludeMask).
 
     Return:
-        [dict] or None if the fit cannot be performed. Keys:
-            'slope', 'intercept' : fit coefficients a, b (log10(S/N) = a*mag + b)
-            'r2'                 : coefficient of determination
+        [dict] or None if there are fewer than 3 usable stars. Keys:
+            'slope', 'intercept' : coefficients a, b of log10(S/N) = a*mag + b (a = -0.4)
+            'scatter'            : robust standard deviation of the limiting magnitudes of the single stars
+            'n_stars'            : number of stars used
             'lm'                 : dict {snr_target: limiting_magnitude}
             'eqn_str'            : multi-line annotation string for the plot
     """
@@ -327,38 +335,29 @@ def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
     if exclude_mask is not None:
         mask &= ~np.array(exclude_mask, dtype=bool)
 
-    # Need at least 3 stars for a meaningful fit
-    if np.sum(mask) < 3:
+    # Need at least 3 stars for a meaningful estimate
+    n_stars = int(np.sum(mask))
+    if n_stars < 3:
         return None
 
-    mags_fit = mags[mask]
-    log_snr = np.log10(snr_arr[mask])
+    # The magnitude at which each star would have S/N = 1, i.e. the intercept of its line with the slope -0.4
+    #   in magnitudes
+    slope = -0.4
+    mag_snr1 = mags[mask] + 2.5*np.log10(snr_arr[mask])
 
-    # Fit a line: log10(S/N) = a*mag + b
-    a, b = np.polyfit(mags_fit, log_snr, 1)
+    # The median over the stars, and the scatter of the single stars (scaled median absolute deviation)
+    d = np.median(mag_snr1)
+    scatter = 1.4826*np.median(np.abs(mag_snr1 - d))
 
-    # A non-negative slope is unphysical (fainter stars must have lower S/N) and makes the
-    # limiting magnitude inversion meaningless
-    if a >= 0:
-        return None
+    # The limiting magnitude at the target S/N: LM = d - 2.5*log10(S/N)
+    lm = {target: d - 2.5*np.log10(target) for target in snr_targets}
 
-    # Coefficient of determination
-    log_snr_pred = a*mags_fit + b
-    ss_res = np.sum((log_snr - log_snr_pred)**2)
-    ss_tot = np.sum((log_snr - np.mean(log_snr))**2)
-    r2 = 1.0 - ss_res/ss_tot if ss_tot > 0 else 0.0
-
-    # Invert the model so the limiting magnitude is expressed directly as a function of S/N:
-    # LM = (1/a)*log10(S/N) - b/a
-    c = 1.0/a
-    d = -b/a
-    lm = {target: c*np.log10(target) + d for target in snr_targets}
-
-    eqn_str = "LM = {:.3f} log10(S/N) + {:.2f} (R2={:.2f})".format(c, d, r2)
+    eqn_str = "LM = {:.2f} - 2.5 log10(S/N) ({:d} stars, scatter {:.2f} mag)".format(d, n_stars, scatter)
     for target in snr_targets:
         eqn_str += "\nLM = {:.2f} mag @ S/N = {:g}".format(lm[target], target)
 
-    return {'slope': a, 'intercept': b, 'r2': r2, 'lm': lm, 'eqn_str': eqn_str}
+    return {'slope': slope, 'intercept': -slope*d, 'scatter': scatter, 'n_stars': n_stars, 'lm': lm,
+            'eqn_str': eqn_str}
 
 
 

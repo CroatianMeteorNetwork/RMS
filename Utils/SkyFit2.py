@@ -620,7 +620,7 @@ from RMS.Routines.SkyFitHelp import shortcutsTopicId
 from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
-from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
+from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, backgroundLimitedSNR, gammaCorrectionImage, adjustLevels, saveImage, loadImage
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
 from RMS.Routines import RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
@@ -8485,6 +8485,32 @@ class PlateTool(QtWidgets.QMainWindow):
         self.geo_markers2.setSize(self.geoMarkerSizeZoom())
 
 
+    def limitingMagnitudeImage(self):
+        """ The image the star intensities are measured on, for the noise of the limiting magnitude.
+
+            As in centroid: in the SkyFit mode the average pixel of the FF file with the dark and the flat,
+            otherwise the current image.
+
+        Return:
+            [ndarray] The image (rows, columns).
+        """
+
+        # The average pixel of the FF file with the dark and the flat (transposed, as the image data)
+        if (self.mode == 'skyfit') and hasattr(self.img_handle, 'ff') and (self.img_handle.ff is not None):
+            img_data = self.img_handle.ff.avepixel.T
+            if self.dark is not None:
+                img_data = applyDark(img_data, self.dark)
+            if self.flat_struct is not None:
+                img_data = applyFlat(img_data, self.flat_struct)
+
+        # The current image otherwise
+        else:
+            img_data = self.img.data
+
+        # The image data are stored as (x, y), return them as (rows, columns)
+        return img_data.T
+
+
     def photometry(self, show_plot=False, force_update=False):
         """
         Perform the photometry on selected stars. Updates residual text above and below picked stars
@@ -8519,6 +8545,7 @@ class PlateTool(QtWidgets.QMainWindow):
         elevation_list = []
         snr_list = []
         saturation_list = []
+        fwhm_list = []
         variable_star_list = []  # Track highly variable stars to exclude from photometry
 
         for paired_star in self.paired_stars.allCoords():
@@ -8541,6 +8568,7 @@ class PlateTool(QtWidgets.QMainWindow):
             catalog_mags.append(star_mag)
             snr_list.append(snr)
             saturation_list.append(saturated)
+            fwhm_list.append(fwhm)
 
             # Check if this is a highly variable star that should be excluded from photometry
             is_variable = False
@@ -8631,13 +8659,18 @@ class PlateTool(QtWidgets.QMainWindow):
         self.platepar.mag_lev_stddev = self.photom_fit_stddev
         self.platepar.vignetting_coeff = vignetting_coeff
 
-        # Fit the limiting magnitude model: log10(S/N) vs the calibrated (vignetting + extinction
-        # corrected) apparent magnitude. The predicted magnitude per star equals the catalog
-        # magnitude minus the fit residual. The stars at the S/N cap of the CALSTARS files and the
-        # saturated ones are excluded (their S/N does not follow the flux), as in the calibration report
+        # Compute the limiting magnitude from the calibrated (vignetting + extinction corrected) apparent
+        # magnitudes, as in the calibration report. The predicted magnitude per star equals the catalog
+        # magnitude minus the fit residual. The S/N is measured against the noise of the sky around each
+        # star (the S/N of the CALSTARS files and of the picks counts the background level as noise). The
+        # stars at the S/N cap of the CALSTARS files and the saturated ones are excluded, as in the report
         predicted_mags = np.array(catalog_mags) - np.array(self.photom_fit_resids)
+        star_coords_arr = np.array(star_coords)
+        lm_snr = backgroundLimitedSNR(self.limitingMagnitudeImage(), star_coords_arr[:, 0],
+                                      star_coords_arr[:, 1], px_intens_list, fwhm_list,
+                                      gamma=self.config.gamma, bit_depth=self.config.bit_depth)
         self.limiting_mag_info = limitingMagnitude(
-            predicted_mags, np.array(snr_list), snr_targets=(5, 10),
+            predicted_mags, lm_snr, snr_targets=(5, 10),
             exclude_mask=limitingMagnitudeExcludeMask(snr_list, saturated=saturation_list))
 
         # Update the values in the platepar tab in the GUI
