@@ -67,6 +67,12 @@ def _makeAutoFitTool(skyfit2, pp):
         getInitialParamsAstrometryNet = PlateTool.getInitialParamsAstrometryNet
         runInBackground = PlateTool.runInBackground
 
+        # The automatic pairs keep that they are measured by the extractor, with the settings of the star fit
+        tagDetectedStarPair = PlateTool.tagDetectedStarPair
+
+        def activeStarFitSettings(self):
+            return (4, 0.5, 0.8, 1.0)
+
     pt = _StubTool()
     pt.platepar = pp
     pt.fit_only_pointing = True
