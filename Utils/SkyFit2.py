@@ -612,7 +612,7 @@ from RMS.Formats.FrameTimes import findCaptureTimeSources, parseCaptureVideoName
 from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo, timesToFrames, writtenFPS
 from RMS.Formats import StarCatalog
 from RMS.Pickling import loadPickle, savePickle
-from RMS.Math import angularSeparation, RMSD, vectNorm
+from RMS.Math import angularSeparation, angularSeparationDeg, RMSD, vectNorm
 from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
@@ -652,6 +652,16 @@ except Exception as e:
 # Smallest max_stars a config save is allowed to write. Tuning for interactive work can settle on
 #   far fewer stars than the nightly processing needs.
 MIN_CONFIG_MAX_STARS = 800
+
+# Largest time difference (s) between the saved matched pairs and the current image accepted without a warning
+#   (the sky turns by 15 arcsec in 1 s)
+PAIRS_TIME_TOLERANCE = 1.0
+
+# Largest separation (deg) of a saved matched pair from its star in the loaded catalog (as in the band ratio fit)
+PAIRS_CATALOG_MATCH_RADIUS = 0.01
+
+# Length of the sidereal day (s)
+SIDEREAL_DAY_S = 86164.0905
 
 
 ##############################################################################################################
@@ -10498,7 +10508,10 @@ class PlateTool(QtWidgets.QMainWindow):
             A solar system body saved without the catalog_frame marker (a version 1 file, or a pair written
             into a newer file by an older SkyFit2) holds the apparent direction, which a plate that models the
             aberration would aberrate a second time (up to 20.5 arcsec). The aberration is taken out of it at
-            the time of its image (see savePairs). Star pairs are loaded as saved.
+            the time of its image (see savePairs).
+
+            The stars are looked up in the loaded catalog again (see _lookupCatalogStar), and a warning is shown
+            when the pairs were saved at another time of the image than the current one.
         """
 
         path = self._pairsFilePath()
@@ -10524,16 +10537,40 @@ class PlateTool(QtWidgets.QMainWindow):
                         title="Load pairs", message_type="warning")
             return
 
+        # The time of the current image
+        try:
+            current_jd = date2JD(*self.img_handle.currentTime())
+        except Exception:
+            current_jd = None
+
         # The time of the image the pairs were saved for, else the time of the current image (the same image)
         jd = images[key].get('jd')
         if jd is None:
-            try:
-                jd = date2JD(*self.img_handle.currentTime())
-            except Exception:
-                jd = None
+            jd = current_jd
+
+        # Warn if the pairs were saved at another time of the image (e.g. other frame times or another fps). The
+        #   catalog stars are placed at the time of the current image, so the saved picks are then off by the
+        #   rotation of the sky in the time difference
+        elif current_jd is not None:
+
+            time_diff = abs(current_jd - jd)*86400
+
+            if time_diff > PAIRS_TIME_TOLERANCE:
+
+                # Sky rotation in the time difference (arcmin, the largest on the celestial equator)
+                sky_rotation = 60*360*time_diff/SIDEREAL_DAY_S
+
+                warning = ("The matched pairs were saved for an image time {:.1f} s away from the time of the "
+                    "current image.\n\nThe catalog stars are placed at the current image time, so the saved picks "
+                    "can be off by up to {:.1f} arcmin of sky rotation. The pairs are loaded anyway: check that "
+                    "they line up with the stars before fitting.".format(time_diff, sky_rotation))
+
+                print("WARNING: " + warning.replace("\n\n", " "))
+                qmessagebox(message=warning, title="Load pairs", message_type="warning")
 
         new_pairs = PairedStars()
         n_converted = 0
+        n_not_found = 0
         for p in images[key].get('pairs', []):
 
             # A solar system body is restored in the catalog frame, its apparent direction converted at the
@@ -10556,9 +10593,14 @@ class PlateTool(QtWidgets.QMainWindow):
                 star = PlanetPoint(p.get('name', 'Planet'), ra, dec, p['mag'])
                 star.catalog_frame = catalog_frame
 
-            # Catalog stars as saved
+            # Catalog stars are looked up in the loaded catalog again, so they get its current magnitude (e.g.
+            #   after a band ratio change). A star not in the loaded catalog (e.g. a fainter limiting magnitude)
+            #   keeps the saved values
             else:
-                star = CatalogStar(p['ra'], p['dec'], p['mag'])
+                star = self._lookupCatalogStar(p['ra'], p['dec'])
+                if star is None:
+                    star = CatalogStar(p['ra'], p['dec'], p['mag'])
+                    n_not_found += 1
 
             new_pairs.addPair(p['x'], p['y'], p['fwhm'], p['intens_acc'], star,
                               snr=p.get('snr', 0), saturated=p.get('saturated', False))
@@ -10569,8 +10611,42 @@ class PlateTool(QtWidgets.QMainWindow):
         msg = "Loaded {} matched pairs for '{}'".format(len(new_pairs), key)
         if n_converted:
             msg += " ({} solar system bodies converted to the catalog frame)".format(n_converted)
+        if n_not_found:
+            msg += " ({} stars not in the loaded catalog, kept as saved)".format(n_not_found)
         print(msg)
         self.status_bar.showMessage(msg)
+
+
+    def _lookupCatalogStar(self, ra, dec, max_sep=PAIRS_CATALOG_MATCH_RADIUS):
+        """ Find the star of the loaded catalog nearest to the given coordinates.
+
+        Arguments:
+            ra: [float] Right ascension (deg).
+            dec: [float] Declination (deg).
+
+        Keyword arguments:
+            max_sep: [float] Largest accepted separation (deg).
+
+        Return:
+            star: [CatalogStar] The catalog star with its values from the loaded catalog, None if no star of the
+                loaded catalog is within max_sep.
+        """
+
+        # No catalog loaded
+        catalog = getattr(self, 'catalog_stars', None)
+        if (catalog is None) or (len(catalog) == 0):
+            return None
+
+        # Nearest star of the loaded catalog
+        sep = angularSeparationDeg(ra, dec, catalog[:, 0], catalog[:, 1])
+        idx = int(np.argmin(sep))
+
+        # Not close enough to be the same star
+        if sep[idx] > max_sep:
+            return None
+
+        # The star with its RA, Dec and magnitude in the loaded catalog
+        return CatalogStar(float(catalog[idx, 0]), float(catalog[idx, 1]), float(catalog[idx, 2]))
 
 
     def pairsHint(self):

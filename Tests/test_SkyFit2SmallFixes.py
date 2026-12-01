@@ -2,13 +2,17 @@
 
 - The mask brush had an undo (CTRL + Z on the Mask tab) but no redo, and CTRL + SHIFT + Z on the Mask tab reset the
   distortion and fitted the plate. It is now the brush redo, with a redo history that a new stroke clears.
+- Load matched pairs gave no warning when the pairs were saved at another time of the image than the current one,
+  and rebuilt the catalog stars from the saved values, so e.g. a band ratio change since the save was not applied to
+  their magnitudes.
 
-The mask editor tests run on a stand-in with the mask methods of PlateTool and no GUI. The keyboard tests run
+The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
 """
 
 from __future__ import print_function, division, absolute_import
 
+import json
 import os
 import shutil
 import tarfile
@@ -370,3 +374,120 @@ def testKeyboardReferenceListsTheMaskKeys():
 
     assert "On the Mask tab" in page
     assert "Redo the undone brush stroke" in page
+
+
+###################################################################################################
+# LOAD MATCHED PAIRS
+###################################################################################################
+
+# Time of the current image in the pairs tests (Y, M, D, h, m, s, ms)
+PAIRS_IMAGE_TIME = (2021, 10, 6, 23, 30, 0, 0)
+
+
+@pytest.fixture
+def pairsLoader(skyfit2, tmp_path, monkeypatch):
+    """ A stand-in with the matched pairs loading of PlateTool and no GUI. The warnings shown are noted in
+        pt.messages. """
+
+    PlateTool = skyfit2.PlateTool
+
+    # The pairs file of the data folder
+    pairs_path = str(tmp_path/"skyfit_matched_pairs.json")
+
+    # The pairs loading under test, taken from PlateTool
+    class PairsLoader(object):
+        loadPairs = PlateTool.loadPairs
+
+        # The catalog lookup, if PlateTool has it
+        if hasattr(PlateTool, '_lookupCatalogStar'):
+            _lookupCatalogStar = PlateTool._lookupCatalogStar
+
+        def _pairsFilePath(self):
+            return pairs_path
+
+        def _currentImageKey(self):
+            return "FF_XX0001_20211006_233000_000_0000000.fits"
+
+        # The GUI updates are not needed
+        def updatePairedStars(self):
+            return None
+
+    pt = PairsLoader()
+    pt.pairs_path = pairs_path
+    pt.img_handle = SimpleNamespace(currentTime=lambda: PAIRS_IMAGE_TIME)
+    pt.status_bar = SimpleNamespace(showMessage=lambda msg: None)
+    pt.paired_stars = None
+
+    # The loaded catalog: RA, Dec (deg) and magnitude
+    pt.catalog_stars = np.array([[100.0, 20.0, 3.4], [101.0, 21.0, 4.0]])
+
+    # Note the warnings instead of showing them
+    pt.messages = []
+    monkeypatch.setattr(skyfit2, "qmessagebox", lambda *a, **k: pt.messages.append(k.get('message', a)))
+
+    return pt
+
+
+def writePairs(pt, jd, pairs):
+    """ Write the pairs file of the stand-in with the pairs of its current image.
+
+    Arguments:
+        pt: [PairsLoader] The stand-in.
+        jd: [float] Julian date the pairs were saved for.
+        pairs: [list] (ra, dec, mag) of the catalog stars of the pairs.
+    """
+
+    entries = []
+    for i, (ra, dec, mag) in enumerate(pairs):
+        entries.append({'x': 100.0 + 10*i, 'y': 50.0, 'fwhm': 2.0, 'intens_acc': 1000.0, 'snr': 20.0,
+                        'saturated': False, 'ra': ra, 'dec': dec, 'mag': mag, 'type': 'star'})
+
+    data = {'format': 'skyfit_matched_pairs', 'version': 2,
+            'images': {pt._currentImageKey(): {'jd': jd, 'pairs': entries}}}
+
+    with open(pt.pairs_path, 'w') as f:
+        json.dump(data, f)
+
+
+def testLoadPairsWarnsOnAnotherImageTime(skyfit2, pairsLoader):
+    """ Loading pairs saved at another time of the image than the current one warns, pairs saved at the time of the
+        current image don't. """
+
+    pt = pairsLoader
+    jd = skyfit2.date2JD(*PAIRS_IMAGE_TIME)
+
+    # Saved at the time of the current image: no warning
+    writePairs(pt, jd, [(100.0, 20.0, 3.4)])
+    pt.loadPairs()
+
+    assert pt.messages == []
+    assert len(pt.paired_stars) == 1
+
+    # Saved 30 s earlier: a warning, and the pairs are still loaded
+    writePairs(pt, jd - 30/86400.0, [(100.0, 20.0, 3.4)])
+    pt.loadPairs()
+
+    assert len(pt.messages) == 1
+    assert "30.0 s" in pt.messages[0]
+    assert len(pt.paired_stars) == 1
+
+
+def testLoadPairsLooksStarsUpInTheCatalog(skyfit2, pairsLoader):
+    """ The stars of the loaded pairs come from the loaded catalog (e.g. its current magnitude), and a star which
+        is not in the loaded catalog keeps its saved values. """
+
+    pt = pairsLoader
+    jd = skyfit2.date2JD(*PAIRS_IMAGE_TIME)
+
+    # A star of the catalog saved with another magnitude (e.g. before a band ratio change) and a slightly
+    #   different position, and a star which is not in the loaded catalog
+    writePairs(pt, jd, [(100.0 + 1e-4, 20.0, 3.0), (150.0, -10.0, 6.5)])
+    pt.loadPairs()
+
+    stars = [pair[4] for pair in pt.paired_stars.paired_stars]
+
+    # The catalog star with its values from the loaded catalog
+    assert stars[0].coords() == (100.0, 20.0, 3.4)
+
+    # The star which is not in the loaded catalog as saved
+    assert stars[1].coords() == (150.0, -10.0, 6.5)
