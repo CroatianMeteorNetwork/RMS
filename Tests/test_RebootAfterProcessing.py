@@ -233,6 +233,24 @@ def testCtrlCBeforeTheFirstTryDoesNotReboot(station):
     assert st.events == [(0.25, 'capture stopped')]
 
 
+def testCtrlCWhileStoppingTheCaptureDoesNotReboot(station):
+    """ Ctrl+C while the capture is being stopped right before the reboot (stopping it can take a minute): no
+        reboot. """
+
+    st = station()
+
+    # Ctrl+C arrives during the stop of the capture
+    stop = st.stopCapture
+    def stopCaptureWithCtrlC():
+        sc.breakHandler(None, None)
+        return stop()
+    st.stopCapture = stopCaptureWithCtrlC
+
+    runRebootLoop(st)
+
+    assert [event for _, event in st.events] == ['capture stopped']
+
+
 def testCtrlCInStandardMode(station, monkeypatch):
     """ Ctrl+C while the reboot waits in standard mode (no capture left running): the wait ends within a second,
         without a reboot, long before the capture start. """

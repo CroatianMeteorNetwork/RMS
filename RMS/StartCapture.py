@@ -1938,6 +1938,11 @@ def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=No
             # Continuous mode: the capture only stops now, right before the reboot
             stopPendingCapture()
 
+            # Stopping the capture can take a minute, Ctrl+C during it must still prevent the reboot
+            if STOP_CAPTURE:
+                log.info("Ctrl+C pressed while stopping the capture, not rebooting")
+                break
+
             # Reboot the computer (script needs sudo privileges, works only on Linux)
             try:
                 exit_status = os.system('sudo shutdown -r now')
