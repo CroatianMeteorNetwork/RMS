@@ -8531,6 +8531,27 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.config.gamma)
 
 
+    def limitingMagnitudeMaskKey(self, img):
+        """ The part of the cache keys of the limiting magnitude noise which identifies the mask: the noise is
+            measured away from the masked pixels, if the mask is of the size of the image.
+
+        Arguments:
+            img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
+
+        Return:
+            [tuple or None] The shape and the checksum of the mask, None without a mask the noise measurement
+                would use.
+        """
+
+        # The mask image, which the noise measurement uses only if it is of the size of the image
+        mask_img = getattr(getattr(self, 'mask', None), 'img', None)
+        if (mask_img is None) or (np.shape(mask_img) != img.shape):
+            return None
+
+        # Its shape and a checksum of its pixels
+        return (mask_img.shape, zlib.crc32(np.ascontiguousarray(mask_img).tobytes()))
+
+
     def limitingMagnitudeNoiseFactor(self, img, fwhm):
         """ The factor by which the star extractor's intensity on the image is noisier than white noise, for the
             S/N of the limiting magnitude (SkyNoise.extractorNoiseFactor).
@@ -8546,13 +8567,12 @@ class PlateTool(QtWidgets.QMainWindow):
             [float] The factor, NaN if it could not be measured.
         """
 
-        # The image, the star size and the settings of the star fit identify the factor, which is kept until
-        #   one of them changes
-        #   one of them changes. The settings are those the detected stars were measured with, so the test stars
-        #   are measured like them
+        # The image, the mask (it limits the places of the test stars), the star size and the settings of the
+        #   star fit identify the factor, which is kept until one of them changes. The settings are those the
+        #   detected stars were measured with, so the test stars are measured like them
         segment_radius, roundness_threshold, max_feature_ratio, gamma = self.activeStarFitSettings()
-        key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), round(float(fwhm), 2),
-               segment_radius, roundness_threshold, max_feature_ratio, gamma)
+        key = (img.shape, zlib.crc32(np.ascontiguousarray(img).tobytes()), self.limitingMagnitudeMaskKey(img),
+               round(float(fwhm), 2), segment_radius, roundness_threshold, max_feature_ratio, gamma)
         cache = getattr(self, '_lm_noise_factor_cache', None)
         if (cache is not None) and (cache[0] == key):
             return cache[1]
