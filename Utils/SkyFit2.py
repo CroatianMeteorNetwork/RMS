@@ -8587,10 +8587,19 @@ class PlateTool(QtWidgets.QMainWindow):
             base_size = 10.0
 
         else:
+            # Aspect (height/width) of the displayed image. The image may have another size than the frame
+            #   size in the config (e.g. images of another camera), so the config is only used before an
+            #   image is loaded. The image data is indexed as (x, y)
+            img_data = getattr(self.img, 'data', None)
+            if (img_data is not None) and (img_data.shape[0] > 0):
+                aspect = img_data.shape[1]/img_data.shape[0]
+            else:
+                aspect = self.config.height/self.config.width
+
             # Height of the displayed image in screen pixels. The view is aspect locked, so the image
             #   is constrained by whichever frame dimension runs out first - only using the frame
             #   height would rescale the markers when the window is resized in the other direction.
-            image_height = min(frame_height, frame_width*self.config.height/self.config.width)
+            image_height = min(frame_height, frame_width*aspect)
 
             # The reference look is 10 px on a 650 px tall image, clamped so the markers stay visible
             #   on tiny windows and don't become unwieldy on very large ones

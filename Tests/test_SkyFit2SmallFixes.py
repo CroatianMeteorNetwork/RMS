@@ -9,6 +9,7 @@
 - The mouse release position was read with QMouseEvent.pos(), which Qt6 deprecates in favour of position().
 - A held key was tracked once per auto-repeated press but untracked by one release, so e.g. a released 0 key still
   counted as held for the manual reduction clicks.
+- The geo point marker size used the aspect of the frame size in the config instead of the displayed image.
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -623,3 +624,31 @@ def testAutoRepeatedKeyIsUntrackedOnRelease(plateTool, monkeypatch):
     pt.keyReleaseEvent(QtGui.QKeyEvent(QtCore.QEvent.Type.KeyRelease, QtCore.Qt.Key.Key_0, no_modifier))
 
     assert QtCore.Qt.Key.Key_0 not in pt.keys_pressed
+
+
+###################################################################################################
+# GEO POINT MARKERS
+###################################################################################################
+
+def testGeoMarkerSizeUsesTheImageAspect(skyfit2):
+    """ The geo point marker size follows the displayed image, not the frame size in the config. """
+
+    PlateTool = skyfit2.PlateTool
+
+    # The marker size under test, taken from PlateTool
+    class MarkerSizer(object):
+        geoMarkerSize = PlateTool.geoMarkerSize
+
+    # A square image shown in a 1000 x 650 px frame, with a 16:9 frame size in the config
+    pt = MarkerSizer()
+    pt.geo_marker_scale = 1.0
+    pt.config = SimpleNamespace(width=1280, height=720)
+    pt.img_frame = SimpleNamespace(width=lambda: 1000, height=lambda: 650)
+    pt.img = SimpleNamespace(data=np.zeros((720, 720), dtype=np.uint8))
+
+    # The square image is 650 px tall on the screen, which gives the reference size of 10 px
+    assert pt.geoMarkerSize() == pytest.approx(10.0)
+
+    # Before an image is loaded, the config aspect is used: the image would be 562.5 px tall
+    pt.img = SimpleNamespace(data=None)
+    assert pt.geoMarkerSize() == pytest.approx(562.5/65.0)
