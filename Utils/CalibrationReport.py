@@ -515,7 +515,8 @@ def generateCalibrationReport(config, night_dir_path, match_radius=2.0, platepar
 
         # Measure the S/N against the noise the extractor's intensity has on empty sky, on the average image with
         #   the dark and the flat of the star extraction (the S/N of the CALSTARS file counts the background
-        #   level as noise). The noise is measured away from all stars of the image and from the mask
+        #   level as noise). The noise is measured away from all stars of the image and from the mask, with test
+        #   stars put into the average pixel before the dark and the flat, as the light of real stars
         lm_mask, lm_dark, lm_flat_struct = loadImageCalibration(night_dir_path, config, dtype=ff.avepixel.dtype)
         lm_img = ff.avepixel
         if lm_dark is not None:
@@ -527,7 +528,7 @@ def generateCalibrationReport(config, night_dir_path, match_radius=2.0, platepar
             image_stars[:, 4], gamma=config.gamma, bit_depth=config.bit_depth,
             segment_radius=config.segment_radius, roundness_threshold=config.roundness_threshold,
             max_feature_ratio=config.max_feature_ratio, mask=lm_mask, x_avoid=all_stars[:, 1],
-            y_avoid=all_stars[:, 0])
+            y_avoid=all_stars[:, 0], raw_img=ff.avepixel, dark=lm_dark, flat_struct=lm_flat_struct)
 
         # Leave out the stars at the S/N cap of the CALSTARS file and the saturated ones (number of saturated
         #   pixels in column 7), as SkyFit2 does

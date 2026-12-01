@@ -259,8 +259,67 @@ def emptySkyNoise(img, measure, margin, x_avoid=None, y_avoid=None, mask=None, n
 
 
 
+def _pixelGaussian(shape, x, y, sigma):
+    """ A Gaussian of unit volume integrated over the pixels (pixel centres at integer coordinates), as the light of
+        a star falls on the pixels.
+
+    Arguments:
+        shape: [tuple] (rows, columns) of the cut-out.
+        x: [float] X (column) coordinate of the centre in the cut-out.
+        y: [float] Y (row) coordinate of the centre in the cut-out.
+        sigma: [float] Gaussian sigma (px).
+
+    Return:
+        [ndarray] The fraction of the light in every pixel.
+    """
+
+    from scipy.special import erf
+
+    # The fractions between the pixel edges along each axis
+    x_edges = np.arange(shape[1] + 1) - 0.5
+    y_edges = np.arange(shape[0] + 1) - 0.5
+    x_frac = 0.5*np.diff(erf((x_edges - x)/(math.sqrt(2)*sigma)))
+    y_frac = 0.5*np.diff(erf((y_edges - y)/(math.sqrt(2)*sigma)))
+
+    return np.outer(y_frac, x_frac)
+
+
+
+def detectionStart(img, x, y, search_radius=2):
+    """ The position from which the star extractor starts the fit of a star (ExtractStars.extractStars): the
+        local maximum of the image smoothed by a 2x2 mean, plus half a pixel, here the maximum within
+        search_radius of the star.
+
+    Arguments:
+        img: [ndarray] Image or cut-out (rows, columns) with the star.
+        x: [float] X (column) coordinate of the star.
+        y: [float] Y (row) coordinate of the star.
+
+    Keyword arguments:
+        search_radius: [int] Half size of the box searched for the maximum (px).
+
+    Return:
+        (x_start, y_start): [tuple] The starting position.
+    """
+
+    import scipy.ndimage
+
+    # The image smoothed as by the star detection
+    smoothed = scipy.ndimage.convolve(img.astype(np.float64), np.full((2, 2), 0.25))
+
+    # The maximum near the star, and the half pixel of the detection
+    x0 = max(int(round(x)) - search_radius, 0)
+    y0 = max(int(round(y)) - search_radius, 0)
+    box = smoothed[y0:int(round(y)) + search_radius + 1, x0:int(round(x)) + search_radius + 1]
+    y_max, x_max = np.unravel_index(np.argmax(box), box.shape)
+
+    return x0 + x_max + 0.5, y0 + y_max + 0.5
+
+
+
 def _fitInjectedStars(img, img_median, x_arr, y_arr, flux, sigma, segment_radius, gamma, gamma_wp, bit_depth,
-        roundness_threshold, max_feature_ratio, rng):
+        roundness_threshold, max_feature_ratio, raw_img=None, dark=None, flat_struct=None, response_gain=None,
+        return_fwhm=False):
     """ Put a Gaussian star at each place of an image, one at a time, and measure it with ExtractStars.fitPSF.
 
     Arguments:
@@ -276,11 +335,22 @@ def _fitInjectedStars(img, img_median, x_arr, y_arr, flux, sigma, segment_radius
         bit_depth: [int] Bit depth of the image.
         roundness_threshold: [float] Roundness threshold of the star fit.
         max_feature_ratio: [float] Maximum feature ratio of the star fit.
-        rng: [RandomState] Random numbers for the starting positions of the fits.
+
+    Keyword arguments:
+        raw_img: [ndarray] The image before the dark and the flat (e.g. the average pixel of the FF file), from
+            which img was made. If given, the star is put into it, as the light of a real star, rounded to its
+            integer pixel values, and the dark and the flat are applied to the cut-out as to the image (see
+            extractorNoiseFactor). None by default (the star is put into img).
+        dark: [ndarray] The dark subtracted from raw_img. None by default.
+        flat_struct: [FlatStruct] The flat applied to raw_img (flat_img and flat_avg). None by default.
+        response_gain: [ndarray] The true response of the pixels (relative to the flat average), by which the
+            star's light enters raw_img. None by default: the flat (the star comes out of the flat exactly).
+            With a smoothed flat, the pixel noise of the flat goes into the measured intensities.
+        return_fwhm: [bool] Also return the fitted FWHM of the stars. False by default.
 
     Return:
         found: [ndarray] For each place, the measured intensity, NaN if the extractor did not find the star at
-            its place.
+            its place. With return_fwhm, (found, fwhm_found) with the fitted FWHM of each star (NaN likewise).
     """
 
     # Import here, as the star extractor imports a lot more than this module needs
@@ -291,28 +361,49 @@ def _fitInjectedStars(img, img_median, x_arr, y_arr, flux, sigma, segment_radius
     half = segment_radius + 3
 
     found = np.full(len(x_arr), np.nan)
+    fwhm_found = np.full(len(x_arr), np.nan)
     for i, (x, y) in enumerate(zip(x_arr, y_arr)):
 
-        # Cut out the place and add the star in the linear (gamma corrected) units
+        # Cut out the place and the star in the linear (gamma corrected) units of the extractor's intensity
         x0, y0 = int(x) - half, int(y) - half
-        cut = img[y0:y0 + 2*half + 1, x0:x0 + 2*half + 1].astype(np.float64)
-        y_ind, x_ind = np.indices(cut.shape)
+        cut_slice = (slice(y0, y0 + 2*half + 1), slice(x0, x0 + 2*half + 1))
+        cut = img[cut_slice].astype(np.float64)
         x_c, y_c = x - x0, y - y0
-        star = flux*np.exp(-((x_ind - x_c)**2 + (y_ind - y_c)**2)/(2*sigma**2))/(2*np.pi*sigma**2)
+        star = flux*_pixelGaussian(cut.shape, x_c, y_c, sigma)
+
+        # Add the star in the gamma corrected units and go back to the units of the image
         if gamma != 1.0:
             lin = gammaCorrectionImage(cut, gamma, wp=gamma_wp, out_type=np.float64) + star
-            cut = gamma_wp*(np.clip(lin, 0, None)/gamma_wp)**gamma
+            cut_star = gamma_wp*(np.clip(lin, 0, None)/gamma_wp)**gamma
         else:
-            cut = cut + star
+            cut_star = cut + star
 
-        # Integer images hold integer pixel values
-        if is_integer:
-            cut = np.clip(np.round(cut), 0, gamma_wp)
+        # With the image before the calibration: the star's light enters the raw pixels (the change of the
+        #   calibrated pixels taken back through the flat), which are rounded to integers like the average of the
+        #   frames, and the dark and the flat are applied as to the whole image (integer results truncated)
+        if raw_img is not None:
+            flat_gain = 1.0
+            if (flat_struct is not None) and (flat_struct.flat_img.shape == raw_img.shape):
+                flat_gain = flat_struct.flat_img[cut_slice].astype(np.float64)/flat_struct.flat_avg
+            star_gain = flat_gain if response_gain is None else response_gain[cut_slice]
+            cut_raw = raw_img[cut_slice].astype(np.float64) + (cut_star - cut)*star_gain
+            if np.issubdtype(raw_img.dtype, np.integer):
+                cut_raw = np.clip(np.round(cut_raw), 0, np.iinfo(raw_img.dtype).max)
+            if (dark is not None) and (dark.shape == raw_img.shape):
+                cut_raw = np.clip(cut_raw - dark[cut_slice], 0, None)
+            cut = cut_raw/flat_gain
+            if is_integer:
+                cut = np.floor(np.clip(cut, 0, np.iinfo(img.dtype).max))
 
-        # Fit the star from a position within half a pixel, as from the star detection (without the warnings of
-        #   the fits of the faintest stars)
-        x_init = x_c + rng.uniform(-0.5, 0.5)
-        y_init = y_c + rng.uniform(-0.5, 0.5)
+        # Without it: the star is added to the calibrated image, integer images hold integer pixel values
+        else:
+            cut = cut_star
+            if is_integer:
+                cut = np.clip(np.round(cut), 0, gamma_wp)
+
+        # Fit the star from where the star detection would start it (without the warnings of the fits of the
+        #   faintest stars)
+        x_init, y_init = detectionStart(cut, x_c, y_c)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             fit = fitPSF(cut.astype(np.float32), img_median, [x_init], [y_init], gamma=gamma,
@@ -323,26 +414,38 @@ def _fitInjectedStars(img, img_median, x_arr, y_arr, flux, sigma, segment_radius
         if (len(fit[0]) == 1) and (math.hypot(fit[0][0] - x_c, fit[1][0] - y_c) <= 2.0):
             found[i] = fit[3][0]
 
+            # The FWHM as the extractor writes it (the mean quadratic sigma of the two axes)
+            fwhm_found[i] = 2.355*math.sqrt((fit[4][0]**2 + fit[5][0]**2)/2.0)
+
+    if return_fwhm:
+        return found, fwhm_found
+
     return found
 
 
 
 def extractorNoiseFactor(img, sigma, segment_radius, x_avoid=None, y_avoid=None, mask=None, gamma=1.0,
         bit_depth=8, roundness_threshold=0.5, max_feature_ratio=0.8, n_positions=300, snr_target=5.0,
-        flux_floor=FLUX_FLOOR_FF, seed=0):
+        flux_floor=FLUX_FLOOR_FF, seed=0, raw_img=None, dark=None, flat_struct=None):
     """ How much noisier the star extractor's intensity of a faint star is than white noise of the same
         per-pixel scatter, measured with the extractor itself.
 
-        Gaussian stars of one intensity are put at random empty places of the image, one at a time, and measured
-        with ExtractStars.fitPSF like real stars. The errors of the intensities are divided by their white-noise
-        expectation, the scatter of the sky pixels in the annulus around the place (annulusSkyStd, 3 FWHM out,
-        at least 5 px, 5 px wide) times the square root of the star area pi*(3 sigma)**2. Their robust scatter,
-        without the flux floor, is the factor. A first round with brighter stars sets the intensity of the
-        second, so the stars of the second come out at a S/N of about snr_target.
+        Gaussian stars of one intensity (integrated over the pixels) are put at random empty places of the image,
+        one at a time, and measured with ExtractStars.fitPSF like real stars, from where the star detection would
+        start the fit (detectionStart). The errors of the intensities are divided by their white-noise
+        expectation as the S/N of the stars takes it (backgroundLimitedSNR), the scatter of the sky pixels in the
+        annulus around the place (annulusSkyStd, 3 FWHM out, at least 5 px, 5 px wide) times the square root of
+        the star area pi*(3 sigma)**2 with the sigma the extractor fitted to each star (faint stars come out
+        4-19 % wider than the median of the stars, which would otherwise make their S/N up to 13 % too low).
+        Their robust scatter, without the flux floor, is the factor. A first round with brighter stars sets the
+        intensity of the second, so the stars of the second come out at a S/N of about snr_target.
 
         Measuring with the extractor itself includes the noise it adds by fitting the position and the size of
         faint stars: on real FF files the intensity of a faint star scatters about 1.5 times more than a linear
-        fit of a Gaussian and a constant at a fixed position would on the same empty places.
+        fit of a Gaussian and a constant at a fixed position would on the same empty places. The floor of the
+        extractor (flux_floor) is taken out of the scatter; measured for the night (extractorFluxFloor without the
+        flat noise), it brings the S/N of injected faint stars within 10 % of their scatter on most cameras, while
+        the fixed FLUX_FLOOR_FF takes out too much on cameras whose floor is small.
 
     Arguments:
         img: [ndarray] Image (rows, columns) the stars are measured on, before the gamma correction (as given to
@@ -364,6 +467,13 @@ def extractorNoiseFactor(img, sigma, segment_radius, x_avoid=None, y_avoid=None,
         flux_floor: [float] Relative flux scatter of the extractor which does not average down
             (FLUX_FLOOR_FF), taken out of the measured scatter.
         seed: [int] Seed of the random places, so the result is repeatable.
+        raw_img: [ndarray] The image before the dark and the flat, from which img was made (e.g. the average
+            pixel of the FF file). If given, the stars are put into it as the light of real stars and rounded to
+            its integer values, and the dark and the flat are applied to them as to the image. On cameras whose
+            sky noise is small this matters: the rounding of the raw pixels, scaled by the flat, is a part of the
+            noise of a real star. None by default (the stars are put into img).
+        dark: [ndarray] The dark subtracted from raw_img. None by default.
+        flat_struct: [FlatStruct] The flat applied to raw_img. None by default.
 
     Return:
         (factor, n_used): [tuple] The factor (NaN if fewer than 30 stars could be measured) and the number of
@@ -397,26 +507,30 @@ def extractorNoiseFactor(img, sigma, segment_radius, x_avoid=None, y_avoid=None,
     white_scale = math.sqrt(math.pi*(3*sigma)**2)
     white_noise = np.median(sky_std_arr)*white_scale
 
-    # The settings of the fits, and the random starting positions
-    rng = np.random.RandomState(seed)
-    fit_args = (sigma, segment_radius, gamma, gamma_wp, bit_depth, roundness_threshold, max_feature_ratio, rng)
+    # The settings of the fits
+    fit_args = (sigma, segment_radius, gamma, gamma_wp, bit_depth, roundness_threshold, max_feature_ratio)
 
     def factorFromStars(x_sel, y_sel, sky_sel, flux, floor):
         """ The robust scatter of the intensity errors in units of the white-noise expectation of each place,
             without the flux floor, and the number of stars found. """
 
         # Measure the stars, and keep those the extractor found
-        found = _fitInjectedStars(img, img_median, x_sel, y_sel, flux, *fit_args)
-        ok = np.isfinite(found)
+        found, fwhm_found = _fitInjectedStars(img, img_median, x_sel, y_sel, flux, *fit_args, raw_img=raw_img,
+            dark=dark, flat_struct=flat_struct, return_fwhm=True)
+        ok = np.isfinite(found) & np.isfinite(fwhm_found) & (fwhm_found > 0)
         if np.count_nonzero(ok) < 30:
             return np.nan, int(np.count_nonzero(ok))
 
+        # The white-noise expectation of each star with its fitted size, as in its S/N
+        star_scale = np.sqrt(np.pi*(3*fwhm_found[ok]/2.355)**2)
+
         # The errors around the median intensity (which holds the extractor's bias), one intensity for all
         #   places, so the error of the local sky scatter does not enter the measured intensities
-        errors = (found[ok] - np.median(found[ok]))/(sky_sel[ok]*white_scale)
+        errors = (found[ok] - np.median(found[ok]))/(sky_sel[ok]*star_scale)
 
         # Their scatter, without the flux floor
-        var_bg = robustStd(errors)**2 - (floor*np.median(found[ok])/white_noise)**2
+        floor_part = floor*np.median(found[ok])/(np.median(sky_sel[ok]*star_scale))
+        var_bg = robustStd(errors)**2 - floor_part**2
 
         return math.sqrt(max(var_bg, 0.0)), int(np.count_nonzero(ok))
 
@@ -431,6 +545,139 @@ def extractorNoiseFactor(img, sigma, segment_radius, x_avoid=None, y_avoid=None,
     flux = snr_target*max(factor_first, 0.5)*white_noise
 
     return factorFromStars(x_arr, y_arr, sky_std_arr, flux, flux_floor)
+
+
+
+def extractorFluxFloor(img, sigma, segment_radius, noise_factor, x_avoid=None, y_avoid=None, mask=None,
+        gamma=1.0, bit_depth=8, roundness_threshold=0.5, max_feature_ratio=0.8, n_positions=200, snr_target=100.0,
+        seed=0, raw_img=None, dark=None, flat_struct=None, flat_noise=True):
+    """ The relative scatter of the star extractor's intensity of bright stars, which does not average down with
+        the sky noise (the flux floor of snrTotal), measured with the extractor itself.
+
+        Bright Gaussian stars of one intensity (S/N against the sky of about snr_target) are put at empty places of
+        the image and measured with ExtractStars.fitPSF; the robust relative scatter of their intensities, without
+        the part of the sky noise, is the floor. It holds the error of the fit (larger for a small segment of the
+        fit) and, with the raw image and the flat, the pixel noise of the flat: the stars' light enters through
+        the smoothed flat (the true response) and is divided by the flat as measured.
+
+    Arguments:
+        img: [ndarray] Image (rows, columns) the stars are measured on (see extractorNoiseFactor).
+        sigma: [float] Gaussian sigma of the stars (px).
+        segment_radius: [int] Radius of the segment of the star fit (px), config.segment_radius.
+        noise_factor: [float] The noise factor of the image (extractorNoiseFactor), to set the intensity.
+
+    Keyword arguments:
+        x_avoid: [array like] X coordinates of the stars, to measure away from them. None by default.
+        y_avoid: [array like] Y coordinates of the stars. None by default.
+        mask: [ndarray or MaskStructure] Mask image, 0 where masked. None by default.
+        gamma: [float] Gamma of the camera (config.gamma).
+        bit_depth: [int] Bit depth of the image (config.bit_depth).
+        roundness_threshold: [float] config.roundness_threshold of the star fit.
+        max_feature_ratio: [float] config.max_feature_ratio of the star fit.
+        n_positions: [int] Number of places.
+        snr_target: [float] S/N against the sky of the stars (lower if their peak would come near saturation).
+        seed: [int] Seed of the random places, so the result is repeatable.
+        raw_img: [ndarray] The image before the dark and the flat (see extractorNoiseFactor). None by default.
+        dark: [ndarray] The dark of raw_img. None by default.
+        flat_struct: [FlatStruct] The flat of raw_img. None by default.
+        flat_noise: [bool] Include the pixel noise of the flat (True by default). Without it, the floor is the
+            extractor's own, as in the stars of extractorNoiseFactor.
+
+    Return:
+        (flux_floor, n_used): [tuple] The relative scatter (NaN if fewer than 30 stars could be measured) and the
+            number of measured stars.
+    """
+
+    import scipy.ndimage
+
+    # The bit depth, the white point and the median of the image as in the star extractor, and the gamma
+    #   corrected image for the sky scatter
+    img = np.asarray(img)
+    bit_depth = effectiveBitDepth(img, bit_depth)
+    gamma_wp = 2**bit_depth - 1
+    img_median = float(np.median(img))
+    img_corr = gammaCorrectionImage(img.astype(np.float32), gamma, wp=gamma_wp, out_type=np.float32)
+
+    # Empty places and the scatter of the sky around them (the annulus of backgroundLimitedSNR)
+    r_inner = max(3*2.355*sigma, 5.0)
+    r_outer = r_inner + 5.0
+    margin = max(r_outer, segment_radius + 3) + 1
+    x_arr, y_arr = emptySkyPositions(img.shape, n_positions, margin, x_avoid=x_avoid, y_avoid=y_avoid,
+        avoid_radius=max(15.0, 2*segment_radius), mask=mask, seed=seed)
+    sky_std_arr = np.array([annulusSkyStd(img_corr, x, y, r_inner, r_outer) for x, y in zip(x_arr, y_arr)])
+    valid = np.isfinite(sky_std_arr)
+    if np.count_nonzero(valid) < 30:
+        return np.nan, 0
+
+    # The intensity of the stars, at the target S/N against the median sky, but with the peak below 80 % of the
+    #   white point on the median sky (a saturated star is not measured like the others, and its flux is clipped)
+    white_noise = np.median(sky_std_arr[valid])*math.sqrt(math.pi*(3*sigma)**2)
+    flux = snr_target*noise_factor*white_noise
+    peak_max = 0.8*gamma_wp - float(np.median(img_corr))
+    if peak_max > 0:
+        flux = min(flux, peak_max*2*np.pi*sigma**2)
+    snr_target = flux/(noise_factor*white_noise)
+
+    # The true response of the pixels: the flat smoothed over 2 px, so its pixel noise is a part of the floor
+    response_gain = None
+    if flat_noise and (raw_img is not None) and (flat_struct is not None) \
+            and (flat_struct.flat_img.shape == raw_img.shape):
+        response_gain = scipy.ndimage.gaussian_filter(flat_struct.flat_img.astype(np.float64), 2.0)\
+            /flat_struct.flat_avg
+
+    # Measure the stars, and keep those the extractor found
+    found = _fitInjectedStars(img, img_median, x_arr[valid], y_arr[valid], flux, sigma, segment_radius, gamma,
+        gamma_wp, bit_depth, roundness_threshold, max_feature_ratio, raw_img=raw_img, dark=dark,
+        flat_struct=flat_struct, response_gain=response_gain)
+    found = found[np.isfinite(found)]
+    if len(found) < 30:
+        return np.nan, len(found)
+
+    # The relative scatter, without the part of the sky noise
+    var_rel = (robustStd(found)/np.median(found))**2 - (1.0/snr_target)**2
+
+    return math.sqrt(max(var_rel, 0.0)), len(found)
+
+
+
+def extractorNoise(img, sigma, segment_radius, flat_noise=True, **kwargs):
+    """ The noise factor of the star extractor and its flux floor, measured on an image with test stars: first the
+        floor of the extractor alone (extractorFluxFloor, the factor only sets the intensity of its bright test
+        stars), then the factor without that floor (extractorNoiseFactor), then the floor with the pixel noise of
+        the flat, for the magnitude errors.
+
+    Arguments:
+        img: [ndarray] Image (rows, columns) the stars are measured on (see extractorNoiseFactor).
+        sigma: [float] Gaussian sigma of the stars (px).
+        segment_radius: [int] Radius of the segment of the star fit (px), config.segment_radius.
+
+    Keyword arguments:
+        flat_noise: [bool] Also measure the floor with the pixel noise of the flat (True by default; False saves
+            its test stars when only the factor is needed).
+        The other keyword arguments of extractorNoiseFactor (x_avoid, y_avoid, mask, gamma, bit_depth,
+            roundness_threshold, max_feature_ratio, seed, raw_img, dark, flat_struct).
+
+    Return:
+        [dict] 'noise_factor', 'flux_floor_extractor' (the floor of the extractor alone) and 'flux_floor' (with
+            the pixel noise of the flat if flat_noise, else the extractor's), NaN where they could not be
+            measured.
+    """
+
+    # The floor of the extractor alone, with a typical factor for the intensity of its test stars
+    floor_extractor, _ = extractorFluxFloor(img, sigma, segment_radius, 2.0, flat_noise=False, **kwargs)
+
+    # The factor without that floor (the fixed floor if it could not be measured)
+    factor, _ = extractorNoiseFactor(img, sigma, segment_radius,
+        flux_floor=floor_extractor if np.isfinite(floor_extractor) else FLUX_FLOOR_FF, **kwargs)
+
+    # The floor with the pixel noise of the flat
+    floor = floor_extractor
+    if flat_noise and np.isfinite(factor):
+        floor, _ = extractorFluxFloor(img, sigma, segment_radius, factor, flat_noise=True, **kwargs)
+        if not np.isfinite(floor):
+            floor = floor_extractor
+
+    return {'noise_factor': factor, 'flux_floor_extractor': floor_extractor, 'flux_floor': floor}
 
 
 
@@ -554,13 +801,14 @@ def magnitudeError(snr):
 
 def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit_depth=8, segment_radius=4,
         roundness_threshold=0.5, max_feature_ratio=0.8, mask=None, x_avoid=None, y_avoid=None,
-        noise_factor=None):
+        noise_factor=None, raw_img=None, dark=None, flat_struct=None):
     """ The S/N of stars against the noise their intensity has on empty sky (the S/N against the sky).
 
         The noise of each star is the scatter of the sky pixels in an annulus around it (3 FWHM out, at least
         5 px, 5 px wide), times the square root of the star area of the extractor's S/N (the 3 sigma ellipse),
         times the factor by which the extractor's intensity on empty places of the same image is noisier than
-        this white-noise expectation (extractorNoiseFactor). The S/N is proportional to the star intensity.
+        this white-noise expectation (extractorNoise: the factor without the floor of the extractor). The S/N is
+        proportional to the star intensity.
 
     Arguments:
         img: [ndarray] The image the intensities were measured on (rows, columns), e.g. the average pixel of an
@@ -584,6 +832,10 @@ def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit
         y_avoid: [array like] Y coordinates of all stars of the image.
         noise_factor: [float] The factor of extractorNoiseFactor, if already known. Measured on the image if
             None (default).
+        raw_img: [ndarray] The image before the dark and the flat, for the measurement of the factor (see
+            extractorNoiseFactor). None by default.
+        dark: [ndarray] The dark of raw_img. None by default.
+        flat_struct: [FlatStruct] The flat of raw_img. None by default.
 
     Return:
         snr_arr: [ndarray] S/N per star, NaN where the noise could not be measured.
@@ -615,9 +867,10 @@ def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit
         if (x_avoid is not None) and (y_avoid is not None):
             x_stars = np.concatenate([x_stars, np.asarray(x_avoid, dtype=np.float64).ravel()])
             y_stars = np.concatenate([y_stars, np.asarray(y_avoid, dtype=np.float64).ravel()])
-        noise_factor, _ = extractorNoiseFactor(img, np.median(fwhm_arr)/2.355, segment_radius,
+        noise_factor = extractorNoise(img, np.median(fwhm_arr)/2.355, segment_radius, flat_noise=False,
             x_avoid=x_stars, y_avoid=y_stars, mask=mask, gamma=gamma, bit_depth=bit_depth,
-            roundness_threshold=roundness_threshold, max_feature_ratio=max_feature_ratio)
+            roundness_threshold=roundness_threshold, max_feature_ratio=max_feature_ratio, raw_img=raw_img,
+            dark=dark, flat_struct=flat_struct)['noise_factor']
 
     # Without the factor the noise is unknown
     if not np.isfinite(noise_factor):

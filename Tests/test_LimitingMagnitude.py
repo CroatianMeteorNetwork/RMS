@@ -99,9 +99,9 @@ def recordExcludeMask(module, records):
 
     orig = module.limitingMagnitudeExcludeMask
 
-    def record(snr_arr, saturated=None):
+    def record(snr_arr, saturated=None, **kwargs):
         records.append(np.array(snr_arr, dtype=np.float64))
-        return orig(snr_arr, saturated=saturated)
+        return orig(snr_arr, saturated=saturated, **kwargs)
 
     return record
 
@@ -251,15 +251,13 @@ def starGrid(shape, spacing, intens, seed):
     return [(x, y, i) for (x, y), i in zip(places, intens)]
 
 
-def fitStars(img, stars, seed=0):
-    """ Measure stars with the star extractor's fit (ExtractStars.fitPSF) from within half a pixel of their place.
+def fitStars(img, stars):
+    """ Measure stars with the star extractor's fit (ExtractStars.fitPSF) from where the star detection would
+        start them (SkyNoise.detectionStart).
 
     Arguments:
         img: [ndarray] The image.
         stars: [list] (x, y, intensity) of each star.
-
-    Keyword arguments:
-        seed: [int] Seed of the starting positions.
 
     Return:
         (x, y, intens, fwhm, true_intens): [tuple of ndarrays] The fitted stars found at their place, and their
@@ -268,11 +266,13 @@ def fitStars(img, stars, seed=0):
 
     from RMS.ExtractStars import fitPSF
 
-    # Fit all stars from starting positions within half a pixel
-    rng = np.random.default_rng(seed)
+    from RMS.Routines.SkyNoise import detectionStart
+
+    # Fit all stars from where the star detection would start them
     img = img.astype(np.float32)
-    x_init = [x + rng.uniform(-0.5, 0.5) for x, _, _ in stars]
-    y_init = [y + rng.uniform(-0.5, 0.5) for _, y, _ in stars]
+    starts = [detectionStart(img, x, y) for x, y, _ in stars]
+    x_init = [x for x, _ in starts]
+    y_init = [y for _, y in starts]
     x_arr, y_arr, _, intens, sigma_y, sigma_x, _, _, _ = fitPSF(img, np.median(img), x_init, y_init)
 
     # Match the fitted stars to the true ones (within 2 px)

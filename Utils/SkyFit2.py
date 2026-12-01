@@ -9,6 +9,7 @@ import cProfile
 import json
 import datetime
 import collections
+from types import SimpleNamespace
 import glob
 import sys
 import time
@@ -621,7 +622,7 @@ from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList,
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
 from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
-from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoiseFactor, emptySkyNoise, annulusSkyStd
+from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySkyNoise, annulusSkyStd
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
 from RMS.Routines import RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
@@ -8847,9 +8848,39 @@ class PlateTool(QtWidgets.QMainWindow):
         return snr_arr
 
 
+    def limitingMagnitudeRawImage(self, img):
+        """ The image before the dark and the flat from which the image of the limiting magnitude was made, with
+            the dark and the flat in its orientation, for the test stars of the noise factor (they are put into it
+            as the light of real stars, see SkyNoise.extractorNoise).
+
+        Arguments:
+            img: [ndarray] The image (rows, columns), see limitingMagnitudeImage.
+
+        Return:
+            (raw_img, dark, flat_struct): [tuple] The average pixel of the FF file (rows, columns) and its dark
+                and flat in that orientation; (None, None, None) if the image is not made from one (the test
+                stars are then put into the image).
+        """
+
+        # Only the average pixel of an FF file in the SkyFit mode, as in limitingMagnitudeImage
+        if not ((self.mode == 'skyfit') and hasattr(self.img_handle, 'ff') and (self.img_handle.ff is not None)):
+            return None, None, None
+        raw_img = self.img_handle.ff.avepixel
+        if raw_img.shape != img.shape:
+            return None, None, None
+
+        # The dark and the flat are kept in the orientation of the image data (x, y)
+        dark = self.dark.T if self.dark is not None else None
+        flat_struct = None
+        if self.flat_struct is not None:
+            flat_struct = SimpleNamespace(flat_img=self.flat_struct.flat_img.T, flat_avg=self.flat_struct.flat_avg)
+
+        return raw_img, dark, flat_struct
+
+
     def limitingMagnitudeNoiseFactor(self, img, fwhm, star_fit_settings=None):
         """ The factor by which the star extractor's intensity on the image is noisier than white noise, for the
-            S/N of the limiting magnitude (SkyNoise.extractorNoiseFactor).
+            S/N of the limiting magnitude (SkyNoise.extractorNoise).
 
             Measuring it fits a few hundred stars, so it is kept per star size and settings of the star fit for
             the image and the mask until either changes (the photometry runs again on every fit).
@@ -8888,10 +8919,12 @@ class PlateTool(QtWidgets.QMainWindow):
         star_data = self.getDetectedStars()
         if (star_data is not None) and (len(star_data) > 0):
             y_avoid, x_avoid = star_data[:, 0], star_data[:, 1]
-        factor, _ = extractorNoiseFactor(img, fwhm/2.355, segment_radius, x_avoid=x_avoid,
+        raw_img, dark, flat_struct = self.limitingMagnitudeRawImage(img)
+        noise = extractorNoise(img, fwhm/2.355, segment_radius, flat_noise=False, x_avoid=x_avoid,
             y_avoid=y_avoid, mask=getattr(self, 'mask', None), gamma=gamma,
             bit_depth=self.config.bit_depth, roundness_threshold=roundness_threshold,
-            max_feature_ratio=max_feature_ratio)
+            max_feature_ratio=max_feature_ratio, raw_img=raw_img, dark=dark, flat_struct=flat_struct)
+        factor = noise['noise_factor']
 
         # Keep it for the next photometry
         cache[1][sub_key] = factor

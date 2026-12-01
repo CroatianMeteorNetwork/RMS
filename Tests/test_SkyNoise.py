@@ -63,7 +63,7 @@ def gaussianStar(shape, x, y, intens, sigma):
     return intens*np.exp(-((x_ind - x)**2 + (y_ind - y)**2)/(2*sigma**2))/(2*np.pi*sigma**2)
 
 
-def fitPlaces(img, x_arr, y_arr, intens, sigma, rng):
+def fitPlaces(img, x_arr, y_arr, intens, sigma):
     """ Put a Gaussian star at each place of an image, one at a time, and measure it with the star extractor.
 
     Arguments:
@@ -72,7 +72,6 @@ def fitPlaces(img, x_arr, y_arr, intens, sigma, rng):
         y_arr: [ndarray] Y coordinates of the places.
         intens: [float] Intensity of the stars.
         sigma: [float] Gaussian sigma of the stars (px).
-        rng: [RandomState] Random numbers for the starting positions of the fits (within half a pixel).
 
     Return:
         [list] The intensities of the stars the extractor found at their place.
@@ -83,11 +82,11 @@ def fitPlaces(img, x_arr, y_arr, intens, sigma, rng):
     intens_list = []
     for x, y in zip(x_arr, y_arr):
 
-        # Add the star to a cut-out around the place and fit it
+        # Add the star to a cut-out around the place and fit it from where the star detection would start it
         x0, y0 = int(x) - 7, int(y) - 7
-        cut = img[y0:y0 + 15, x0:x0 + 15] + gaussianStar((15, 15), x - x0, y - y0, intens, sigma)
-        fit = fitPSF(cut.astype(np.float32), 40.0, [x - x0 + rng.uniform(-0.5, 0.5)],
-                     [y - y0 + rng.uniform(-0.5, 0.5)])
+        cut = img[y0:y0 + 15, x0:x0 + 15] + intens*SkyNoise._pixelGaussian((15, 15), x - x0, y - y0, sigma)
+        x_start, y_start = SkyNoise.detectionStart(cut, x - x0, y - y0)
+        fit = fitPSF(cut.astype(np.float32), 40.0, [x_start], [y_start])
 
         # Keep the stars found at their place
         if (len(fit[0]) == 1) and (math.hypot(fit[0][0] - (x - x0), fit[1][0] - (y - y0)) <= 2.0):
@@ -203,13 +202,12 @@ def testExtractorNoiseFactor(correlated):
     assert n_used > 400
 
     # The truth: stars at the S/N of the factor (5), put one at a time at 300 places of each of 4 other noise
-    #   images and fitted by the extractor from within half a pixel
+    #   images and fitted by the extractor from where the star detection would start them
     intens = []
-    rng = np.random.RandomState(7)
     for seed in range(4):
         truth_img = noiseImage((400, 600), noise, correlated, seed=2000 + seed)
         x_arr, y_arr = SkyNoise.emptySkyPositions(truth_img.shape, 300, 20, seed=seed)
-        intens += fitPlaces(truth_img, x_arr, y_arr, 5*factor*white_scale, sigma, rng)
+        intens += fitPlaces(truth_img, x_arr, y_arr, 5*factor*white_scale, sigma)
     truth = SkyNoise.robustStd(intens)/white_scale
     assert abs(factor/truth - 1) < 0.15
 
@@ -295,3 +293,103 @@ def testEmptySkyNoiseNormalizedByTheLocalSky():
             values.append(measure(sky, 20 + rng.uniform(-0.5, 0.5), 20 + rng.uniform(-0.5, 0.5)))
         predicted = noise*np.median([localScatter(img, x_place, y) for y in range(50, 350, 30)])
         assert abs(predicted/SkyNoise.robustStd(values) - 1) < 0.15
+
+
+def quietCameraNight(seed):
+    """ The average pixel of a quiet camera (a static sky of little noise, integer values) seen through a flat
+        with a response of 0.76 on a part of the image (as in the corners of real cameras): the flat stretches the
+        steps of the integer values and truncates the results again.
+
+    Arguments:
+        seed: [int] Seed of the noise.
+
+    Return:
+        (raw_img, flat_struct, img): [tuple] The average pixel (uint8), the flat (flat_img, flat_avg) and the
+            calibrated image (the flat applied as Image.applyFlat does).
+    """
+
+    from types import SimpleNamespace
+    from RMS.Routines.Image import applyFlat
+
+    rng = np.random.RandomState(seed)
+    raw_img = np.round(20 + 0.5*rng.normal(0, 1, (300, 400))).astype(np.uint8)
+
+    # The flat: a response of 0.76 on the left part of the image
+    flat_img = np.full(raw_img.shape, 1000.0)
+    flat_img[:, :300] = 760.0
+    flat_struct = SimpleNamespace(flat_img=flat_img, flat_avg=1000.0)
+
+    return raw_img, flat_struct, applyFlat(raw_img, flat_struct)
+
+
+def testExtractorNoiseFactorWithTheRawImage():
+    """ With the raw image and the flat, the test stars of the factor go through the rounding of the raw pixels
+        and the truncation of the flat-fielded values like real stars: the factor is the scatter of stars put
+        into the raw images of other nights and measured by the extractor. (On the real FF files of a quiet camera
+        with a vignetted flat this raised the factor by 20-45 %, see the PR.) """
+
+    from RMS.ExtractStars import fitPSF
+    from RMS.Routines.Image import applyFlat
+
+    sigma = 1.0
+    white_scale = math.sqrt(math.pi*(3*sigma)**2)
+
+    # The factor measured with the raw image (left part of the image, where the flat is strong)
+    raw_img, flat_struct, img = quietCameraNight(seed=1)
+    mask = np.zeros(img.shape, dtype=np.uint8)
+    mask[:, :280] = 255
+    kwargs = dict(mask=mask, n_positions=400, flux_floor=0.0)
+    factor_raw, _ = SkyNoise.extractorNoiseFactor(img, sigma, 4, raw_img=raw_img, flat_struct=flat_struct, **kwargs)
+
+    # The truth: stars put into the raw images of other nights as their light, rounded, the flat applied, and
+    #   measured by the extractor
+    errors = []
+    for seed in range(2, 5):
+        raw_img, flat_struct, img = quietCameraNight(seed)
+        img_corr = img.astype(np.float32)
+        x_arr, y_arr = SkyNoise.emptySkyPositions(img.shape, 150, 20, mask=mask, seed=seed)
+        sky_std = np.median([SkyNoise.annulusSkyStd(img_corr, x, y, 7.1, 12.1) for x, y in zip(x_arr, y_arr)])
+        flux = 5*factor_raw*sky_std*white_scale
+        for x, y in zip(x_arr, y_arr):
+            x0, y0 = int(x) - 7, int(y) - 7
+            star = flux*SkyNoise._pixelGaussian((15, 15), x - x0, y - y0, sigma)
+            raw_cut = raw_img[y0:y0 + 15, x0:x0 + 15].astype(np.float64) + star*0.76
+            cut = applyFlat(np.round(raw_cut).astype(np.uint8),
+                            type(flat_struct)(flat_img=flat_struct.flat_img[y0:y0 + 15, x0:x0 + 15],
+                                              flat_avg=flat_struct.flat_avg))
+            x_start, y_start = SkyNoise.detectionStart(cut, x - x0, y - y0)
+            fit = fitPSF(cut.astype(np.float32), float(np.median(img)), [x_start], [y_start])
+            if (len(fit[0]) == 1) and (math.hypot(fit[0][0] - (x - x0), fit[1][0] - (y - y0)) <= 2.0):
+                errors.append(fit[3][0]/(sky_std*white_scale))
+    truth = SkyNoise.robustStd(errors)
+
+    assert abs(factor_raw/truth - 1) < 0.2
+
+
+def testExtractorFluxFloorWithTheFlatNoise():
+    """ The flux floor of bright stars holds the extractor's own floor, and with the flat noise the pixel noise of
+        the flat (a flat with 15 % pixel noise adds about 4 % to every star). """
+
+    from types import SimpleNamespace
+    from RMS.Routines.Image import applyFlat
+
+    # A sky with white noise, and a flat with 15 % pixel noise (the true response is flat)
+    rng = np.random.RandomState(3)
+    raw_img = np.round(40 + 2.0*rng.normal(0, 1, (400, 600))).astype(np.uint8)
+    flat_struct = SimpleNamespace(flat_img=1000.0*(1 + 0.15*rng.normal(0, 1, raw_img.shape)), flat_avg=1000.0)
+    img = applyFlat(raw_img, flat_struct)
+    kwargs = dict(raw_img=raw_img, flat_struct=flat_struct, n_positions=300)
+
+    floor_extractor, n_used = SkyNoise.extractorFluxFloor(img, 1.0, 4, 1.0, flat_noise=False, **kwargs)
+    floor_flat, _ = SkyNoise.extractorFluxFloor(img, 1.0, 4, 1.0, flat_noise=True, **kwargs)
+    assert n_used > 200
+
+    # The flat noise over a star of sigma 1 px adds about 0.15/sqrt(4 pi sigma^2) = 4.2 %, in quadrature
+    flat_part = math.sqrt(max(floor_flat**2 - floor_extractor**2, 0.0))
+    assert 0.025 < flat_part < 0.06
+    assert floor_extractor < 0.08
+
+    # Both together
+    noise = SkyNoise.extractorNoise(img, 1.0, 4, **kwargs)
+    assert noise['flux_floor'] >= noise['flux_floor_extractor']
+    assert 0.5 < noise['noise_factor'] < 2.0
