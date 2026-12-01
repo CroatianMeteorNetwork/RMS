@@ -769,6 +769,88 @@ def _raDecToUnitVectors(ra_deg, dec_deg):
     return np.column_stack([cos_dec*np.cos(ra), cos_dec*np.sin(ra), np.sin(dec)])
 
 
+# Smallest difference between the distances (chords of the unit sphere, about radians) of the nearest and the second
+#   nearest catalog star for which the KD-tree's nearest star is taken as the nearest one. The arccos form of
+#   angularSeparation is off by at most a few 1e-8 rad (the float64 floor of small angles), so a star closer than
+#   this to being as near as the nearest one is decided by the full row of separations instead
+NEAREST_CATALOG_MARGIN = 1e-6
+
+
+def nearestCatalogStars(ra_det, dec_det, ra_cat, dec_cat):
+    """ The nearest catalog star of every detected star and its angular separation, the same as the row-wise argmin
+        and min of the full matrix of angularSeparation between the detected and the catalog stars.
+
+    A KD-tree of the catalog unit vectors gives the nearest and the second nearest catalog star of each detected
+    star (the chord between unit vectors grows with the angle, so it is the same star), and the separation of the
+    nearest one is computed with angularSeparation, the same number as in the matrix. A star whose second nearest
+    catalog star is less than NEAREST_CATALOG_MARGIN further away has its full row of separations computed, so near
+    ties are decided as the matrix decides them (the first of equal separations).
+
+    Arguments:
+        ra_det: [ndarray] Right ascensions of the detected stars (deg).
+        dec_det: [ndarray] Declinations of the detected stars (deg).
+        ra_cat: [ndarray] Right ascensions of the catalog stars (deg), at least one star.
+        dec_cat: [ndarray] Declinations of the catalog stars (deg).
+
+    Return:
+        (nearest_indices, nearest_sep): [tuple of ndarrays] Index of the nearest catalog star and the separation
+            (radians) for every detected star. A detected star without a finite position gets index 0 and a NaN
+            separation, as the matrix gives it.
+    """
+
+    ra_det_rad, dec_det_rad = np.radians(ra_det), np.radians(dec_det)
+    ra_cat_rad, dec_cat_rad = np.radians(ra_cat), np.radians(dec_cat)
+
+    def _fullRows(rows):
+        """ The argmin and the min of the full rows of the separation matrix of the given detected stars. """
+
+        sep_matrix = angularSeparation(ra_det_rad[rows][:, np.newaxis], dec_det_rad[rows][:, np.newaxis],
+                                       ra_cat_rad[np.newaxis, :], dec_cat_rad[np.newaxis, :])
+
+        return np.argmin(sep_matrix, axis=1), np.min(sep_matrix, axis=1)
+
+    nearest_indices = np.zeros(len(ra_det_rad), dtype=np.intp)
+    nearest_sep = np.full(len(ra_det_rad), np.nan)
+
+    # A catalog star without a finite position makes every row of the matrix NaN, so then the full matrix is computed
+    if not np.all(np.isfinite(ra_cat_rad) & np.isfinite(dec_cat_rad)):
+        all_rows = np.arange(len(ra_det_rad))
+        if len(all_rows):
+            nearest_indices[:], nearest_sep[:] = _fullRows(all_rows)
+        return nearest_indices, nearest_sep
+
+    # Only the detected stars with a finite position are queried, the others keep index 0 and a NaN separation
+    det_vectors = _raDecToUnitVectors(ra_det, dec_det)
+    finite_rows = np.where(np.all(np.isfinite(det_vectors), axis=1))[0]
+    if len(finite_rows) == 0:
+        return nearest_indices, nearest_sep
+
+    # The nearest and the second nearest catalog star of every detected star by the chord between the unit vectors
+    k = min(2, len(ra_cat_rad))
+    chord, index = cKDTree(_raDecToUnitVectors(ra_cat, dec_cat)).query(det_vectors[finite_rows], k=k)
+    chord, index = chord.reshape(len(finite_rows), k), index.reshape(len(finite_rows), k)
+
+    # The nearest star by the chord is the one of the matrix unless the second nearest is within the margin
+    if k == 2:
+        near_tie = (chord[:, 1] - chord[:, 0]) <= NEAREST_CATALOG_MARGIN
+    else:
+        near_tie = np.zeros(len(finite_rows), dtype=bool)
+
+    # Separations from the nearest catalog stars, computed as the matrix computes them
+    clear_rows = finite_rows[~near_tie]
+    clear_nearest = index[~near_tie, 0]
+    nearest_indices[clear_rows] = clear_nearest
+    nearest_sep[clear_rows] = angularSeparation(ra_det_rad[clear_rows], dec_det_rad[clear_rows],
+                                                ra_cat_rad[clear_nearest], dec_cat_rad[clear_nearest])
+
+    # Near ties are decided on the full rows of the matrix
+    tie_rows = finite_rows[near_tie]
+    if len(tie_rows):
+        nearest_indices[tie_rows], nearest_sep[tie_rows] = _fullRows(tie_rows)
+
+    return nearest_indices, nearest_sep
+
+
 class Platepar(object):
     def __init__(self, distortion_type="radial7-odd"):
         """Astrometric and photometric calibration plate parameters. Several distortion types are supported.
@@ -2581,16 +2663,10 @@ class Platepar(object):
                         catalog_stars_iter = catalog_stars[in_fov_iter]
                         ra_catalog, dec_catalog, _ = catalog_stars_iter.T
 
-                        # Vectorized NN: compute NxM separation matrix
-                        ra_det_rad = np.radians(ra_det)[:, np.newaxis]  # (N, 1)
-                        dec_det_rad = np.radians(dec_det)[:, np.newaxis]  # (N, 1)
-                        ra_cat_rad = np.radians(ra_catalog)[np.newaxis, :]  # (1, M)
-                        dec_cat_rad = np.radians(dec_catalog)[np.newaxis, :]  # (1, M)
-                        sep_matrix = angularSeparation(ra_det_rad, dec_det_rad, ra_cat_rad, dec_cat_rad)
-
-                        # Without catalog stars in the field of this fit no star has a nearest one
+                        # Separation of every star from its nearest catalog star. Without catalog stars in the field
+                        #   of this fit no star has a nearest one
                         if len(catalog_stars_iter) > 0:
-                            nn_seps = np.min(sep_matrix, axis=1)  # (N,)
+                            _, nn_seps = nearestCatalogStars(ra_det, dec_det, ra_catalog, dec_catalog)
                         else:
                             nn_seps = np.full(len(img_stars), np.nan)
 
@@ -2716,16 +2792,10 @@ class Platepar(object):
                         print("    -> No catalog stars in the field of the RANSAC fit, skipping final fit")
                         return None
 
-                    # Vectorized NN matching: compute NxM separation matrix
-                    ra_det_rad = np.radians(ra_det)[:, np.newaxis]  # (N, 1)
-                    dec_det_rad = np.radians(dec_det)[:, np.newaxis]  # (N, 1)
-                    ra_cat_rad = np.radians(ra_catalog)[np.newaxis, :]  # (1, M)
-                    dec_cat_rad = np.radians(dec_catalog)[np.newaxis, :]  # (1, M)
-                    sep_matrix = angularSeparation(ra_det_rad, dec_det_rad, ra_cat_rad, dec_cat_rad)
-                    nearest_indices = np.argmin(sep_matrix, axis=1)  # (N,)
-                    nearest_sep = np.min(sep_matrix, axis=1)         # (N,)
+                    # The nearest catalog star of every star and its separation
+                    nearest_indices, nearest_sep = nearestCatalogStars(ra_det, dec_det, ra_catalog, dec_catalog)
 
-                    # Enforce one-to-one matching. argmin is per-detection and non-injective, so two
+                    # Enforce one-to-one matching. The nearest star is per-detection and non-injective, so two
                     #   detected stars can claim the same catalog star (a duplicate) - which then
                     #   shows up as a gross residual and inflates the RMSD. Resolve conflicts by
                     #   keeping, for each catalog star, only the closest detection; drop the rest.
