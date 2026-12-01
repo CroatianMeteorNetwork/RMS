@@ -162,6 +162,9 @@ class BoundedLock(object):
     touches it. Acquisition times out (5 s first time, 0.5 s once broken), warns once, and
     proceeds without the lock - stale/racy data beats a permanent wedge for the counters and
     timestamps this protects. Usable as a context manager, releasing only if acquired.
+
+    Whether the lock was acquired is kept per thread, so two threads of a process sharing one
+    instance never release each other's acquisition. Not reentrant.
     """
 
     def __init__(self, name='lock', timeout=5.0):
@@ -169,24 +172,34 @@ class BoundedLock(object):
         self._name = name
         self._timeout = timeout
         self._broken = False        # per-process memo of an orphaned lock
-        self._acquired_here = False
+
+        # Idents of the threads which hold the lock. A plain dict, not a threading.local, so the
+        #   instance can still be pickled into a child process under the spawn and forkserver start methods
+        self._holders = {}
 
     def __enter__(self):
         timeout = 0.5 if self._broken else self._timeout
-        self._acquired_here = self._lock.acquire(timeout=timeout)
-        if not self._acquired_here and not self._broken:
+        acquired = self._lock.acquire(timeout=timeout)
+
+        # Warn once that the lock is likely orphaned, and go on without it
+        if not acquired and not self._broken:
             self._broken = True
-            print('BoundedLock({:s}): not acquired after {:.1f} s - a process likely died '
-                  'holding it. Proceeding without the lock.'.format(self._name, timeout),
-                  file=sys.__stderr__)
-        if self._acquired_here:
+            log.warning('BoundedLock({:s}): not acquired after {:.1f} s - a process likely died '
+                        'holding it. Proceeding without the lock.'.format(self._name, timeout))
+
+        # Remember which thread holds the lock, so only that thread releases it
+        if acquired:
             self._broken = False
+            self._holders[threading.get_ident()] = True
+
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self._acquired_here:
+
+        # Release only an acquisition made by this thread
+        if self._holders.pop(threading.get_ident(), False):
             self._lock.release()
-            self._acquired_here = False
+
         return False
 
 
@@ -292,8 +305,12 @@ def setParentDeathSignal(sig=9):
             return False
 
         # If the parent already exited before we armed the signal we were reparented to
-        # init (ppid == 1): exit now rather than linger as an orphan.
+        # init (ppid == 1): exit now rather than linger as an orphan. The death signal never
+        # comes for a parent which is already gone. Push the log record out first, so the
+        # exit is visible in the log
         if os.getppid() == 1:
+            log.warning("setParentDeathSignal: the parent process is already gone, exiting")
+            flushChildLogging(timeout=1.0)
             os._exit(0)
 
         return True

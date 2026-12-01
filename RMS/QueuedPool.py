@@ -27,6 +27,10 @@ except NameError:
 
 
 
+# Get the logger from the main module
+log = getLogger("rmslogger")
+
+
 # How long to wait for a SafeValue lock before proceeding without it. A process that dies while
 # holding the lock (OOM kill, terminate()) would otherwise wedge every other user forever
 SAFE_VALUE_LOCK_TIMEOUT = 5.0
@@ -67,10 +71,10 @@ class SafeValue(object):
 
         if not acquired and not self._lock_broken:
             self._lock_broken = True
-            print('SafeValue: lock not acquired after {:.0f} s - a process likely died while '
-                  'holding it. Proceeding without the lock (later operations retry with a '
-                  'short timeout, without repeating this warning).'.format(
-                      SAFE_VALUE_LOCK_TIMEOUT))
+            log.warning('SafeValue: lock not acquired after {:.0f} s - a process likely died while '
+                        'holding it. Proceeding without the lock (later operations retry with a '
+                        'short timeout, without repeating this warning).'.format(
+                            SAFE_VALUE_LOCK_TIMEOUT))
 
         if acquired and self._lock_broken:
             self._lock_broken = False
@@ -425,7 +429,7 @@ class QueuedPool(object):
                     break
                 continue
 
-            except:
+            except Exception:
                 tb = traceback.format_exc()
                 self.printAndLog('Failed retrieving inputs...')
                 self.printAndLog(tb)
@@ -472,7 +476,7 @@ class QueuedPool(object):
                     all_args = tuple(args) + tuple(self.func_extra_args)
                     result = func(*all_args, **self.func_kwargs)
 
-                except:
+                except Exception:
                     tb = traceback.format_exc()
 
                     self.printAndLog(tb)
@@ -522,6 +526,30 @@ class QueuedPool(object):
 
 
 
+    def _poolWorkers(self):
+        """ Return the worker processes of the pool.
+
+        multiprocessing.Pool keeps them in its private attribute _pool, which every supported Python
+        version has. Should it ever be missing, an empty list is returned: the workers are then taken as
+        gone, and the pool is shut down by the standard terminate() and join() instead of the escalation
+        of _shutdownPool.
+
+        Return:
+            [list] Worker processes of the pool, empty if there is no pool or they are not available.
+        """
+
+        # No pool started
+        if self.pool is None:
+            return []
+
+        # The private list of the workers, if this Python version has it
+        workers = getattr(self.pool, '_pool', None)
+        if workers is None:
+            return []
+
+        return list(workers)
+
+
     def _shutdownPool(self, graceful_timeout=30):
         """ Close the pool, giving the workers time to exit on their own after receiving poison
             pills. terminate() is only used as a last resort: killing a worker that is mid-write
@@ -541,10 +569,9 @@ class QueuedPool(object):
 
         self.pool.close()
 
-        # Wait for the workers to exit on their own (uses the private worker list, which is
-        # stable across all supported Python versions)
+        # Wait for the workers to exit on their own
         t_beg = time.time()
-        while any([w.is_alive() for w in self.pool._pool]):
+        while any([w.is_alive() for w in self._poolWorkers()]):
 
             if (time.time() - t_beg) > graceful_timeout:
                 self.printAndLog('Workers still alive after {:.0f} s, terminating...'.format(
@@ -559,9 +586,9 @@ class QueuedPool(object):
         # (review finding). Escalate manually first - SIGTERM, bounded wait,
         # SIGKILL - and only hand the pool to terminate()/join() once every
         # worker is confirmed dead.
-        if any([w.is_alive() for w in self.pool._pool]):
+        if any([w.is_alive() for w in self._poolWorkers()]):
 
-            for w in self.pool._pool:
+            for w in self._poolWorkers():
                 if w.is_alive():
                     try:
                         w.terminate()
@@ -569,11 +596,11 @@ class QueuedPool(object):
                         pass
 
             t_beg = time.time()
-            while any([w.is_alive() for w in self.pool._pool]) \
+            while any([w.is_alive() for w in self._poolWorkers()]) \
                     and ((time.time() - t_beg) < 10):
                 time.sleep(0.25)
 
-            for w in self.pool._pool:
+            for w in self._poolWorkers():
                 if w.is_alive():
                     self.printAndLog('Worker {} survived terminate(), sending '
                         'SIGKILL...'.format(w.pid))
@@ -587,11 +614,11 @@ class QueuedPool(object):
 
             # Give SIGKILL a moment to be delivered and the workers reaped
             t_beg = time.time()
-            while any([w.is_alive() for w in self.pool._pool]) \
+            while any([w.is_alive() for w in self._poolWorkers()]) \
                     and ((time.time() - t_beg) < 5):
                 time.sleep(0.25)
 
-        if any([w.is_alive() for w in self.pool._pool]):
+        if any([w.is_alive() for w in self._poolWorkers()]):
             # A worker stuck in uninterruptible I/O (hung camera/USB) survives even
             # SIGKILL, and terminate()/join() would hang on it forever - abandon the
             # pool instead of wedging shutdown
@@ -685,7 +712,7 @@ class QueuedPool(object):
                         # zero pills would silently degrade the shutdown to the
                         # terminate path (review finding).
                         for i in range(max(self.active_workers.value(),
-                                len(self.pool._pool))):
+                                len(self._poolWorkers()))):
                             self.input_queue.put(None)
 
                         self._shutdownPool()
@@ -704,7 +731,7 @@ class QueuedPool(object):
                     # Insert the 'poison pill' to the queue, to kill all workers
                     # (counted from the real spawned-worker list - see above)
                     for i in range(max(self.active_workers.value(),
-                            len(self.pool._pool))):
+                            len(self._poolWorkers()))):
                         self.printAndLog('Inserting pill', i + 1)
                         self.input_queue.put(None)
 
@@ -862,7 +889,7 @@ class QueuedPool(object):
             while True:
                 try:
                     results.append(self.output_queue.get_nowait())
-                except:
+                except Exception:
                     break
             
         return results
