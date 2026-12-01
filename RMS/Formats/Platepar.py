@@ -2090,10 +2090,12 @@ class Platepar(object):
 
         # Fit the pointing parameters (RA, Dec, rotation, scale)
         #   Only do the fit for the polynomial distortion model, or if only pointing is requested
-        #   For radial distortion, pointing is fitted jointly with distortion - no separate step needed
+        #   For radial distortion, pointing is fitted jointly with distortion - no separate step needed, unless
+        #   there are too few stars for the distortion fit, which would then fit nothing at all
         if (
             self.distortion_type.startswith("poly")
             or fit_only_pointing
+            or (not fit_distortion)
         ) and not use_nn_cost:
 
             # The pointing is fitted with the aberration modelled

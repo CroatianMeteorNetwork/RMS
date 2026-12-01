@@ -383,6 +383,39 @@ def migrateStatePlanetPairs(paired_stars, cache_time, platepar):
     return len(old_bodies)
 
 
+def photometryExcludeList(saturation_list, variable_star_list, min_stars=3):
+    """ Choose the stars to leave out of a photometry fit.
+
+        The saturated and the highly variable stars are left out, as long as at least min_stars remain. Otherwise
+        only the saturated stars are left out, and if even that leaves too few, no star is.
+
+    Arguments:
+        saturation_list: [list] Per star, True if saturated.
+        variable_star_list: [list] Per star, True if highly variable.
+
+    Keyword arguments:
+        min_stars: [int] Minimum number of stars the fit needs. 3 by default.
+
+    Return:
+        exclude_list: [list] Per star, True to leave it out of the fit.
+    """
+
+    total_stars = len(saturation_list)
+
+    # Leave out both the saturated and the variable stars if enough stars remain
+    exclude_both = [bool(sat or var) for sat, var in zip(saturation_list, variable_star_list)]
+    if total_stars - sum(exclude_both) >= min_stars:
+        return exclude_both
+
+    # Use the variable stars, but still leave out the saturated ones
+    exclude_saturated = [bool(sat) for sat in saturation_list]
+    if total_stars - sum(exclude_saturated) >= min_stars:
+        return exclude_saturated
+
+    # Still not enough, use all stars so the fit works
+    return [False]*total_stars
+
+
 def _configSectionName(line):
     r""" Return the section name of a config file section header line, the way configparser reads it.
 
@@ -6176,16 +6209,17 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.star_detection.tune_button.setEnabled(False)
         QtWidgets.QApplication.processEvents()
 
-        # Store original config values before try block for finally
+        # Store the original config values before the try block. The probes below patch the detection parameters
+        #   into the config (the star extraction reads them from it), and the finally block puts them back
         original_max_stars = self.config.max_stars
+        original_intensity_threshold = self.config.intensity_threshold
+        original_segment_radius = self.config.segment_radius
+        original_max_feature_ratio = self.config.max_feature_ratio
+        original_roundness_threshold = self.config.roundness_threshold
 
         try:
             # Compute JD for the current image
             jd = date2JD(*self.img_handle.currentTime())
-
-            # Store original config values
-            original_intensity_threshold = self.config.intensity_threshold
-            original_segment_radius = self.config.segment_radius
 
             # Temporarily increase max_stars limit during tuning
             self.config.max_stars = max(2000, original_max_stars)
@@ -6193,7 +6227,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Load a DEEP catalog (LM 8.0) for true/false positive matching
             # This ensures we don't miscount faint real stars as false positives
             deep_catalog_lm = 8.0
-            deep_catalog = self.loadCatalogStars(deep_catalog_lm)
+            deep_catalog = self.readCatalogStars(deep_catalog_lm)
 
             if deep_catalog is None or len(deep_catalog) == 0:
                 qmessagebox(message="No catalog stars available.",
@@ -6526,10 +6560,16 @@ class PlateTool(QtWidgets.QMainWindow):
             qmessagebox(message=result_msg, title="Tuning Complete", message_type="info")
 
         finally:
-            # Restore button state and config
+
+            # Restore button state and config. The tuned values are kept in the overrides, the config keeps the
+            #   values it was loaded with, whether the tuning succeeded, was aborted or failed
             self.tab.star_detection.tune_button.setText("Tune")
             self.tab.star_detection.tune_button.setEnabled(True)
             self.config.max_stars = original_max_stars
+            self.config.intensity_threshold = original_intensity_threshold
+            self.config.segment_radius = original_segment_radius
+            self.config.max_feature_ratio = original_max_feature_ratio
+            self.config.roundness_threshold = original_roundness_threshold
 
 
     def _countTrueFalsePositives(self, ff_name, intensity_threshold, segment_radius,
@@ -7022,7 +7062,7 @@ class PlateTool(QtWidgets.QMainWindow):
         """
         def count_matches_at_lm(test_lm):
             """Count how many detected stars match catalog at given LM."""
-            test_catalog = self.loadCatalogStars(test_lm)
+            test_catalog = self.readCatalogStars(test_lm)
             if test_catalog is None or len(test_catalog) == 0:
                 return 0, 0
 
@@ -8631,25 +8671,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Set the fit weights so that everyting with SNR > 10 is weighted the maximum value
         weights = np.clip(snr_list, 0, 10)/10.0
 
-        # We need at least 3 stars for a robust photometry fit.
-        # Preferably, saturated and highly variable stars are excluded from the fit.
-        # First, let's compute the total number of stars and how many remain if we exclude both.
-        total_stars = len(saturation_list)
-        exclude_both = [sat or var for sat, var in zip(saturation_list, variable_star_list)]
-        good_stars_count = total_stars - sum(exclude_both)
-        
-        if good_stars_count >= 3:
-            # We have enough stars, exclude both saturated and variable stars
-            exclude_list = exclude_both
-        else:
-            # Not enough stars. Check if we have enough by only excluding saturated stars
-            non_saturated_count = total_stars - sum(saturation_list)
-            if non_saturated_count >= 3:
-                # Include variable stars in the fit, but still exclude saturated stars
-                exclude_list = saturation_list
-            else:
-                # Still not enough. We have to include all stars to ensure the fit works
-                exclude_list = [False] * total_stars
+        # We need at least 3 stars for a robust photometry fit. Preferably, saturated and highly variable stars
+        #   are excluded from the fit, as far as enough stars remain
+        exclude_list = photometryExcludeList(saturation_list, variable_star_list)
 
         # Fit the photometric offset (disable vignetting fit if a flat is used)
         # The fit is going to be weighted by the signal to noise ratio to reduce the influence of
@@ -9208,7 +9232,9 @@ class PlateTool(QtWidgets.QMainWindow):
             fixed_vignetting = self.platepar.vignetting_coeff
 
         weights = np.clip(snr_list, 0, 10) / 10.0
-        exclude_list = [sat or var for sat, var in zip(saturation_list, variable_star_list)]
+
+        # Exclude the saturated and the variable stars as far as enough stars remain, the same as photometry()
+        exclude_list = photometryExcludeList(saturation_list, variable_star_list)
 
         jd = date2JD(*self.img_handle.currentTime())
 
@@ -9252,6 +9278,11 @@ class PlateTool(QtWidgets.QMainWindow):
                         best_rg, best_rbp, best_rrp = rg, rbp, rrp
                 except Exception:
                     pass
+
+        # No ratio gave a usable fit, so there is no ratio to report
+        if not np.isfinite(best_stddev):
+            print("Band ratio fit failed: no band ratio gave a valid photometry fit.")
+            return
 
         # Compute the full photometry fit with the best ratio
         best_total_flux = best_rg * g_flux + best_rbp * bp_flux + best_rrp * rp_flux
@@ -9411,7 +9442,8 @@ class PlateTool(QtWidgets.QMainWindow):
             catalog_ra_bvri = [catalog_ra[j] for j in bvri_idx]
             catalog_dec_bvri = [catalog_dec[j] for j in bvri_idx]
             weights_bvri = np.array([weights[j] for j in bvri_idx])
-            exclude_list_bvri = [exclude_list[j] for j in bvri_idx]
+            exclude_list_bvri = photometryExcludeList([saturation_list[j] for j in bvri_idx],
+                [variable_star_list[j] for j in bvri_idx])
 
             def bvri_objective(params):
                 rB, rV, rR = params
@@ -9631,7 +9663,7 @@ class PlateTool(QtWidgets.QMainWindow):
             bvri_idx = np.array(bvri_indices)
             bvri_px_arr = np.array([px_intens_list[j] for j in bvri_idx])
             bvri_radius_arr = np.array([radius_list[j] for j in bvri_idx])
-            bvri_exclude_arr = np.array([exclude_list[j] for j in bvri_idx], dtype=bool)
+            bvri_exclude_arr = np.array(exclude_list_bvri, dtype=bool)
             bvri_mags_ext_arr = np.array(bvri_mags_ext)
 
             bvri_lsp_raw = np.log10(bvri_px_arr)
@@ -9928,7 +9960,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Reload catalog with new limit
             old_cat_lim_mag = self.cat_lim_mag
             self.cat_lim_mag = current_mag_limit
-            temp_catalog = self.loadCatalogStars(current_mag_limit)
+            temp_catalog = self.readCatalogStars(current_mag_limit)
             _, temp_catalog_fov = self.filterCatalogStarsInsideFOV(temp_catalog)
             self.cat_lim_mag = old_cat_lim_mag  # Restore temporarily
 
@@ -10321,7 +10353,13 @@ class PlateTool(QtWidgets.QMainWindow):
         # Save the FF file name if the input type is FF
         if self.img_handle.input_type == 'ff':
             dic['ff_file'] = self.img_handle.name()
-            
+
+            # The images which only exist in memory (the best frame placeholder) are not on disk, so they are
+            #   saved with the state
+            memory_ffs = getattr(self.img_handle, 'memory_ffs', None)
+            if memory_ffs:
+                dic['memory_ffs'] = dict(memory_ffs)
+
         savePickle(dic, self.dir_path, 'skyFitMR_latest.state')
         print("Saved state to file")
 
@@ -10512,6 +10550,42 @@ class PlateTool(QtWidgets.QMainWindow):
                     "(File → Load matched pairs)".format(len(entry['pairs'])))
         except Exception:
             pass
+
+
+    def _restoreStateImage(self, variables):
+        """ Make the image a state was saved on the current image of the image handle made for the state.
+
+            The images which only exist in memory (the best frame placeholder) are saved with the state and are
+            added to the image handle first, as they are not on disk.
+
+        Arguments:
+            variables: [dict] The loaded state.
+
+        Return:
+            [bool] True if the current image was changed.
+        """
+
+        # The images saved with the state belong to the image handle, not to the plate tool
+        self.__dict__.pop('memory_ffs', None)
+
+        # Only the FF input remembers its image
+        handle = getattr(self, 'img_handle', None)
+        if (handle is None) or (getattr(handle, 'input_type', None) != 'ff'):
+            return False
+
+        # Add the images which only exist in memory back to the image handle
+        if hasattr(handle, 'addMemoryFF'):
+            for ff_name, ff in (variables.get('memory_ffs') or {}).items():
+                handle.addMemoryFF(ff_name, ff)
+
+        # Go to the image of the state, if it is available and not already the current one
+        ff_file = variables.get('ff_file')
+        if (ff_file is None) or (ff_file not in handle.ff_list) or (ff_file == handle.name()):
+            return False
+
+        handle.setCurrentFF(ff_file)
+
+        return True
 
 
     def findLoadState(self):
@@ -10934,10 +11008,23 @@ class PlateTool(QtWidgets.QMainWindow):
 
             self.setupUI(loaded_file=True)
 
+            # Go to the image the state was saved on, and show it
+            if self._restoreStateImage(variables):
+                self.img.changeHandle(self.img_handle)
+                self.img_zoom.changeHandle(self.img_handle)
+                self.updateCalstars()
+                self.updateStars()
+                self.updateLeftLabels()
+                self.updateImageNavigationDisplay()
+
         else:
             
             # Get and set the new img_handle
             self.detectInputType(load=True)  
+
+            # Go to the image the state was saved on
+            self._restoreStateImage(variables)
+
             self.img.changeHandle(self.img_handle)
             self.img_zoom.changeHandle(self.img_handle)
 
@@ -14015,7 +14102,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 # Load tuned catalog if available for final fitting stages
                 tuned_catalog = None
                 if getattr(self, 'catalog_lm_tuned', False) and hasattr(self, 'tuned_cat_lim_mag'):
-                    tuned_catalog = self.loadCatalogStars(self.tuned_cat_lim_mag)
+                    tuned_catalog = self.readCatalogStars(self.tuned_cat_lim_mag)
 
                 # Callback to update display at each RANSAC iteration (visual debugging)
                 def iteration_callback(iteration, pp_iter, outlier_mask, rmsd_arcmin):
@@ -14169,15 +14256,9 @@ class PlateTool(QtWidgets.QMainWindow):
                 0 if detected_stars is None else len(detected_stars)), flush=True)
             return
 
-        # Get time for current image
-        if hasattr(self.img_handle, 'currentFrameTime'):
-            calstars_time = list(self.img_handle.currentFrameTime(dt_obj=False))
-            if len(calstars_time) == 6:
-                calstars_time.append(0)
-        else:
-            calstars_time = list(jd2Date(self.img_handle.currentTime(), dt_obj=False))
-            if len(calstars_time) == 6:
-                calstars_time.append(0)
+        # Get the time of the current image, the same as tryQuickAlignment (the time of the image, not the time of
+        #   the first frame of the chunk)
+        calstars_time = list(self.img_handle.currentTime())
 
         print("  Detected stars: {}".format(len(detected_stars)), flush=True)
         print("  Image time: {}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(*calstars_time[:6]), flush=True)
@@ -15021,7 +15102,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Load tuned catalog if available for final fitting stages
             tuned_catalog = None
             if getattr(self, 'catalog_lm_tuned', False) and hasattr(self, 'tuned_cat_lim_mag'):
-                tuned_catalog = self.loadCatalogStars(self.tuned_cat_lim_mag)
+                tuned_catalog = self.readCatalogStars(self.tuned_cat_lim_mag)
 
             # Callback to update display at each RANSAC iteration (visual debugging)
             def iteration_callback(iteration, pp_iter, outlier_mask, rmsd_arcmin):
@@ -15439,12 +15520,18 @@ class PlateTool(QtWidgets.QMainWindow):
             self._background_busy = False
 
 
-    def loadCatalogStars(self, lim_mag):
-        """ Loads stars from the BSC star catalog.
+    def _readCatalog(self, lim_mag, additional_fields=None):
+        """ Read the star catalog down to the given limiting magnitude, without changing the loaded catalog.
 
         Arguments:
             lim_mag: [float] Limiting magnitude of catalog stars.
 
+        Keyword arguments:
+            additional_fields: [list] Additional catalog fields to read. None by default.
+
+        Return:
+            (catalog_stars, mag_band_string, band_ratios, extras): [tuple] As returned by
+                StarCatalog.readStarCatalog, with extras an empty dict if no additional fields were read.
         """
 
         # If the star catalog path doesn't exist, use the catalog available in the repository
@@ -15456,22 +15543,56 @@ class PlateTool(QtWidgets.QMainWindow):
         years_from_J2000 = (
             self.img_handle.beginning_datetime - datetime.datetime(2000, 1, 1, 12, 0, 0)
                 ).days/365.25
-    
+
         # Load catalog stars
         catalog_results = StarCatalog.readStarCatalog(
             self.config.star_catalog_path, self.config.star_catalog_file,
             years_from_J2000=years_from_J2000,
             lim_mag=lim_mag,
             mag_band_ratios=self.config.star_catalog_band_ratios,
+            additional_fields=additional_fields)
+
+        # The additional fields are only returned if they were asked for
+        if len(catalog_results) == 4:
+            return catalog_results
+
+        catalog_stars, mag_band_string, band_ratios = catalog_results
+
+        return catalog_stars, mag_band_string, band_ratios, {}
+
+
+    def readCatalogStars(self, lim_mag):
+        """ Read the catalog stars down to the given limiting magnitude for a temporary use (e.g. a probe at
+            another limiting magnitude), leaving the loaded catalog, its star names and band magnitudes as they are.
+
+        Arguments:
+            lim_mag: [float] Limiting magnitude of catalog stars.
+
+        Return:
+            catalog_stars: [ndarray] Catalog stars (ra, dec, mag, ...).
+        """
+
+        return self._readCatalog(lim_mag)[0]
+
+
+    def loadCatalogStars(self, lim_mag):
+        """ Loads stars from the BSC star catalog, and makes them the loaded catalog (with the star names and the
+            band magnitudes). Use readCatalogStars for a temporary catalog.
+
+        Arguments:
+            lim_mag: [float] Limiting magnitude of catalog stars.
+
+        Return:
+            catalog_stars: [ndarray] The loaded catalog stars.
+        """
+
+        # Load catalog stars, with the names, types and band magnitudes of the stars
+        catalog_results = self._readCatalog(lim_mag,
             additional_fields=['spectraltype_esphs', 'preferred_name', 'common_name', 'bayer_name', 'Simbad_OType',
                               'phot_g_mean_mag', 'phot_bp_mean_mag', 'phot_rp_mean_mag',
                               'B', 'V', 'R', 'Ic'])
 
-        if len(catalog_results) == 4:
-            self.catalog_stars, self.mag_band_string, self.config.star_catalog_band_ratios, extras = catalog_results
-        else:
-            self.catalog_stars, self.mag_band_string, self.config.star_catalog_band_ratios = catalog_results
-            extras = {}
+        self.catalog_stars, self.mag_band_string, self.config.star_catalog_band_ratios, extras = catalog_results
 
         # Extract spectral type
         if 'spectraltype_esphs' in extras:
@@ -16810,6 +16931,14 @@ class PlateTool(QtWidgets.QMainWindow):
         img_stars, catalog_stars = self.fitPairs(jd)
         self.first_platepar_fit = False
         self.platepar_modified = True
+
+        # Tell the user when there were too few stars for the distortion and only the pointing was fitted
+        min_distortion_stars = self.platepar.poly_length + 1
+        if (not self.fit_only_pointing) and (len(img_stars) < min_distortion_stars):
+            too_few_msg = "Only the pointing was fitted: the {:s} distortion needs at least {:d} stars, {:d} " \
+                "are paired".format(self.platepar.distortion_type, min_distortion_stars, len(img_stars))
+            print(too_few_msg)
+            self.status_bar.showMessage(too_few_msg)
 
         # Show platepar parameters
         print()
