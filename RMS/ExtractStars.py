@@ -636,15 +636,15 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
         # Extract an image segment around each star
         star_seg = img[y_min:y_max, x_min:x_max]
 
+        # Skip empty segments (can happen at the very edge of the image)
+        if star_seg.size == 0:
+            continue
+
         # Create x and y indices
         y_ind, x_ind = np.indices(star_seg.shape, dtype=np.int32)
 
         # Estimate saturation level from image type
         saturation = (2**bit_depth - 1)*np.ones_like(y_ind)
-
-        # Skip empty segments (can happen at the very edge of the image)
-        if star_seg.size == 0:
-            continue
 
         # Seed the amplitude from this segment's peak so the fit converges regardless of bit
         # depth. A fixed amplitude guess (e.g. 30, an 8-bit value) starts ~1000x too low on

@@ -53,8 +53,7 @@ from RMS.Misc import runGitCommand, GitCommandTimeout, hostReachable, gitProxyCo
 from RMS.Logger import getLogger
 from RMS.Formats.FFfits import filenameToDatetimeStr
 from RMS.Formats.Platepar import Platepar
-from RMS.CaptureDuration import captureDuration
-from RMS.CaptureModeSwitcher import SWITCH_HORIZON_DEG
+from RMS.CaptureDuration import captureDuration, SWITCH_HORIZON_DEG
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile, readFTPdetectinfo
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -78,7 +77,7 @@ except ImportError:
 # Get the logger from the main module
 log = getLogger("rmslogger")
 
-DEBUG_PRINT = False
+# Set by the __main__ block: the camera is only queried if it answers a ping
 RUNNING_FROM_CONSOLE = False
 
 OBSERVATION_SUMMARY_WORKING_NAME_JSON = "observation_summary_working.json"
@@ -172,7 +171,7 @@ def getObsDBConn(config, force_delete=False):
         if len(tables) > 0:
             return conn
     except:
-        print(f"{OBSERVATIONS_TABLE_NAME} does not exist")
+        log.info(f"{OBSERVATIONS_TABLE_NAME} does not exist")
 
 
     sql_command = ""
@@ -227,6 +226,41 @@ def addRequiredColumns(conn, d):
 
     return set(getColumns(conn))
 
+def getLatestObservationRecord(conn, completed_only=False):
+    """Get the most recent observation summary record from the database.
+
+    Arguments:
+        conn: connection to database.
+
+    Keyword arguments:
+        completed_only: [bool] Only a night whose summary was finalized (its total_fits is set at the end of the
+            night, see finalizeObservationSummary), not the night being recorded. False by default.
+
+    Return:
+        [dict or None] The latest record as a column name -> value dict, or None if there is none.
+    """
+
+    # The latest night, the one being recorded included unless only finalized nights are asked for. A database
+    #   without the column of the finalized summary has no finalized night
+    where = ""
+    if completed_only:
+        if "total_fits" not in getColumns(conn):
+            return None
+        where = " WHERE total_fits IS NOT NULL AND total_fits != ''"
+
+    cursor = conn.execute(
+        f"SELECT * FROM {OBSERVATIONS_TABLE_NAME}{where} ORDER BY {NIGHT_DATA_DIR_COL} DESC LIMIT 1")
+
+    row = cursor.fetchone()
+
+    if row is None:
+        return None
+
+    columns = [description[0] for description in cursor.description]
+
+    return dict(zip(columns, row))
+
+
 def storeDictInDB(conn, d, debug=False):
     """Store the dict d in the observation summary database, create new columns if needed.
 
@@ -277,7 +311,7 @@ def storeDictInDB(conn, d, debug=False):
 
     if debug:
         for c, v in zip(columns, values):
-            print(f"{c:40} -> {repr(v)}")
+            log.debug(f"{c:40} -> {repr(v)}")
 
     sql_command = ""
     sql_command += f"INSERT INTO {OBSERVATIONS_TABLE_NAME} ({', '.join(columns)})\n"
@@ -286,8 +320,8 @@ def storeDictInDB(conn, d, debug=False):
 
     # Show the SQL with placeholders
     if debug:
-        print(sql_command)
-        print(values)
+        log.debug(sql_command)
+        log.debug(values)
 
     try:
         conn.execute(sql_command, values)
@@ -362,8 +396,7 @@ def getObservationDurationContinuous(config, start_time):
         """
 
     # convert start_time to a python object
-    if DEBUG_PRINT:
-        print("Passed a start time of {}".format(start_time))
+    log.debug("Start time given: {}".format(start_time))
 
     # Initialize sun and observer
     o = ephem.Observer()
@@ -379,8 +412,6 @@ def getObservationDurationContinuous(config, start_time):
     advanced = 0
     try:
         while o.next_setting(s).datetime() < o.next_rising(s).datetime() and advanced < max_advance_minutes:
-            if DEBUG_PRINT:
-                print("{} is not at night time".format(start_time))
             start_time += datetime.timedelta(minutes=1)
             advanced += 1
             o.date = start_time
@@ -391,8 +422,8 @@ def getObservationDurationContinuous(config, start_time):
         # refined. The duration block below falls back to duration=0.
         log.warning("Polar day/night: no Sun setting/rising; cannot refine continuous-capture start time")
 
-    if DEBUG_PRINT:
-        print("Advanced time to {}".format(o.date))
+    # One line for the whole search, not one per minute it advanced
+    log.debug("Advanced time by {:d} minutes to {}".format(advanced, o.date))
 
     # Compute duration
     try:
@@ -406,10 +437,9 @@ def getObservationDurationContinuous(config, start_time):
         duration_ephem = 0
         end_time_ephem = None
 
-    if DEBUG_PRINT:
-        print("start_time_ephem {}".format(start_time_ephem))
-        print("duration_ephem {:.1f} hours".format(duration_ephem/3600))
-        print("end_time_ephem {}".format(end_time_ephem))
+    log.debug("start_time_ephem {}".format(start_time_ephem))
+    log.debug("duration_ephem {:.1f} hours".format(duration_ephem/3600))
+    log.debug("end_time_ephem {}".format(end_time_ephem))
 
     return start_time_ephem, duration_ephem, end_time_ephem
 
@@ -806,10 +836,10 @@ def timestampFromNTP(addr='time.cloudflare.com'):
         data, address = client.recvfrom(1024)
         local_clock_receive_timestamp = time.time()
     except socket.timeout:
-        print("NTP request timed out")
+        log.warning("NTP request timed out")
         return None, None, addr
     except Exception as e:
-        print("NTP request failed: {}".format(e))
+        log.warning("NTP request failed: {}".format(e))
         return None, None, addr
     finally:
         client.close()
@@ -831,8 +861,7 @@ def timestampFromNTP(addr='time.cloudflare.com'):
         local_clock_measured_response_time = (local_clock_receive_timestamp - local_clock_transmit_timestamp)
         remote_clock_measured_processing_time = (remote_clock_time_transmit_timestamp - remote_clock_time_receive_timestamp)
 
-        if DEBUG_PRINT:
-            print("Rx Fractional {}, Tx fractional {}".format(remote_clock_time_receive_timestamp_fractional_seconds, remote_clock_time_transmit_timestamp_fractional_seconds))
+        log.debug("Rx Fractional {}, Tx fractional {}".format(remote_clock_time_receive_timestamp_fractional_seconds, remote_clock_time_transmit_timestamp_fractional_seconds))
         # Next calculation assumes that remote and local clock are running at identical rates
         estimated_network_delay = local_clock_measured_response_time - remote_clock_measured_processing_time
         if estimated_network_delay < 0:
@@ -907,8 +936,7 @@ def getEphemTimesFromCaptureDirectory(config, capture_directory):
     """
 
     capture_directory_full_path = os.path.join(config.data_dir, config.captured_dir, capture_directory)
-    if DEBUG_PRINT:
-        print("Capture directory full path: {}".format(capture_directory_full_path))
+    log.debug("Capture directory full path: {}".format(capture_directory_full_path))
     config_file_name = getattr(config, "config_file_name", None)
     if config_file_name:
         nightly_config_filename = os.path.basename(config_file_name)
@@ -921,15 +949,10 @@ def getEphemTimesFromCaptureDirectory(config, capture_directory):
         night_config_path = config_file_name or os.path.join(capture_directory_full_path, ".config")
 
     night_config = parse(night_config_path)
-    if DEBUG_PRINT:
-        print("Making a time from {}".format(capture_directory))
+    log.debug("Making a time from {}".format(capture_directory))
     capture_directory_start_time = filenameToDatetimeStr(os.path.basename(capture_directory))
-    if DEBUG_PRINT:
-        print("Capture directory start time: {}".format(capture_directory_start_time))
-        print("Type is {}".format(type(capture_directory_start_time)))
     capture_directory_start_time = datetime.datetime.strptime(capture_directory_start_time, "%Y-%m-%d %H:%M:%S.%f")
-    if DEBUG_PRINT:
-        print("Capture directory start time: {}".format(capture_directory_start_time))
+    log.debug("Capture directory start time: {}".format(capture_directory_start_time))
     start_time, duration, end_time = getObservationDuration(night_config, capture_directory_start_time)
 
     return start_time, duration, end_time
@@ -937,9 +960,10 @@ def getEphemTimesFromCaptureDirectory(config, capture_directory):
 def countKeyStringsInLogs(session_start, config, key_string="Traceback (most recent call last)"):
     """Count the number of occurences of key_string in log files from the current session.
 
-    Scans all log files in the log directory that were modified after the session's
-    start_time (from the observation database) for lines containing 'Traceback
-    (most recent call last)'.
+    Scans the station's log files (log_<stationID>_...) in the log directory that were modified
+    after the session's start_time (from the observation database) for lines containing key_string.
+    The logs of the other tools in the same directory (reprocess_log_..., detection_log_...,
+    checkfit_log_...) are not counted.
 
     Arguments:
         session_start: [datetime] Time object for session start
@@ -962,7 +986,10 @@ def countKeyStringsInLogs(session_start, config, key_string="Traceback (most rec
     log_pattern = "log_{}_".format(config.stationID)
 
     for filename in sorted(os.listdir(log_dir)):
-        if not filename.endswith(".log") or log_pattern not in filename:
+
+        # Only the station's own logs count. The logs of the other tools in the same directory carry the
+        #   same name after their prefix (e.g. reprocess_log_<stationID>_...)
+        if not filename.endswith(".log") or not filename.startswith(log_pattern):
             continue
 
         filepath = os.path.join(log_dir, filename)
@@ -1929,6 +1956,12 @@ def saveObservationSummaryDict(d, night_dir=None):
         return
 
     observation_summary_json_path = getRMSStyleFileName(night_dir, OBSERVATION_SUMMARY_WORKING_NAME_JSON)
+
+    # The empty lock file is never removed, on purpose. A writer blocked in flock() holds the old file open,
+    #   so if the file were deleted after a write, it would get the lock on the deleted file while the next
+    #   writer creates and locks a new one, and the two would write at the same time. There is also no last
+    #   write to remove it after (capture, its child processes and Reprocess all write). It has 0 bytes, is
+    #   not archived or uploaded, and goes away with the night directory.
     lock_path = observation_summary_json_path + ".lock"
 
     lock_f = open(lock_path, "w")
@@ -2061,9 +2094,9 @@ def startObservationSummaryReport(config, night_data_dir, duration, force_delete
                         UTCFromTimestamp.utcfromtimestamp(repo.head.object.committed_date).strftime('%Y%m%d_%H%M%S'))
             addObsParam(d, "commit_hash", repo.head.object.hexsha)
         else:
-            print("RMS Git repository not found. Skipping Git-related information.")
+            log.info("RMS Git repository not found. Skipping Git-related information.")
     except:
-        print("Error getting Git information. Skipping Git-related information.")
+        log.warning("Error getting Git information. Skipping Git-related information.")
     
     # Get the disk usage info (only in Python 3.3+) for the data_dir disc
     if (sys.version_info.major > 2) and (sys.version_info.minor > 2):
@@ -2136,7 +2169,7 @@ def finalizeObservationSummary(config, night_data_dir, platepar=None):
     try:
         timeSyncStatus(config, d)
     except Exception as e:
-        print(repr(e))
+        log.warning("Time synchronisation status not available: {}".format(repr(e)))
 
 
     platepar_path = os.path.join(config.config_file_path, config.platepar_name)

@@ -146,3 +146,61 @@ def testAlignPlateparHandlesEmptyOrInvalidCoordsAndMsOverflow(bad_coords):
     assert res_pp is pp
     assert res_lm == pytest.approx(6.5)
     assert cfg.catalog_mag_limit == orig_cfg.catalog_mag_limit
+
+
+def testScoreFrameQualityNonSaturatedFraction():
+    """ The score term of the stars without saturated pixels must be named and reported as such. """
+
+    from RMS.Astrometry.AutoPlatepar import scoreFrameQuality
+
+    # 20 stars with columns (y, x, IntensSum, Ampltd, FWHM, BgLvl, SNR, NSatPx), 5 of them saturated
+    star_data = np.zeros((20, 8))
+    star_data[:, 6] = 20.0
+    star_data[:5, 7] = 3
+
+    _, details = scoreFrameQuality(star_data, min_stars=10, max_stars=200)
+
+    assert details['non_saturated_count'] == 15
+    assert details['non_saturated_fraction'] == pytest.approx(0.75)
+    assert 'saturation_fraction' not in details
+
+
+@pytest.mark.parametrize("mag_offset, expected_lm", [
+    (10.0, 12.0),
+    (-10.0, 4.0),
+    (0.0, None),
+])
+def testAlignPlateparInferredLMRange(monkeypatch, mag_offset, expected_lm):
+    """ Guard: the catalog LM inferred from the photometry is the 95th percentile of the estimated magnitudes
+        plus 1 mag, kept between 4 and 12 mag.
+    """
+
+    # A platepar with a fitted photometry (a zero point other than 1 and a scatter above 0)
+    pp = Platepar()
+    pp.X_res, pp.Y_res = 1280, 720
+    pp.mag_lev_stddev = 0.1
+
+    # Stars from 0 to -5 instrumental magnitude (intensities 1 to 100)
+    intens = np.logspace(0, 2, 50)
+    pp.mag_lev = 7.0 + mag_offset
+    coords = np.column_stack([np.linspace(10, 700, 50), np.linspace(10, 1200, 50), intens])
+
+    # Stop after the catalog is read, with the LM it was read with
+    seen = {}
+
+    def fakeReadStarCatalog(*args, **kwargs):
+        seen['lim_mag'] = kwargs['lim_mag']
+        return np.zeros((0, 3)), None, None
+
+    monkeypatch.setattr(NNalign.StarCatalog, "readStarCatalog", fakeReadStarCatalog)
+
+    cfg = SimpleNamespace(catalog_mag_limit=6.5, star_catalog_path='', star_catalog_file='',
+        star_catalog_band_ratios=None)
+    _, res_lm = NNalign.alignPlatepar(cfg, pp, (2026, 11, 27, 4, 0, 0, 0), coords)
+
+    # Within the range, the LM is the percentile plus the margin
+    if expected_lm is None:
+        expected_lm = np.percentile(-2.5*np.log10(intens) + pp.mag_lev, 95) + 1.0
+
+    assert seen['lim_mag'] == pytest.approx(expected_lm)
+    assert res_lm == pytest.approx(expected_lm)

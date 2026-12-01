@@ -53,6 +53,10 @@ DEFAULT_REFRACTION = True
 # Flags of the radial distortion types, in the order they are set
 MODEL_FLAGS = ('equal_aspect', 'asymmetry_corr', 'decentering_corr', 'force_distortion_centre')
 
+# Largest distance (px) between a star of the NN fit and a detected star for the FWHM, S/N and saturation of the
+#   detection to be given to the pair (the star list of the fit only has the position and the intensity)
+NN_PAIR_ASSOC_RADIUS_PX = 3.0
+
 
 def plateparModel(config, distortion_type=None, equal_aspect=None, asymmetry_corr=None, decentering_corr=None,
                   force_distortion_centre=None):
@@ -237,8 +241,9 @@ def scoreFrameQuality(star_data, min_stars=10, max_stars=200, penalty_stars=None
     snr = star_data[:, 6] if star_data.shape[1] > 6 else np.ones(n_stars)
     n_saturated_px = star_data[:, 7] if star_data.shape[1] > 7 else np.zeros(n_stars)
 
+    # Fraction of the stars without saturated pixels (a higher fraction gives a better score)
     non_saturated_count = np.sum(n_saturated_px == 0)
-    saturation_fraction = non_saturated_count/n_stars
+    non_saturated_fraction = non_saturated_count/n_stars
 
     non_sat_mask = n_saturated_px == 0
     if np.sum(non_sat_mask) > 0:
@@ -266,13 +271,13 @@ def scoreFrameQuality(star_data, min_stars=10, max_stars=200, penalty_stars=None
     else:
         count_score = 0.0
 
-    score = 0.4*count_score + 0.4*saturation_fraction + 0.2*snr_score
+    score = 0.4*count_score + 0.4*non_saturated_fraction + 0.2*snr_score
 
     details = {
         'n_stars': n_stars,
         'valid': True,
         'non_saturated_count': non_saturated_count,
-        'saturation_fraction': saturation_fraction,
+        'non_saturated_fraction': non_saturated_fraction,
         'mean_snr': mean_snr,
         'snr_score': snr_score,
         'count_score': count_score
@@ -668,7 +673,7 @@ def autoFitPlatepar(dir_path, config, catalog_stars, platepar_template=None,
             print("  Stars: {:g}, Coverage: {:.1f}%, Non-saturated: {:.1f}%".format(
                 details['quality_details']['n_stars'],
                 details['distribution_details']['coverage_fraction'] * 100,
-                details['quality_details']['saturation_fraction'] * 100
+                details['quality_details']['non_saturated_fraction'] * 100
             ))
 
     # Get star data for best frame
@@ -848,7 +853,7 @@ def autoFitPlatepar(dir_path, config, catalog_stars, platepar_template=None,
                 distances = np.sqrt((x_data - img_x)**2 + (y_data - img_y)**2)
                 finite_dist = np.where(np.isfinite(distances), distances, np.inf)
                 closest_idx = int(np.argmin(finite_dist))
-                if finite_dist[closest_idx] < 3.0:
+                if finite_dist[closest_idx] < NN_PAIR_ASSOC_RADIUS_PX:
                     fwhm = input_fwhm[closest_idx]
                     snr = input_snr[closest_idx]
                     saturated = input_saturated[closest_idx] > 0

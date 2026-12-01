@@ -88,6 +88,17 @@ pip install .
 
 Once your system is fully set up and configured (via the `.config` file, as explained in the Wiki), you can run various RMS modules. 
 
+### Available tools
+To see a list of the most commonly used tools with short descriptions, run:
+
+```bash
+python -m RMS
+```
+
+Any of the listed commands can then be run as e.g. `python -m RMS skyfit .` or `python -m RMS status`. A full catalog of the utility scripts is in [Utils/README.md](Utils/README.md).
+
+To watch a running station, e.g. over SSH, run `python -m RMS status --live`: a full-screen view refreshed every few seconds with what the station is doing, the sky conditions from the stars of the last images (clear, hazy or partly cloudy, cloudy), the capture, detection and upload progress, the disk, and the last log lines. Press `q` to quit. On a multi-camera station it shows one row per camera; a camera's number shows its details. It only reads files, so it can't disturb the capture.
+
 ### Capturing video and saving data
 To start the automated video capture, navigate to your base RMS folder in the terminal and run:
 

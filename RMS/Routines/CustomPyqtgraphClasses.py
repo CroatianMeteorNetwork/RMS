@@ -143,6 +143,27 @@ def qmessagebox(message="", title="Error", message_type="warning"):
     msg.exec()
 
 
+def mouseEventPos(event):
+    """ Position of a mouse event in the coordinates of its widget.
+
+    Qt6 deprecates QMouseEvent.pos() in favour of position(), which the Qt5 bindings don't have, so position() is
+    used when it is available.
+
+    Arguments:
+        event: [QMouseEvent] Mouse event.
+
+    Return:
+        [QPoint] Position of the event in the widget (px).
+    """
+
+    # Qt6 position (QPointF), rounded to the widget pixel as pos() gives it
+    if hasattr(event, 'position'):
+        return event.position().toPoint()
+
+    # Qt5 position
+    return event.pos()
+
+
 class QHSeparationLine(QtWidgets.QFrame):
   """ A horizontal separation line """
   def __init__(self):
@@ -350,7 +371,7 @@ class TextItemList(pg.GraphicsObject):
         # Get scene once for efficiency
         try:
             scene = self.parentItem().scene()
-        except:
+        except Exception:
             scene = None
 
         # Remove all items (iterate in reverse to avoid O(n²) from pop(0))
@@ -359,7 +380,7 @@ class TextItemList(pg.GraphicsObject):
             if scene is not None:
                 try:
                     scene.removeItem(item)
-                except:
+                except Exception:
                     pass
             item.setParentItem(None)
 
@@ -373,7 +394,7 @@ class TextItemList(pg.GraphicsObject):
         item = self.text_list.pop(i)
         try:
             self.parentItem().scene().removeItem(item)
-        except:
+        except Exception:
             pass
         item.setParentItem(None)
 
@@ -1064,6 +1085,11 @@ class PointingIndicator(pg.GraphicsObject):
         self.precision = 0         # decimals for the Az/Alt readout (FOV-dependent)
         self.valid_zenith = True   # False when the centre is at/near the zenith
 
+        # Device pixels per image pixel along X, which the bounds depend on. It is kept from one notification
+        #   of a geometry change (setData, refresh) to the next, because Qt requires the bounds to change only
+        #   after prepareGeometryChange, while the live value changes with every zoom
+        self.device_scale_x = 1.0
+
         # Colours (muted, so the glyph stays unobtrusive over the image)
         self.arrow_color = QtGui.QColor(170, 175, 180)
         self.notch_color = QtGui.QColor(210, 215, 220)
@@ -1076,6 +1102,11 @@ class PointingIndicator(pg.GraphicsObject):
 
 
     def setData(self, angle, east_angle, azimuth, elevation, step_px, precision, valid_zenith):
+
+        # Qt has to be notified before anything the bounds depend on (step_px, device_scale_x) changes, so that
+        #   it can drop the old bounds from the scene index
+        self.prepareGeometryChange()
+
         self.angle = float(angle)
         self.east_angle = float(east_angle)
         self.azimuth = float(azimuth)
@@ -1083,14 +1114,21 @@ class PointingIndicator(pg.GraphicsObject):
         self.step_px = float(step_px)
         self.precision = int(precision)
         self.valid_zenith = bool(valid_zenith)
-        self.prepareGeometryChange()
+
+        # Device scale at the current zoom, then repaint
+        self.device_scale_x = self._deviceScaleX()
         self.update()
 
 
     def refresh(self):
         """ Recompute geometry and repaint. Connect this to the view's range-change signal so the
             step bar (which scales with zoom) is redrawn with up-to-date bounds. """
+
+        # Notify Qt before the device scale which the bounds depend on is updated
         self.prepareGeometryChange()
+
+        # Device scale at the new zoom, then repaint
+        self.device_scale_x = self._deviceScaleX()
         self.update()
 
 
@@ -1112,7 +1150,7 @@ class PointingIndicator(pg.GraphicsObject):
 
     def boundingRect(self):
         # Cover the arrow (plus arrowhead and text margin) and the horizontal step bar (zoom-scaled)
-        bar_half = 0.5*self.step_px*self._deviceScaleX()
+        bar_half = 0.5*self.step_px*self.device_scale_x
         reach = max(self.arrow_length + 34.0, bar_half + 24.0, 122.0)
         return QtCore.QRectF(-reach, -reach, 2*reach, 2*reach)
 
@@ -1129,7 +1167,7 @@ class PointingIndicator(pg.GraphicsObject):
         # the middle is North, little notches mark West and East (+/- 90 deg), and a longer notch slides to
         # the current azimuth. The compass spans +/-180 deg over the bar (the ends are South).
         if self.step_px > 0.5:
-            half = 0.5*self.step_px*self._deviceScaleX()
+            half = 0.5*self.step_px*self.device_scale_x
             ea = np.radians(self.east_angle)
             ux, uy = np.cos(ea), -np.sin(ea)         # unit toward East along the horizon (device coords)
             px_, py_ = -uy, ux                       # unit perpendicular (for the notch ticks)
@@ -1231,7 +1269,7 @@ class HistogramLUTWidget(pg.HistogramLUTWidget):
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
         modifier = QtWidgets.QApplication.keyboardModifiers()
-        pos = self.vb.mapSceneToView(event.pos())
+        pos = self.vb.mapSceneToView(mouseEventPos(event))
         if self.item.region.movable and modifier == QtCore.Qt.KeyboardModifier.ControlModifier:
             self.item.exitAutoLevels()
             if event.button() == QtCore.Qt.MouseButton.LeftButton:
@@ -1278,11 +1316,16 @@ class HistogramLUTItem(pg.HistogramLUTItem):
         """
         Switch between auto levels and manual levels
         """
+        # Save the manual levels and switch to the auto levels
         if not self.auto_levels:
             self.saved_manual_levels = self.getLevels()
             self.setLevels(*self.imageItem().getAutolevels())
-        else:
+
+        # Back to the saved manual levels (none are saved if the auto levels were set without this toggle, then
+        #   the current levels are kept)
+        elif self.saved_manual_levels is not None:
             self.setLevels(*self.saved_manual_levels)
+
         self.auto_levels = not self.auto_levels
 
     def exitAutoLevels(self):
@@ -1418,15 +1461,33 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         else:
             self.setFixedWidth(self.minimizedWidth())
 
-    def onTabBarClicked(self, index):
+    def showTab(self, index):
+        """ Open the tab at the given index, maximized, and run the tab change logic of the GUI (e.g. leaving the
+        Mask tab) through sigTabChanged. Unlike a click on the open tab, this never collapses the panel.
+
+        Arguments:
+            index: [int] Index of the tab to open.
+        """
+
         old_index = self.index
-        if index != self.index:
-            self.index = index
-            self.maximized = True
-            # Wider for Help, normal for everything else
-            self.applyTabWidth()
-            # Emit signal for tab change
+
+        # Open the tab maximized, and keep the index of the open tab in sync
+        self.setCurrentIndex(index)
+        self.index = index
+        self.maximized = True
+
+        # Wider for Help, normal for everything else
+        self.applyTabWidth()
+
+        # Emit signal for tab change
+        if index != old_index:
             self.sigTabChanged.emit(old_index, index)
+
+    def onTabBarClicked(self, index):
+
+        # Clicking another tab opens it, clicking the open tab collapses or expands the panel
+        if index != self.index:
+            self.showTab(index)
         else:
             self.maximized = not self.maximized
             self.applyTabWidth()
@@ -1435,7 +1496,31 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.gui.view_widget.setFocus()
 
 
+    def _showWidgetAfterRebuild(self, widget):
+        """ Open the given tab page again after the tabs were rebuilt for another mode.
+
+        The indices of the tabs change when the tabs of a mode are removed or inserted, so the page is looked up
+        by its widget. Reopening the old index would open another tab without its tab change logic (e.g. leaving
+        the Mask tab). The first tab is opened if the page is not in the new mode.
+
+        Arguments:
+            widget: [QWidget] The page which was open before the rebuild, or None.
+        """
+
+        # Find the page in the new tabs, or fall back to the first tab
+        index = self.indexOf(widget) if widget is not None else -1
+        if index < 0:
+            index = 0
+
+        # Open it and keep the index of the open tab in sync
+        self.index = index
+        self.setCurrentIndex(index)
+        self.applyTabWidth()
+
     def onSkyFit(self):
+
+        # The page open before the tabs are rebuilt
+        current_widget = self.currentWidget()
 
         # Remove ManualReduction-specific tabs
         self.removeTabText('Debruijn')
@@ -1445,9 +1530,13 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.insertTab(2, self.geolocation, "Station")
         self.settings.onSkyFit()
 
-        self.setCurrentIndex(self.index)
+        # Keep the same page open
+        self._showWidgetAfterRebuild(current_widget)
 
     def onManualReduction(self):
+
+        # The page open before the tabs are rebuilt
+        current_widget = self.currentWidget()
 
         # Remove Skyfit-specific tabs
         self.removeTabText("Fit Parameters")
@@ -1458,7 +1547,8 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         if self.gui.img.img_handle.input_type == 'dfn':
             self.insertTab(1, self.debruijn, 'Debruijn')
 
-        self.setCurrentIndex(self.index)
+        # Keep the same page open
+        self._showWidgetAfterRebuild(current_widget)
 
     def removeTabText(self, text):
         """
@@ -4044,7 +4134,8 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
                 '&bull; Left-click drag to mask<br>'
                 '&bull; Right-click drag to erase<br>'
                 '&bull; Shift+scroll to resize brush<br>'
-                '&bull; Ctrl+Z to undo last stroke')
+                '&bull; Ctrl+Z to undo last stroke<br>'
+                '&bull; Ctrl+Shift+Z to redo it')
 
         elif hasattr(self, 'draw_button') and self.draw_button.isChecked():
             self.instructions.setText(

@@ -14,6 +14,7 @@ import datetime
 import threading
 import atexit
 import time
+import weakref
 
 
 try:
@@ -101,7 +102,14 @@ class LoggerWriter:
                 self.logger.log(self.level, message.strip())
         except Exception:
             if not self.stdout_captured:
-                print(f'error during logging to stdout/stderr: attempted to log - {message}')
+
+                # Write to the original stderr, not with print(): should stdout be this very writer, print()
+                #   would call write() again and recurse. Nothing is left to report a failure to
+                try:
+                    sys.__stderr__.write('error during logging to stdout/stderr: attempted to log - '
+                                         '{}\n'.format(message))
+                except Exception:
+                    return
             else:
                 # if stdout is also captured we can't emit any messages 
                 pass
@@ -618,6 +626,22 @@ class _DroppingQueueHandler(logging.handlers.QueueHandler):
         return n
 
 
+def _renewInitLock(manager_ref):
+    """ Give a LoggingManager a new, unlocked init_lock in a forked child.
+
+    fork copies only the thread which forks, so a lock another thread held at that moment stays locked in
+    the child for good.
+
+    Arguments:
+        manager_ref: [weakref] Weak reference to the LoggingManager.
+    """
+
+    # The manager may be gone already
+    manager = manager_ref()
+    if manager is not None:
+        manager.init_lock = threading.Lock()
+
+
 class LoggingManager:
     """Manages the lifecycle of the multiprocessing logger."""
     def __init__(self):
@@ -628,8 +652,13 @@ class LoggingManager:
         # The health thread holds this for the duration of every periodic check, so it can
         # be held at fork time - a child inheriting it locked would deadlock on any
         # LoggingManager call. Nothing forked calls one today (every initLogging call lives
-        # in a __main__ block); keep it that way, or fork before initLogging.
+        # in a __main__ block), but every forked child gets a new, unlocked lock anyway
+        # (os.register_at_fork, Python 3.7+ on POSIX). The hook holds only a weak reference,
+        # so it never keeps a manager alive
         self.init_lock = threading.Lock()
+        if hasattr(os, 'register_at_fork'):
+            manager_ref = weakref.ref(self)
+            os.register_at_fork(after_in_child=lambda: _renewInitLock(manager_ref))
 
         # Arguments used to spawn the listener, kept so a wedged listener can be respawned
         self._listener_args = None

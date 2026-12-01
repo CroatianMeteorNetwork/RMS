@@ -65,38 +65,19 @@ def filenameToDatetimeStr(file_name, iso8601=False):
 
 
 
-def read(directory, filename, array=False, full_filename=False, memmap=True):
-    """ Read a FF structure from a FITS file. 
-    
+def _readHDUs(ff, file_path, filename, memmap):
+    """ Read the header and the images of a FF FITS file into the given FF structure.
+
     Arguments:
-        directory: [str] Path to directory containing file
-        filename: [str] Name of FF*.fits file (either with FF and extension or without)
+        ff: [FFStruct] FF structure which is filled in.
+        file_path: [str] Full path to the FITS file.
+        filename: [str] Name of the file, used for the time if the header has no DATE-OBS.
+        memmap: [bool] Memory-map the image data.
 
-    Keyword arguments:
-        array: [ndarray] True in order to populate structure's array element (default is False)
-        full_filename: [bool] True if full file name is given explicitly, a name which may differ from the
-            usual FF*.fits format. False by default.
-    
     Return:
-        [ff structure]
-
+        None
     """
 
-    # Make sure the file starts with "FF_"
-    if (filename.startswith('FF') and ('.fits' in filename)) or full_filename:
-        file_path = os.path.join(directory, filename)
-    else:
-        file_path = os.path.join(directory, "FF_" + filename + ".fits")
-
-    # Init an empty FF structure
-    ff = FFStruct()
-
-    # Read in the FITS. Pass the path (not a pre-opened handle) so astropy owns and closes
-    # the file, and use a context manager so the file/memmap is always released, even on
-    # error. The image data is copied out of the HDUs (below) so it stays valid after the
-    # file is closed. Without the copy, returning memmap-backed views keeps a file handle
-    # open per FF; reading many FFs in sequence and retaining the arrays then exhausts the
-    # process file descriptor limit ("too many open files"). See issue #406.
     with fits.open(file_path, memmap=memmap) as hdulist:
 
         # Read the header
@@ -123,6 +104,53 @@ def read(directory, filename, array=False, full_filename=False, memmap=True):
         ff.maxframe = hdulist[2].data.copy()
         ff.avepixel = hdulist[3].data.copy()
         ff.stdpixel = hdulist[4].data.copy()
+
+
+
+def read(directory, filename, array=False, full_filename=False, memmap=True):
+    """ Read a FF structure from a FITS file. 
+    
+    Arguments:
+        directory: [str] Path to directory containing file
+        filename: [str] Name of FF*.fits file (either with FF and extension or without)
+
+    Keyword arguments:
+        array: [ndarray] True in order to populate structure's array element (default is False)
+        full_filename: [bool] True if full file name is given explicitly, a name which may differ from the
+            usual FF*.fits format. False by default.
+        memmap: [bool] Memory-map the image data. A file which cannot be memory-mapped (16-bit images) is
+            read without it. True by default.
+    
+    Return:
+        [ff structure]
+
+    """
+
+    # Make sure the file starts with "FF_"
+    if (filename.startswith('FF') and ('.fits' in filename)) or full_filename:
+        file_path = os.path.join(directory, filename)
+    else:
+        file_path = os.path.join(directory, "FF_" + filename + ".fits")
+
+    # Init an empty FF structure
+    ff = FFStruct()
+
+    # Read in the FITS. Pass the path (not a pre-opened handle) so astropy owns and closes
+    # the file, and use a context manager so the file/memmap is always released, even on
+    # error. The image data is copied out of the HDUs (below) so it stays valid after the
+    # file is closed. Without the copy, returning memmap-backed views keeps a file handle
+    # open per FF; reading many FFs in sequence and retaining the arrays then exhausts the
+    # process file descriptor limit ("too many open files"). See issue #406.
+    try:
+        _readHDUs(ff, file_path, filename, memmap)
+
+    # 16-bit images are stored as signed integers with BZERO = 32768, which astropy cannot
+    #   memory-map (it raises a ValueError), so such a file is read again without the memmap
+    except ValueError:
+        if not memmap:
+            raise
+
+        _readHDUs(ff, file_path, filename, False)
 
     if array:
         ff.array = np.dstack([ff.maxpixel, ff.maxframe, ff.avepixel, ff.stdpixel])

@@ -384,6 +384,39 @@ def migrateStatePlanetPairs(paired_stars, cache_time, platepar):
     return len(old_bodies)
 
 
+def photometryExcludeList(saturation_list, variable_star_list, min_stars=3):
+    """ Choose the stars to leave out of a photometry fit.
+
+        The saturated and the highly variable stars are left out, as long as at least min_stars remain. Otherwise
+        only the saturated stars are left out, and if even that leaves too few, no star is.
+
+    Arguments:
+        saturation_list: [list] Per star, True if saturated.
+        variable_star_list: [list] Per star, True if highly variable.
+
+    Keyword arguments:
+        min_stars: [int] Minimum number of stars the fit needs. 3 by default.
+
+    Return:
+        exclude_list: [list] Per star, True to leave it out of the fit.
+    """
+
+    total_stars = len(saturation_list)
+
+    # Leave out both the saturated and the variable stars if enough stars remain
+    exclude_both = [bool(sat or var) for sat, var in zip(saturation_list, variable_star_list)]
+    if total_stars - sum(exclude_both) >= min_stars:
+        return exclude_both
+
+    # Use the variable stars, but still leave out the saturated ones
+    exclude_saturated = [bool(sat) for sat in saturation_list]
+    if total_stars - sum(exclude_saturated) >= min_stars:
+        return exclude_saturated
+
+    # Still not enough, use all stars so the fit works
+    return [False]*total_stars
+
+
 def _configSectionName(line):
     r""" Return the section name of a config file section header line, the way configparser reads it.
 
@@ -563,6 +596,17 @@ except Exception as exc:
     sys.exit(1)
 
 
+# Distortion types set with CTRL + digit in the SkyFit mode, as (key, distortion type) pairs
+CTRL_DIGIT_DISTORTION_TYPES = [
+    (QtCore.Qt.Key.Key_1, "poly3+radial"),
+    (QtCore.Qt.Key.Key_2, "poly3+radial3"),
+    (QtCore.Qt.Key.Key_3, "radial3-odd"),
+    (QtCore.Qt.Key.Key_4, "radial5-odd"),
+    (QtCore.Qt.Key.Key_5, "radial7-odd"),
+    (QtCore.Qt.Key.Key_6, "radial9-odd"),
+]
+
+
 # Names used unqualified further down. They are taken from the binding that pyqtgraph already
 # selected, so this process never ends up with two Qt bindings loaded at once.
 Qt = QtCore.Qt
@@ -594,7 +638,7 @@ from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP, \
     targetRaDecToPlateRaDec
 from RMS.Astrometry.AtmosphericExtinction import atmosphericExtinctionCorrection
 from RMS.Astrometry.StarClasses import CatalogStar, GeoPoint, PlanetPoint, PairedStars
-from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars
+from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars, catalogInFOVMask
 from RMS.Astrometry.Conversions import date2JD, JD2HourAngle, trueRaDec2ApparentAltAz, \
     trueOfDateRaDec2ApparentAltAz, apparentAltAz2TrueOfDateRaDec, \
     jd2Date, datetime2JD, JD2LST, geo2Cartesian, vector2RaDec, raDec2Vector, raDec2AltAz
@@ -615,11 +659,12 @@ from RMS.Formats.FrameTimes import findCaptureTimeSources, parseCaptureVideoName
 from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo, timesToFrames, writtenFPS
 from RMS.Formats import StarCatalog
 from RMS.Pickling import loadPickle, savePickle
-from RMS.Math import angularSeparation, RMSD, vectNorm
+from RMS.Math import angularSeparation, angularSeparationDeg, RMSD, vectNorm
 from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
 from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
+from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
 from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
@@ -657,6 +702,16 @@ except Exception as e:
 # Smallest max_stars a config save is allowed to write. Tuning for interactive work can settle on
 #   far fewer stars than the nightly processing needs.
 MIN_CONFIG_MAX_STARS = 800
+
+# Largest time difference (s) between the saved matched pairs and the current image accepted without a warning
+#   (the sky turns by 15 arcsec in 1 s)
+PAIRS_TIME_TOLERANCE = 1.0
+
+# Largest separation (deg) of a saved matched pair from its star in the loaded catalog (as in the band ratio fit)
+PAIRS_CATALOG_MATCH_RADIUS = 0.01
+
+# Length of the sidereal day (s)
+SIDEREAL_DAY_S = 86164.0905
 
 
 ##############################################################################################################
@@ -3010,6 +3065,58 @@ class GeoPoints(object):
             platepar, refraction_fraction=0.0)
 
 
+def decomposeMaskImage(mask_img):
+    """ Split a binary mask image into editable polygons and a paint layer with the pixels the polygons don't
+        reproduce (e.g. prior brush strokes, or boundary pixels lost to the approxPolyDP simplification), so
+        drawing both gives the mask image back exactly.
+
+    Arguments:
+        mask_img: [ndarray] Binary mask image (0 = masked, 255 = unmasked).
+
+    Return:
+        (polygons, paint_layer): [tuple] List of polygons as lists of (x, y) points, and the paint layer
+            (1 = masked, 2 = unmasked, 0 = as the polygons), None if the polygons reproduce the image.
+    """
+
+    polygons = []
+
+    # Find contours of masked (black, value=0) regions and convert to polygons.
+    # approxPolyDP reduces vertex count while keeping contour fidelity within epsilon.
+    inverted = cv2.bitwise_not(mask_img)
+    contours, _ = cv2.findContours(inverted, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    for contour in contours:
+        epsilon = 0.002*cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour, epsilon, True)
+        points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
+        if len(points) >= 3:
+            polygons.append(points)
+
+    # Detect raster residuals: pixels that differ between the original mask
+    # and what the simplified polygons would reproduce.  These arise from
+    # prior brush strokes or from boundary pixels rounded away by approxPolyDP.
+    # They are stored in the paint layer so they are preserved on next save.
+    polygon_mask = np.full_like(mask_img, 255)
+    for polygon in polygons:
+        pts = np.array(polygon, dtype=np.int32)
+        cv2.fillPoly(polygon_mask, [pts], 0)
+
+    img_height, img_width = mask_img.shape[:2]
+    paint_layer = np.zeros((img_height, img_width), dtype=np.uint8)
+
+    # Pixels masked in file but not covered by any polygon → paint (value=1)
+    paint_layer[(mask_img == 0) & (polygon_mask == 255)] = 1
+
+    # Pixels unmasked in file but inside a polygon → erase (value=2)
+    paint_layer[(mask_img == 255) & (polygon_mask == 0)] = 2
+
+    # No paint layer is needed if the polygons reproduce the image
+    if not np.any(paint_layer != 0):
+        paint_layer = None
+
+    return polygons, paint_layer
+
+
 # CatalogStar, GeoPoint, and PairedStars are now imported from RMS.Astrometry.StarClasses
 
 
@@ -3410,6 +3517,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_brush_last_pos = None
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.mask_brush_max_undo = 50
 
         # Flat image for mask editing background
@@ -4307,6 +4415,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         self.tab.param_manager.sigRefractionToggled.connect(self.onRefractionChanged)
         self.tab.param_manager.sigEqAspectToggled.connect(self.onFitParametersChanged)
+        self.tab.param_manager.sigAsymmetryCorrToggled.connect(self.onFitParametersChanged)
         self.tab.param_manager.sigForceDistortionToggled.connect(self.onFitParametersChanged)
         self.tab.param_manager.sigDecenteringCorrToggled.connect(self.onFitParametersChanged)
         self.tab.param_manager.sigExactReverseToggled.connect(self.onFitParametersChanged)
@@ -4321,6 +4430,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.param_manager.sigPhotometryPressed.connect(lambda: self.photometry(show_plot=True))
         self.tab.param_manager.sigAstrometryPressed.connect(self.showAstrometryFitPlots)
         self.tab.param_manager.sigResetDistortionPressed.connect(self.resetDistortion)
+        self.tab.param_manager.sigRestoreDefaultsPressed.connect(self.onFitParametersChanged)
 
         self.tab.geolocation.sigLocationChanged.connect(self.onAzAltChanged)
         self.tab.geolocation.sigReloadGeoPoints.connect(self.reloadGeoPoints)
@@ -4428,6 +4538,9 @@ class PlateTool(QtWidgets.QMainWindow):
             self.image_navigation_slider.hide()
             self.image_navigation_label.hide()
 
+            # The manual reduction needs an image, changeMode enables the button once data is loaded
+            self.manualreduction_button.setDisabled(True)
+
         self.updateFileManagerButton()
 
         # Auto-open File Manager when starting empty
@@ -4447,11 +4560,26 @@ class PlateTool(QtWidgets.QMainWindow):
             new_mode [str]: either 'skyfit' or 'manualreduction'
 
         """
+
+        # The manual reduction works on the loaded images, so it cannot be entered without data (the mode would
+        #   be switched with half of the GUI failing on the missing image)
+        if (new_mode == 'manualreduction') and (not self.hasData()):
+            self.status_bar.showMessage("Load data before switching to the manual reduction")
+            return
+
         # Won't update image if not necessary
         if self.mode == new_mode:
             first_time = True
         else:
             first_time = False
+
+        # Leave the mask brush and drawing modes when the mode changes, so the brush painting and the panning
+        #   lock don't carry over into the other mode
+        if not first_time:
+            if getattr(self, 'mask_brush_mode', False):
+                self._exitBrushMode()
+            if getattr(self, 'mask_draw_mode', False):
+                self.closeMaskPolygon()
 
 
         if new_mode == 'skyfit':
@@ -4567,6 +4695,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Update the great circle
             self.updateGreatCircle()
+
+        # The mode change shows the overlays of the mode and reloads the image. If the Mask tab stays open, apply
+        #   its entering logic again (hide the picks and the fit overlays, show the flat if it is the background)
+        if (not first_time) and self.isMaskTabCurrent():
+            self.onTabChanged(-1, self.tab.indexOf(self.tab.mask))
+
+        # Check the panning lock again, now that the tabs of the new mode decide which tab is open
+        self.updatePanningEnabled()
 
 
     def changeStation(self, dir_path=None, config_override=None):
@@ -4794,7 +4930,7 @@ class PlateTool(QtWidgets.QMainWindow):
     STATION_ROLLBACK_ATTRIBUTES = (
         '_original_catalog_file', '_original_band_ratios', 'saturation_mask_img',
         'mask', 'mask_polygons', 'mask_current_polygon', 'mask_paint_layer',
-        'mask_brush_stroke_history', 'startup_mask',
+        'mask_brush_stroke_history', 'mask_brush_redo_history', 'startup_mask',
         'catalog_stars', 'cat_lim_mag', 'calstars',
         'platepar', 'platepar_file', 'platepar_fmt', 'platepar_modified',
         'paired_stars', 'pick_list', 'residuals'
@@ -4941,12 +5077,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
     def onScaleChanged(self):
         self.platepar_modified = True
+        self.syncRotationWrtHorizon()
         self.updateFitResiduals()
         self.updateStars()
         self.updateLeftLabels()
 
     def onFitParametersChanged(self):
         self.platepar_modified = True
+        self.syncRotationWrtHorizon()
         self.updateDistortion()
         self.updateStars()
         self.updateLeftLabels()
@@ -4977,6 +5115,26 @@ class PlateTool(QtWidgets.QMainWindow):
                                                                    self.platepar.rotation_from_horiz)
         self.updateStars()
         self.updateLeftLabels()
+
+    def syncRotationWrtHorizon(self):
+        """ Take the rotation w.r.t. the horizon stored in the platepar, and shown in the Rot horiz box, from the
+            plate as it is now. An edit of the distortion or of the scale turns the image w.r.t. the horizon too,
+            and the stored value is applied again whenever the pointing is moved with the rotation kept (the jump to
+            the next star, WASD, the az/alt boxes, the station location), so a value left from before the edit
+            would rotate the plate.
+        """
+
+        # Nothing to update without a platepar
+        if getattr(self, 'platepar', None) is None:
+            return
+
+        # The rotation of the plate as it is now
+        self.platepar.rotation_from_horiz = rotationWrtHorizon(self.platepar)
+
+        # Show it in the Rot horiz box, as its arrows step from the value shown (setValue does not emit
+        #   valueModified, so the plate is not turned again)
+        if hasattr(self, 'tab') and hasattr(self.tab, 'param_manager'):
+            self.tab.param_manager.rotation_from_horiz.setValue(self.platepar.rotation_from_horiz)
 
     def onFrameResize(self):
         """ What happens when the window is resized. """
@@ -6229,16 +6387,17 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.star_detection.tune_button.setEnabled(False)
         QtWidgets.QApplication.processEvents()
 
-        # Store original config values before try block for finally
+        # Store the original config values before the try block. The probes below patch the detection parameters
+        #   into the config (the star extraction reads them from it), and the finally block puts them back
         original_max_stars = self.config.max_stars
+        original_intensity_threshold = self.config.intensity_threshold
+        original_segment_radius = self.config.segment_radius
+        original_max_feature_ratio = self.config.max_feature_ratio
+        original_roundness_threshold = self.config.roundness_threshold
 
         try:
             # Compute JD for the current image
             jd = date2JD(*self.img_handle.currentTime())
-
-            # Store original config values
-            original_intensity_threshold = self.config.intensity_threshold
-            original_segment_radius = self.config.segment_radius
 
             # Temporarily increase max_stars limit during tuning
             self.config.max_stars = max(2000, original_max_stars)
@@ -6246,7 +6405,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Load a DEEP catalog (LM 8.0) for true/false positive matching
             # This ensures we don't miscount faint real stars as false positives
             deep_catalog_lm = 8.0
-            deep_catalog = self.loadCatalogStars(deep_catalog_lm)
+            deep_catalog = self.readCatalogStars(deep_catalog_lm)
 
             if deep_catalog is None or len(deep_catalog) == 0:
                 qmessagebox(message="No catalog stars available.",
@@ -6579,10 +6738,16 @@ class PlateTool(QtWidgets.QMainWindow):
             qmessagebox(message=result_msg, title="Tuning Complete", message_type="info")
 
         finally:
-            # Restore button state and config
+
+            # Restore button state and config. The tuned values are kept in the overrides, the config keeps the
+            #   values it was loaded with, whether the tuning succeeded, was aborted or failed
             self.tab.star_detection.tune_button.setText("Tune")
             self.tab.star_detection.tune_button.setEnabled(True)
             self.config.max_stars = original_max_stars
+            self.config.intensity_threshold = original_intensity_threshold
+            self.config.segment_radius = original_segment_radius
+            self.config.max_feature_ratio = original_max_feature_ratio
+            self.config.roundness_threshold = original_roundness_threshold
 
 
     def _countTrueFalsePositives(self, ff_name, intensity_threshold, segment_radius,
@@ -7075,37 +7240,16 @@ class PlateTool(QtWidgets.QMainWindow):
         """
         def count_matches_at_lm(test_lm):
             """Count how many detected stars match catalog at given LM."""
-            test_catalog = self.loadCatalogStars(test_lm)
+            test_catalog = self.readCatalogStars(test_lm)
             if test_catalog is None or len(test_catalog) == 0:
                 return 0, 0
 
             # Filter catalog to stars actually in front of camera (prevent back-projection)
             # Use angular distance in celestial coordinates, not self.filterCatalogStarsInsideFOV
             # which incorrectly uses self.cat_lim_mag instead of the test catalog's LM
-            catalog_ra = test_catalog[:, 0]
-            catalog_dec = test_catalog[:, 1]
-            ra_rad = np.radians(catalog_ra)
-            dec_rad = np.radians(catalog_dec)
-
-            # J2000 direction of the image centre at the time of this image, the frame of the catalog
-            #   (RA_d/dec_d are true of date at the platepar reference time)
-            _, ra_c, dec_c, _ = xyToRaDecPP([jd], [self.platepar.X_res/2], [self.platepar.Y_res/2], [1],
-                self.platepar, extinction_correction=False, jd_time=True)
-            ra_center = np.radians(ra_c[0])
-            dec_center = np.radians(dec_c[0])
-
-            # Spherical angular distance from camera pointing to each catalog star
-            cos_ang_dist = (np.sin(dec_center) * np.sin(dec_rad) +
-                            np.cos(dec_center) * np.cos(dec_rad) * np.cos(ra_rad - ra_center))
-            cos_ang_dist = np.clip(cos_ang_dist, -1, 1)
-            ang_dist_deg = np.degrees(np.arccos(cos_ang_dist))
-
-            # FOV radius with margin (stars behind camera have ang_dist > 90)
-            fov_diagonal = np.sqrt(self.platepar.X_res**2 + self.platepar.Y_res**2)
-            fov_radius = (fov_diagonal / 2) * self.platepar.F_scale * 1.5
-            fov_radius = min(fov_radius, 90)
-
-            in_fov = ang_dist_deg < fov_radius
+            # The cone is centred on the image centre at the time of this image (J2000, the frame of the
+            #   catalog), with the FOV radius plus a margin
+            in_fov = catalogInFOVMask(test_catalog[:, 0], test_catalog[:, 1], self.platepar, jd)
             test_catalog = test_catalog[in_fov]
 
             if len(test_catalog) == 0:
@@ -7370,6 +7514,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_current_polygon = []
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setUndoEnabled(False)
 
         mask_path = os.path.join(self.dir_path, "mask.bmp")
@@ -7528,6 +7673,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_dragging_vertex = None
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setDrawMode(False)
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
@@ -7539,24 +7685,60 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_brush_radius = size
         self.brush_cursor.setRadius(size)
 
+    def _paintLayerSnapshot(self):
+        """ Take a compressed snapshot of the paint layer for the brush undo and redo history.
+
+        Return:
+            snapshot: [tuple] (shape, zlib-compressed bytes), or None when the paint layer doesn't exist yet,
+                so that restoring it gives a clean slate.
+        """
+
+        # No paint layer yet
+        if self.mask_paint_layer is None:
+            return None
+
+        # The compressed paint layer with its shape
+        return (self.mask_paint_layer.shape, zlib.compress(self.mask_paint_layer.tobytes()))
+
+    def _restorePaintLayerSnapshot(self, snapshot):
+        """ Restore the paint layer from a snapshot taken by _paintLayerSnapshot.
+
+        Arguments:
+            snapshot: [tuple] (shape, zlib-compressed bytes), or None for no paint layer.
+        """
+
+        # No paint layer in the snapshot
+        if snapshot is None:
+            self.mask_paint_layer = None
+
+        # Decompress the paint layer
+        else:
+            shape, data = snapshot
+            # frombuffer returns a read-only view, so .copy() is required
+            self.mask_paint_layer = np.frombuffer(
+                zlib.decompress(data), dtype=np.uint8).reshape(shape).copy()
+
     def brushStrokeBegin(self):
         """Save a compressed undo snapshot before a new brush stroke begins.
 
         Snapshots are stored as (shape, zlib-compressed bytes) tuples.
         None is stored when the paint layer doesn't exist yet, so undoing
         the very first stroke restores a clean slate.
+
+        A new stroke clears the redo history, as in any editor.
         """
-        if self.mask_paint_layer is not None:
-            snapshot = (self.mask_paint_layer.shape,
-                        zlib.compress(self.mask_paint_layer.tobytes()))
-        else:
-            snapshot = None
+
+        # The paint layer before the stroke
+        snapshot = self._paintLayerSnapshot()
 
         self.mask_brush_stroke_history.append(snapshot)
 
         # Drop oldest entry when the history depth limit is reached
         if len(self.mask_brush_stroke_history) > self.mask_brush_max_undo:
             self.mask_brush_stroke_history.pop(0)
+
+        # The undone strokes cannot be redone on top of the new one
+        self.mask_brush_redo_history = []
 
         self.tab.mask.setUndoEnabled(True)
 
@@ -7597,29 +7779,48 @@ class PlateTool(QtWidgets.QMainWindow):
         self.updateMaskOverlayImage()
 
     def undoBrushStroke(self):
-        """Undo the last brush stroke by restoring the previous snapshot."""
+        """Undo the last brush stroke by restoring the previous snapshot. The undone stroke can be redone
+        (see redoBrushStroke)."""
         if not self.mask_brush_stroke_history:
             return
 
         snapshot = self.mask_brush_stroke_history.pop()
 
-        if snapshot is None:
-            # The snapshot before the very first stroke: paint layer was empty
-            self.mask_paint_layer = None
-        else:
-            shape, data = snapshot
-            # frombuffer returns a read-only view, so .copy() is required
-            self.mask_paint_layer = np.frombuffer(
-                zlib.decompress(data), dtype=np.uint8).reshape(shape).copy()
+        # Keep the paint layer with the stroke, so the stroke can be redone
+        self.mask_brush_redo_history.append(self._paintLayerSnapshot())
+
+        # Restore the paint layer from before the stroke (None before the very first stroke: the paint layer
+        #   was empty)
+        self._restorePaintLayerSnapshot(snapshot)
 
         self.tab.mask.setUnsaved(True)
         self.tab.mask.setUndoEnabled(len(self.mask_brush_stroke_history) > 0)
+        self.updateMaskOverlayImage()
+
+    def redoBrushStroke(self):
+        """Redo the last undone brush stroke by restoring the snapshot taken when it was undone."""
+
+        # Nothing undone to redo
+        if not self.mask_brush_redo_history:
+            return
+
+        snapshot = self.mask_brush_redo_history.pop()
+
+        # The paint layer without the stroke goes back to the undo history, so the stroke can be undone again
+        self.mask_brush_stroke_history.append(self._paintLayerSnapshot())
+
+        # Restore the paint layer with the stroke
+        self._restorePaintLayerSnapshot(snapshot)
+
+        self.tab.mask.setUnsaved(True)
+        self.tab.mask.setUndoEnabled(True)
         self.updateMaskOverlayImage()
 
     def clearBrushStrokes(self):
         """Clear all brush paint strokes."""
         self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
         self.updateMaskDisplay()
@@ -7635,40 +7836,25 @@ class PlateTool(QtWidgets.QMainWindow):
                                     has_brush_strokes=self._hasBrushStrokes())
 
     def invertMaskPolygons(self):
-        """ Invert the current mask polygons using the mask image. """
+        """ Invert the current mask exactly: the mask image is inverted and converted to new polygons, with the
+            pixels the polygons don't reproduce in the paint layer. The brush undo history is dropped, as the
+            strokes are part of the new polygons and paint layer. """
 
         if self.img.data is None:
             return
 
-        # Generate current binary mask
-        current_mask_img = self.generateMaskImage()
+        # Invert the mask image (0 = masked, 255 = unmasked), so the masked and the unmasked pixels swap
+        #   exactly, including the holes of the masked regions and the brush strokes
+        inverted_mask_img = 255 - self.generateMaskImage()
 
-        # Find contours of the currently unmasked regions
-        # current_mask_img has 0 for masked, 255 for unmasked. 
-        # findContours finds the contours of regions with value 255.
-        contours, _ = cv2.findContours(current_mask_img, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-
-        self.mask_polygons = []
+        # Convert it to editable polygons, with the pixels the polygons don't reproduce in the paint layer
+        self.mask_polygons, self.mask_paint_layer = decomposeMaskImage(inverted_mask_img)
         self.mask_current_polygon = []
-
-        for contour in contours:
-            
-            # Approximate the contour to a polygon to reduce the number of vertices.
-            # epsilon is the maximum distance from contour to approximated contour.
-            epsilon = 0.002*cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, epsilon, True)
-            
-            # Extract the points into a flat list of (x, y) coordinate tuples
-            points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
-            
-            # Only add to mask polygons if it has at least 3 points (a valid polygon)
-            if len(points) >= 3:
-                self.mask_polygons.append(points)
 
         print(f"Mask inverted: {len(self.mask_polygons)} new polygon(s) created.")
 
-        self.mask_paint_layer = None
         self.mask_brush_stroke_history = []
+        self.mask_brush_redo_history = []
         self.tab.mask.setUndoEnabled(False)
         self.tab.mask.setUnsaved(True)
         self.updateMaskDisplay()
@@ -8225,6 +8411,8 @@ class PlateTool(QtWidgets.QMainWindow):
         pixels lost to approxPolyDP simplification) are captured in the paint layer, so the full mask survives
         a round trip through save and load without any pixel loss.
 
+        A mask of another size than the image is resized to the image size first.
+
         Arguments:
             mask_img: [ndarray] Grayscale mask image (0 = masked, 255 = unmasked).
         """
@@ -8232,39 +8420,32 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_polygons = []
         self.mask_current_polygon = []
 
-        # Find contours of masked (black, value=0) regions and convert to polygons.
-        # approxPolyDP reduces vertex count while keeping contour fidelity within epsilon.
-        inverted = cv2.bitwise_not(mask_img)
-        contours, _ = cv2.findContours(inverted, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Resize a mask of another size to the image size (nearest neighbour, as the paint layer is resampled
+        #   when drawn) before anything is derived from it. Otherwise the polygons stay in the pixel coordinates
+        #   of the file, and the overlay, the saved mask and the mask used by the star detection disagree
+        if self.img.data is not None:
 
-        for contour in contours:
-            epsilon = 0.002 * cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, epsilon, True)
-            points = [(float(pt[0][0]), float(pt[0][1])) for pt in approx]
-            if len(points) >= 3:
-                self.mask_polygons.append(points)
+            # The image data is indexed as (x, y), the mask image as (y, x)
+            img_width, img_height = self.img.data.shape[:2]
+            mask_height, mask_width = mask_img.shape[:2]
 
-        # Detect raster residuals: pixels that differ between the original mask
-        # and what the simplified polygons would reproduce.  These arise from
-        # prior brush strokes or from boundary pixels rounded away by approxPolyDP.
-        # They are stored in the paint layer so they are preserved on next save.
-        polygon_mask = np.full_like(mask_img, 255)
-        for polygon in self.mask_polygons:
-            pts = np.array(polygon, dtype=np.int32)
-            cv2.fillPoly(polygon_mask, [pts], 0)
+            if (mask_width, mask_height) != (img_width, img_height):
+                print("Mask size {:d}x{:d} != image size {:d}x{:d}, resizing the mask to the image".format(
+                    mask_width, mask_height, img_width, img_height))
+                mask_img = cv2.resize(mask_img, (img_width, img_height), interpolation=cv2.INTER_NEAREST)
 
-        img_height, img_width = mask_img.shape[:2]
-        paint_layer = np.zeros((img_height, img_width), dtype=np.uint8)
+        # RMS masks only the pixels equal to 0 (see RMS.Routines.MaskImage.maskImage), so every other value is
+        #   unmasked (e.g. the gray pixels of a mask edited in an image editor)
+        mask_img = np.where(mask_img > 0, 255, 0).astype(np.uint8)
 
-        # Pixels masked in file but not covered by any polygon → paint (value=1)
-        paint_layer[(mask_img == 0) & (polygon_mask == 255)] = 1
-
-        # Pixels unmasked in file but inside a polygon → erase (value=2)
-        paint_layer[(mask_img == 255) & (polygon_mask == 0)] = 2
+        # Convert the masked regions to editable polygons, with the pixels the polygons don't reproduce in the
+        #   paint layer
+        self.mask_polygons, paint_layer = decomposeMaskImage(mask_img)
 
         # The undo history belongs to the previous mask, so it is always cleared on load
         self.mask_brush_stroke_history = []
-        if np.any(paint_layer != 0):
+        self.mask_brush_redo_history = []
+        if paint_layer is not None:
             self.mask_paint_layer = paint_layer
             print(f"Loaded {len(self.mask_polygons)} polygon(s) + raster residuals from mask")
         else:
@@ -8274,7 +8455,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.setUndoEnabled(False)
         self.updateMaskDisplay()
 
-        # Rebuild the MaskStructure used by star detection from the raw pixel data
+        # Rebuild the MaskStructure used by star detection from the same mask image
         self.mask = MaskStructure(mask_img)
         print("Mask updated for star detection")
 
@@ -8425,6 +8606,79 @@ class PlateTool(QtWidgets.QMainWindow):
             self.residual_lines_astro.clear()
 
 
+    def moveDistortionCentre(self, dx, dy):
+        """ Move the distortion centre by a step in the image, in the units of the distortion model used.
+
+            The step is half a pixel times the key increment (+/- keys), in the direction (dx, dy), e.g. (1, 0) moves
+            it right. The polynomial models keep their offsets in pixels in x_poly[0] and y_poly[0], the radial ones
+            keep the centre in x_poly[0] and x_poly[1] in units of half the image width and height. A radial model
+            with the distortion centre forced to the image centre has no centre to move.
+
+        Arguments:
+            dx: [float] Direction of the step in X (1 right, -1 left, 0 none).
+            dy: [float] Direction of the step in Y (1 down, -1 up, 0 none).
+
+        Return:
+            [bool] True if the centre was moved.
+        """
+
+        pp = self.platepar
+
+        # The step in pixels
+        step = 0.5*self.key_increment
+
+        # A forced centre is the image centre, it has no coefficients
+        if pp.distortion_type.startswith("radial") and pp.force_distortion_centre:
+            self.status_bar.showMessage("The distortion centre is forced to the image centre (B), it cannot be "
+                "moved")
+            print("The distortion centre is forced to the image centre, turn it off with B to move it")
+            return False
+
+        # Radial models: the centre in units of half the image size, both coordinates in the X polynomial
+        if pp.distortion_type.startswith("radial"):
+
+            for poly in (pp.x_poly_fwd, pp.x_poly_rev):
+                poly[0] += dx*step/(pp.X_res/2.0)
+                poly[1] += dy*step/(pp.Y_res/2.0)
+
+        # Polynomial models: the offsets in pixels
+        else:
+
+            for poly in (pp.x_poly_fwd, pp.x_poly_rev):
+                poly[0] += dx*step
+            for poly in (pp.y_poly_fwd, pp.y_poly_rev):
+                poly[0] += dy*step
+
+        # Show the new values and the plate
+        self.tab.param_manager.updatePlatepar()
+        if dx != 0:
+            if self.tab.param_manager.fit_parameters.currentIndex() != 2:
+                self.tab.param_manager.fit_parameters.setCurrentIndex(0)
+        elif self.tab.param_manager.fit_parameters.currentIndex() != 3:
+            self.tab.param_manager.fit_parameters.setCurrentIndex(1)
+        self.updateStars()
+        self.updateDistortion()
+
+        return True
+
+
+    def polyDistortionKeysIgnored(self):
+        """ Whether the keys 5-8, which edit the 1st order terms of the polynomial distortion, do nothing. The
+            radial models keep other parameters at those places (the centre, the aspect), so the keys are only
+            for the polynomial models.
+
+        Return:
+            [bool] True (with a message) if the distortion model is radial.
+        """
+
+        if self.platepar.distortion_type.startswith("radial"):
+            self.status_bar.showMessage("Keys 5-8 edit the polynomial distortion terms, not used by the radial "
+                "models")
+            return True
+
+        return False
+
+
     def updateDistortion(self):
         """ Draw distortion guides. """
 
@@ -8528,7 +8782,18 @@ class PlateTool(QtWidgets.QMainWindow):
                 precision, valid)
             self.pointing_indicator.show()
 
-        except Exception:
+            # The indicator works again, so a new error will be reported
+            self._pointing_indicator_error = None
+
+        except Exception as e:
+
+            # Hide the indicator rather than break the redraw, but report the error. The indicator is updated on
+            #   every redraw, so the same error is only reported once
+            error = "{}: {}".format(type(e).__name__, e)
+            if error != getattr(self, '_pointing_indicator_error', None):
+                print("WARNING: The pointing indicator could not be updated: {}".format(error))
+                self._pointing_indicator_error = error
+
             self.pointing_indicator.hide()
 
 
@@ -8581,10 +8846,19 @@ class PlateTool(QtWidgets.QMainWindow):
             base_size = 10.0
 
         else:
+            # Aspect (height/width) of the displayed image. The image may have another size than the frame
+            #   size in the config (e.g. images of another camera), so the config is only used before an
+            #   image is loaded. The image data is indexed as (x, y)
+            img_data = getattr(self.img, 'data', None)
+            if (img_data is not None) and (img_data.shape[0] > 0):
+                aspect = img_data.shape[1]/img_data.shape[0]
+            else:
+                aspect = self.config.height/self.config.width
+
             # Height of the displayed image in screen pixels. The view is aspect locked, so the image
             #   is constrained by whichever frame dimension runs out first - only using the frame
             #   height would rescale the markers when the window is resized in the other direction.
-            image_height = min(frame_height, frame_width*self.config.height/self.config.width)
+            image_height = min(frame_height, frame_width*aspect)
 
             # The reference look is 10 px on a 650 px tall image, clamped so the markers stay visible
             #   on tiny windows and don't become unwieldy on very large ones
@@ -9336,25 +9610,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self.photom_snr = lm_snr
         weights = photometryWeights(px_intens_list, lm_snr, self.photometryFluxFloor())
 
-        # We need at least 3 stars for a robust photometry fit.
-        # Preferably, saturated and highly variable stars are excluded from the fit.
-        # First, let's compute the total number of stars and how many remain if we exclude both.
-        total_stars = len(saturation_list)
-        exclude_both = [sat or var for sat, var in zip(saturation_list, variable_star_list)]
-        good_stars_count = total_stars - sum(exclude_both)
-        
-        if good_stars_count >= 3:
-            # We have enough stars, exclude both saturated and variable stars
-            exclude_list = exclude_both
-        else:
-            # Not enough stars. Check if we have enough by only excluding saturated stars
-            non_saturated_count = total_stars - sum(saturation_list)
-            if non_saturated_count >= 3:
-                # Include variable stars in the fit, but still exclude saturated stars
-                exclude_list = saturation_list
-            else:
-                # Still not enough. We have to include all stars to ensure the fit works
-                exclude_list = [False] * total_stars
+        # We need at least 3 stars for a robust photometry fit. Preferably, saturated and highly variable stars
+        #   are excluded from the fit, as far as enough stars remain
+        exclude_list = photometryExcludeList(saturation_list, variable_star_list)
 
         # Fit the photometric offset (disable vignetting fit if a flat is used)
         # The fit is weighted by the magnitude errors of the stars to reduce the influence of faint stars with
@@ -9472,7 +9730,7 @@ class PlateTool(QtWidgets.QMainWindow):
                         self.astrometry_plot_highlight_marker2_outer.hide()
                         if not force_update:
                             return
-                except:
+                except Exception:
                     pass
                 self.fig_photometry = None
                 self.astrometry_plot_highlight_marker.hide()
@@ -9509,7 +9767,7 @@ class PlateTool(QtWidgets.QMainWindow):
             except AttributeError:
                 fig_p.canvas.manager.window.setWindowTitle('Photometry')
             
-            except:
+            except Exception:
                 print("Warning: Could not set window title for photometry plot.")
 
             # Plot catalog magnitude vs. raw logsum of pixel intensities
@@ -9931,7 +10189,9 @@ class PlateTool(QtWidgets.QMainWindow):
             star_fit_settings=[getattr(obj, 'star_fit_settings', None) for obj in pair_objs],
             aperture_gammas=[getattr(obj, 'aperture_gamma', None) for obj in pair_objs])
         weights = photometryWeights(px_intens_list, band_snr, self.photometryFluxFloor())
-        exclude_list = [sat or var for sat, var in zip(saturation_list, variable_star_list)]
+
+        # Exclude the saturated and the variable stars as far as enough stars remain, the same as photometry()
+        exclude_list = photometryExcludeList(saturation_list, variable_star_list)
 
         jd = date2JD(*self.img_handle.currentTime())
 
@@ -9975,6 +10235,11 @@ class PlateTool(QtWidgets.QMainWindow):
                         best_rg, best_rbp, best_rrp = rg, rbp, rrp
                 except Exception:
                     pass
+
+        # No ratio gave a usable fit, so there is no ratio to report
+        if not np.isfinite(best_stddev):
+            print("Band ratio fit failed: no band ratio gave a valid photometry fit.")
+            return
 
         # Compute the full photometry fit with the best ratio
         best_total_flux = best_rg * g_flux + best_rbp * bp_flux + best_rrp * rp_flux
@@ -10134,7 +10399,8 @@ class PlateTool(QtWidgets.QMainWindow):
             catalog_ra_bvri = [catalog_ra[j] for j in bvri_idx]
             catalog_dec_bvri = [catalog_dec[j] for j in bvri_idx]
             weights_bvri = np.array([weights[j] for j in bvri_idx])
-            exclude_list_bvri = [exclude_list[j] for j in bvri_idx]
+            exclude_list_bvri = photometryExcludeList([saturation_list[j] for j in bvri_idx],
+                [variable_star_list[j] for j in bvri_idx])
 
             def bvri_objective(params):
                 rB, rV, rR = params
@@ -10354,7 +10620,7 @@ class PlateTool(QtWidgets.QMainWindow):
             bvri_idx = np.array(bvri_indices)
             bvri_px_arr = np.array([px_intens_list[j] for j in bvri_idx])
             bvri_radius_arr = np.array([radius_list[j] for j in bvri_idx])
-            bvri_exclude_arr = np.array([exclude_list[j] for j in bvri_idx], dtype=bool)
+            bvri_exclude_arr = np.array(exclude_list_bvri, dtype=bool)
             bvri_mags_ext_arr = np.array(bvri_mags_ext)
 
             bvri_lsp_raw = np.log10(bvri_px_arr)
@@ -10565,7 +10831,8 @@ class PlateTool(QtWidgets.QMainWindow):
         else:
             return 0
 
-        jd = date2JD(*self.img_handle.currentFrameTime())
+        # The time of the chunk, as for the other fit filters and the catalog projection in the fit
+        jd = date2JD(*self.img_handle.currentTime())
 
         self.paired_stars, removed_count = filterBlendedStars(
             self.paired_stars,
@@ -10650,7 +10917,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Reload catalog with new limit
             old_cat_lim_mag = self.cat_lim_mag
             self.cat_lim_mag = current_mag_limit
-            temp_catalog = self.loadCatalogStars(current_mag_limit)
+            temp_catalog = self.readCatalogStars(current_mag_limit)
             _, temp_catalog_fov = self.filterCatalogStarsInsideFOV(temp_catalog)
             self.cat_lim_mag = old_cat_lim_mag  # Restore temporarily
 
@@ -10768,6 +11035,10 @@ class PlateTool(QtWidgets.QMainWindow):
 
             self.img_zoom.loadImage(self.mode, self.img_type_flag)
             self.img.loadImage(self.mode, self.img_type_flag)
+
+            # On the Mask tab with the flat as the background, keep showing the flat
+            if self.isMaskTabCurrent() and self.mask_use_flat_background and (self.flat_image_data is not None):
+                self.img.setImage(self.flat_image_data.T)
 
             # remove markers
             self.calstar_markers.setData(pos=[])
@@ -11039,7 +11310,13 @@ class PlateTool(QtWidgets.QMainWindow):
         # Save the FF file name if the input type is FF
         if self.img_handle.input_type == 'ff':
             dic['ff_file'] = self.img_handle.name()
-            
+
+            # The images which only exist in memory (the best frame placeholder) are not on disk, so they are
+            #   saved with the state
+            memory_ffs = getattr(self.img_handle, 'memory_ffs', None)
+            if memory_ffs:
+                dic['memory_ffs'] = dict(memory_ffs)
+
         savePickle(dic, self.dir_path, 'skyFitMR_latest.state')
         print("Saved state to file")
 
@@ -11148,7 +11425,10 @@ class PlateTool(QtWidgets.QMainWindow):
             A solar system body saved without the catalog_frame marker (a version 1 file, or a pair written
             into a newer file by an older SkyFit2) holds the apparent direction, which a plate that models the
             aberration would aberrate a second time (up to 20.5 arcsec). The aberration is taken out of it at
-            the time of its image (see savePairs). Star pairs are loaded as saved.
+            the time of its image (see savePairs).
+
+            The stars are looked up in the loaded catalog again (see _lookupCatalogStar), and a warning is shown
+            when the pairs were saved at another time of the image than the current one.
         """
 
         path = self._pairsFilePath()
@@ -11174,16 +11454,40 @@ class PlateTool(QtWidgets.QMainWindow):
                         title="Load pairs", message_type="warning")
             return
 
+        # The time of the current image
+        try:
+            current_jd = date2JD(*self.img_handle.currentTime())
+        except Exception:
+            current_jd = None
+
         # The time of the image the pairs were saved for, else the time of the current image (the same image)
         jd = images[key].get('jd')
         if jd is None:
-            try:
-                jd = date2JD(*self.img_handle.currentTime())
-            except Exception:
-                jd = None
+            jd = current_jd
+
+        # Warn if the pairs were saved at another time of the image (e.g. other frame times or another fps). The
+        #   catalog stars are placed at the time of the current image, so the saved picks are then off by the
+        #   rotation of the sky in the time difference
+        elif current_jd is not None:
+
+            time_diff = abs(current_jd - jd)*86400
+
+            if time_diff > PAIRS_TIME_TOLERANCE:
+
+                # Sky rotation in the time difference (arcmin, the largest on the celestial equator)
+                sky_rotation = 60*360*time_diff/SIDEREAL_DAY_S
+
+                warning = ("The matched pairs were saved for an image time {:.1f} s away from the time of the "
+                    "current image.\n\nThe catalog stars are placed at the current image time, so the saved picks "
+                    "can be off by up to {:.1f} arcmin of sky rotation. The pairs are loaded anyway: check that "
+                    "they line up with the stars before fitting.".format(time_diff, sky_rotation))
+
+                print("WARNING: " + warning.replace("\n\n", " "))
+                qmessagebox(message=warning, title="Load pairs", message_type="warning")
 
         new_pairs = PairedStars()
         n_converted = 0
+        n_not_found = 0
         for p in images[key].get('pairs', []):
 
             # A solar system body is restored in the catalog frame, its apparent direction converted at the
@@ -11206,9 +11510,14 @@ class PlateTool(QtWidgets.QMainWindow):
                 star = PlanetPoint(p.get('name', 'Planet'), ra, dec, p['mag'])
                 star.catalog_frame = catalog_frame
 
-            # Catalog stars as saved
+            # Catalog stars are looked up in the loaded catalog again, so they get its current magnitude (e.g.
+            #   after a band ratio change). A star not in the loaded catalog (e.g. a fainter limiting magnitude)
+            #   keeps the saved values
             else:
-                star = CatalogStar(p['ra'], p['dec'], p['mag'])
+                star = self._lookupCatalogStar(p['ra'], p['dec'])
+                if star is None:
+                    star = CatalogStar(p['ra'], p['dec'], p['mag'])
+                    n_not_found += 1
 
             # The measurement of the pair, its star fit settings and the aperture radius and gamma of a manual
             #   pick, if saved (None: the measurement is inferred from the current detections, the current
@@ -11229,8 +11538,42 @@ class PlateTool(QtWidgets.QMainWindow):
         msg = "Loaded {} matched pairs for '{}'".format(len(new_pairs), key)
         if n_converted:
             msg += " ({} solar system bodies converted to the catalog frame)".format(n_converted)
+        if n_not_found:
+            msg += " ({} stars not in the loaded catalog, kept as saved)".format(n_not_found)
         print(msg)
         self.status_bar.showMessage(msg)
+
+
+    def _lookupCatalogStar(self, ra, dec, max_sep=PAIRS_CATALOG_MATCH_RADIUS):
+        """ Find the star of the loaded catalog nearest to the given coordinates.
+
+        Arguments:
+            ra: [float] Right ascension (deg).
+            dec: [float] Declination (deg).
+
+        Keyword arguments:
+            max_sep: [float] Largest accepted separation (deg).
+
+        Return:
+            star: [CatalogStar] The catalog star with its values from the loaded catalog, None if no star of the
+                loaded catalog is within max_sep.
+        """
+
+        # No catalog loaded
+        catalog = getattr(self, 'catalog_stars', None)
+        if (catalog is None) or (len(catalog) == 0):
+            return None
+
+        # Nearest star of the loaded catalog
+        sep = angularSeparationDeg(ra, dec, catalog[:, 0], catalog[:, 1])
+        idx = int(np.argmin(sep))
+
+        # Not close enough to be the same star
+        if sep[idx] > max_sep:
+            return None
+
+        # The star with its RA, Dec and magnitude in the loaded catalog
+        return CatalogStar(float(catalog[idx, 0]), float(catalog[idx, 1]), float(catalog[idx, 2]))
 
 
     def pairsHint(self):
@@ -11250,6 +11593,42 @@ class PlateTool(QtWidgets.QMainWindow):
                     "(File → Load matched pairs)".format(len(entry['pairs'])))
         except Exception:
             pass
+
+
+    def _restoreStateImage(self, variables):
+        """ Make the image a state was saved on the current image of the image handle made for the state.
+
+            The images which only exist in memory (the best frame placeholder) are saved with the state and are
+            added to the image handle first, as they are not on disk.
+
+        Arguments:
+            variables: [dict] The loaded state.
+
+        Return:
+            [bool] True if the current image was changed.
+        """
+
+        # The images saved with the state belong to the image handle, not to the plate tool
+        self.__dict__.pop('memory_ffs', None)
+
+        # Only the FF input remembers its image
+        handle = getattr(self, 'img_handle', None)
+        if (handle is None) or (getattr(handle, 'input_type', None) != 'ff'):
+            return False
+
+        # Add the images which only exist in memory back to the image handle
+        if hasattr(handle, 'addMemoryFF'):
+            for ff_name, ff in (variables.get('memory_ffs') or {}).items():
+                handle.addMemoryFF(ff_name, ff)
+
+        # Go to the image of the state, if it is available and not already the current one
+        ff_file = variables.get('ff_file')
+        if (ff_file is None) or (ff_file not in handle.ff_list) or (ff_file == handle.name()):
+            return False
+
+        handle.setCurrentFF(ff_file)
+
+        return True
 
 
     def findLoadState(self):
@@ -11283,10 +11662,60 @@ class PlateTool(QtWidgets.QMainWindow):
 
         """
 
+        # Leave the mask editing modes of this session before their flags are replaced by the loaded ones
+        if hasattr(self, 'central'):
+            if getattr(self, 'mask_brush_mode', False):
+                self._exitBrushMode()
+            if getattr(self, 'mask_draw_mode', False):
+                self.mask_draw_mode = False
+                self.tab.mask.setDrawMode(False)
+            self.spectral_type_text_list.setInteractionEnabled(True)
+
         variables = loadPickle(dir_path, state_name)
         for k, v in variables.items():
             setattr(self, k, v)
-        
+
+        # The config saved in the state has no value for the options added since it was saved, use their defaults
+        for k, v in vars(cr.Config()).items():
+            if not hasattr(self.config, k):
+                setattr(self.config, k, v)
+
+        # Defaults of the attributes set in __init__ which state files saved by older versions (e.g. master) do not
+        #   have, but which are read later (setupUI, the File Manager, the star detection). A state loaded at
+        #   startup has no other source for them, as __init__ is not run. The star detection overrides start at
+        #   the config values, as on a normal start
+        config = self.config
+        state_defaults = {
+            'platepar_modified': False,
+            '_show_calibration_dialog_on_start': False,
+            '_show_file_manager_on_start': False,
+            '_file_manager_custom_locations': [],
+            '_original_catalog_file': getattr(config, 'star_catalog_file', None),
+            '_original_band_ratios': getattr(config, 'star_catalog_band_ratios', None),
+            '_original_config_gamma': None,
+            'camera_fps': getattr(config, 'fps', None),
+            'closest_planet_indx': None,
+            'last_mask_dir': None,
+            'mask_source_path': None,
+            'flat_source_path': None,
+            'dark_source_path': None,
+            'flat_image_data': None,
+            'mask_use_flat_background': False,
+            'startup_mask': mask,
+            'star_detection_override_enabled': False,
+            'star_detection_override_data': {},
+            'override_intensity_threshold': getattr(config, 'intensity_threshold', 18),
+            'override_neighborhood_size': getattr(config, 'neighborhood_size', 10),
+            'override_max_stars': getattr(config, 'max_stars', 200),
+            'override_gamma': getattr(config, 'gamma', 1.0),
+            'override_segment_radius': getattr(config, 'segment_radius', 4),
+            'override_max_feature_ratio': getattr(config, 'max_feature_ratio', 0.8),
+            'override_roundness_threshold': getattr(config, 'roundness_threshold', 0.5),
+        }
+        for k, v in state_defaults.items():
+            if not hasattr(self, k):
+                setattr(self, k, v)
+
         # Init matplotlib figure references (stripped from saved state, not picklable)
         if not hasattr(self, 'fig_astrometry'):
             self.fig_astrometry = None
@@ -11352,6 +11781,10 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Update the array length if an old platepar version was loaded which was shorter
             self.platepar.padDictParams()
+
+            # A state saved by an older version may hold the rotation w.r.t. the horizon from before an edit of the
+            #   plate, so it is taken from the plate
+            self.syncRotationWrtHorizon()
 
 
 
@@ -11652,40 +12085,53 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
         # Add the missing mask drawing/brush state variables (old states predate them)
-        if not hasattr(self, "mask_draw_mode"):
-            self.mask_draw_mode = False
-        if not hasattr(self, "mask_current_polygon"):
-            self.mask_current_polygon = []
         if not hasattr(self, "mask_polygons"):
             self.mask_polygons = []
-        if not hasattr(self, "mask_dragging_vertex"):
-            self.mask_dragging_vertex = None
-        if not hasattr(self, "mask_brush_mode"):
-            self.mask_brush_mode = False
         if not hasattr(self, "mask_brush_radius"):
             self.mask_brush_radius = 20
-        if not hasattr(self, "mask_brush_painting"):
-            self.mask_brush_painting = False
-        if not hasattr(self, "mask_brush_erasing"):
-            self.mask_brush_erasing = False
-        if not hasattr(self, "mask_brush_last_pos"):
-            self.mask_brush_last_pos = None
         if not hasattr(self, "mask_paint_layer"):
             self.mask_paint_layer = None
         if not hasattr(self, "mask_brush_stroke_history"):
             self.mask_brush_stroke_history = []
+        if not hasattr(self, "mask_brush_redo_history"):
+            self.mask_brush_redo_history = []
         if not hasattr(self, "mask_brush_max_undo"):
             self.mask_brush_max_undo = 50
+
+        # The mask editing modes and the mouse and key flags describe what was going on when the state was
+        #   saved (a brush stroke, a vertex drag, a polygon being drawn, keys held down). The buttons and the
+        #   cursor they belong to are not saved, so always start idle
+        self.mask_draw_mode = False
+        self.mask_current_polygon = []
+        self.mask_dragging_vertex = None
+        self.mask_brush_mode = False
+        self.mask_brush_painting = False
+        self.mask_brush_erasing = False
+        self.mask_brush_last_pos = None
+        self.keys_pressed = []
 
         # If setupUI hasn't already been called, call it
         if not hasattr(self, 'central'):
 
             self.setupUI(loaded_file=True)
 
+            # Go to the image the state was saved on, and show it
+            if self._restoreStateImage(variables):
+                self.img.changeHandle(self.img_handle)
+                self.img_zoom.changeHandle(self.img_handle)
+                self.updateCalstars()
+                self.updateStars()
+                self.updateLeftLabels()
+                self.updateImageNavigationDisplay()
+
         else:
             
             # Get and set the new img_handle
             self.detectInputType(load=True)  
+
+            # Go to the image the state was saved on
+            self._restoreStateImage(variables)
+
             self.img.changeHandle(self.img_handle)
             self.img_zoom.changeHandle(self.img_handle)
 
@@ -11708,6 +12154,12 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.debruijn.updateTable()
             self.tab.settings.updateGeoMarkerScale()
             self.changeMode(self.mode)
+
+            # The mask editing modes were left above, sync the brush cursor, the panning lock and the mask
+            #   overlay with them
+            self.brush_cursor.hide()
+            self.updatePanningEnabled()
+            self.updateMaskDisplay()
 
             self.updateLeftLabels()
 
@@ -11744,7 +12196,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Only handle if obj is the view_widget viewport
             if obj == self.view_widget.viewport():
                 # Convert widget coords to scene coords
-                scene_pos = self.view_widget.mapToScene(event.pos())
+                scene_pos = self.view_widget.mapToScene(mouseEventPos(event))
                 self.handleMouseRelease(event.button(), scene_pos.x(), scene_pos.y())
             return False  # Don't consume the event
 
@@ -11771,9 +12223,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Intercept arrow keys (for image navigation and scale adjustment)
             elif key in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Right, QtCore.Qt.Key.Key_Up, QtCore.Qt.Key.Key_Down):
-                # Don't intercept if focus is on a spinbox (arrows change values)
-                if not isinstance(obj, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox,
-                                       QtWidgets.QAbstractSpinBox)):
+                # Don't intercept if focus is on a widget which the arrows operate (they change the value or the
+                #   selection): spin boxes, sliders, combo boxes and lists (e.g. the popup of a combo box), or on a
+                #   child of one
+                arrow_widgets = (QtWidgets.QAbstractSpinBox, QtWidgets.QAbstractSlider, QtWidgets.QComboBox,
+                    QtWidgets.QAbstractItemView)
+                parent = obj.parent() if isinstance(obj, QtCore.QObject) else None
+                if not (isinstance(obj, arrow_widgets) or isinstance(parent, arrow_widgets)):
                     should_intercept = True
 
             # Intercept Escape key to return focus to image
@@ -12208,7 +12664,114 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Star picking is handled in onMouseReleased to distinguish clicks from drags (panning)
 
+    def _plateparFingerprint(self):
+        """ Values of the platepar which the keyboard shortcuts edit, to tell whether a shortcut changed it.
+
+            The pointing is taken as the reference azimuth and altitude, which the edits change. RA/Dec are left
+            out, as keys which are not edits (e.g. the jump to the next star) derive them again from az/alt at the
+            image time. The reference time is left out too, as it follows the image.
+
+        Return:
+            [tuple] (scalars, polys), or None if there is no platepar.
+        """
+
+        # Nothing to note without a platepar
+        pp = getattr(self, 'platepar', None)
+        if pp is None:
+            return None
+
+        # Pointing, scale, rotation, extinction and the flags of the distortion model
+        scalars = tuple(getattr(pp, name, None) for name in (
+            'az_centre', 'alt_centre', 'pos_angle_ref', 'rotation_from_horiz', 'F_scale', 'extinction_scale',
+            'refraction', 'distortion_type', 'equal_aspect', 'asymmetry_corr', 'force_distortion_centre',
+            'decentering_corr', 'vignetting_coeff', 'vignetting_fixed'))
+
+        # Distortion coefficients (copies, the shortcuts edit the arrays in place)
+        polys = tuple(np.array(getattr(pp, name), dtype=np.float64) for name in (
+            'x_poly_fwd', 'x_poly_rev', 'y_poly_fwd', 'y_poly_rev'))
+
+        return scalars, polys
+
+
+    @staticmethod
+    def _plateparFingerprintsDiffer(before, after, tol=1e-9):
+        """ Compare two values of _plateparFingerprint, ignoring float rounding and the 0/360 deg wrap of angles
+            (e.g. by (x + 360) % 360).
+
+        Arguments:
+            before: [tuple] Fingerprint before.
+            after: [tuple] Fingerprint after.
+
+        Keyword arguments:
+            tol: [float] Tolerance of the float values (deg for the angles). 1e-9 by default.
+
+        Return:
+            [bool] True if the platepar was changed.
+        """
+
+        # Without a platepar on one side, only a platepar which appeared or disappeared is a change
+        if (before is None) or (after is None):
+            return before is not after
+
+        scalars_before, polys_before = before
+        scalars_after, polys_after = after
+
+        # Floats are equal within the tolerance, also across the 0/360 wrap; the rest must be identical
+        for a, b in zip(scalars_before, scalars_after):
+
+            if isinstance(a, float) and isinstance(b, float):
+
+                diff = abs(a - b)
+                if min(diff, abs(diff - 360.0)) > tol:
+                    return True
+
+            elif a != b:
+                return True
+
+        # The distortion coefficients must not change at all (the shortcuts change them by 0.01 or more)
+        for a, b in zip(polys_before, polys_after):
+            if (a.shape != b.shape) or (not np.allclose(a, b, rtol=0.0, atol=1e-15)):
+                return True
+
+        return False
+
+
     def keyPressEvent(self, event):
+        """ Handle the keyboard shortcuts, and mark the platepar as modified if a shortcut changed it.
+
+        Arguments:
+            event: [QKeyEvent] Key press event.
+        """
+
+        # Note the platepar before the shortcut, so every shortcut which edits it (WASD, Q/E, the scale, the
+        #   digit keys, the distortion type, the fits) marks it as unsaved. The spin boxes of the Fit Parameters
+        #   tab only mark the values edited in them, not the ones the shortcuts put in
+        platepar = getattr(self, 'platepar', None)
+        before = self._plateparFingerprint()
+        rotation_before = getattr(platepar, 'rotation_from_horiz', None)
+
+        # Run the shortcut
+        self._handleKeyPress(event)
+
+        # Another platepar object means that a platepar was loaded, which is not an edit
+        if (platepar is not None) and (self.platepar is platepar):
+            if self._plateparFingerprintsDiffer(before, self._plateparFingerprint()):
+                self.platepar_modified = True
+                self.updateFileManagerButton()
+
+                # A shortcut which edited the plate without setting its rotation w.r.t. the horizon (the scale,
+                #   the digit keys, the distortion type and flags) left the stored rotation from before the edit.
+                #   The shortcuts which set it (WASD, Q/E, V) keep theirs
+                if self.platepar.rotation_from_horiz == rotation_before:
+                    self.syncRotationWrtHorizon()
+
+
+    def _handleKeyPress(self, event):
+        """ Run the keyboard shortcut of a key press (see keyPressEvent).
+
+        Arguments:
+            event: [QKeyEvent] Key press event.
+        """
 
         # Don't run shortcuts while typing in a text input (e.g. the Help search box). Escape is
         # still allowed through (it returns focus to the image).
@@ -12226,7 +12789,10 @@ class PlateTool(QtWidgets.QMainWindow):
         modifiers &= ~group_switch
         qmodifiers &= ~group_switch
 
-        self.keys_pressed.append(event.key())
+        # Track the held keys without duplicates: key auto-repeat delivers many presses for one release, and the
+        #   release removes one entry, so a held key would otherwise stay tracked after it is released
+        if event.key() not in self.keys_pressed:
+            self.keys_pressed.append(event.key())
 
         # Handle mask drawing - Space or Enter to close polygon
         if self.mask_draw_mode and len(self.mask_current_polygon) >= 3:
@@ -12235,10 +12801,21 @@ class PlateTool(QtWidgets.QMainWindow):
                     self.closeMaskPolygon()
                     return
 
-        # Handle brush undo - Ctrl+Z when on mask tab
+        # Handle brush undo - Ctrl+Z when on mask tab. On the Mask tab Ctrl+Z always means undo, so it is consumed
+        #   even with nothing to undo, instead of going on to the plate fit of the SkyFit mode
         if event.key() == QtCore.Qt.Key.Key_Z and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-            if self.isMaskTabCurrent() and self.mask_brush_stroke_history:
-                self.undoBrushStroke()
+            if self.isMaskTabCurrent():
+                if self.mask_brush_stroke_history:
+                    self.undoBrushStroke()
+                return
+
+        # Handle brush redo - Ctrl+Shift+Z when on mask tab. Like the undo, it is always consumed on the Mask tab,
+        #   so it never goes on to the distortion reset and plate fit of the SkyFit mode
+        if event.key() == QtCore.Qt.Key.Key_Z and (modifiers == (QtCore.Qt.KeyboardModifier.ControlModifier
+                                                                 | QtCore.Qt.KeyboardModifier.ShiftModifier)):
+            if self.isMaskTabCurrent():
+                if self.mask_brush_redo_history:
+                    self.redoBrushStroke()
                 return
 
         # When no data is loaded, block all key actions
@@ -12448,75 +13025,22 @@ class PlateTool(QtWidgets.QMainWindow):
         # Handle keys in the SkyFit mode
         elif self.mode == 'skyfit':
 
-            # Change distortion type to poly3+radial
-            if (event.key() == QtCore.Qt.Key.Key_1) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
+            # CTRL + digit. All of them are handled here, as they must not reach the plain digit keys below,
+            #   which edit the distortion coefficients
+            if (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier) \
+                and any(event.key() == getattr(QtCore.Qt.Key, "Key_{:d}".format(i)) for i in range(10)):
 
-                self.dist_type_index = 0
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to poly3+radial3
-            if (event.key() == QtCore.Qt.Key.Key_2) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 1
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to poly3+radial5
-            if (event.key() == QtCore.Qt.Key.Key_3) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 6
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial3
-            elif (event.key() == QtCore.Qt.Key.Key_4) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 7
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial5
-            elif (event.key() == QtCore.Qt.Key.Key_5) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 8
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial7
-            elif (event.key() == QtCore.Qt.Key.Key_6) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 9
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial9
-            elif (event.key() == QtCore.Qt.Key.Key_7) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 10
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
+                # Change the distortion type with CTRL + 1..6 (poly3+radial, poly3+radial3, radial3/5/7/9-odd, as
+                #   in the keyboard reference of the Help), looked up by name in the list of the platepar. The
+                #   other digits are not bound
+                dist_types = [name for key, name in CTRL_DIGIT_DISTORTION_TYPES if event.key() == key]
+                if dist_types:
+                    self.dist_type_index = self.platepar.distortion_type_list.index(dist_types[0])
+                    self.changeDistortionType()
+                    self.tab.param_manager.updatePlatepar()
+                    self.updateLeftLabels()
+                    self.updateDistortion()
+                    self.updateStars()
 
             # Make new platepar, its model of the distortion shown in the fit parameters
             elif (event.key() == QtCore.Qt.Key.Key_N) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
@@ -12614,53 +13138,25 @@ class PlateTool(QtWidgets.QMainWindow):
 
             elif event.key() == QtCore.Qt.Key.Key_1:
 
-                # Increment X offset
-                self.platepar.x_poly_rev[0] += 0.5
-                self.platepar.x_poly_fwd[0] += 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 2:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(0)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre right (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(1.0, 0.0)
 
             elif event.key() == QtCore.Qt.Key.Key_2:
 
-                # Decrement X offset
-                self.platepar.x_poly_rev[0] -= 0.5
-                self.platepar.x_poly_fwd[0] -= 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 2:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(0)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre left (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(-1.0, 0.0)
 
             elif event.key() == QtCore.Qt.Key.Key_3:
 
-                # Increment Y offset
-                self.platepar.y_poly_rev[0] += 0.5
-                self.platepar.y_poly_fwd[0] += 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 3:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(1)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre down (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(0.0, 1.0)
 
             elif event.key() == QtCore.Qt.Key.Key_4:
 
-                # Decrement Y offset
-                self.platepar.y_poly_rev[0] -= 0.5
-                self.platepar.y_poly_fwd[0] -= 0.5
+                # Move the distortion centre up (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(0.0, -1.0)
 
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 3:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(1)
-                self.updateStars()
-                self.updateDistortion()
-
-            elif event.key() == QtCore.Qt.Key.Key_5:
+            elif (event.key() == QtCore.Qt.Key.Key_5) and (not self.polyDistortionKeysIgnored()):
 
                 # Decrement X 1st order distortion
                 self.platepar.x_poly_rev[1] -= 0.01
@@ -12672,7 +13168,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_6:
+            elif (event.key() == QtCore.Qt.Key.Key_6) and (not self.polyDistortionKeysIgnored()):
 
                 # Increment X 1st order distortion
                 self.platepar.x_poly_rev[1] += 0.01
@@ -12684,7 +13180,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_7:
+            elif (event.key() == QtCore.Qt.Key.Key_7) and (not self.polyDistortionKeysIgnored()):
 
                 # Decrement Y 1st order distortion
                 self.platepar.y_poly_rev[2] -= 0.01
@@ -12696,7 +13192,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_8:
+            elif (event.key() == QtCore.Qt.Key.Key_8) and (not self.polyDistortionKeysIgnored()):
 
                 # Increment Y 1st order distortion
                 self.platepar.y_poly_rev[2] += 0.01
@@ -13948,10 +14444,9 @@ class PlateTool(QtWidgets.QMainWindow):
         help_index = self.tab.indexOf(self.tab.help)
         if help_index == -1:
             return False
-        self.tab.setCurrentIndex(help_index)
-        self.tab.index = help_index
-        self.tab.maximized = True
-        self.tab.applyTabWidth()
+
+        # Go through the normal tab change, so e.g. leaving the Mask tab leaves the brush mode
+        self.tab.showTab(help_index)
         return True
 
 
@@ -14765,7 +15260,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 # Load tuned catalog if available for final fitting stages
                 tuned_catalog = None
                 if getattr(self, 'catalog_lm_tuned', False) and hasattr(self, 'tuned_cat_lim_mag'):
-                    tuned_catalog = self.loadCatalogStars(self.tuned_cat_lim_mag)
+                    tuned_catalog = self.readCatalogStars(self.tuned_cat_lim_mag)
 
                 # Callback to update display at each RANSAC iteration (visual debugging)
                 def iteration_callback(iteration, pp_iter, outlier_mask, rmsd_arcmin):
@@ -14920,15 +15415,9 @@ class PlateTool(QtWidgets.QMainWindow):
                 0 if detected_stars is None else len(detected_stars)), flush=True)
             return
 
-        # Get time for current image
-        if hasattr(self.img_handle, 'currentFrameTime'):
-            calstars_time = list(self.img_handle.currentFrameTime(dt_obj=False))
-            if len(calstars_time) == 6:
-                calstars_time.append(0)
-        else:
-            calstars_time = list(jd2Date(self.img_handle.currentTime(), dt_obj=False))
-            if len(calstars_time) == 6:
-                calstars_time.append(0)
+        # Get the time of the current image, the same as tryQuickAlignment (the time of the image, not the time of
+        #   the first frame of the chunk)
+        calstars_time = list(self.img_handle.currentTime())
 
         print("  Detected stars: {}".format(len(detected_stars)), flush=True)
         print("  Image time: {}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(*calstars_time[:6]), flush=True)
@@ -15776,7 +16265,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Load tuned catalog if available for final fitting stages
             tuned_catalog = None
             if getattr(self, 'catalog_lm_tuned', False) and hasattr(self, 'tuned_cat_lim_mag'):
-                tuned_catalog = self.loadCatalogStars(self.tuned_cat_lim_mag)
+                tuned_catalog = self.readCatalogStars(self.tuned_cat_lim_mag)
 
             # Callback to update display at each RANSAC iteration (visual debugging)
             def iteration_callback(iteration, pp_iter, outlier_mask, rmsd_arcmin):
@@ -16209,12 +16698,18 @@ class PlateTool(QtWidgets.QMainWindow):
             self._background_busy = False
 
 
-    def loadCatalogStars(self, lim_mag):
-        """ Loads stars from the BSC star catalog.
+    def _readCatalog(self, lim_mag, additional_fields=None):
+        """ Read the star catalog down to the given limiting magnitude, without changing the loaded catalog.
 
         Arguments:
             lim_mag: [float] Limiting magnitude of catalog stars.
 
+        Keyword arguments:
+            additional_fields: [list] Additional catalog fields to read. None by default.
+
+        Return:
+            (catalog_stars, mag_band_string, band_ratios, extras): [tuple] As returned by
+                StarCatalog.readStarCatalog, with extras an empty dict if no additional fields were read.
         """
 
         # If the star catalog path doesn't exist, use the catalog available in the repository
@@ -16226,22 +16721,56 @@ class PlateTool(QtWidgets.QMainWindow):
         years_from_J2000 = (
             self.img_handle.beginning_datetime - datetime.datetime(2000, 1, 1, 12, 0, 0)
                 ).days/365.25
-    
+
         # Load catalog stars
         catalog_results = StarCatalog.readStarCatalog(
             self.config.star_catalog_path, self.config.star_catalog_file,
             years_from_J2000=years_from_J2000,
             lim_mag=lim_mag,
             mag_band_ratios=self.config.star_catalog_band_ratios,
+            additional_fields=additional_fields)
+
+        # The additional fields are only returned if they were asked for
+        if len(catalog_results) == 4:
+            return catalog_results
+
+        catalog_stars, mag_band_string, band_ratios = catalog_results
+
+        return catalog_stars, mag_band_string, band_ratios, {}
+
+
+    def readCatalogStars(self, lim_mag):
+        """ Read the catalog stars down to the given limiting magnitude for a temporary use (e.g. a probe at
+            another limiting magnitude), leaving the loaded catalog, its star names and band magnitudes as they are.
+
+        Arguments:
+            lim_mag: [float] Limiting magnitude of catalog stars.
+
+        Return:
+            catalog_stars: [ndarray] Catalog stars (ra, dec, mag, ...).
+        """
+
+        return self._readCatalog(lim_mag)[0]
+
+
+    def loadCatalogStars(self, lim_mag):
+        """ Loads stars from the BSC star catalog, and makes them the loaded catalog (with the star names and the
+            band magnitudes). Use readCatalogStars for a temporary catalog.
+
+        Arguments:
+            lim_mag: [float] Limiting magnitude of catalog stars.
+
+        Return:
+            catalog_stars: [ndarray] The loaded catalog stars.
+        """
+
+        # Load catalog stars, with the names, types and band magnitudes of the stars
+        catalog_results = self._readCatalog(lim_mag,
             additional_fields=['spectraltype_esphs', 'preferred_name', 'common_name', 'bayer_name', 'Simbad_OType',
                               'phot_g_mean_mag', 'phot_bp_mean_mag', 'phot_rp_mean_mag',
                               'B', 'V', 'R', 'Ic'])
 
-        if len(catalog_results) == 4:
-            self.catalog_stars, self.mag_band_string, self.config.star_catalog_band_ratios, extras = catalog_results
-        else:
-            self.catalog_stars, self.mag_band_string, self.config.star_catalog_band_ratios = catalog_results
-            extras = {}
+        self.catalog_stars, self.mag_band_string, self.config.star_catalog_band_ratios, extras = catalog_results
 
         # Extract spectral type
         if 'spectraltype_esphs' in extras:
@@ -17586,6 +18115,14 @@ class PlateTool(QtWidgets.QMainWindow):
         self.first_platepar_fit = False
         self.platepar_modified = True
 
+        # Tell the user when there were too few stars for the distortion and only the pointing was fitted
+        min_distortion_stars = self.platepar.poly_length + 1
+        if (not self.fit_only_pointing) and (len(img_stars) < min_distortion_stars):
+            too_few_msg = "Only the pointing was fitted: the {:s} distortion needs at least {:d} stars, {:d} " \
+                "are paired".format(self.platepar.distortion_type, min_distortion_stars, len(img_stars))
+            print(too_few_msg)
+            self.status_bar.showMessage(too_few_msg)
+
         # Show platepar parameters
         print()
         print(self.platepar)
@@ -17594,47 +18131,6 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Get image coordinates of catalog stars
         catalog_x, catalog_y, catalog_mag = getCatalogStarsImagePositions(catalog_stars, jd, self.platepar)
-
-        # ## Compute standard coordinates ##
-
-        # # Platepar with no distortion
-        # pp_nodist = copy.deepcopy(self.platepar)
-        # pp_nodist.x_poly_rev *= 0
-        # pp_nodist.y_poly_rev *= 0
-
-        # standard_x, standard_y, _ = getCatalogStarsImagePositions(catalog_stars, jd, pp_nodist)
-
-        # ## ##
-
-
-
-        # ### TEST ###
-
-        # print("time:", self.img_handle.currentTime())
-        # print("jd:", jd)
-        # print("LST:", JD2LST(jd, self.platepar.lon)[0])
-        # print()
-
-        # print("RA_J2000, Dec_J2000, RA_date, Dec_date, RA_ref, Dec_ref, Azim_ref, Elev_ref")
-        # for cat_coords in catalog_stars:
-        #     ra, dec, _ = cat_coords
-
-        #     # Precess to epoch of date
-        #     ra_date, dec_date = equatorialCoordPrecession(2451545.0, jd, np.radians(ra), np.radians(dec))
-        #     ra_date, dec_date = np.degrees(ra_date), np.degrees(dec_date)
-
-        #     # Compute apparent RA/Dec with the applied refraction
-        #     azim, elev = cyTrueRaDec2ApparentAltAz(np.radians(ra), np.radians(dec), jd, np.radians(self.platepar.lat), np.radians(self.platepar.lon), refraction=True)
-        #     ra_ref, dec_ref = cyaltAz2RADec(azim, elev, jd, np.radians(self.platepar.lat), np.radians(self.platepar.lon))
-        #     azim, elev = np.degrees(azim), np.degrees(elev)
-        #     ra_ref, dec_ref = np.degrees(ra_ref), np.degrees(dec_ref)
-
-
-        #     print("{:>12.6f}, {:>+13.6f}, {:>12.6f}, {:>+13.6f}, {:>12.6f}, {:>+13.6f}, {:>12.6f}, {:>+13.6f}".format(ra, dec, ra_date, dec_date, ra_ref, dec_ref, azim, elev))
-
-        # ### ###
-
-
 
         print()
         print("Image time =", self.img_handle.currentTime(dt_obj=True), "UTC")
@@ -17816,7 +18312,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     self.astrometry_plot_highlight_marker2_outer.hide()
                     if not force_update:
                         return
-            except:
+            except Exception:
                 pass
             self.fig_astrometry = None
             self.astrometry_plot_highlight_marker.hide()
@@ -17942,7 +18438,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             fig_a.canvas.manager.window.setWindowTitle("Astrometry fit")
 
-        except:
+        except Exception:
 
             # Handle FigureCanvasQTAgg error on some versions of Qt
             print("Failed to set the window title!")

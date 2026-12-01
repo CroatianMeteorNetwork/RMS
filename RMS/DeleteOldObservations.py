@@ -778,6 +778,53 @@ def deleteFiles(dir_path, config, delete_all=False, keep=None):
 
 
 
+def nextNightSpaceNeeded(config, duration):
+    """ The approximate disk space needed for a night of capture: the FF files, the extra space always kept free,
+        and the raw videos and frames if they are saved.
+
+    Arguments:
+        config: [Config] The station configuration.
+        duration: [float] Duration of the capture in seconds.
+
+    Return:
+        [float] The needed space in bytes.
+    """
+
+    # Calculate the approx. size of the FF files of the night
+    next_night_bytes = (duration*config.fps)/256*config.width*config.height*4
+
+    # Always leave at least 2 GB free for archive
+    next_night_bytes += config.extra_space_gb*(1024**3)
+
+
+    # Calculating space for raw frames and videos.
+    # In case of continuous capture, frames and videos will be captured throughout the day (86400 seconds).
+    # Else, they will happen as long as nighttime capture is runnning
+
+    if config.continuous_capture:
+        duration = 86400
+
+    if config.raw_video_save:
+
+        # Taking a ~0.25 Mbps average video bitrate (default 720p capture @ 25 fps)
+        raw_video_bytes = duration*0.25*(1024**2)
+
+        # Roughly scaling for higher resolutions
+        raw_video_bytes *= (config.width*config.height)/(1280*720)
+
+        # Roughly scaling for fps
+        raw_video_bytes *= (config.fps)/(25)
+
+        next_night_bytes += raw_video_bytes
+
+
+    if config.save_frames: # (estimated value of 3GB maximum for 24 hours)
+        next_night_bytes += 3*(1024**3)
+
+    return next_night_bytes
+
+
+
 def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration=None, keep_paths=None):
     """ Deletes old observation directories to free up space for new ones.
 
@@ -874,35 +921,7 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
 
 
     # Calculate the approx. size for the next night
-    next_night_bytes = (duration*config.fps)/256*config.width*config.height*4
-
-    # Always leave at least 2 GB free for archive
-    next_night_bytes += config.extra_space_gb*(1024**3)
-
-
-    # Calculating space for raw frames and videos.
-    # In case of continuous capture, frames and videos will be captured throughout the day (86400 seconds).
-    # Else, they will happen as long as nighttime capture is runnning
-
-    if config.continuous_capture:
-        duration = 86400
-
-    if config.raw_video_save:
-
-        # Taking a ~0.25 Mbps average video bitrate (default 720p capture @ 25 fps)
-        raw_video_bytes = duration*0.25*(1024**2)
-
-        # Roughly scaling for higher resolutions
-        raw_video_bytes *= (config.width*config.height)/(1280*720)
-
-        # Roughly scaling for fps
-        raw_video_bytes *= (config.fps)/(25)
-
-        next_night_bytes += raw_video_bytes
-
-
-    if config.save_frames: # (estimated value of 3GB maximum for 24 hours)
-        next_night_bytes += 3*(1024**3)
+    next_night_bytes = nextNightSpaceNeeded(config, duration)
 
     ######
 
