@@ -8522,7 +8522,18 @@ class PlateTool(QtWidgets.QMainWindow):
                 precision, valid)
             self.pointing_indicator.show()
 
-        except Exception:
+            # The indicator works again, so a new error will be reported
+            self._pointing_indicator_error = None
+
+        except Exception as e:
+
+            # Hide the indicator rather than break the redraw, but report the error. The indicator is updated on
+            #   every redraw, so the same error is only reported once
+            error = "{}: {}".format(type(e).__name__, e)
+            if error != getattr(self, '_pointing_indicator_error', None):
+                print("WARNING: The pointing indicator could not be updated: {}".format(error))
+                self._pointing_indicator_error = error
+
             self.pointing_indicator.hide()
 
 

@@ -5,6 +5,7 @@
 - Load matched pairs gave no warning when the pairs were saved at another time of the image than the current one,
   and rebuilt the catalog stars from the saved values, so e.g. a band ratio change since the save was not applied to
   their magnitudes.
+- The pointing indicator hid itself on any error without saying why.
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -491,3 +492,39 @@ def testLoadPairsLooksStarsUpInTheCatalog(skyfit2, pairsLoader):
 
     # The star which is not in the loaded catalog as saved
     assert stars[1].coords() == (150.0, -10.0, 6.5)
+
+
+###################################################################################################
+# POINTING INDICATOR
+###################################################################################################
+
+def testPointingIndicatorErrorIsReported(skyfit2, capsys):
+    """ An error while updating the pointing indicator hides it and is reported once, not on every redraw. """
+
+    PlateTool = skyfit2.PlateTool
+
+    # A platepar which fails to give the optical axis
+    class BrokenPlatepar(object):
+        def getDistortionCentre(self):
+            raise ValueError("no optical axis")
+
+    # The pointing indicator update under test, taken from PlateTool
+    class IndicatorUpdater(object):
+        updatePointingIndicator = PlateTool.updatePointingIndicator
+
+    pt = IndicatorUpdater()
+    pt.mode = 'skyfit'
+    pt.platepar = BrokenPlatepar()
+
+    # The indicator only records whether it is shown
+    pt.pointing_indicator = SimpleNamespace(shown=True)
+    pt.pointing_indicator.hide = lambda: setattr(pt.pointing_indicator, 'shown', False)
+
+    # Two redraws
+    pt.updatePointingIndicator()
+    pt.updatePointingIndicator()
+
+    # The indicator is hidden and the error reported once
+    output = capsys.readouterr().out
+    assert pt.pointing_indicator.shown is False
+    assert output.count("no optical axis") == 1
