@@ -147,7 +147,8 @@ def testPhotometryFitWeightedByMagnitudeErrors(skyfit2, plateTool, monkeypatch):
 
 def testPhotometryFluxFloorOfTheNight(skyfit2, plateTool):
     """ The flux floor of the photometry is the one of a CALSTARS file with the S/N against the sky, else the one
-        measured with the noise of the limiting magnitude on the image, else the fixed one. """
+        measured with the noise of the limiting magnitude on the image of the photometry, else the fixed one (not
+        the floor of another image or station). """
 
     from RMS.Routines.SkyNoise import FLUX_FLOOR_FF
 
@@ -159,8 +160,21 @@ def testPhotometryFluxFloorOfTheNight(skyfit2, plateTool):
     pt.paired_stars = SF.PairedStars()
     pairDetectedStars(SF, pt, 15)
     pt.photometry()
+    key, measured = pt._lm_noise_factor_cache
+    floors = [floor for _, floor in measured.values()]
     assert 0.0 <= pt.photometryFluxFloor() < 0.3
-    assert pt.photometryFluxFloor() == pt._lm_noise_floor_cache
+    assert pt.photometryFluxFloor() == pytest.approx(np.median(floors))
+
+    # The floor of another image (e.g. before the image changed) is not used for this one
+    pt._lm_noise_factor_cache = ((1, 1), {(2.0, 4, 0.5, 0.8, 1.0): (2.0, 0.5)})
+    assert pt.photometryFluxFloor() == FLUX_FLOOR_FF
+    assert key == pt.limitingMagnitudeImageKey(pt.limitingMagnitudeImage())
+
+    # A new station starts without the floors of the previous one
+    pt._lm_noise_factor_cache = (key, measured)
+    pt._resetStationState()
+    assert pt._lm_noise_factor_cache is None
+    assert pt.photometryFluxFloor() == FLUX_FLOOR_FF
 
     # A file with the S/N against the sky: its floor
     pt = plateTool(version2=True)
