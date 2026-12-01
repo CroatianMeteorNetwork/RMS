@@ -2036,6 +2036,33 @@ def captureLines(snap, paint):
     return lines
 
 
+def detectionCounts(night, log):
+    """ The FF files done by the detection and the meteors found in them. Every FF file done has a backup; the
+        meteors are counted in the backups read so far. The capture removes the backups once the night is
+        processed: if they are gone (all of them, or more than the screen still has read), the counts of the log
+        are used, which cover the whole night even when the screen read only a part of the backups before.
+
+    Arguments:
+        night: [NightFiles] The files of the night.
+        log: [LogTail] The station log.
+
+    Return:
+        (done, meteors, from_log, reading): [tuple] FF files done, meteors before the ML filter, True if the counts
+            come from the log, True while backups are still being read (the meteors are then a lower limit).
+    """
+
+    n_done = max(len(night.results), night.backups_present)
+    meteors = sum(res['meteors'] for res in night.results.values())
+    reading = len(night.results) < night.backups_present
+
+    # The backups were removed and the log saw more FF files done than the backups read
+    if (night.backups_present < len(night.results) or night.backups_present == 0) \
+            and (log.ff_detected > len(night.results)):
+        return log.ff_detected, log.meteors, True, False
+
+    return n_done, meteors, False, reading
+
+
 def detectionLine(snap, paint):
     """ The detection: FF files processed against captured, meteors so far, fireball clips.
 
@@ -2054,16 +2081,9 @@ def detectionLine(snap, paint):
     if night is None:
         return label + "no night directory"
 
-    # Every FF file done by the detection has a backup; the meteors are counted in the backups read so far
     n_ff = len(night.ff_times)
-    n_done = max(len(night.results), night.backups_present)
-    meteors = sum(res['meteors'] for res in night.results.values())
-    reading = len(night.results) < night.backups_present
-
-    # Without backups (e.g. removed at the end of the detection), the counts from the log
-    source = ""
-    if (n_done == 0) and log.ff_detected:
-        n_done, meteors, source = log.ff_detected, log.meteors, " (log)"
+    n_done, meteors, from_log, reading = detectionCounts(night, log)
+    source = " (log)" if from_log else ""
 
     parts = ["{:d} of {:d} FF{:s}".format(n_done, n_ff, source)]
     # FF files waiting for the detection
@@ -2324,7 +2344,12 @@ def overviewRow(index, snap, paint):
     # Sky, detection backlog, upload queue, disk
     verdict = paint(sky['verdict'].split(" ")[0], VERDICT_STYLES.get(sky['verdict']))
     stars = "{:.0f}".format(_median(sky['recent'])) if sky['recent'] else "-"
-    waiting = "{:d}".format(max(0, n_ff - len(night.results))) if (night is not None and night.results) else "-"
+    waiting = "-"
+    # FF files waiting for the detection, counted like on the screen of the camera
+    if night is not None:
+        n_done = detectionCounts(night, log)[0]
+        if n_done:
+            waiting = "{:d}".format(max(0, n_ff - n_done))
     queue = snap['upload_queue']
     disk = "{:s}G".format(_gb(snap['disk_free_gb'])) if snap['disk_free_gb'] is not None else "?"
 

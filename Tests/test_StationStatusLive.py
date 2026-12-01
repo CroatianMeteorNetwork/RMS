@@ -937,6 +937,66 @@ def test_overview_of_several_cameras(tmp_path):
     assert "Recent warnings and errors" in text
 
 
+def _detectionLog(n_detected):
+    """ The log lines of the detection of the first FF files: stars of each, a meteor in two of them. """
+
+    lines = []
+    for i in range(n_detected):
+        dt = NIGHT_START + datetime.timedelta(seconds=30 + i*FF_PERIOD + 15)
+        lines.append((dt, "INFO", "DetectStarsAndMeteors", "Detected stars: 100"))
+        if i in (5, 12):
+            lines.append((dt, "INFO", "DetectStarsAndMeteors", "{:s} detected meteors: 1".format(_ffName(dt, i*256))))
+
+    return lines
+
+
+def _overviewCell(row, title):
+    """ The value of a column of an overview row, by the widths of the overview columns. """
+
+    start = 0
+    for name, width, _ in live.OVERVIEW_COLUMNS:
+        if name == title:
+            return row[start:start + width].strip()
+        start += width + 1
+
+    raise KeyError(title)
+
+
+def test_detection_counts_from_the_log_when_the_backups_are_removed(tmp_path):
+    """ The screen read only a part of the backups when the capture removed them at the end of the processing: the
+        FF files done and the meteors come from the log, not from the part read. """
+
+    config, paths = makeStation(tmp_path, n_ff=20, n_backups=17, log_extra=_detectionLog(17))
+    monitor = _monitor(config, paths)
+    monitor.max_backups = 5
+    snap = monitor.refresh(now=NOW, now_ts=_ts(NOW), force_slow=True)
+    assert len(snap['night'].results) == 5
+    assert live.detectionCounts(snap['night'], snap['log'])[0] == 17
+
+    # The backups are removed
+    for name in os.listdir(paths['night']):
+        if name.startswith("rms_queue_bkup_"):
+            os.remove(os.path.join(paths['night'], name))
+    snap = monitor.refresh(now=NOW, now_ts=_ts(NOW))
+
+    assert live.detectionCounts(snap['night'], snap['log']) == (17, 2, True, False)
+    assert "17 of 20 FF (log) | 3 waiting | 2 meteors" in live.detectionLine(snap, live.Painter(colour=False))
+
+
+def test_overview_waiting_counts_every_backup(tmp_path):
+    """ The overview counts the FF files waiting for the detection like the screen of the camera: by the backups
+        present, also those not read yet. """
+
+    config, paths = makeStation(tmp_path, n_ff=20, n_backups=17)
+    monitor = _monitor(config, paths)
+    monitor.max_backups = 5
+    snap = monitor.refresh(now=NOW, now_ts=_ts(NOW), force_slow=True)
+    assert len(snap['night'].results) == 5
+
+    row = live.overviewRow(1, snap, live.Painter(colour=False))
+    assert _overviewCell(row, "wait") == "3"
+
+
 def test_station_configs(tmp_path):
     """ The cameras of a multi-camera station are the folders of ~/source/Stations with a .config. """
 
