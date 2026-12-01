@@ -593,7 +593,7 @@ from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP, \
     targetRaDecToPlateRaDec
 from RMS.Astrometry.AtmosphericExtinction import atmosphericExtinctionCorrection
 from RMS.Astrometry.StarClasses import CatalogStar, GeoPoint, PlanetPoint, PairedStars
-from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars
+from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars, catalogInFOVMask
 from RMS.Astrometry.Conversions import date2JD, JD2HourAngle, trueRaDec2ApparentAltAz, \
     trueOfDateRaDec2ApparentAltAz, apparentAltAz2TrueOfDateRaDec, \
     jd2Date, datetime2JD, JD2LST, geo2Cartesian, vector2RaDec, raDec2Vector, raDec2AltAz
@@ -6951,30 +6951,9 @@ class PlateTool(QtWidgets.QMainWindow):
             # Filter catalog to stars actually in front of camera (prevent back-projection)
             # Use angular distance in celestial coordinates, not self.filterCatalogStarsInsideFOV
             # which incorrectly uses self.cat_lim_mag instead of the test catalog's LM
-            catalog_ra = test_catalog[:, 0]
-            catalog_dec = test_catalog[:, 1]
-            ra_rad = np.radians(catalog_ra)
-            dec_rad = np.radians(catalog_dec)
-
-            # J2000 direction of the image centre at the time of this image, the frame of the catalog
-            #   (RA_d/dec_d are true of date at the platepar reference time)
-            _, ra_c, dec_c, _ = xyToRaDecPP([jd], [self.platepar.X_res/2], [self.platepar.Y_res/2], [1],
-                self.platepar, extinction_correction=False, jd_time=True)
-            ra_center = np.radians(ra_c[0])
-            dec_center = np.radians(dec_c[0])
-
-            # Spherical angular distance from camera pointing to each catalog star
-            cos_ang_dist = (np.sin(dec_center) * np.sin(dec_rad) +
-                            np.cos(dec_center) * np.cos(dec_rad) * np.cos(ra_rad - ra_center))
-            cos_ang_dist = np.clip(cos_ang_dist, -1, 1)
-            ang_dist_deg = np.degrees(np.arccos(cos_ang_dist))
-
-            # FOV radius with margin (stars behind camera have ang_dist > 90)
-            fov_diagonal = np.sqrt(self.platepar.X_res**2 + self.platepar.Y_res**2)
-            fov_radius = (fov_diagonal / 2) * self.platepar.F_scale * 1.5
-            fov_radius = min(fov_radius, 90)
-
-            in_fov = ang_dist_deg < fov_radius
+            # The cone is centred on the image centre at the time of this image (J2000, the frame of the
+            #   catalog), with the FOV radius plus a margin
+            in_fov = catalogInFOVMask(test_catalog[:, 0], test_catalog[:, 1], self.platepar, jd)
             test_catalog = test_catalog[in_fov]
 
             if len(test_catalog) == 0:
@@ -9807,7 +9786,8 @@ class PlateTool(QtWidgets.QMainWindow):
         else:
             return 0
 
-        jd = date2JD(*self.img_handle.currentFrameTime())
+        # The time of the chunk, as for the other fit filters and the catalog projection in the fit
+        jd = date2JD(*self.img_handle.currentTime())
 
         self.paired_stars, removed_count = filterBlendedStars(
             self.paired_stars,

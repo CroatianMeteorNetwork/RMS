@@ -69,11 +69,46 @@ GMN_CATALOG_DTYPE_V2 = np.dtype([
 ])
 
 
+# Names of the columns of all known GMN catalog versions
+GMN_CATALOG_FIELD_NAMES = set(GMN_CATALOG_DTYPE_V1.names) | set(GMN_CATALOG_DTYPE_V2.names)
+
+
+class UnsupportedCatalogVersionError(ValueError):
+    """ The GMN catalog file is intact, but in a format (number of columns) this reader does not know, e.g. a
+        catalog version newer than this RMS version. Such a file is not corrupt and must not be deleted and
+        downloaded again, as the same file would come back on every start.
+    """
+
+
+# Errors which mean that this process may not read the catalog file, although the file itself may be fine
+#   (e.g. wrong permissions), so it must not be deleted. PermissionError does not exist in Python 2
+try:
+    CATALOG_ACCESS_ERRORS = (PermissionError,)
+except NameError:
+    CATALOG_ACCESS_ERRORS = ()
+
+
 def gmnCatalogDtype(num_columns):
-    """ Select the GMN catalog dtype based on the number of columns declared in the header. """
-    if num_columns >= 20:
+    """ Select the GMN catalog dtype based on the number of columns declared in the header.
+
+    Arguments:
+        num_columns: [int] Number of columns declared in the header of the binary catalog.
+
+    Return:
+        dtype: [np.dtype] Structured dtype of one catalog row.
+    """
+
+    # v1 - the legacy 18-column format
+    if num_columns == 18:
+        return GMN_CATALOG_DTYPE_V1
+
+    # v2 - the 20-column format with common_name and bayer_name
+    if num_columns == 20:
         return GMN_CATALOG_DTYPE_V2
-    return GMN_CATALOG_DTYPE_V1
+
+    # Any other number of columns is a format this reader cannot decode
+    raise UnsupportedCatalogVersionError("Unsupported GMN star catalog format: {:d} columns declared in the "
+        "header (18 expected for v1, 20 for v2)".format(num_columns))
 
 
 def removeFileSilently(path):
@@ -198,6 +233,11 @@ def loadGMNCatalog(dir_path, use_full_catalog, full_name, full_url, fallback_nam
             try:
                 return loadGMNStarCatalog(full_path, catalog_file=full_name, **load_kwargs)
 
+            # An unsupported (e.g. newer) catalog version or a file this process may not read is not corrupt,
+            #   so keep it and fall back to the bundled catalog
+            except (UnsupportedCatalogVersionError,) + CATALOG_ACCESS_ERRORS as e:
+                print("Full star catalog '{}' cannot be used ({}), keeping the file.".format(full_name, e))
+
             except CORRUPT_CATALOG_ERRORS as e:
                 print("Full star catalog '{}' is corrupt ({}) - re-downloading.".format(full_name, e))
                 removeFileSilently(full_path)
@@ -205,6 +245,11 @@ def loadGMNCatalog(dir_path, use_full_catalog, full_name, full_url, fallback_nam
                 if downloadCatalog(full_url, dir_path, full_name):
                     try:
                         return loadGMNStarCatalog(full_path, catalog_file=full_name, **load_kwargs)
+
+                    # The downloaded file is intact but cannot be used, keep it
+                    except (UnsupportedCatalogVersionError,) + CATALOG_ACCESS_ERRORS as e2:
+                        print("Re-downloaded catalog cannot be used ({}), keeping the file.".format(e2))
+
                     except CORRUPT_CATALOG_ERRORS as e2:
                         print("Re-downloaded catalog still unreadable ({}).".format(e2))
                         removeFileSilently(full_path)
@@ -390,12 +435,24 @@ def loadGMNStarCatalog(file_path,
             num_columns = int(np.fromfile(fid, dtype=np.uint32, count=1)[0])
             fid.read(declared_header_size - 12)  # Skip column names
 
-            # Select data types based on number of columns (v1=18, v2=20)
-            data_types = gmnCatalogDtype(num_columns)
+            # Select data types based on number of columns (v1=18, v2=20). An unknown number of columns is
+            #   only reported as an unsupported version if the data itself is intact (decompresses), a garbled
+            #   header of a corrupt file must still be reported as corruption
+            try:
+                data_types = gmnCatalogDtype(num_columns)
+                unsupported_error = None
+            except UnsupportedCatalogVersionError as e:
+                data_types = None
+                unsupported_error = e
 
             # Read and decompress the catalog data
             compressed_data = fid.read()
             decompressed_data = zlib.decompress(compressed_data)
+
+            # The file is intact, but its format is not supported
+            if unsupported_error is not None:
+                raise unsupported_error
+
             catalog_data = np.frombuffer(decompressed_data, dtype=data_types, count=num_rows)
 
         # Cache the catalog data for future use
@@ -508,6 +565,13 @@ def loadGMNStarCatalog(file_path,
         # Filter to only fields that exist in this catalog version (backward compatibility)
         valid = set(catalog_data.dtype.names)
         available = [n for n in requested if n in valid]
+
+        # Warn about requested fields which no GMN catalog version has (e.g. a typo), as they would be
+        #   dropped silently. Fields of a newer version missing from an older file are expected and skipped
+        unknown = [n for n in requested if n not in GMN_CATALOG_FIELD_NAMES]
+        if unknown:
+            print("Warning: requested star catalog fields not present in any GMN catalog version: {:s}".format(
+                ", ".join(unknown)))
 
         # Populate dict with available fields only
         for name in available:
