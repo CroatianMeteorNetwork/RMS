@@ -595,6 +595,17 @@ except Exception as exc:
     sys.exit(1)
 
 
+# Distortion types set with CTRL + digit in the SkyFit mode, as (key, distortion type) pairs
+CTRL_DIGIT_DISTORTION_TYPES = [
+    (QtCore.Qt.Key.Key_1, "poly3+radial"),
+    (QtCore.Qt.Key.Key_2, "poly3+radial3"),
+    (QtCore.Qt.Key.Key_3, "radial3-odd"),
+    (QtCore.Qt.Key.Key_4, "radial5-odd"),
+    (QtCore.Qt.Key.Key_5, "radial7-odd"),
+    (QtCore.Qt.Key.Key_6, "radial9-odd"),
+]
+
+
 # Names used unqualified further down. They are taken from the binding that pyqtgraph already
 # selected, so this process never ends up with two Qt bindings loaded at once.
 Qt = QtCore.Qt
@@ -8369,6 +8380,79 @@ class PlateTool(QtWidgets.QMainWindow):
             self.residual_lines_astro.clear()
 
 
+    def moveDistortionCentre(self, dx, dy):
+        """ Move the distortion centre by a step in the image, in the units of the distortion model used.
+
+            The step is half a pixel times the key increment (+/- keys), in the direction (dx, dy), e.g. (1, 0) moves
+            it right. The polynomial models keep their offsets in pixels in x_poly[0] and y_poly[0], the radial ones
+            keep the centre in x_poly[0] and x_poly[1] in units of half the image width and height. A radial model
+            with the distortion centre forced to the image centre has no centre to move.
+
+        Arguments:
+            dx: [float] Direction of the step in X (1 right, -1 left, 0 none).
+            dy: [float] Direction of the step in Y (1 down, -1 up, 0 none).
+
+        Return:
+            [bool] True if the centre was moved.
+        """
+
+        pp = self.platepar
+
+        # The step in pixels
+        step = 0.5*self.key_increment
+
+        # A forced centre is the image centre, it has no coefficients
+        if pp.distortion_type.startswith("radial") and pp.force_distortion_centre:
+            self.status_bar.showMessage("The distortion centre is forced to the image centre (B), it cannot be "
+                "moved")
+            print("The distortion centre is forced to the image centre, turn it off with B to move it")
+            return False
+
+        # Radial models: the centre in units of half the image size, both coordinates in the X polynomial
+        if pp.distortion_type.startswith("radial"):
+
+            for poly in (pp.x_poly_fwd, pp.x_poly_rev):
+                poly[0] += dx*step/(pp.X_res/2.0)
+                poly[1] += dy*step/(pp.Y_res/2.0)
+
+        # Polynomial models: the offsets in pixels
+        else:
+
+            for poly in (pp.x_poly_fwd, pp.x_poly_rev):
+                poly[0] += dx*step
+            for poly in (pp.y_poly_fwd, pp.y_poly_rev):
+                poly[0] += dy*step
+
+        # Show the new values and the plate
+        self.tab.param_manager.updatePlatepar()
+        if dx != 0:
+            if self.tab.param_manager.fit_parameters.currentIndex() != 2:
+                self.tab.param_manager.fit_parameters.setCurrentIndex(0)
+        elif self.tab.param_manager.fit_parameters.currentIndex() != 3:
+            self.tab.param_manager.fit_parameters.setCurrentIndex(1)
+        self.updateStars()
+        self.updateDistortion()
+
+        return True
+
+
+    def polyDistortionKeysIgnored(self):
+        """ Whether the keys 5-8, which edit the 1st order terms of the polynomial distortion, do nothing. The
+            radial models keep other parameters at those places (the centre, the aspect), so the keys are only
+            for the polynomial models.
+
+        Return:
+            [bool] True (with a message) if the distortion model is radial.
+        """
+
+        if self.platepar.distortion_type.startswith("radial"):
+            self.status_bar.showMessage("Keys 5-8 edit the polynomial distortion terms, not used by the radial "
+                "models")
+            return True
+
+        return False
+
+
     def updateDistortion(self):
         """ Draw distortion guides. """
 
@@ -10619,10 +10703,60 @@ class PlateTool(QtWidgets.QMainWindow):
 
         """
 
+        # Leave the mask editing modes of this session before their flags are replaced by the loaded ones
+        if hasattr(self, 'central'):
+            if getattr(self, 'mask_brush_mode', False):
+                self._exitBrushMode()
+            if getattr(self, 'mask_draw_mode', False):
+                self.mask_draw_mode = False
+                self.tab.mask.setDrawMode(False)
+            self.spectral_type_text_list.setInteractionEnabled(True)
+
         variables = loadPickle(dir_path, state_name)
         for k, v in variables.items():
             setattr(self, k, v)
-        
+
+        # The config saved in the state has no value for the options added since it was saved, use their defaults
+        for k, v in vars(cr.Config()).items():
+            if not hasattr(self.config, k):
+                setattr(self.config, k, v)
+
+        # Defaults of the attributes set in __init__ which state files saved by older versions (e.g. master) do not
+        #   have, but which are read later (setupUI, the File Manager, the star detection). A state loaded at
+        #   startup has no other source for them, as __init__ is not run. The star detection overrides start at
+        #   the config values, as on a normal start
+        config = self.config
+        state_defaults = {
+            'platepar_modified': False,
+            '_show_calibration_dialog_on_start': False,
+            '_show_file_manager_on_start': False,
+            '_file_manager_custom_locations': [],
+            '_original_catalog_file': getattr(config, 'star_catalog_file', None),
+            '_original_band_ratios': getattr(config, 'star_catalog_band_ratios', None),
+            '_original_config_gamma': None,
+            'camera_fps': getattr(config, 'fps', None),
+            'closest_planet_indx': None,
+            'last_mask_dir': None,
+            'mask_source_path': None,
+            'flat_source_path': None,
+            'dark_source_path': None,
+            'flat_image_data': None,
+            'mask_use_flat_background': False,
+            'startup_mask': mask,
+            'star_detection_override_enabled': False,
+            'star_detection_override_data': {},
+            'override_intensity_threshold': getattr(config, 'intensity_threshold', 18),
+            'override_neighborhood_size': getattr(config, 'neighborhood_size', 10),
+            'override_max_stars': getattr(config, 'max_stars', 200),
+            'override_gamma': getattr(config, 'gamma', 1.0),
+            'override_segment_radius': getattr(config, 'segment_radius', 4),
+            'override_max_feature_ratio': getattr(config, 'max_feature_ratio', 0.8),
+            'override_roundness_threshold': getattr(config, 'roundness_threshold', 0.5),
+        }
+        for k, v in state_defaults.items():
+            if not hasattr(self, k):
+                setattr(self, k, v)
+
         # Init matplotlib figure references (stripped from saved state, not picklable)
         if not hasattr(self, 'fig_astrometry'):
             self.fig_astrometry = None
@@ -10978,30 +11112,28 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
         # Add the missing mask drawing/brush state variables (old states predate them)
-        if not hasattr(self, "mask_draw_mode"):
-            self.mask_draw_mode = False
-        if not hasattr(self, "mask_current_polygon"):
-            self.mask_current_polygon = []
         if not hasattr(self, "mask_polygons"):
             self.mask_polygons = []
-        if not hasattr(self, "mask_dragging_vertex"):
-            self.mask_dragging_vertex = None
-        if not hasattr(self, "mask_brush_mode"):
-            self.mask_brush_mode = False
         if not hasattr(self, "mask_brush_radius"):
             self.mask_brush_radius = 20
-        if not hasattr(self, "mask_brush_painting"):
-            self.mask_brush_painting = False
-        if not hasattr(self, "mask_brush_erasing"):
-            self.mask_brush_erasing = False
-        if not hasattr(self, "mask_brush_last_pos"):
-            self.mask_brush_last_pos = None
         if not hasattr(self, "mask_paint_layer"):
             self.mask_paint_layer = None
         if not hasattr(self, "mask_brush_stroke_history"):
             self.mask_brush_stroke_history = []
         if not hasattr(self, "mask_brush_max_undo"):
             self.mask_brush_max_undo = 50
+
+        # The mask editing modes and the mouse and key flags describe what was going on when the state was
+        #   saved (a brush stroke, a vertex drag, a polygon being drawn, keys held down). The buttons and the
+        #   cursor they belong to are not saved, so always start idle
+        self.mask_draw_mode = False
+        self.mask_current_polygon = []
+        self.mask_dragging_vertex = None
+        self.mask_brush_mode = False
+        self.mask_brush_painting = False
+        self.mask_brush_erasing = False
+        self.mask_brush_last_pos = None
+        self.keys_pressed = []
 
         # If setupUI hasn't already been called, call it
         if not hasattr(self, 'central'):
@@ -11047,6 +11179,12 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.debruijn.updateTable()
             self.tab.settings.updateGeoMarkerScale()
             self.changeMode(self.mode)
+
+            # The mask editing modes were left above, sync the brush cursor, the panning lock and the mask
+            #   overlay with them
+            self.brush_cursor.hide()
+            self.updatePanningEnabled()
+            self.updateMaskDisplay()
 
             self.updateLeftLabels()
 
@@ -11551,7 +11689,107 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Star picking is handled in onMouseReleased to distinguish clicks from drags (panning)
 
+    def _plateparFingerprint(self):
+        """ Values of the platepar which the keyboard shortcuts edit, to tell whether a shortcut changed it.
+
+            The pointing is taken as the reference azimuth and altitude, which the edits change. RA/Dec are left
+            out, as keys which are not edits (e.g. the jump to the next star) derive them again from az/alt at the
+            image time. The reference time is left out too, as it follows the image.
+
+        Return:
+            [tuple] (scalars, polys), or None if there is no platepar.
+        """
+
+        # Nothing to note without a platepar
+        pp = getattr(self, 'platepar', None)
+        if pp is None:
+            return None
+
+        # Pointing, scale, rotation, extinction and the flags of the distortion model
+        scalars = tuple(getattr(pp, name, None) for name in (
+            'az_centre', 'alt_centre', 'pos_angle_ref', 'rotation_from_horiz', 'F_scale', 'extinction_scale',
+            'refraction', 'distortion_type', 'equal_aspect', 'asymmetry_corr', 'force_distortion_centre',
+            'decentering_corr', 'vignetting_coeff', 'vignetting_fixed'))
+
+        # Distortion coefficients (copies, the shortcuts edit the arrays in place)
+        polys = tuple(np.array(getattr(pp, name), dtype=np.float64) for name in (
+            'x_poly_fwd', 'x_poly_rev', 'y_poly_fwd', 'y_poly_rev'))
+
+        return scalars, polys
+
+
+    @staticmethod
+    def _plateparFingerprintsDiffer(before, after, tol=1e-9):
+        """ Compare two values of _plateparFingerprint, ignoring float rounding and the 0/360 deg wrap of angles
+            (e.g. by (x + 360) % 360).
+
+        Arguments:
+            before: [tuple] Fingerprint before.
+            after: [tuple] Fingerprint after.
+
+        Keyword arguments:
+            tol: [float] Tolerance of the float values (deg for the angles). 1e-9 by default.
+
+        Return:
+            [bool] True if the platepar was changed.
+        """
+
+        # Without a platepar on one side, only a platepar which appeared or disappeared is a change
+        if (before is None) or (after is None):
+            return before is not after
+
+        scalars_before, polys_before = before
+        scalars_after, polys_after = after
+
+        # Floats are equal within the tolerance, also across the 0/360 wrap; the rest must be identical
+        for a, b in zip(scalars_before, scalars_after):
+
+            if isinstance(a, float) and isinstance(b, float):
+
+                diff = abs(a - b)
+                if min(diff, abs(diff - 360.0)) > tol:
+                    return True
+
+            elif a != b:
+                return True
+
+        # The distortion coefficients must not change at all (the shortcuts change them by 0.01 or more)
+        for a, b in zip(polys_before, polys_after):
+            if (a.shape != b.shape) or (not np.allclose(a, b, rtol=0.0, atol=1e-15)):
+                return True
+
+        return False
+
+
     def keyPressEvent(self, event):
+        """ Handle the keyboard shortcuts, and mark the platepar as modified if a shortcut changed it.
+
+        Arguments:
+            event: [QKeyEvent] Key press event.
+        """
+
+        # Note the platepar before the shortcut, so every shortcut which edits it (WASD, Q/E, the scale, the
+        #   digit keys, the distortion type, the fits) marks it as unsaved. The spin boxes of the Fit Parameters
+        #   tab only mark the values edited in them, not the ones the shortcuts put in
+        platepar = getattr(self, 'platepar', None)
+        before = self._plateparFingerprint()
+
+        # Run the shortcut
+        self._handleKeyPress(event)
+
+        # Another platepar object means that a platepar was loaded, which is not an edit
+        if (platepar is not None) and (self.platepar is platepar):
+            if self._plateparFingerprintsDiffer(before, self._plateparFingerprint()):
+                self.platepar_modified = True
+                self.updateFileManagerButton()
+
+
+    def _handleKeyPress(self, event):
+        """ Run the keyboard shortcut of a key press (see keyPressEvent).
+
+        Arguments:
+            event: [QKeyEvent] Key press event.
+        """
 
         # Don't run shortcuts while typing in a text input (e.g. the Help search box). Escape is
         # still allowed through (it returns focus to the image).
@@ -11793,75 +12031,22 @@ class PlateTool(QtWidgets.QMainWindow):
         # Handle keys in the SkyFit mode
         elif self.mode == 'skyfit':
 
-            # Change distortion type to poly3+radial
-            if (event.key() == QtCore.Qt.Key.Key_1) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
+            # CTRL + digit. All of them are handled here, as they must not reach the plain digit keys below,
+            #   which edit the distortion coefficients
+            if (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier) \
+                and any(event.key() == getattr(QtCore.Qt.Key, "Key_{:d}".format(i)) for i in range(10)):
 
-                self.dist_type_index = 0
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to poly3+radial3
-            if (event.key() == QtCore.Qt.Key.Key_2) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 1
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to poly3+radial5
-            if (event.key() == QtCore.Qt.Key.Key_3) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 6
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial3
-            elif (event.key() == QtCore.Qt.Key.Key_4) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 7
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial5
-            elif (event.key() == QtCore.Qt.Key.Key_5) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 8
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial7
-            elif (event.key() == QtCore.Qt.Key.Key_6) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 9
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
-
-            # Change distortion type to radial9
-            elif (event.key() == QtCore.Qt.Key.Key_7) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
-
-                self.dist_type_index = 10
-                self.changeDistortionType()
-                self.tab.param_manager.updatePlatepar()
-                self.updateLeftLabels()
-                self.updateDistortion()
-                self.updateStars()
+                # Change the distortion type with CTRL + 1..6 (poly3+radial, poly3+radial3, radial3/5/7/9-odd, as
+                #   in the keyboard reference of the Help), looked up by name in the list of the platepar. The
+                #   other digits are not bound
+                dist_types = [name for key, name in CTRL_DIGIT_DISTORTION_TYPES if event.key() == key]
+                if dist_types:
+                    self.dist_type_index = self.platepar.distortion_type_list.index(dist_types[0])
+                    self.changeDistortionType()
+                    self.tab.param_manager.updatePlatepar()
+                    self.updateLeftLabels()
+                    self.updateDistortion()
+                    self.updateStars()
 
             # Make new platepar, its model of the distortion shown in the fit parameters
             elif (event.key() == QtCore.Qt.Key.Key_N) and (modifiers == QtCore.Qt.KeyboardModifier.ControlModifier):
@@ -11959,53 +12144,25 @@ class PlateTool(QtWidgets.QMainWindow):
 
             elif event.key() == QtCore.Qt.Key.Key_1:
 
-                # Increment X offset
-                self.platepar.x_poly_rev[0] += 0.5
-                self.platepar.x_poly_fwd[0] += 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 2:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(0)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre right (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(1.0, 0.0)
 
             elif event.key() == QtCore.Qt.Key.Key_2:
 
-                # Decrement X offset
-                self.platepar.x_poly_rev[0] -= 0.5
-                self.platepar.x_poly_fwd[0] -= 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 2:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(0)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre left (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(-1.0, 0.0)
 
             elif event.key() == QtCore.Qt.Key.Key_3:
 
-                # Increment Y offset
-                self.platepar.y_poly_rev[0] += 0.5
-                self.platepar.y_poly_fwd[0] += 0.5
-
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 3:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(1)
-                self.updateStars()
-                self.updateDistortion()
+                # Move the distortion centre down (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(0.0, 1.0)
 
             elif event.key() == QtCore.Qt.Key.Key_4:
 
-                # Decrement Y offset
-                self.platepar.y_poly_rev[0] -= 0.5
-                self.platepar.y_poly_fwd[0] -= 0.5
+                # Move the distortion centre up (half a pixel times the key increment), in the units of the distortion model
+                self.moveDistortionCentre(0.0, -1.0)
 
-                self.tab.param_manager.updatePlatepar()
-                if self.tab.param_manager.fit_parameters.currentIndex() != 3:
-                    self.tab.param_manager.fit_parameters.setCurrentIndex(1)
-                self.updateStars()
-                self.updateDistortion()
-
-            elif event.key() == QtCore.Qt.Key.Key_5:
+            elif (event.key() == QtCore.Qt.Key.Key_5) and (not self.polyDistortionKeysIgnored()):
 
                 # Decrement X 1st order distortion
                 self.platepar.x_poly_rev[1] -= 0.01
@@ -12017,7 +12174,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_6:
+            elif (event.key() == QtCore.Qt.Key.Key_6) and (not self.polyDistortionKeysIgnored()):
 
                 # Increment X 1st order distortion
                 self.platepar.x_poly_rev[1] += 0.01
@@ -12029,7 +12186,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_7:
+            elif (event.key() == QtCore.Qt.Key.Key_7) and (not self.polyDistortionKeysIgnored()):
 
                 # Decrement Y 1st order distortion
                 self.platepar.y_poly_rev[2] -= 0.01
@@ -12041,7 +12198,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.updateStars()
                 self.updateDistortion()
 
-            elif event.key() == QtCore.Qt.Key.Key_8:
+            elif (event.key() == QtCore.Qt.Key.Key_8) and (not self.polyDistortionKeysIgnored()):
 
                 # Increment Y 1st order distortion
                 self.platepar.y_poly_rev[2] += 0.01
