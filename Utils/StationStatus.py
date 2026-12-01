@@ -252,7 +252,8 @@ camera, next capture). Works over SSH, no display needed.""")
     arg_parser.add_argument('-l', '--live', action="store_true",
         help="""Show a live full-screen view of the station (what it does now, the sky conditions, capture, \
 detection, upload, system, log), refreshed every few seconds; q quits. Without -c on a multi-camera station \
-(~/source/Stations/*) it shows one row per camera. It only reads files and never takes a lock.""")
+(~/source/Stations/*) it shows one row per camera; ? or h explains the screen. It only reads files and never \
+takes a lock.""")
 
     arg_parser.add_argument('-i', '--interval', metavar='SECONDS', type=float, default=None,
         help="Refresh interval of the live view in seconds. 5 by default.")
@@ -262,6 +263,9 @@ detection, upload, system, log), refreshed every few seconds; q quits. Without -
 
     arg_parser.add_argument('--no-colour', '--no-color', dest='no_colour', action="store_true",
         help="Live view without colours.")
+
+    arg_parser.add_argument('--ascii', action="store_true",
+        help="Live view with plain ASCII marks and rules, for a terminal which can't show Unicode.")
 
     cml_args = arg_parser.parse_args()
 
@@ -279,15 +283,18 @@ detection, upload, system, log), refreshed every few seconds; q quits. Without -
         else:
             configs = [loadConfig(None)]
 
-        # Without a terminal (e.g. into a file) the screen is printed once
+        # ASCII when asked for, else Unicode if the output can show it
+        unicode_ok = False if cml_args.ascii else None
+
+        # Without a terminal (e.g. into a file) the screen is printed once, without colours
         if cml_args.once or (not sys.stdout.isatty()):
-            print(StationStatusLive.renderOnce(configs, colour=(not cml_args.no_colour) and sys.stdout.isatty()))
+            print(StationStatusLive.renderOnce(configs, colour=False, unicode_ok=unicode_ok))
 
         else:
-            colour = (not cml_args.no_colour) and sys.stdout.isatty() and (os.environ.get('TERM') != "dumb") \
+            colour = (not cml_args.no_colour) and (os.environ.get('TERM') != "dumb") \
                 and ('NO_COLOR' not in os.environ)
             StationStatusLive.runLive(configs, interval=cml_args.interval or StationStatusLive.REFRESH_INTERVAL,
-                                      colour=colour)
+                                      colour=colour, unicode_ok=unicode_ok)
 
         sys.exit(0)
 

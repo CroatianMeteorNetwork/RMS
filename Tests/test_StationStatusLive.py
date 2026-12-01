@@ -559,7 +559,7 @@ def test_sky_verdict(tmp_path, scenario, verdict):
 
     text = "\n".join(lines)
     assert verdict.upper() in text
-    assert "cloudy: < 10 stars (ff_min_stars" in text
+    assert "cloudy < 10 stars" in text
 
     # Why it is not clear
     causes = {"clear": None, "cloudy": "the meteor search is skipped on these FF files",
@@ -600,7 +600,7 @@ def test_sky_no_data(tmp_path):
     config, paths = makeStation(tmp_path/"b")
     monitor, snap, lines = _render(config, paths, now=later)
     assert snap['sky']['verdict'] == "no data"
-    assert "no FF file detected in the last 15 min" in "\n".join(lines)
+    assert "· NO DATA    no image detected in the last 15 min" in "\n".join(lines)
 
     # Detection at the end of the night
     config, paths = makeStation(tmp_path/"c", n_backups=0)
@@ -707,7 +707,7 @@ def test_not_running_screen(tmp_path):
     config, paths = makeStation(tmp_path, running=False)
     monitor, snap, lines = _render(config, paths)
     assert snap['pid'] is None
-    assert "RMS NOT RUNNING | last in the log: capturing (night) at 21:00" in lines[1]
+    assert lines[1] == " ✖ NOT RUNNING  last in the log at 21:00: capturing at night"
 
 
 def test_processing_state_in_the_header(tmp_path):
@@ -724,15 +724,15 @@ def test_processing_state_in_the_header(tmp_path):
     monitor = _monitor(config, paths)
     snap = monitor.refresh(now=NOW, now_ts=_ts(NOW), force_slow=True)
     lines = live.renderDetail(snap, 80, 24)
-    assert "processing: archiving for 0s" in lines[1]
-    assert lines[2].startswith("Night {:s} | processing".format(NIGHT_NAME))
+    assert lines[1].startswith(" · PROCESSING  archiving · for 0 s")
+    assert "night processed" not in lines[1]
 
     # Archived: the record changed, it is read again
     with open(status_path, "w") as f:
         json.dump({'archiving': "completed", 'completed_utc': "2026-11-30T22:05:00"}, f)
     os.utime(status_path, (_ts(NOW) + 60, _ts(NOW) + 60))
     snap = monitor.refresh(now=NOW, now_ts=_ts(NOW))
-    assert live.renderDetail(snap, 80, 24)[2].startswith("Night {:s} | processed".format(NIGHT_NAME))
+    assert "archiving · for 0 s · night processed" in live.renderDetail(snap, 80, 24)[1]
 
 
 def test_slow_probes_once_a_minute(tmp_path):
@@ -839,49 +839,71 @@ def _checkFits(lines, width, height):
         assert live.visibleLength(line) <= width, line
 
 
+def _plain(lines):
+    """ The lines of a screen as one text without the colour codes. """
+
+    return "\n".join(live.ANSI_ESCAPE_RE.sub("", line) for line in lines)
+
+
 def test_capturing_screen(tmp_path):
-    """ The screen of a capturing station shows every panel and fits 80x24. """
+    """ The screen of a capturing station: the title, the state, the sections with a mark on each line, in plain
+        words, and fits 80x24. """
 
     config, paths = makeStation(tmp_path)
     monitor, snap, lines = _render(config, paths)
 
     # The first refresh reads the newest backups only, the meteors of the older ones come on the next refresh
-    assert "343 of 346 FF | 3 waiting | >= 1 meteor (before ML)" in "\n".join(lines)
+    assert "343 / 346 images done · 3 waiting · ≥ 1 meteor" in "\n".join(lines)
     snap = monitor.refresh(now=NOW, now_ts=_ts(NOW))
     lines = live.renderDetail(snap, 80, 24)
     _checkFits(lines, 80, 24)
+    assert len(lines) == 24
     text = "\n".join(lines)
 
-    # Header
-    assert "RMS running (PID 4242) | capturing (night) for 1h00m" in text
-    assert "Night {:s} | capture 21:00-07:00 UTC, 9h00m left".format(NIGHT_NAME) in text
+    # Title and state
+    assert lines[0].startswith(" RMS  {:s}".format(STATION))
+    assert lines[0].rstrip().endswith("2026-11-30 22:00:00 UTC   ? help  q quit")
+    assert lines[1] == " ● CAPTURING  night · 1h00m so far · 9h00m left (21:00 → 07:00 UTC) · PID 4242"
 
-    # Capture: 346 of 351 FF files, dropped frames, the camera
-    assert "FF 346/~351 (99%)" in text
-    assert "dropped frames 7 (7 in 10 min)" in text
-    assert "camera: ping OK (192.0.2.1)" in text
-    assert "camera errors 1, reconnects 1, restarts 0 | last 21:20 GST ERROR" in text
+    # Sky
+    assert lines[2].startswith("── SKY ── last 10 images ──")
+    assert lines[3].startswith(" ● CLEAR      99 stars per image · 100 % of the image covered · FWHM 2.2 px")
+    assert lines[4].startswith("   Tonight    ") and lines[4].endswith("21:00 → 21:58")
+    assert lines[5] == "   Thresholds clear ≥ 63 stars and ≥ 75 % covered · cloudy < 10 stars"
 
-    # A full capture buffer shows
+    # Pipeline: the frames dropped in the last 10 minutes give the capture its mark, and their text is kept
+    assert lines[6].startswith("── PIPELINE ──")
+    assert lines[7] == " ▲ Capture    346 / 351 images · newest 37 s ago · 7 frames dropped, 7 in 10 min"
+    assert lines[8].startswith(" ● Camera     ping OK · 1 error, 1 reconnect since start (21:20 GST ERROR")
+    assert lines[9] == " ● Detection  343 / 346 images done · 3 waiting · 2 meteors · 2 fireball clips"
+    assert lines[10] == " ● Upload     2 files queued · last upload OK 21:06"
+
+    # System
+    assert lines[11].startswith("── SYSTEM ──")
+    assert lines[12] == " ● Disk       {:s} GB free (a night needs 21.1 GB)".format(live._gb(snap['disk_free_gb']))
+    assert lines[13].startswith(" ● Computer   load 0.5 of ") and "2.0 GB memory free · CPU 51 °C" in lines[13]
+    assert lines[14] == " ● Clock      synchronised (chrony, +0.3 ms)"
+    assert lines[15] == " ● Last night 29 Nov: 3480 / 3500 images · 12 meteors · no crashes"
+
+    # Log: the counts in the title, the crash as one line with its message, the lines in time order
+    assert lines[16].startswith("── LOG ── ✖ since start 18:00: 1 crash · 2 errors · 1 warning ──")
+    assert " 21:30 ✖ Uncaught exception: ValueError: boom" in lines
+    assert lines[-1] == " 21:59 ▲ Too many candidate stars to process! 2/1"
+
+    # No internal names on the screen
+    for word in ("FF", "FR", "ML", "ff_min_stars", "postprocess"):
+        assert not re.search(r"\b{:s}\b".format(word), "\n".join(lines[:16])), word
+
+    # A full capture buffer shows with its mark
     monitor.log.handleLine(_logLine(NOW, "INFO", "BufferedCapture",
                                     "Buffer fill: 96.0%. Dropped frames: 5 (last 10 min), 18 this session"))
-    assert "buffer 96% full" in "\n".join(live.renderDetail(snap, 80, 24))
-
-    # Detection, upload, system, last night
-    assert "343 of 346 FF | 3 waiting | 2 meteors (before ML) | 2 fireball clips" in text
-    assert "2 files queued | last OK 21:06" in text
-    assert "load 0.5" in text and "51 C" in text and "mem 2.0 GB free" in text
-    assert "clock synced (chrony, +0.3 ms)" in text
-    assert "{:s}_20261129_210300_000000: 3480/3500 FF, 12 meteors, 0 tracebacks".format(STATION) in text
-
-    # Log: the counts and the last lines, the traceback as one line
-    assert "tracebacks 1, errors 2, warnings 1 since start 11-30 18:00" in text
-    assert "W Too many candidate stars to process! 2/1" in text
+    assert "buffer 96 % full" in "\n".join(live.renderDetail(snap, 80, 24))
+    assert text
 
 
 def test_daytime_capture_screen(tmp_path):
-    """ In the daytime capture of a continuous capture no FF files are expected; the last saved raw frame shows that
-        the capture runs. """
+    """ In the daytime capture of a continuous capture no images are expected; the newest saved raw frame shows
+        that the capture runs. """
 
     extra = [(NOW - datetime.timedelta(minutes=1), "INFO", "StartCapture", "Capturing in daytime mode...")]
     config, paths = makeStation(tmp_path, log_extra=extra)
@@ -891,50 +913,312 @@ def test_daytime_capture_screen(tmp_path):
 
     monitor, snap, lines = _render(config, paths)
     assert snap['ff_expected'] is None
-    assert lines[9] == "CAPTURE day: no FF files | last frame 5s ago | dropped frames 7 (7 in 10 min)"
+    assert lines[1].startswith(" ● CAPTURING  daytime, no images saved · 60 s so far")
+    assert " ▲ Capture    daytime · newest frame 5 s ago · 7 frames dropped, 7 in 10 min" in lines
 
 
-def test_screen_sizes_and_colours(tmp_path):
-    """ The screen fits a small, the standard and a wide terminal, with and without colours; the colours are
-        closed at the end of every cut line. """
+def test_waiting_screen(tmp_path):
+    """ While RMS waits for the night, the state is neutral and gives the next capture. """
+
+    extra = [(NOW - datetime.timedelta(minutes=10), "INFO", "StartCapture", "Program start"),
+             (NOW - datetime.timedelta(minutes=10), "INFO", "StartCapture",
+              "Waiting 2:10:00 to start recording for 10.0 hrs")]
+    config, paths = makeStation(tmp_path, log_extra=extra)
+    monitor, snap, lines = _render(config, paths)
+
+    assert lines[1] == " · WAITING  for the capture · for 10 min · next capture 00:00 UTC (in 2h00m)"
+    values = live.screenValues(snap)
+    assert live.lineMark("state", values) == live.MARK_INFO
+
+    # The capture numbers are of the last capture (the frames dropped in the last minutes still give a check)
+    assert live.lineMark("capture", dict(values, drops_recent=0)) == live.MARK_INFO
+
+
+def test_sky_lines_in_plain_words(tmp_path):
+    """ The sky section says why it is not clear, or why there is no verdict, in plain words. """
+
+    for scenario, verdict, why in (("cloudy", " ✖ CLOUDY     3 stars per image",
+                                    "too few stars: no meteor search on these images"),
+                                   ("hazy", " ▲ HAZY OR PARTLY CLOUDY  45 stars per image",
+                                    "fewer stars than usual tonight (haze or thin cloud)"),
+                                   ("corner", " ▲ HAZY OR PARTLY CLOUDY  ", "stars only in part of the image")):
+        config, paths = makeStation(tmp_path/scenario, scenario=scenario)
+        monitor, snap, lines = _render(config, paths)
+        assert lines[3].startswith(verdict)
+        assert lines[4] == "   Why        " + why
+
+    # Twilight: the Sun's altitude in the reason
+    config, paths = makeStation(tmp_path/"twilight", scenario="cloudy")
+    config.longitude = 15.0 - 90
+    monitor, snap, lines = _render(config, paths)
+    assert re.match(r"^ · NO DATA    twilight, Sun at −\d+°: too bright to judge the clouds$", lines[3])
+
+    # The detection at the end of the night
+    config, paths = makeStation(tmp_path/"end", n_backups=0)
+    config.postprocess_at_end = True
+    monitor, snap, lines = _render(config, paths)
+    assert lines[3] == " · NO DATA    the detection runs at the end of the night"
+
+
+def _baseValues():
+    """ Screen values of a healthy capturing camera, for which no rule holds. """
+
+    return {'running': True, 'phase': "capturing (night)", 'capturing': True, 'night_capture': True, 'sky': "clear",
+            'images': 100, 'expected': 100, 'newest_age': 10.0, 'quiet_for': 10.0, 'late_limit': 180.0,
+            'drops': 0, 'drops_recent': 0, 'buffer_fill': None, 'save_time': 2.0, 'block_time': 10.24,
+            'camera_ip': "192.0.2.1", 'camera_ping': True, 'camera_waiting': False, 'camera_error_age': None,
+            'postprocess_at_end': False, 'backlog_limit': 58.6, 'detect_waiting': 0, 'upload_enabled': True, 'upload_queue': 0,
+            'upload_failed': False, 'disk_free': 500.0, 'need': 20.0, 'load': 0.5, 'cores': 4,
+            'mem_avail': 2000.0, 'mem_total': 4000.0, 'temp': 50.0, 'clock_synced': True, 'last_crashes': 0,
+            'last_share': 1.0, 'tracebacks': 0, 'errors': 0, 'warnings': 0, 'logger_problems': 0}
+
+
+# For each rule (its line and the start of its text): the values which make it hold, and the closest ones
+#   which don't
+RULE_CASES = {
+    ("state", "RMS is not running"): ({'running': False}, {'running': None, 'capturing': False}),
+    ("state", "stopped because the disk"): ({'phase': "STOPPED: disk full", 'capturing': False},
+                                            {'phase': "freeing disk space", 'capturing': False}),
+    ("state", "running, not capturing"): ({'capturing': False}, {'running': False, 'capturing': False}),
+    ("sky", "hazy or partly cloudy"): ({'sky': "hazy or partly cloudy"}, {'sky': "clear"}),
+    ("sky", "cloudy"): ({'sky': "cloudy"}, {'sky': "clear"}),
+    ("sky", "no data"): ({'sky': "no data"}, {'sky': "clear"}),
+    ("capture", "no new image"): ({'quiet_for': 181.0}, {'quiet_for': 179.0}),
+    ("capture", "fewer than 90 % of the expected images"): ({'images': 89}, {'images': 90}),
+    ("capture", "frames dropped"): ({'drops': 5, 'drops_recent': 1}, {'drops': 5, 'drops_recent': 0}),
+    ("capture", "the capture buffer"): ({'buffer_fill': 60.0}, {'buffer_fill': None}),
+    ("capture", "saving an image"): ({'save_time': 10.5}, {'save_time': 10.0}),
+    ("capture", "not capturing now"): ({'capturing': False, 'night_capture': False}, {}),
+    ("camera", "the IP camera"): ({'camera_ping': False}, {'camera_ping': None}),
+    ("camera", "waiting for the camera"): ({'camera_waiting': True}, {}),
+    ("camera", "camera errors"): ({'camera_error_age': 599.0}, {'camera_error_age': 601.0}),
+    ("detection", "more than 10 min of images"): ({'detect_waiting': 59}, {'detect_waiting': 58}),
+    ("detection", "the detection runs at the end"): ({'postprocess_at_end': True}, {}),
+    ("upload", "the last upload failed"): ({'upload_failed': True}, {}),
+    ("upload", "more than 10 files"): ({'upload_queue': 11}, {'upload_queue': 10}),
+    ("upload", "the upload is turned off"): ({'upload_enabled': False}, {}),
+    ("disk", "less free space than a night"): ({'disk_free': 19.0}, {'disk_free': 21.0}),
+    ("disk", "less free space than two nights"): ({'disk_free': 39.0}, {'disk_free': 41.0}),
+    ("computer", "load above"): ({'load': 4.1}, {'load': 4.0}),
+    ("computer", "less than 10 % of the memory"): ({'mem_avail': 399.0}, {'mem_avail': 401.0}),
+    ("computer", "CPU at"): ({'temp': 75.0}, {'temp': 74.9}),
+    ("clock", "the clock is not"): ({'clock_synced': False}, {'clock_synced': None}),
+    ("last_night", "crashes in the last night"): ({'last_crashes': 1}, {'last_crashes': None}),
+    ("last_night", "fewer than 90 %"): ({'last_share': 0.89}, {'last_share': 0.9}),
+    ("log", "a crash"): ({'tracebacks': 1}, {'warnings': 5}),
+    ("log", "errors since"): ({'errors': 1}, {'warnings': 5}),
+    ("log", "log records lost"): ({'logger_problems': 1}, {}),
+}
+
+
+def test_mark_rules_each_way():
+    """ Every rule of the marks holds with its values and not with the closest values which should not trigger it;
+        a healthy camera gets no mark but fine. """
+
+    base = _baseValues()
+    lines = sorted(set(line for line, _, _, _ in live.MARK_RULES))
+    assert all(live.lineMark(line, base) == live.MARK_OK for line in lines)
+
+    for line, mark, text, test in live.MARK_RULES:
+        cases = [case for key, case in RULE_CASES.items() if (key[0] == line) and text.startswith(key[1])]
+        assert len(cases) == 1, text
+        holds, not_holds = cases[0]
+
+        values = dict(base, **holds)
+        assert test(values), text
+        assert live.MARK_ORDER.index(live.lineMark(line, values)) >= live.MARK_ORDER.index(mark), text
+
+        values = dict(base, **not_holds)
+        assert not test(values), text
+
+    # A problem wins over a check on the same line
+    assert live.lineMark("disk", dict(base, disk_free=10.0)) == live.MARK_PROBLEM
+    assert live.lineMark("disk", dict(base, disk_free=30.0)) == live.MARK_CHECK
+
+
+def test_screen_values_of_the_fake_station(tmp_path):
+    """ The values of the rules come from the screen values; the fake capture's marks. """
+
+    config, paths = makeStation(tmp_path)
+    monitor, snap, lines = _render(config, paths)
+    values = live.screenValues(snap)
+
+    assert set(values) == set(_baseValues())
+    assert values['night_capture'] and (values['images'] == 346) and (values['expected'] == 351)
+    assert values['newest_age'] == pytest.approx(37, abs=1)
+    assert values['camera_error_age'] == 40*60
+    assert live.lineMark("capture", values) == live.MARK_CHECK
+    assert live.lineMark("log", values) == live.MARK_PROBLEM
+
+    # The capture stops writing images: a problem after 3 minutes
+    later = NOW + datetime.timedelta(minutes=3)
+    snap = monitor.refresh(now=later, now_ts=_ts(later))
+    assert live.lineMark("capture", live.screenValues(snap)) == live.MARK_PROBLEM
+
+
+def test_log_lines_in_time_order_with_the_crash_joined(tmp_path):
+    """ The log panel shows its lines in time order (the fake log has a crash written after later lines), a
+        traceback joined to the message logged with it, and a traceback alone as a crash. """
+
+    config, paths = makeStation(tmp_path)
+    tail = live.LogTail(os.path.join(paths['data'], "logs"), STATION)
+    tail.update()
+
+    entries = live.logEntries(tail)
+    times = [entry[0] for entry in entries]
+    assert times == sorted(times)
+    crashes = [entry for entry in entries if entry[3]]
+    assert crashes == [(NIGHT_START + datetime.timedelta(minutes=30), "ERROR",
+                        "Uncaught exception: ValueError: boom", True)]
+
+    # A traceback without a message at its time
+    tail.handleLine(_logLine(NOW, "INFO", "StartCapture", "Next"))
+    tail.handleLine("Traceback (most recent call last):")
+    tail.handleLine("KeyError: 'x'")
+    tail.handleLine(_logLine(NOW + datetime.timedelta(seconds=1), "INFO", "StartCapture", "After"))
+    entries = live.logEntries(tail)
+    assert entries[-2] == (NOW, "ERROR", "Next: KeyError: 'x'", True)
+
+    tail.handleLine("Traceback (most recent call last):")
+    tail.handleLine("OSError: y")
+    tail.handleLine(_logLine(NOW + datetime.timedelta(seconds=2), "INFO", "StartCapture", "Last"))
+    assert live.logEntries(tail)[-2][2:] == ("After: OSError: y", True)
+
+
+def test_screen_sizes_colours_and_ascii(tmp_path):
+    """ The camera screen, the overview and every help page fit a small, the standard and a wide terminal, with
+        and without colours and Unicode; the colours are closed at the end of every cut line; without Unicode only
+        ASCII is shown, with the ASCII marks. """
 
     config, paths = makeStation(tmp_path, scenario="cloudy")
     monitor = _monitor(config, paths, ping=False)
     snap = monitor.refresh(now=NOW, now_ts=_ts(NOW), force_slow=True)
 
-    # Every size, with and without colours
+    # Every size, with and without colours and Unicode
     for width, height in ((60, 12), (80, 24), (132, 50)):
         for colour in (False, True):
-            lines = live.renderDetail(snap, width, height, live.Painter(colour=colour, unicode_ok=colour))
-            _checkFits(lines, width, height)
-            if colour:
-                assert all(live.ANSI_ESCAPE_RE.findall(line)[-1] == live.ANSI_RESET for line in lines
-                           if "\033[" in line)
+            for unicode_ok in (False, True):
+                paint = live.Painter(colour=colour, unicode_ok=unicode_ok)
+                screens = [live.renderDetail(snap, width, height, paint),
+                           live.renderOverview([snap, snap], width, height, paint)]
+                pages = live.renderHelp([snap], 0, width, height, paint)[1]
+                screens += [live.renderHelp([snap], 0, width, height, paint, page=p)[0] for p in range(pages)]
+                screens += [live.renderHelp([snap, snap], None, width, height, paint)[0]]
 
-    # The wide screen shows more log lines; the small one keeps the header and the sky first
+                for lines in screens:
+                    _checkFits(lines, width, height)
+                    if colour:
+                        assert all(live.ANSI_ESCAPE_RE.findall(line)[-1] == live.ANSI_RESET for line in lines
+                                   if "\033[" in line)
+                    else:
+                        assert not any("\033[" in line for line in lines)
+                    if not unicode_ok:
+                        assert all(ord(c) < 128 for line in lines for c in line), "\n".join(lines)
+
+    # The small screen keeps the title, the state and the sky first; the wide one shows more log lines
     small = live.renderDetail(snap, 60, 12)
-    assert small[0].startswith("RMS live status")
-    assert small[3].startswith("SKY     CLOUDY")
-    assert "camera: NO PING (192.0.2.1)" in "\n".join(live.renderDetail(snap, 132, 50))
+    assert small[0].startswith(" RMS  XX0001")
+    assert small[3].startswith(" ✖ CLOUDY")
+    assert len(small) == 12
+    wide = live.renderDetail(snap, 132, 50)
+    assert "no answer to ping (192.0.2.1)" in "\n".join(wide)
+    assert len([line for line in wide if re.match(r"^ \d\d:\d\d ", line)]) == len(live.logEntries(snap['log']))
+
+    # The ASCII marks and rules
+    ascii_lines = live.renderDetail(snap, 80, 24, live.Painter(colour=False, unicode_ok=False))
+    assert ascii_lines[2].startswith("-- SKY -- last 10 images ---")
+    assert ascii_lines[3].startswith(" x CLOUDY     3 stars per image | ")
+    assert any(line.startswith(" x Camera     no answer to ping (192.0.2.1) | ") for line in ascii_lines)
+    assert any(line.startswith(" * Detection  ") for line in ascii_lines)
+    assert any(re.match(r"^ \d\d:\d\d ! Too many candidate stars", line) for line in ascii_lines)
+
+
+def test_lines_without_values_are_hidden(tmp_path):
+    """ No IP camera: no ping; no time service: no clock line; no last night: no line; the rows go to the log. """
+
+    config, paths = makeStation(tmp_path)
+    config.deviceID = 0
+    monitor = live.StationMonitor(config, proc_dir=paths['proc'], lock_dir=paths['lock'], ping=lambda host: True,
+                                  run=lambda cmd: None, thermal_path=paths['thermal'],
+                                  stations_dir=os.path.join(paths['proc'], "no_stations"))
+    snap = monitor.refresh(now=NOW, now_ts=_ts(NOW), force_slow=True)
+    snap['slow']['last_night'] = None
+    lines = live.renderDetail(snap, 80, 24)
+    text = "\n".join(lines)
+
+    assert "ping" not in text
+    assert "Clock" not in text and "Last night" not in text
+    assert " ● Camera     1 error, 1 reconnect since start (21:20 GST ERROR" in text
+    assert len(lines) == 24
+    assert len([line for line in lines if re.match(r"^ \d\d:\d\d ", line)]) == 9
+
+
+def test_help_screen(tmp_path):
+    """ The help screen fits 80x24 on each page and explains every line: the rules of every mark, the thresholds
+        with their config names, where the values come from, and the keys. """
+
+    config, paths = makeStation(tmp_path)
+    monitor, snap, lines = _render(config, paths)
+
+    first, pages = live.renderHelp([snap], 0, 80, 24)
+    assert pages > 1
+    assert first[0].startswith(" RMS  XX0001  help 1/{:d}".format(pages))
+    assert first[-1] == " space: next page   any other key: back"
+
+    texts = []
+    for page in range(pages):
+        lines = live.renderHelp([snap], 0, 80, 24, page=page)[0]
+        _checkFits(lines, 80, 24)
+        assert len(lines) == 24
+        texts.append(" ".join(line.strip() for line in lines[1:-1] if not line.startswith("──")))
+    assert live.renderHelp([snap], 0, 80, 24, page=pages - 1)[0][-1] == " any key: back"
+
+    # The words of the help, the lines joined (a phrase may be wrapped)
+    words = re.sub(r"\s+", " ", " ".join(texts))
+    for _, _, text, _ in live.MARK_RULES:
+        assert text in words, text
+    for needed in ("ff_min_stars, 10 here", "clearChunks", "postprocess_at_end", "rms_queue_bkup_*.pickle",
+                   "TimeFiles", "FILES_TO_UPLOAD.inf", "observation database", "? or h this help, q quit",
+                   "1-9 a camera, 0 the overview", "● fine, ▲ have a look, ✖ needs attention, · for information",
+                   "PID 4242 (from the lock file)", "log_XX0001_20261130_180000_001.log"):
+        assert needed in words, needed
+
+    # One page on a tall and wide terminal; the overview's help explains its columns
+    assert live.renderHelp([snap], 0, 132, 80)[1] == 1
+    overview = " ".join(live.renderHelp([snap, snap], None, 132, 80)[0])
+    assert "Images saved/expected" in overview and "RMS  2 cameras  help" in overview
 
 
 def test_overview_of_several_cameras(tmp_path):
-    """ A multi-camera station shows one row per camera and their recent warnings and errors. """
+    """ A multi-camera station shows one row per camera with the marks of its state and sky, and the warnings and
+        errors of all cameras: a message logged by several cameras in the same minute once with all of them, and a
+        camera's exact repeats once. """
 
     snaps = []
     for i, scenario in enumerate(("clear", "cloudy")):
-        config, paths = makeStation(tmp_path/str(i), scenario=scenario, running=(i == 0))
+        extra = [(NOW - datetime.timedelta(seconds=3), "WARNING", "ExtractStars",
+                  "Too many candidate stars to process! 2/1")] if i == 0 else []
+        config, paths = makeStation(tmp_path/str(i), scenario=scenario, running=(i == 0), log_extra=extra)
         snaps.append(_monitor(config, paths).refresh(now=NOW, now_ts=_ts(NOW), force_slow=True))
+    snaps[1]['station_id'] = "XX0002"
 
     lines = live.renderOverview(snaps, 80, 24)
     _checkFits(lines, 80, 24)
-    text = "\n".join(lines)
-    assert "2 cameras" in text
-    assert lines[4].startswith("1 XX0001  running capturing (night)   346/351")
-    assert "clear" in lines[4]
-    assert lines[5].startswith("2 XX0001  STOPPED")
-    assert "cloudy" in lines[5]
-    assert "Recent warnings and errors" in text
+    assert lines[0].startswith(" RMS  2 cameras")
+    assert lines[0].rstrip().endswith("1–2 details  ? help  q quit")
+    assert lines[1].split() == ["#", "Camera", "State", "Sky", "Images", "Newest", "Detect", "Upload", "Disk"]
+    assert lines[2].startswith("  1 XX0001 ● capturing   ● clear 99 ")
+    assert lines[3].startswith("  2 XX0002 ✖ not running ✖ cloudy 3 ")
+    assert _overviewCell(lines[2], "Images") == "346/351"
+    assert _overviewCell(lines[2], "Detect") == "3 wait"
+    assert _overviewCell(lines[2], "Upload") == "2 queued"
+    assert lines[4].startswith("── LOG ── recent warnings and errors ──")
+
+    # Each message once, with both cameras
+    log = lines[5:]
+    assert log == [" 21:20 XX0001,XX0002 ✖ GST ERROR from src: gst-stream-error-quark: Internal dat…",
+                   " 21:30 XX0001,XX0002 ✖ Uncaught exception: ValueError: boom",
+                   " 21:59 XX0001,XX0002 ▲ Too many candidate stars to process! 2/1"]
 
 
 def _detectionLog(n_detected):
@@ -953,7 +1237,7 @@ def _detectionLog(n_detected):
 def _overviewCell(row, title):
     """ The value of a column of an overview row, by the widths of the overview columns. """
 
-    start = 0
+    start = 1
     for name, width, _ in live.OVERVIEW_COLUMNS:
         if name == title:
             return row[start:start + width].strip()
@@ -980,7 +1264,9 @@ def test_detection_counts_from_the_log_when_the_backups_are_removed(tmp_path):
     snap = monitor.refresh(now=NOW, now_ts=_ts(NOW))
 
     assert live.detectionCounts(snap['night'], snap['log']) == (17, 2, True, False)
-    assert "17 of 20 FF (log) | 3 waiting | 2 meteors" in live.detectionLine(snap, live.Painter(colour=False))
+    values = live.screenValues(snap)
+    assert live.detectionText(snap, values, live.Painter(colour=False), 80).startswith(
+        "17 / 20 images done (log) · 3 waiting · 2 meteors")
 
 
 def test_overview_waiting_counts_every_backup(tmp_path):
@@ -994,7 +1280,7 @@ def test_overview_waiting_counts_every_backup(tmp_path):
     assert len(snap['night'].results) == 5
 
     row = live.overviewRow(1, snap, live.Painter(colour=False))
-    assert _overviewCell(row, "wait") == "3"
+    assert _overviewCell(row, "Detect") == "3 wait"
 
 
 def test_station_configs(tmp_path):
@@ -1019,6 +1305,9 @@ def test_fit_line_keeps_colours():
     assert live.visibleLength(cut) == 4
     assert cut.startswith("\033[31mabcd") and cut.endswith(live.ANSI_RESET)
     assert live.fitLine("abc", 10) == "abc"
+
+    # With an ellipsis at the cut
+    assert live.fitLine("abcdefgh", 5, ellipsis="…") == "abcd…"
 
 
 
@@ -1116,9 +1405,11 @@ def test_live_once_from_the_command_line(tmp_path):
 
     env = dict(os.environ)
     env.pop("SSH_AUTH_SOCK", None)
+    env["PYTHONIOENCODING"] = "utf-8"
     result = subprocess.run([sys.executable, "-m", "RMS", "status", "-l", "--once", "-c", config_path,
                              "--no-colour"], cwd=RMS_ROOT, capture_output=True, text=True, timeout=300, env=env,
                             input="")
     assert result.returncode == 0, result.stderr
-    assert "RMS live status  {:s}".format(STATION) in result.stdout
-    assert "SKY" in result.stdout and "CAPTURE" in result.stdout and "LOG" in result.stdout
+    assert "\n RMS  {:s} ".format(STATION) in result.stdout
+    assert "── SKY" in result.stdout and "Capture" in result.stdout and "── LOG" in result.stdout
+    assert "\033[" not in result.stdout

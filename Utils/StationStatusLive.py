@@ -143,16 +143,13 @@ LOG_KEYS_RE = re.compile("|".join(re.escape(key) for key in
        "Exception during SFTP upload", "Failed to open SFTP connection", "SSH connection failed", "Upload delayed",
        "GB for next night", "Traceback (most recent call last)"]))
 
-# Log levels shown in the log panel, and the short names shown there
-LOG_LEVEL_SHORT = {'DEBUG': 'D', 'INFO': 'I', 'WARNING': 'W', 'ERROR': 'E', 'CRITICAL': 'C'}
-
 # Characters of the star count sparkline, from the lowest to the highest
 SPARK_CHARS_UNICODE = u"▁▂▃▄▅▆▇█"
 SPARK_CHARS_ASCII = "_.-:=+*#"
 
 # ANSI colours
 ANSI_COLOURS = {'red': "\033[31m", 'green': "\033[32m", 'yellow': "\033[33m", 'cyan': "\033[36m",
-                'bold': "\033[1m", 'dim': "\033[2m"}
+                'bold': "\033[1m", 'dim': "\033[2m", 'title': "\033[1;7m"}
 ANSI_RESET = "\033[0m"
 ANSI_ESCAPE_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
 
@@ -205,7 +202,7 @@ def _parseIsoTime(text):
 
 
 def formatAge(seconds):
-    """ A duration as short text, e.g. 45s, 12m, 3h05m, 2d04h.
+    """ A duration as short text, e.g. 45 s, 12 min, 3h05m, 2d04h.
 
     Arguments:
         seconds: [float] The duration (s).
@@ -221,10 +218,10 @@ def formatAge(seconds):
 
     # Seconds up to 100, then minutes, hours and minutes, days and hours
     if seconds < 100:
-        return "{:d}s".format(seconds)
+        return "{:d} s".format(seconds)
 
     if seconds < 3600:
-        return "{:d}m".format(seconds//60)
+        return "{:d} min".format(seconds//60)
 
     if seconds < 86400:
         return "{:d}h{:02d}m".format(seconds//3600, (seconds%3600)//60)
@@ -1477,6 +1474,8 @@ class StationMonitor(object):
 
         snap['sky'] = self.skyConditions(now)
         snap['config_postprocess_at_end'] = bool(config.postprocess_at_end)
+        snap['config_upload_enabled'] = bool(getattr(config, 'upload_enabled', True))
+        snap['config_file'] = getattr(config, 'config_file_name', None)
 
         ### Upload ###
 
@@ -1714,328 +1713,6 @@ class StationMonitor(object):
 
 
 
-### Rendering ###
-
-class Painter(object):
-    def __init__(self, colour=True, unicode_ok=True):
-        """ Colours text for the terminal, or leaves it plain.
-
-        Keyword arguments:
-            colour: [bool] Use ANSI colours. True by default.
-            unicode_ok: [bool] The terminal can show Unicode (for the sparkline). True by default.
-        """
-
-        self.colour = colour
-        self.unicode_ok = unicode_ok
-
-
-    def __call__(self, text, style):
-        """ The text in the given style (a key of ANSI_COLOURS), or plain without colours. """
-
-        if (not self.colour) or (not style):
-            return text
-
-        return ANSI_COLOURS[style] + text + ANSI_RESET
-
-
-def visibleLength(text):
-    """ The length of the text on the screen, without the ANSI codes. """
-
-    return len(ANSI_ESCAPE_RE.sub("", text))
-
-
-def fitLine(text, width):
-    """ Cut a line to the width of the screen, keeping the ANSI codes and closing an open colour.
-
-    Arguments:
-        text: [str] The line.
-        width: [int] Width of the screen.
-
-    Return:
-        [str] The line, at most width characters on the screen.
-    """
-
-    if visibleLength(text) <= width:
-        return text
-
-    out = []
-    shown = 0
-    pos = 0
-    # Copy the characters up to the width, and every colour code on the way
-    while (pos < len(text)) and (shown < width):
-        match = ANSI_ESCAPE_RE.match(text, pos)
-        if match:
-            out.append(match.group())
-            pos = match.end()
-            continue
-
-        out.append(text[pos])
-        shown += 1
-        pos += 1
-
-    return "".join(out) + (ANSI_RESET if "\033[" in text else "")
-
-
-VERDICT_STYLES = {"clear": "green", "hazy or partly cloudy": "yellow", "cloudy": "red", "no data": "cyan"}
-
-
-def _hhmm(dt, now=None):
-    """ A time as HH:MM (UTC), with the date if it is more than 20 hours before now; '?' if unknown.
-
-    Arguments:
-        dt: [datetime] The time (naive UTC).
-
-    Keyword arguments:
-        now: [datetime] Now (naive UTC). None to never show the date.
-
-    Return:
-        [str] The time as text.
-    """
-
-    if dt is None:
-        return "?"
-
-    if (now is not None) and ((now - dt).total_seconds() > 20*3600):
-        return dt.strftime("%m-%d %H:%M")
-
-    return dt.strftime("%H:%M")
-
-
-def headerLines(snap, paint):
-    """ The header: the station, whether RMS runs, what it does, and the capture window.
-
-    Arguments:
-        snap: [dict] The values of the screen (StationMonitor.refresh).
-        paint: [Painter] Colours the text.
-
-    Return:
-        [list] The lines.
-    """
-
-    log = snap['log']
-    now = snap['now']
-    lines = []
-
-    lines.append("{:s}  {:s}  {:s} UTC  (q quits)".format(paint("RMS live status", 'bold'),
-                                                         paint(snap['station_id'], 'bold'),
-                                                         now.strftime("%Y-%m-%d %H:%M:%S")))
-
-    # Running, and the phase from the log
-    pid = snap['pid']
-    phase = log.phase or "unknown (nothing in the log yet)"
-    phase_age = formatAge((now - log.phase_time).total_seconds()) if log.phase_time else "?"
-
-    # Running with its phase, unknown without /proc, or not running with the last phase of the log
-    if pid:
-        running = paint("RMS running", 'green') + " (PID {:d})".format(pid)
-        line = "{:s} | {:s} for {:s}".format(running, phase, phase_age)
-    elif pid == 0:
-        line = "RMS state unknown on this system | {:s} for {:s}".format(phase, phase_age)
-    else:
-        line = "{:s} | last in the log: {:s} at {:s}".format(paint("RMS NOT RUNNING", 'red'), phase,
-                                                            _hhmm(log.phase_time, now))
-    lines.append(line)
-
-    # The night and its capture window, or the next capture
-    night = os.path.basename(snap['night_dir']) if snap['night_dir'] else "none"
-    processing = snap['processing']
-    if processing.get('archiving') == "completed":
-        state = "processed"
-    elif processing.get('archiving') == "started":
-        state = "processing"
-    elif snap['night_finalized']:
-        state = "finalized"
-    else:
-        state = None
-
-    capturing = pid and (log.phase in CAPTURE_PHASES)
-    # The capture window while capturing, else the next capture
-    if capturing and log.continuous:
-        window = "continuous capture"
-    elif capturing and snap['capture_end']:
-        left = (snap['capture_end'] - now).total_seconds()
-        window = "capture {:s}-{:s} UTC, {:s} left".format(_hhmm(snap['capture_start']), _hhmm(snap['capture_end']),
-                                                         formatAge(left))
-    else:
-        window = None
-        next_start = log.next_start
-        next_capture = snap['slow'].get('next_capture')
-        if (next_start is None) and next_capture and hasattr(next_capture[0], 'strftime'):
-            next_start = next_capture[0]
-        if next_start is not None and next_start > now:
-            window = "next capture {:s} UTC (in {:s})".format(next_start.strftime("%m-%d %H:%M"),
-                                                              formatAge((next_start - now).total_seconds()))
-
-    parts = ["Night {:s}".format(night)]
-    if state:
-        parts.append(state)
-    if window:
-        parts.append(window)
-    lines.append(" | ".join(parts))
-
-    return lines
-
-
-# Width of the panel labels, the lines below a label are indented by as much
-LABEL_WIDTH = 8
-
-
-def _label(paint, name):
-    """ The label of a panel, padded to LABEL_WIDTH. """
-
-    return paint(name, 'bold') + " "*(LABEL_WIDTH - len(name))
-
-
-def _gb(value):
-    """ A size in GB as short text: no decimals from 100 GB up. """
-
-    return "{:.0f}".format(value) if value >= 100 else "{:.1f}".format(value)
-
-
-def skyLines(snap, paint, width):
-    """ The sky conditions: the verdict, the stars of the recent FF files and their FWHM and background, a
-        sparkline of the night, and the thresholds of the verdict.
-
-    Arguments:
-        snap: [dict] The values of the screen.
-        paint: [Painter] Colours the text.
-        width: [int] Width of the screen.
-
-    Return:
-        [list] The lines.
-    """
-
-    sky = snap['sky']
-    verdict = sky['verdict']
-    indent = " "*LABEL_WIDTH
-    lines = []
-
-    # The verdict and why, or why there is none
-    first = _label(paint, "SKY") + paint(verdict.upper(), VERDICT_STYLES.get(verdict))
-    cause = sky['reason'] or sky['cause']
-    if cause:
-        first += "  " + cause
-    lines.append(first)
-
-    # The values of the recent FF files
-    values = []
-    if sky['recent']:
-        values.append("{:.0f} stars".format(_median(sky['recent'])))
-    if sky['coverage'] is not None:
-        values.append("{:.0f}% of image".format(100*sky['coverage']))
-    if sky['fwhm'] is not None:
-        values.append("FWHM {:.1f} px".format(sky['fwhm']))
-    if sky['background'] is not None:
-        values.append("background {:.0f}".format(sky['background']))
-    if values:
-        lines.append(indent + "last {:d} FF median: ".format(len(sky['recent'])) + ", ".join(values)
-                     + (" (from the log)" if sky['source'] == "log" else ""))
-
-    # The star counts of the last FF files, and a sparkline of the night as wide as the screen allows
-    if sky['recent']:
-        lines.append(indent + "stars, last {:d} FF: {:s}".format(len(sky['recent']),
-                                                                 " ".join(str(n) for n in sky['recent'])))
-
-        label = "{:s}-{:s}: ".format(_hhmm(sky['first_time']), _hhmm(sky['last_time']))
-        spark_width = max(0, width - LABEL_WIDTH - len(label) - 1)
-        lines.append(indent + label + sparkline(sky['history'], spark_width, unicode_ok=paint.unicode_ok))
-
-    # The thresholds
-    if sky['clear_min'] is not None:
-        lines.append(indent + "clear: >= {:.0f} stars (60% of tonight's best {:.0f}, min 30), 75% of image".format(
-            sky['clear_min'], sky['best']))
-    else:
-        lines.append(indent + "clear: >= 60% of the stars of tonight's best FF (min 30), 75% of image")
-    lines.append(indent + "cloudy: < {:d} stars (ff_min_stars, no meteor search); between: hazy".format(
-        sky['cloudy_below']))
-
-    return lines
-
-
-def captureLines(snap, paint):
-    """ The capture: FF files against the expected number, the last FF file, dropped frames and the camera.
-
-    Arguments:
-        snap: [dict] The values of the screen.
-        paint: [Painter] Colours the text.
-
-    Return:
-        [list] The lines.
-    """
-
-    log = snap['log']
-    now = snap['now']
-    night = snap['night']
-    indent = " "*LABEL_WIDTH
-    lines = []
-
-    # FF files, or in the daytime capture (no FF files) the last saved raw frame
-    n_ff = len(night.ff_times) if night is not None else 0
-    last_ff = night.lastFFTime() if night is not None else None
-    parts = []
-    if snap['daytime']:
-        parts.append("day: no FF files")
-        if snap['last_frame'] is not None:
-            parts.append("last frame {:s} ago".format(formatAge((now - snap['last_frame']).total_seconds())))
-
-    else:
-        if snap['ff_expected']:
-            share = 100.0*n_ff/snap['ff_expected']
-            text = "FF {:d}/~{:d} ({:.0f}%)".format(n_ff, snap['ff_expected'], share)
-            parts.append(paint(text, 'yellow') if share < 90 else text)
-        else:
-            parts.append("FF {:d}".format(n_ff))
-
-        if last_ff is not None:
-            age = (now - last_ff).total_seconds()
-
-            # An FF file is written every 256 frames; a much older last one during the night capture is a problem
-            late = snap['pid'] and (log.phase == "capturing (night)") and (age > 3*256/snap['fps'] + 30)
-            text = "last {:s} ago".format(formatAge(age))
-            parts.append(paint(text, 'red') if late else text)
-
-    # Dropped frames from the frame time files
-    drops = snap['drops']
-    if drops and drops['blocks']:
-        text = "dropped frames {:d} ({:d} in 10 min)".format(drops['dropped'], drops['recent'])
-        parts.append(paint(text, 'yellow') if drops['recent'] else text)
-
-    lines.append(_label(paint, "CAPTURE") + " | ".join(parts))
-
-    # The camera answering, a capture buffer filling up or a compression which doesn't keep up with the frames
-    slow = snap['slow']
-    parts = []
-    if slow.get('camera_ip'):
-        if slow.get('camera_ping'):
-            parts.append("camera: ping OK ({:s})".format(slow['camera_ip']))
-        else:
-            parts.append(paint("camera: NO PING ({:s})".format(slow['camera_ip']), 'red'))
-
-    if log.camera_waiting:
-        parts.append(paint("waiting for the camera to reconnect", 'red'))
-
-    if (log.buffer_fill is not None) and (log.buffer_fill[0] is not None) \
-            and ((now - log.buffer_fill[0]).total_seconds() < 5*60) and (log.buffer_fill[1] >= 50):
-        parts.append(paint("buffer {:.0f}% full".format(log.buffer_fill[1]), 'yellow'))
-
-    if (log.compression is not None) and (log.saving is not None) \
-            and (log.compression + log.saving > 256/snap['fps']):
-        parts.append(paint("compression slow ({:.1f} s/FF)".format(log.compression + log.saving), 'yellow'))
-
-    if parts:
-        lines.append(indent + " | ".join(parts))
-
-    # The camera errors, reconnections and restarts since the start, and the last problem
-    text = "camera errors {:d}, reconnects {:d}, restarts {:d}".format(log.camera_problems, log.reconnects,
-                                                                      log.watchdog_restarts)
-    if log.last_camera_problem is not None:
-        problem_time, msg = log.last_camera_problem
-        text += " | last {:s} {:s}".format(_hhmm(problem_time, now), msg)
-    lines.append(indent + (paint(text, 'yellow') if (log.camera_problems or log.watchdog_restarts) else text))
-
-    return lines
-
-
 def detectionCounts(night, log):
     """ The FF files done by the detection and the meteors found in them. Every FF file done has a backup; the
         meteors are counted in the backups read so far. The capture removes the backups once the night is
@@ -2063,53 +1740,563 @@ def detectionCounts(night, log):
     return n_done, meteors, False, reading
 
 
-def detectionLine(snap, paint):
-    """ The detection: FF files processed against captured, meteors so far, fireball clips.
+
+### Rendering ###
+
+# The marks at the start of a line, from the best to the worst: fine, for information, have a look, needs
+#   attention
+MARK_OK = "ok"
+MARK_INFO = "info"
+MARK_CHECK = "check"
+MARK_PROBLEM = "problem"
+MARK_ORDER = (MARK_OK, MARK_INFO, MARK_CHECK, MARK_PROBLEM)
+
+# The colour of each mark
+MARK_STYLES = {MARK_OK: 'green', MARK_INFO: 'dim', MARK_CHECK: 'yellow', MARK_PROBLEM: 'red'}
+
+# The symbols of the screen with Unicode, and in plain ASCII for a terminal which can't show Unicode
+SYMBOLS_UNICODE = {MARK_OK: u"●", MARK_INFO: u"·", MARK_CHECK: u"▲", MARK_PROBLEM: u"✖", 'sep': u" · ",
+                   'arrow': u"→", 'ge': u"≥", 'deg': u"°", 'degc': u" °C", 'minus': u"−", 'rule': u"─",
+                   'ellipsis': u"…", 'dash': u"–", 'times': u"×"}
+SYMBOLS_ASCII = {MARK_OK: "*", MARK_INFO: "-", MARK_CHECK: "!", MARK_PROBLEM: "x", 'sep': " | ", 'arrow': "->",
+                 'ge': ">=", 'deg': " deg", 'degc': " C", 'minus': "-", 'rule': "-", 'ellipsis': "...", 'dash': "-",
+                 'times': "x"}
+
+# Width of the label column of a line (after the mark)
+LABEL_WIDTH = 11
+
+# The night capture has stopped if no new image came for this long (s); at least 3 images at a low frame rate
+NEWEST_IMAGE_LATE = 3*60
+
+# A capture with fewer images than this share of the expected ones has lost images (judged from this many
+#   expected images on, so the first minutes of a capture don't count)
+CAPTURE_SHARE_LOW = 0.9
+CAPTURE_SHARE_MIN_EXPECTED = 10
+
+# A capture buffer filled this much (%) in the last minutes (s) doesn't keep up
+BUFFER_FILL_HIGH = 50
+BUFFER_FILL_RECENT = 5*60
+
+# Camera errors in this window (s) are recent
+CAMERA_ERROR_RECENT = 10*60
+
+# More images than this time of capture waiting for the detection during the capture: the detection doesn't keep
+#   up (s; a Raspberry Pi 4 usually has about 5 minutes of images waiting)
+DETECTION_BACKLOG_TIME = 10*60
+
+# More files than this in the upload queue: the upload doesn't keep up
+UPLOAD_QUEUE_LONG = 10
+
+# Less free memory than this share of the total
+MEMORY_LOW_SHARE = 0.1
+
+# CPU temperature from which the computer may slow down (deg C)
+CPU_TEMP_HIGH = 75
+
+# The phases of the log in plain words: the word of the top line, what it does, and the phase as a phrase
+PHASE_WORDS = {
+    None: ("RUNNING", "nothing in the log yet", "nothing in the log yet"),
+    "starting": ("STARTING", "", "starting"),
+    "waiting for the capture": ("WAITING", "for the capture", "waiting for the capture"),
+    "freeing disk space": ("STARTING", "freeing disk space", "freeing disk space"),
+    "capturing": ("CAPTURING", "", "capturing"),
+    "capturing (night)": ("CAPTURING", "night", "capturing at night"),
+    "capturing (day, no FF files)": ("CAPTURING", "daytime, no images saved", "capturing in the daytime"),
+    "ending the capture": ("FINISHING", "ending the capture", "ending the capture"),
+    "finishing the detection": ("FINISHING", "detection of the last images", "finishing the detection"),
+    "collecting the results": ("PROCESSING", "collecting the results", "collecting the results"),
+    "processing: machine learning filter": ("PROCESSING", "machine-learning filter",
+                                            "processing: machine-learning filter"),
+    "processing: calibration": ("PROCESSING", "astrometric calibration", "processing: calibration"),
+    "processing: recalibration": ("PROCESSING", "recalibration", "processing: recalibration"),
+    "processing: flat": ("PROCESSING", "making a flat", "processing: flat"),
+    "processing: timelapse": ("PROCESSING", "timelapse", "processing: timelapse"),
+    "processing: observation summary": ("PROCESSING", "night summary", "processing: night summary"),
+    "processing: archiving": ("PROCESSING", "archiving", "processing: archiving"),
+    "queueing the upload": ("PROCESSING", "queueing the upload", "queueing the upload"),
+    "processing the saved frames": ("PROCESSING", "saved frames", "processing the saved frames"),
+    "running the external script": ("PROCESSING", "external script", "running the external script"),
+    "reboot pending": ("REBOOT PENDING", "", "reboot pending"),
+    "rebooting": ("REBOOTING", "", "rebooting"),
+    "reprocessing an earlier night": ("PROCESSING", "an earlier night", "reprocessing an earlier night"),
+    "STOPPED: disk full": ("STOPPED", "the disk is full", "stopped, the disk is full"),
+}
+
+# Why the sky is not clear, in the words of the screen
+SKY_CAUSE_WORDS = {"the meteor search is skipped on these FF files": "too few stars: no meteor search on these images",
+                   "fewer stars than the clear threshold": "fewer stars than usual tonight (haze or thin cloud)",
+                   "stars only in a part of the image": "stars only in part of the image"}
+
+# The short name of a sky verdict on the overview
+SKY_SHORT = {"clear": "clear", "hazy or partly cloudy": "hazy", "cloudy": "cloudy", "no data": "no data"}
+
+
+def _ruleLate(v):
+    """ No new image for too long while capturing at night. """
+
+    return v['night_capture'] and (v['quiet_for'] is not None) and (v['quiet_for'] > v['late_limit'])
+
+
+# The rules of the marks: (line, mark, the rule in words, the test on the screen values). A line gets the worst
+#   mark of its rules which hold, or MARK_OK when none does. The help screen lists these texts
+MARK_RULES = [
+
+    # What RMS does
+    ("state", MARK_PROBLEM, "RMS is not running",
+     lambda v: v['running'] is False),
+    ("state", MARK_PROBLEM, "stopped because the disk is full",
+     lambda v: v['phase'] == "STOPPED: disk full"),
+    ("state", MARK_INFO, "running, not capturing now (waiting, processing), or its state can't be told",
+     lambda v: (v['running'] is not False) and (not v['capturing'])),
+
+    # The sky verdict
+    ("sky", MARK_CHECK, "hazy or partly cloudy",
+     lambda v: v['sky'] == "hazy or partly cloudy"),
+    ("sky", MARK_PROBLEM, "cloudy",
+     lambda v: v['sky'] == "cloudy"),
+    ("sky", MARK_INFO, "no data",
+     lambda v: v['sky'] == "no data"),
+
+    # The capture: images, dropped frames, a capture which doesn't keep up
+    ("capture", MARK_PROBLEM, "no new image for {:d} min while capturing at night".format(NEWEST_IMAGE_LATE//60),
+     _ruleLate),
+    ("capture", MARK_CHECK, "fewer than {:.0f} % of the expected images".format(100*CAPTURE_SHARE_LOW),
+     lambda v: (v['expected'] is not None) and (v['expected'] >= CAPTURE_SHARE_MIN_EXPECTED)
+     and (v['images'] < CAPTURE_SHARE_LOW*v['expected'])),
+    ("capture", MARK_CHECK, "frames dropped in the last {:d} min".format(RECENT_DROPS_WINDOW//60),
+     lambda v: bool(v['drops_recent'])),
+    ("capture", MARK_CHECK, "the capture buffer is {:d} % full or more".format(BUFFER_FILL_HIGH),
+     lambda v: v['buffer_fill'] is not None),
+    ("capture", MARK_CHECK, "saving an image takes longer than capturing it",
+     lambda v: (v['save_time'] is not None) and (v['save_time'] > v['block_time'])),
+    ("capture", MARK_INFO, "not capturing now (the numbers are of the last capture)",
+     lambda v: not v['capturing']),
+
+    # The camera
+    ("camera", MARK_PROBLEM, "the IP camera doesn't answer a ping",
+     lambda v: v['camera_ping'] is False),
+    ("camera", MARK_PROBLEM, "waiting for the camera to reconnect",
+     lambda v: v['camera_waiting']),
+    ("camera", MARK_CHECK, "camera errors in the last {:d} min".format(CAMERA_ERROR_RECENT//60),
+     lambda v: (v['camera_error_age'] is not None) and (v['camera_error_age'] < CAMERA_ERROR_RECENT)),
+
+    # The detection and the upload
+    ("detection", MARK_CHECK, "more than {:d} min of images waiting while capturing".format(
+        DETECTION_BACKLOG_TIME//60),
+     lambda v: v['capturing'] and (not v['postprocess_at_end']) and (v['detect_waiting'] is not None)
+     and (v['detect_waiting'] > v['backlog_limit'])),
+    ("detection", MARK_INFO, "the detection runs at the end of the night",
+     lambda v: v['postprocess_at_end']),
+
+    ("upload", MARK_CHECK, "the last upload failed (no success after it)",
+     lambda v: v['upload_failed']),
+    ("upload", MARK_CHECK, "more than {:d} files waiting for upload".format(UPLOAD_QUEUE_LONG),
+     lambda v: (v['upload_queue'] is not None) and (v['upload_queue'] > UPLOAD_QUEUE_LONG)),
+    ("upload", MARK_INFO, "the upload is turned off",
+     lambda v: not v['upload_enabled']),
+
+    # The system
+    ("disk", MARK_PROBLEM, "less free space than a night needs, or no data folder",
+     lambda v: (v['disk_free'] is None)
+     or ((v['need'] is not None) and (v['disk_free'] < v['need']))),
+    ("disk", MARK_CHECK, "less free space than two nights need",
+     lambda v: (v['disk_free'] is not None) and (v['need'] is not None) and (v['disk_free'] < 2*v['need'])),
+
+    ("computer", MARK_CHECK, "load above the number of CPU cores",
+     lambda v: (v['load'] is not None) and bool(v['cores']) and (v['load'] > v['cores'])),
+    ("computer", MARK_CHECK, "less than {:.0f} % of the memory free".format(100*MEMORY_LOW_SHARE),
+     lambda v: (v['mem_avail'] is not None) and bool(v['mem_total'])
+     and (v['mem_avail'] < MEMORY_LOW_SHARE*v['mem_total'])),
+    ("computer", MARK_CHECK, "CPU at {:d} degrees C or more".format(CPU_TEMP_HIGH),
+     lambda v: (v['temp'] is not None) and (v['temp'] >= CPU_TEMP_HIGH)),
+
+    ("clock", MARK_CHECK, "the clock is not synchronised",
+     lambda v: v['clock_synced'] is False),
+
+    # The last finished night
+    ("last_night", MARK_CHECK, "crashes in the last night",
+     lambda v: bool(v['last_crashes'])),
+    ("last_night", MARK_CHECK, "fewer than {:.0f} % of the expected images in the last night".format(
+        100*CAPTURE_SHARE_LOW),
+     lambda v: (v['last_share'] is not None) and (v['last_share'] < CAPTURE_SHARE_LOW)),
+
+    # The log since RMS started
+    ("log", MARK_PROBLEM, "a crash (Python traceback) since RMS started",
+     lambda v: v['tracebacks'] > 0),
+    ("log", MARK_CHECK, "errors since RMS started",
+     lambda v: v['errors'] > 0),
+    ("log", MARK_CHECK, "log records lost",
+     lambda v: v['logger_problems'] > 0),
+]
+
+
+def _toInt(value):
+    """ A number of the observation database (stored as text) as an int, None if it isn't one. """
+
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def screenValues(snap):
+    """ The values the marks are decided from (see MARK_RULES), from the values of the screen.
 
     Arguments:
-        snap: [dict] The values of the screen.
+        snap: [dict] The values of the screen (StationMonitor.refresh).
+
+    Return:
+        [dict] The values of the rules.
+    """
+
+    log = snap['log']
+    now = snap['now']
+    night = snap['night']
+    pid = snap['pid']
+    v = {}
+
+    # Running (True), not running (False) or unknown on this system (None), and what it does
+    v['running'] = True if pid else (None if pid == 0 else False)
+    v['phase'] = log.phase
+    v['capturing'] = bool(pid) and (log.phase in CAPTURE_PHASES)
+    v['night_capture'] = bool(pid) and (log.phase == "capturing (night)")
+    v['sky'] = snap['sky']['verdict']
+
+    # The images and the time without a new one while capturing at night (from the start of the night capture
+    #   when it has no image yet)
+    v['images'] = len(night.ff_times) if night is not None else 0
+    v['expected'] = snap['ff_expected']
+    newest = night.lastFFTime() if night is not None else None
+    v['newest_age'] = (now - newest).total_seconds() if newest is not None else None
+    reference = newest
+    if v['night_capture'] and (log.phase_time is not None) and ((reference is None) or (reference < log.phase_time)):
+        reference = log.phase_time
+    v['quiet_for'] = (now - reference).total_seconds() if (v['night_capture'] and reference) else None
+    v['late_limit'] = max(NEWEST_IMAGE_LATE, 3*256/snap['fps'])
+
+    # Dropped frames, a filling capture buffer, the time to save an image against the time to capture it
+    drops = snap['drops']
+    v['drops'] = drops['dropped'] if (drops and drops['blocks']) else None
+    v['drops_recent'] = drops['recent'] if (drops and drops['blocks']) else None
+    v['buffer_fill'] = None
+    if (log.buffer_fill is not None) and (log.buffer_fill[0] is not None) \
+            and ((now - log.buffer_fill[0]).total_seconds() < BUFFER_FILL_RECENT) \
+            and (log.buffer_fill[1] >= BUFFER_FILL_HIGH):
+        v['buffer_fill'] = log.buffer_fill[1]
+    v['save_time'] = (log.compression + log.saving) if ((log.compression is not None)
+                                                        and (log.saving is not None)) else None
+    v['block_time'] = 256/snap['fps']
+
+    # The camera
+    slow = snap['slow']
+    v['camera_ip'] = slow.get('camera_ip')
+    v['camera_ping'] = slow.get('camera_ping') if v['camera_ip'] else None
+    v['camera_waiting'] = log.camera_waiting
+    problem_time = log.last_camera_problem[0] if log.last_camera_problem else None
+    v['camera_error_age'] = (now - problem_time).total_seconds() if problem_time is not None else None
+
+    # The detection
+    v['postprocess_at_end'] = snap['config_postprocess_at_end']
+    v['backlog_limit'] = DETECTION_BACKLOG_TIME*snap['fps']/256
+    v['detect_waiting'] = None
+    if night is not None:
+        v['detect_waiting'] = max(0, v['images'] - detectionCounts(night, log)[0])
+
+    # The upload
+    v['upload_enabled'] = snap.get('config_upload_enabled', True)
+    v['upload_queue'] = snap['upload_queue']
+    v['upload_failed'] = (log.upload_fail is not None) and ((log.upload_ok is None)
+                                                            or (log.upload_fail[0] > log.upload_ok))
+
+    # The system
+    system = snap['system']
+    v['disk_free'] = snap['disk_free_gb']
+    v['need'] = snap['need_gb']
+    v['load'] = system['load']
+    v['cores'] = system['cores']
+    v['mem_avail'] = system['mem_avail_mb']
+    v['mem_total'] = system['mem_total_mb']
+    v['temp'] = system['temp_c']
+    v['clock_synced'] = (slow.get('time_sync') or {}).get('synced')
+
+    # The last finished night
+    record = slow.get('last_night') or {}
+    v['last_crashes'] = _toInt(record.get('traceback_count'))
+    total, expected = _toInt(record.get('total_fits')), _toInt(record.get('total_expected_fits'))
+    v['last_share'] = total/expected if (total is not None) and expected else None
+
+    # The log
+    v['tracebacks'] = log.tracebacks
+    v['errors'] = log.errors
+    v['warnings'] = log.warnings
+    v['logger_problems'] = log.logger_problems
+
+    return v
+
+
+def lineMark(line, values):
+    """ The mark of a line: the worst mark of its rules which hold (MARK_RULES), MARK_OK if none does.
+
+    Arguments:
+        line: [str] The line (the first item of the rules).
+        values: [dict] The screen values (screenValues).
+
+    Return:
+        [str] The mark (one of MARK_ORDER).
+    """
+
+    mark = MARK_OK
+    for rule_line, rule_mark, _, test in MARK_RULES:
+        if (rule_line == line) and test(values) and (MARK_ORDER.index(rule_mark) > MARK_ORDER.index(mark)):
+            mark = rule_mark
+
+    return mark
+
+
+class Painter(object):
+    def __init__(self, colour=True, unicode_ok=True):
+        """ Colours text for the terminal, or leaves it plain, and gives the symbols of the screen in Unicode or
+            in plain ASCII.
+
+        Keyword arguments:
+            colour: [bool] Use ANSI colours. True by default.
+            unicode_ok: [bool] The terminal can show Unicode (marks, rules, sparkline). True by default.
+        """
+
+        self.colour = colour
+        self.unicode_ok = unicode_ok
+        self.symbols = SYMBOLS_UNICODE if unicode_ok else SYMBOLS_ASCII
+
+
+    def __call__(self, text, style):
+        """ The text in the given style (a key of ANSI_COLOURS), or plain without colours. """
+
+        if (not self.colour) or (not style):
+            return text
+
+        return ANSI_COLOURS[style] + text + ANSI_RESET
+
+
+    def sym(self, name):
+        """ A symbol of the screen (a key of SYMBOLS_UNICODE). """
+
+        return self.symbols[name]
+
+
+    def mark(self, mark):
+        """ A mark in its colour, a space for None. """
+
+        if mark is None:
+            return " "
+
+        return self(self.symbols[mark], MARK_STYLES[mark])
+
+
+def visibleLength(text):
+    """ The length of the text on the screen, without the ANSI codes. """
+
+    return len(ANSI_ESCAPE_RE.sub("", text))
+
+
+def fitLine(text, width, ellipsis=""):
+    """ Cut a line to the width of the screen, keeping the ANSI codes and closing an open colour.
+
+    Arguments:
+        text: [str] The line.
+        width: [int] Width of the screen.
+
+    Keyword arguments:
+        ellipsis: [str] Put at the end of a cut line. None by default.
+
+    Return:
+        [str] The line, at most width characters on the screen.
+    """
+
+    if visibleLength(text) <= width:
+        return text
+
+    # Room for the ellipsis
+    keep = width - len(ellipsis)
+    if keep < 1:
+        keep, ellipsis = width, ""
+
+    out = []
+    shown = 0
+    pos = 0
+    # Copy the characters up to the width, and every colour code on the way
+    while (pos < len(text)) and (shown < keep):
+        match = ANSI_ESCAPE_RE.match(text, pos)
+        if match:
+            out.append(match.group())
+            pos = match.end()
+            continue
+
+        out.append(text[pos])
+        shown += 1
+        pos += 1
+
+    return "".join(out) + ellipsis + (ANSI_RESET if "\033[" in text else "")
+
+
+def _hhmm(dt, now=None):
+    """ A time as HH:MM (UTC), with the date if it is more than 20 hours before now; '?' if unknown.
+
+    Arguments:
+        dt: [datetime] The time (naive UTC).
+
+    Keyword arguments:
+        now: [datetime] Now (naive UTC). None to never show the date.
+
+    Return:
+        [str] The time as text.
+    """
+
+    if dt is None:
+        return "?"
+
+    if (now is not None) and ((now - dt).total_seconds() > 20*3600):
+        return dt.strftime("%m-%d %H:%M")
+
+    return dt.strftime("%H:%M")
+
+
+def _gb(value):
+    """ A size in GB as short text: no decimals from 100 GB up. """
+
+    return "{:.0f}".format(value) if value >= 100 else "{:.1f}".format(value)
+
+
+def _plural(count, word, plural=None):
+    """ A count with its word, e.g. '1 error', '2 errors'. """
+
+    return "{:d} {:s}".format(count, word if count == 1 else (plural or word + "s"))
+
+
+# Priorities of the parts of a line: a detail, a usual value, the reason of a mark
+PART_DETAIL = 0
+PART_VALUE = 1
+PART_REASON = 2
+
+
+def _joinFit(parts, room, sep):
+    """ Join the parts of a line with the separator. Parts which don't fit are left out, the lowest priority and
+        the last one first; the first part is always kept (it is cut with the line if it is too long).
+
+    Arguments:
+        parts: [list] The parts: a text (priority PART_VALUE), or (text, priority), or (text, priority, glue) to
+            join it with the glue instead of the separator (e.g. a space before a value in parentheses). The texts
+            may have colours.
+        room: [int] Characters available.
+        sep: [str] The separator.
+
+    Return:
+        [str] The joined parts.
+    """
+
+    # Every part as [text, priority, glue]
+    items = []
+    for part in parts:
+        if isinstance(part, tuple):
+            items.append([part[0], part[1], part[2] if len(part) > 2 else sep])
+        else:
+            items.append([part, PART_VALUE, sep])
+
+    def _join(items):
+        """ The parts joined. """
+
+        return "".join((item[2] if i else "") + item[0] for i, item in enumerate(items))
+
+    # Leave out parts until the line fits
+    text = _join(items)
+    while (len(items) > 1) and (visibleLength(text) > room):
+        drop = min(range(1, len(items)), key=lambda i: (items[i][1], -i))
+        del items[drop]
+        text = _join(items)
+
+    return text
+
+
+def _row(paint, mark, label, text):
+    """ A line of a section: the mark, the label padded to LABEL_WIDTH, the text.
+
+    Arguments:
         paint: [Painter] Colours the text.
+        mark: [str] The mark, None for none.
+        label: [str] The label (may be empty).
+        text: [str] The text.
 
     Return:
         [str] The line.
     """
 
-    night = snap['night']
-    log = snap['log']
-    label = _label(paint, "DETECT")
+    label = label + " "*max(1, LABEL_WIDTH - len(label)) if label else " "*LABEL_WIDTH
 
-    if night is None:
-        return label + "no night directory"
-
-    n_ff = len(night.ff_times)
-    n_done, meteors, from_log, reading = detectionCounts(night, log)
-    source = " (log)" if from_log else ""
-
-    parts = ["{:d} of {:d} FF{:s}".format(n_done, n_ff, source)]
-    # FF files waiting for the detection
-    if n_ff > n_done:
-        waiting = n_ff - n_done
-        text = "{:d} waiting".format(waiting)
-
-        # The detection keeps up if only a few files wait
-        parts.append(paint(text, 'yellow') if waiting > 30 else text)
-
-    if snap['config_postprocess_at_end']:
-        parts.append("detection at the end")
-
-    parts.append("{:s}{:d} meteor{:s} (before ML)".format(">= " if reading else "", meteors,
-                                                         "" if meteors == 1 else "s"))
-    parts.append("{:d} fireball clips".format(len(night.fr_names)))
-
-    return label + " | ".join(parts)
+    return " " + paint.mark(mark) + " " + label + text
 
 
-def uploadLine(snap, paint):
-    """ The upload: queue length, last success and failure, a delay.
+def _sectionRule(paint, title, width, info=""):
+    """ The title line of a section: ── TITLE ── info ─────
 
     Arguments:
-        snap: [dict] The values of the screen.
         paint: [Painter] Colours the text.
+        title: [str] The title.
+        width: [int] Width of the screen.
+
+    Keyword arguments:
+        info: [str] Text after the title (may have colours). Empty by default.
+
+    Return:
+        [str] The line.
+    """
+
+    rule = paint.sym('rule')
+    text = paint(rule*2, 'dim') + " " + paint(title, 'bold') + " " + paint(rule*2, 'dim')
+    if info:
+        text += " " + info + " "
+
+    # Fill the rest of the line
+    fill = width - visibleLength(text)
+    if fill > 0:
+        text += paint(rule*fill, 'dim')
+
+    return text
+
+
+def _titleBar(paint, left, right_options, width):
+    """ The title bar at the top of the screen: the left text and the richest of the right texts which fits, in
+        reverse video.
+
+    Arguments:
+        paint: [Painter] Colours the text.
+        left: [str] The text on the left.
+        right_options: [list] Texts for the right, the richest first.
+        width: [int] Width of the screen.
+
+    Return:
+        [str] The line.
+    """
+
+    left = " " + left
+    right = ""
+    # The richest right text which fits next to the left one
+    for option in right_options:
+        if len(left) + 2 + len(option) + 1 <= width:
+            right = option + " "
+            break
+
+    text = left + " "*max(1, width - len(left) - len(right)) + right
+
+    return paint(text, 'title')
+
+
+def stateLine(snap, values, paint, width):
+    """ The line under the title: what RMS does, for how long, and the capture window or the next capture.
+
+    Arguments:
+        snap: [dict] The values of the screen (StationMonitor.refresh).
+        values: [dict] The values of the marks (screenValues).
+        paint: [Painter] Colours the text.
+        width: [int] Width of the screen.
 
     Return:
         [str] The line.
@@ -2117,150 +2304,471 @@ def uploadLine(snap, paint):
 
     log = snap['log']
     now = snap['now']
+    sep = paint.sym('sep')
+    word, detail, phrase = PHASE_WORDS.get(log.phase, (log.phase.upper() if log.phase else "RUNNING", "",
+                                                       log.phase or ""))
+    parts = []
 
-    queue = snap['upload_queue']
-    # Files waiting for upload
-    if queue is None:
-        parts = ["no queue file"]
-    else:
-        parts = ["{:d} file{:s} queued".format(queue, "" if queue == 1 else "s")]
-
-    parts.append("last OK {:s}".format(_hhmm(log.upload_ok, now) if log.upload_ok else "none since start"))
-
-    # The last failure, in red if nothing went through after it
-    if log.upload_fail is not None:
-        fail_time, msg = log.upload_fail
-        if (log.upload_ok is None) or (fail_time > log.upload_ok):
-            parts.append(paint("failed {:s}: {:s}".format(_hhmm(fail_time, now), msg), 'red'))
+    # Not running: the last phase of the log
+    if values['running'] is False:
+        word = "NOT RUNNING"
+        if log.phase:
+            parts.append("last in the log at {:s}: {:s}".format(_hhmm(log.phase_time, now), phrase))
         else:
-            parts.append("last failure {:s}".format(_hhmm(fail_time, now)))
+            parts.append("nothing in the station log yet")
+
+    # Running, or unknown on a system without a process list
+    else:
+        if values['running'] is None:
+            word = "UNKNOWN"
+            parts.append("can't tell if RMS runs here; last in the log: {:s}".format(phrase or "nothing"))
+        elif detail:
+            parts.append(detail)
+
+        # The time in the phase
+        if log.phase_time is not None:
+            age = formatAge((now - log.phase_time).total_seconds())
+            parts.append(("{:s} so far" if values['capturing'] else "for {:s}").format(age))
+
+        # The capture window while capturing, else the next capture
+        if values['capturing'] and log.continuous:
+            parts.append("continuous capture")
+        elif values['capturing'] and snap['capture_end']:
+            parts.append("{:s} left ({:s} {:s} {:s} UTC)".format(
+                formatAge((snap['capture_end'] - now).total_seconds()), _hhmm(snap['capture_start']),
+                paint.sym('arrow'), _hhmm(snap['capture_end'])))
+        elif not values['capturing']:
+            if snap['processing'].get('archiving') == "completed":
+                parts.append("night processed")
+
+            next_start = log.next_start
+            next_capture = snap['slow'].get('next_capture')
+            if (next_start is None) and next_capture and hasattr(next_capture[0], 'strftime'):
+                next_start = next_capture[0]
+            if (next_start is not None) and (next_start > now):
+                parts.append("next capture {:s} UTC (in {:s})".format(next_start.strftime("%H:%M"),
+                                                                      formatAge((next_start - now).total_seconds())))
+
+        # The PID last, if there is room
+        if snap['pid']:
+            parts.append(("PID {:d}".format(snap['pid']), PART_DETAIL))
+
+    # The mark and the word in bold, then the parts which fit
+    head = " " + paint.mark(lineMark("state", values)) + " " + paint(word, 'bold') + "  "
+
+    return head + _joinFit(parts, width - visibleLength(head), sep)
+
+
+def _skyReason(snap, paint):
+    """ Why the sky has no verdict, in plain words. """
+
+    sky = snap['sky']
+
+    # Nothing detected yet, or only at the end of the night
+    if not sky['history']:
+        if snap['config_postprocess_at_end']:
+            return "the detection runs at the end of the night"
+        return "no image has been through the star detection yet"
+
+    # Twilight (the Sun is only computed for current results)
+    if (sky['sun_alt'] is not None) and (sky['sun_alt'] > TWILIGHT_SUN_ALT):
+        sun = "{:.0f}".format(sky['sun_alt']).replace("-", paint.sym('minus'))
+        return "twilight, Sun at {:s}{:s}: too bright to judge the clouds".format(sun, paint.sym('deg'))
+
+    return "no image detected in the last {:d} min".format(SKY_STALE_AGE//60)
+
+
+def skyLines(snap, values, paint, width):
+    """ The sky: the verdict and the numbers of the last images, why it is not clear, the stars of the night, the
+        thresholds.
+
+    Arguments:
+        snap: [dict] The values of the screen.
+        values: [dict] The values of the marks.
+        paint: [Painter] Colours the text.
+        width: [int] Width of the screen.
+
+    Return:
+        [list] (priority, line) of each line.
+    """
+
+    sky = snap['sky']
+    verdict = sky['verdict']
+    sep = paint.sym('sep')
+    room = width - 3 - LABEL_WIDTH
+    lines = []
+
+    word = paint(verdict.upper(), 'bold') + " "*max(2, LABEL_WIDTH - len(verdict))
+    head = " " + paint.mark(lineMark("sky", values)) + " " + word
+
+    # No verdict: why
+    if verdict == "no data":
+        lines.append((9, head + _skyReason(snap, paint)))
+
+    # The verdict with the numbers of the last images, and why it is not clear
+    else:
+        parts = []
+        if sky['recent']:
+            parts.append("{:.0f} stars per image{:s}".format(_median(sky['recent']),
+                                                            " (from the log)" if sky['source'] == "log" else ""))
+        if sky['coverage'] is not None:
+            parts.append("{:.0f} % of the image covered".format(100*sky['coverage']))
+        if sky['fwhm'] is not None:
+            parts.append("FWHM {:.1f} px".format(sky['fwhm']))
+        if sky['background'] is not None:
+            parts.append("background {:.0f}".format(sky['background']))
+        lines.append((9, head + _joinFit(parts, width - visibleLength(head), sep)))
+
+        if sky['cause']:
+            lines.append((6, _row(paint, None, "Why", SKY_CAUSE_WORDS.get(sky['cause'], sky['cause']))))
+
+    # The stars of every image of the night as bars, as wide as the screen allows
+    if sky['history']:
+        span = "  {:s} {:s} {:s}".format(_hhmm(sky['first_time']), paint.sym('arrow'), _hhmm(sky['last_time']))
+        bars = sparkline(sky['history'], max(1, room - len(span)), unicode_ok=paint.unicode_ok)
+        lines.append((4, _row(paint, None, "Tonight", bars + span)))
+
+    from RMS.Astrometry import AutoCalibration
+
+    # The thresholds of the verdict
+    ge = paint.sym('ge')
+    if sky['clear_min'] is not None:
+        clear = "clear {:s} {:.0f} stars and {:s} {:.0f} % covered".format(ge, sky['clear_min'], ge,
+                                                                          100*AutoCalibration.CLEAR_COVERAGE)
+    else:
+        clear = "clear {:s} {:.0f} % of tonight's best".format(ge, 100*AutoCalibration.CLEAR_STARS_SHARE)
+    lines.append((2, _row(paint, None, "Thresholds", _joinFit(
+        [clear, "cloudy < {:d} stars".format(sky['cloudy_below'])], room, sep))))
+
+    return lines
+
+
+def captureText(snap, values, paint, width):
+    """ The text of the capture line: images against the expected ones, the newest image, the capture buffer, the
+        time to save an image, the dropped frames. """
+
+    now = snap['now']
+    sep = paint.sym('sep')
+    parts = []
+
+    if snap['night'] is None:
+        return "no night folder yet"
+
+    # In the daytime capture no images are saved, the newest raw frame shows that it runs
+    if snap['daytime']:
+        parts.append("daytime")
+        if snap['last_frame'] is not None:
+            parts.append("newest frame {:s} ago".format(formatAge((now - snap['last_frame']).total_seconds())))
+
+    else:
+        if values['expected']:
+            parts.append("{:d} / {:d} images".format(values['images'], values['expected']))
+            parts.append(("({:.0f} %)".format(100.0*values['images']/values['expected']), PART_DETAIL, " "))
+        else:
+            parts.append(_plural(values['images'], "image"))
+
+        if values['newest_age'] is not None:
+            parts.append(("newest {:s} ago".format(formatAge(values['newest_age'])),
+                          PART_REASON if _ruleLate(values) else PART_VALUE))
+
+    # A capture which doesn't keep up
+    if values['buffer_fill'] is not None:
+        parts.append(("buffer {:.0f} % full".format(values['buffer_fill']), PART_REASON))
+    if (values['save_time'] is not None) and (values['save_time'] > values['block_time']):
+        parts.append(("saving takes {:.1f} s per image".format(values['save_time']), PART_REASON))
+
+    # Dropped frames, with the recent ones
+    if values['drops'] is not None:
+        if values['drops_recent']:
+            parts.append(("{:s} dropped, {:d} in {:d} min".format(_plural(values['drops'], "frame"),
+                                                                    values['drops_recent'],
+                                                                    RECENT_DROPS_WINDOW//60), PART_REASON))
+        else:
+            parts.append(("{:s} dropped".format(_plural(values['drops'], "frame")), PART_DETAIL))
+
+    return _joinFit(parts, width, sep)
+
+
+def cameraText(snap, values, paint, width):
+    """ The text of the camera line: ping, reconnection, errors since the start and the last one. """
+
+    log = snap['log']
+    sep = paint.sym('sep')
+    parts = []
+
+    # Ping of an IP camera (once a minute)
+    if values['camera_ip'] and (values['camera_ping'] is not None):
+        if values['camera_ping']:
+            parts.append("ping OK")
+        else:
+            parts.append(("no answer to ping ({:s})".format(values['camera_ip']), PART_REASON))
+
+    # The capture waits for the camera to come back
+    if values['camera_waiting']:
+        parts.append(("waiting for the camera to reconnect", PART_REASON))
+
+    # Errors, reconnections and restarts since the start, and the last error
+    counts = []
+    if log.camera_problems:
+        counts.append(_plural(log.camera_problems, "error"))
+    if log.reconnects:
+        counts.append(_plural(log.reconnects, "reconnect"))
+    if log.watchdog_restarts:
+        counts.append(_plural(log.watchdog_restarts, "capture restart"))
+
+    recent = (values['camera_error_age'] is not None) and (values['camera_error_age'] < CAMERA_ERROR_RECENT)
+    if counts:
+        parts.append((", ".join(counts) + " since start", PART_REASON if recent else PART_VALUE))
+    else:
+        parts.append("no errors since start")
+
+    # The last error after the rest, cut with the line
+    text = _joinFit(parts, width, sep)
+    if log.last_camera_problem is not None:
+        problem_time, msg = log.last_camera_problem
+        text += " ({:s} {:s})".format(_hhmm(problem_time, snap['now']), msg)
+
+    return text
+
+
+def detectionText(snap, values, paint, width):
+    """ The text of the detection line: images done and waiting, meteors so far, fireball clips. """
+
+    night = snap['night']
+    sep = paint.sym('sep')
+
+    # No night yet
+    if night is None:
+        return "no night folder yet"
+
+    n_done, meteors, from_log, reading = detectionCounts(night, snap['log'])
+    parts = []
+
+    # Nothing done yet by a detection at the end of the night
+    if snap['config_postprocess_at_end'] and (not n_done):
+        parts.append("runs at the end of the night")
+
+    # Images done and waiting, the meteors so far (at least that many while the backups are being read)
+    else:
+        parts.append("{:d} / {:d} images done{:s}".format(n_done, values['images'],
+                                                          " (log)" if from_log else ""))
+        if values['detect_waiting']:
+            backlog = values['detect_waiting'] > values['backlog_limit']
+            parts.append(("{:d} waiting".format(values['detect_waiting']), PART_REASON if backlog else PART_VALUE))
+
+        parts.append("{:s}{:s}".format((paint.sym('ge') + " ") if reading else "", _plural(meteors, "meteor")))
+
+    # The fireball clips of the night
+    parts.append(_plural(len(night.fr_names), "fireball clip"))
+
+    return _joinFit(parts, width, sep)
+
+
+def uploadText(snap, values, paint, width):
+    """ The text of the upload line: files queued, a failure, the last upload, a delay. """
+
+    log = snap['log']
+    now = snap['now']
+    sep = paint.sym('sep')
+
+    # No upload at all
+    if not values['upload_enabled']:
+        return "turned off"
+
+    # Files waiting
+    queue = values['upload_queue']
+    if queue is None:
+        parts = ["no upload queue yet"]
+    elif queue == 0:
+        parts = ["nothing queued"]
+    else:
+        parts = ["{:s} queued".format(_plural(queue, "file"))]
+
+    # A failure after the last success first
+    if values['upload_failed']:
+        parts.append(("failed {:s}: {:s}".format(_hhmm(log.upload_fail[0], now), log.upload_fail[1]), PART_REASON))
+
+    # The last upload which went through, and a delay of the next one
+    parts.append("last upload OK {:s}".format(_hhmm(log.upload_ok, now)) if log.upload_ok
+                 else "no upload since start")
 
     if log.upload_delayed is not None:
         parts.append("delayed until {:s}".format(log.upload_delayed[1]))
 
-    return _label(paint, "UPLOAD") + " | ".join(parts)
+    return _joinFit(parts, width, sep)
 
 
-def systemLines(snap, paint):
-    """ The system: disk, load, memory, temperature, time sync; and the last finalized night.
+def _nightDate(name):
+    """ The date of a night from the name of its folder (e.g. 29 Nov), the name if it has no date. """
 
-    Arguments:
-        snap: [dict] The values of the screen.
-        paint: [Painter] Colours the text.
+    match = re.search(r"_(\d{8})_\d{6}", name)
+    if match is None:
+        return name
+
+    # A name with an impossible date stays as it is
+    try:
+        return datetime.datetime.strptime(match.group(1), "%Y%m%d").strftime("%d %b").lstrip("0")
+    except ValueError:
+        return name
+
+
+def systemLines(snap, values, paint, width):
+    """ The system: disk, computer, clock, the last finished night.
 
     Return:
-        [list] The lines.
+        [list] (priority, line) of each line.
     """
 
-    system = snap['system']
     slow = snap['slow']
-    indent = " "*LABEL_WIDTH
-    parts = []
+    sep = paint.sym('sep')
+    room = width - 3 - LABEL_WIDTH
+    lines = []
 
     # Disk space against the need of a night
-    if snap['disk_free_gb'] is not None:
-        text = "disk {:s} GB free".format(_gb(snap['disk_free_gb']))
-        if snap['need_gb'] is not None:
-            text += " (night: {:s} GB)".format(_gb(snap['need_gb']))
-            if snap['disk_free_gb'] < snap['need_gb']:
-                text = paint(text, 'red')
-        parts.append(text)
+    if values['disk_free'] is not None:
+        text = "{:s} GB free".format(_gb(values['disk_free']))
+        if values['need'] is not None:
+            text += " (a night needs {:s} GB)".format(_gb(values['need']))
     else:
-        parts.append(paint("no data directory", 'red'))
+        text = "no data folder"
+    lines.append((8, _row(paint, lineMark("disk", values), "Disk", text)))
 
     # Load (against the number of cores), memory, temperature
-    if system['load'] is not None:
-        text = "load {:.1f}".format(system['load'])
-        if system['cores'] and (system['load'] > system['cores']):
-            text = paint(text, 'yellow')
-        parts.append(text)
+    parts = []
+    if values['load'] is not None:
+        parts.append("load {:.1f}{:s}".format(values['load'], " of {:d} cores".format(values['cores'])
+                                               if values['cores'] else ""))
+    if values['mem_avail'] is not None:
+        parts.append("{:s} GB memory free".format(_gb(values['mem_avail']/1024)))
+    if values['temp'] is not None:
+        parts.append("CPU {:.0f}{:s}".format(values['temp'], paint.sym('degc')))
+    if parts:
+        lines.append((7, _row(paint, lineMark("computer", values), "Computer", _joinFit(parts, room, sep))))
 
-    if system['mem_avail_mb'] is not None:
-        parts.append("mem {:s} GB free".format(_gb(system['mem_avail_mb']/1024)))
-
-    if system['temp_c'] is not None:
-        text = "{:.0f} C".format(system['temp_c'])
-        parts.append(paint(text, 'yellow') if system['temp_c'] >= 75 else text)
-
-    lines = [_label(paint, "SYSTEM") + " | ".join(parts)]
-
-    # Time sync
+    # Time sync, hidden when it can't be told
     time_sync = slow.get('time_sync') or {}
-    if time_sync.get('synced') is True:
-        text = "clock synced ({:s}".format(time_sync['source'])
-        if time_sync.get('offset_ms') is not None:
-            text += ", {:+.1f} ms".format(time_sync['offset_ms'])
-        text += ")"
-    elif time_sync.get('synced') is False:
-        text = paint("clock NOT synced ({:s})".format(time_sync['source']), 'red')
-    else:
-        text = "clock sync unknown"
+    if time_sync.get('synced') is not None:
+        if time_sync['synced']:
+            text = "synchronised ({:s}".format(time_sync['source'])
+            if time_sync.get('offset_ms') is not None:
+                text += ", {:+.1f} ms".format(time_sync['offset_ms'])
+            text += ")"
+        else:
+            text = "NOT synchronised ({:s})".format(time_sync['source'])
+        lines.append((4, _row(paint, lineMark("clock", values), "Clock", text)))
 
-    lines.append(indent + text)
-
-    # The last finalized night of the observation database
+    # The last finished night of the observation database
     record = slow.get('last_night')
     if record:
-        def _get(key):
-            """ A value of the record as text, ? if it is missing. """
+        parts = []
+        total, expected = _toInt(record.get('total_fits')), _toInt(record.get('total_expected_fits'))
+        if total is not None:
+            parts.append("{:d} / {:d} images".format(total, expected) if expected else _plural(total, "image"))
+        meteors = _toInt(record.get('detections_after_ml'))
+        if meteors is not None:
+            parts.append(_plural(meteors, "meteor"))
+        crashes = values['last_crashes']
+        if crashes is not None:
+            parts.append(_plural(crashes, "crash", "crashes") if crashes else "no crashes")
 
-            value = record.get(key)
-            return "?" if value in (None, "") else str(value)
-
-        lines.append(_label(paint, "LAST") + "{:s}: {:s}/{:s} FF, {:s} meteors, {:s} tracebacks".format(
-            os.path.basename(_get('night_data_dir')), _get('total_fits'), _get('total_expected_fits'),
-            _get('detections_after_ml'), _get('traceback_count')))
+        date = _nightDate(os.path.basename(str(record.get('night_data_dir') or "")))
+        lines.append((4, _row(paint, lineMark("last_night", values), "Last night",
+                              date + ": " + _joinFit(parts, room - len(date) - 2, sep))))
 
     return lines
 
 
-def logLines(snap, paint, count):
-    """ The last log lines (info and above), warnings and errors highlighted, below a line with the counts since
-        the program started.
+def logEntries(log):
+    """ The lines of the log panel in time order, a traceback joined to the message logged with it.
 
     Arguments:
-        snap: [dict] The values of the screen.
-        paint: [Painter] Colours the text.
-        count: [int] Number of lines available, with the title line.
+        log: [LogTail] The station log.
 
     Return:
-        [list] The lines.
+        [list] (time, level, message, crash) of each line, the oldest first; crash is True for a traceback.
     """
 
-    log = snap['log']
-    if count <= 0:
-        return []
+    entries = []
+    # Join each traceback to the line logged just before it at the same time (e.g. 'Uncaught exception')
+    for line_time, level, module, msg in log.lines:
+        if module == "traceback":
+            error = msg[len("Traceback: "):] if msg.startswith("Traceback: ") else msg
+            if entries and (entries[-1][0] == line_time) and (not entries[-1][3]):
+                prev = entries[-1]
+                entries[-1] = (prev[0], "ERROR", "{:s}: {:s}".format(prev[2], error), True)
+            else:
+                entries.append((line_time, level, "crash: {:s}".format(error), True))
+            continue
 
-    title = _label(paint, "LOG")
+        entries.append((line_time, level, msg, False))
+
+    # In time order (lines of other processes can be written a little late); a line without a time keeps the
+    #   time of the line before it
+    keyed = []
+    last = datetime.datetime.min
+    for i, entry in enumerate(entries):
+        if entry[0] is not None:
+            last = entry[0]
+        keyed.append((last, i, entry))
+
+    return [entry for _, _, entry in sorted(keyed, key=lambda item: (item[0], item[1]))]
+
+
+def _entryMark(level, crash):
+    """ The mark of a log line by its level. """
+
+    if crash or (level in ("ERROR", "CRITICAL")):
+        return MARK_PROBLEM
+
+    if level == "WARNING":
+        return MARK_CHECK
+
+    return MARK_INFO
+
+
+def _entryText(paint, line_time, level, msg, crash, now, camera=None):
+    """ A line of a log panel: time, (camera), mark, message; info lines dimmed. """
+
+    text = " {:s} ".format(_hhmm(line_time, now) if line_time else "     ")
+    if camera:
+        text += camera + " "
+    mark = _entryMark(level, crash)
+
+    return text + paint.mark(mark) + " " + (paint(msg, 'dim') if mark == MARK_INFO else msg)
+
+
+def logRule(snap, values, paint, width):
+    """ The title line of the log: the crashes, errors and warnings since the start. """
+
+    log = snap['log']
+    sep = paint.sym('sep')
+
     if log.path is None:
-        return [title + "no station log found"]
+        return _sectionRule(paint, "LOG", width, "no station log found")
 
     # The counts since the program started, or since the first line read
     since = log.program_start or log.first_time
-    text = "tracebacks {:d}, errors {:d}, warnings {:d} since {:s}{:s}".format(
-        log.tracebacks, log.errors, log.warnings, "start " if log.program_start else "",
-        since.strftime("%m-%d %H:%M") if since else "?")
-    if log.tracebacks or log.errors:
-        text = paint(text, 'red')
-    title += text
-
+    counts = [_plural(log.tracebacks, "crash", "crashes"), _plural(log.errors, "error"),
+              _plural(log.warnings, "warning")]
     if log.logger_problems:
-        title += " | " + paint("lost log records {:d}x".format(log.logger_problems), 'yellow')
+        counts.append("log records lost {:d}{:s}".format(log.logger_problems, paint.sym('times')))
+    info = "{:s} since {:s}{:s}: {:s}".format(paint.mark(lineMark("log", values)),
+                                             "start " if log.program_start else "",
+                                             _hhmm(since, snap['now']) if since else "?", sep.join(counts))
 
-    lines = [title]
-
-    # The newest lines at the bottom
-    styles = {'WARNING': 'yellow', 'ERROR': 'red', 'CRITICAL': 'red'}
-    shown = list(log.lines)[-(count - 1):] if count > 1 else []
-    for line_time, level, _, msg in shown:
-        text = "{:s} {:s} {:s}".format(line_time.strftime("%H:%M:%S") if line_time else " "*8,
-                                       LOG_LEVEL_SHORT.get(level, level[:1]), msg)
-        lines.append(paint(text, styles.get(level)))
-
-    return lines
+    return _sectionRule(paint, "LOG", width, info)
 
 
-def renderDetail(snap, width=80, height=24, paint=None):
+def _titleRight(paint, now, keys):
+    """ The texts for the right of the title bar, the richest first: date and time, keys. """
+
+    clock = now.strftime("%H:%M:%S") + " UTC"
+    keys = "   " + keys if keys else ""
+
+    return [now.strftime("%Y-%m-%d ") + clock + keys, clock + keys, clock, ""]
+
+
+def renderDetail(snap, width=80, height=24, paint=None, camera=None):
     """ The screen of one camera.
 
     Arguments:
@@ -2269,7 +2777,8 @@ def renderDetail(snap, width=80, height=24, paint=None):
     Keyword arguments:
         width: [int] Width of the screen. 80 by default.
         height: [int] Height of the screen. 24 by default.
-        paint: [Painter] Colours the text. None for plain text.
+        paint: [Painter] Colours the text. None for plain text with Unicode.
+        camera: [tuple] (number, count) of the camera on a multi-camera station, None for a single camera.
 
     Return:
         [list] The lines of the screen, each at most width characters on the screen.
@@ -2278,26 +2787,77 @@ def renderDetail(snap, width=80, height=24, paint=None):
     if paint is None:
         paint = Painter(colour=False)
 
-    # The panels, the most important first; the log takes the lines which are left
-    panels = [headerLines(snap, paint), skyLines(snap, paint, width), captureLines(snap, paint),
-              [detectionLine(snap, paint)], [uploadLine(snap, paint)], systemLines(snap, paint)]
+    values = screenValues(snap)
+    room = width - 3 - LABEL_WIDTH
 
-    lines = []
-    # Panels which don't fit are cut
-    for panel in panels:
-        if len(lines) + len(panel) > height:
-            panel = panel[:max(0, height - len(lines))]
-        lines.extend(panel)
+    # The title bar, with the keys
+    left = "RMS  {:s}".format(snap['station_id'])
+    keys = "? help  q quit"
+    if camera is not None:
+        left += "  camera {:d}/{:d}".format(camera[0], camera[1])
+        keys = "0 overview  " + keys
 
-    lines.extend(logLines(snap, paint, height - len(lines)))
+    # The lines as (priority, section, line): with too little room the lowest priorities go first, and a section
+    #   without lines loses its title
+    items = [(10, None, _titleBar(paint, left, _titleRight(paint, snap['now'], keys), width)),
+             (10, None, stateLine(snap, values, paint, width))]
 
-    return [fitLine(line, width) for line in lines[:height]]
+    info = "last {:d} images".format(len(snap['sky']['recent'])) if snap['sky']['recent'] else ""
+    items.append((5, "sky", _sectionRule(paint, "SKY", width, info)))
+    items += [(prio, "sky", line) for prio, line in skyLines(snap, values, paint, width)]
+
+    items.append((5, "pipeline", _sectionRule(paint, "PIPELINE", width)))
+    items += [(8, "pipeline", _row(paint, lineMark("capture", values), "Capture",
+                                   captureText(snap, values, paint, room))),
+              (8, "pipeline", _row(paint, lineMark("camera", values), "Camera",
+                                   cameraText(snap, values, paint, room))),
+              (8, "pipeline", _row(paint, lineMark("detection", values), "Detection",
+                                   detectionText(snap, values, paint, room))),
+              (7, "pipeline", _row(paint, lineMark("upload", values), "Upload",
+                                   uploadText(snap, values, paint, room)))]
+
+    items.append((5, "system", _sectionRule(paint, "SYSTEM", width)))
+    items += [(prio, "system", line) for prio, line in systemLines(snap, values, paint, width)]
+
+    # Room kept for the log on a screen of a usual height
+    log_reserve = 3 if height >= 16 else 0
+    while items and (len(items) > height - log_reserve):
+
+        # The last line of the lowest priority goes; the title of a section stays while the section has lines,
+        #   the top two lines while there is anything else
+        lines_only = [i for i, (_, section, line) in enumerate(items)
+                      if (section is not None) and (not _isRule(line, paint))]
+        drop = min(lines_only or range(len(items)), key=lambda i: (items[i][0], -i))
+        del items[drop]
+
+        # The title of a section without lines goes too
+        sections = set(section for _, section, line in items if not _isRule(line, paint))
+        items = [item for item in items if (item[1] is None) or (item[1] in sections)]
+
+    lines = [line for _, _, line in items]
+
+    # The log takes the lines which are left, the newest at the bottom
+    left_rows = height - len(lines)
+    if left_rows >= 1:
+        lines.append(logRule(snap, values, paint, width))
+        entries = logEntries(snap['log'])
+        if left_rows > 1:
+            for line_time, level, msg, crash in entries[-(left_rows - 1):]:
+                lines.append(_entryText(paint, line_time, level, msg, crash, snap['now']))
+
+    return [fitLine(line, width, paint.sym('ellipsis')) for line in lines[:height]]
+
+
+def _isRule(line, paint):
+    """ True if the line is the title line of a section. """
+
+    return ANSI_ESCAPE_RE.sub("", line).startswith(paint.sym('rule')*2 + " ")
 
 
 # Columns of the overview: title, width, right-aligned
-OVERVIEW_COLUMNS = [("#", 1, False), ("Station", 7, False), ("RMS", 7, False), ("Phase", 17, False),
-                    ("FF", 9, True), ("last", 5, True), ("Sky", 6, False), ("stars", 5, True), ("wait", 4, True),
-                    ("upl", 4, True), ("disk", 4, True)]
+OVERVIEW_COLUMNS = [("#", 2, True), ("Camera", 6, False), ("State", 13, False), ("Sky", 11, False),
+                    ("Images", 9, True), ("Newest", 6, True), ("Detect", 8, True), ("Upload", 10, True),
+                    ("Disk", 5, True)]
 
 
 def _overviewFormat(values):
@@ -2308,11 +2868,11 @@ def _overviewFormat(values):
         pad = " "*max(0, width - visibleLength(value))
         cells.append(pad + value if right else value + pad)
 
-    return " ".join(cells)
+    return " " + " ".join(cells)
 
 
 def overviewRow(index, snap, paint):
-    """ One compact row of a camera on the overview of a multi-camera station.
+    """ One row of a camera on the overview of a multi-camera station.
 
     Arguments:
         index: [int] Number of the camera (the key which shows its details).
@@ -2323,38 +2883,91 @@ def overviewRow(index, snap, paint):
         [str] The row.
     """
 
-    log = snap['log']
+    values = screenValues(snap)
     night = snap['night']
     sky = snap['sky']
 
-    # Running, phase, FF files and the age of the last one
-    if snap['pid']:
-        running = paint("running", 'green')
-    elif snap['pid'] is None:
-        running = paint("STOPPED", 'red')
+    def _cell(text, line):
+        """ A value in the colour of the mark of its line when it needs a look. """
+
+        mark = lineMark(line, values)
+        return paint(text, MARK_STYLES[mark]) if mark in (MARK_CHECK, MARK_PROBLEM) else text
+
+    # State and sky with their marks
+    word = PHASE_WORDS.get(snap['log'].phase, (snap['log'].phase or "?", "", ""))[0]
+    if values['running'] is False:
+        word = "not running"
+    elif values['running'] is None:
+        word = "unknown"
+    state = paint.mark(lineMark("state", values)) + " " + word.lower()[:11]
+
+    verdict = SKY_SHORT.get(sky['verdict'], sky['verdict'])
+    if sky['recent'] and (sky['verdict'] != "no data"):
+        verdict += " {:.0f}".format(_median(sky['recent']))
+    sky_text = paint.mark(lineMark("sky", values)) + " " + verdict
+
+    # Images, the newest one, the detection backlog
+    if snap['daytime']:
+        images = "day"
+    elif values['expected']:
+        images = "{:d}/{:d}".format(values['images'], values['expected'])
     else:
-        running = "?"
+        images = "{:d}".format(values['images'])
+    newest = formatAge(values['newest_age']) if values['newest_age'] is not None else "-"
 
-    phase = (log.phase or "?")[:17]
-    n_ff = len(night.ff_times) if night is not None else 0
-    ff = "{:d}/{:d}".format(n_ff, snap['ff_expected']) if snap['ff_expected'] else "{:d}".format(n_ff)
-    last_ff = night.lastFFTime() if night is not None else None
-    age = formatAge((snap['now'] - last_ff).total_seconds()) if last_ff else "-"
+    if night is None:
+        detect = "-"
+    elif snap['config_postprocess_at_end'] and values['capturing']:
+        detect = "at end"
+    elif values['detect_waiting']:
+        detect = "{:d} wait".format(values['detect_waiting'])
+    else:
+        detect = "done"
 
-    # Sky, detection backlog, upload queue, disk
-    verdict = paint(sky['verdict'].split(" ")[0], VERDICT_STYLES.get(sky['verdict']))
-    stars = "{:.0f}".format(_median(sky['recent'])) if sky['recent'] else "-"
-    waiting = "-"
-    # FF files waiting for the detection, counted like on the screen of the camera
-    if night is not None:
-        n_done = detectionCounts(night, log)[0]
-        if n_done:
-            waiting = "{:d}".format(max(0, n_ff - n_done))
-    queue = snap['upload_queue']
-    disk = "{:s}G".format(_gb(snap['disk_free_gb'])) if snap['disk_free_gb'] is not None else "?"
+    # Upload and disk
+    queue = values['upload_queue']
+    if not values['upload_enabled']:
+        upload = "off"
+    elif values['upload_failed']:
+        upload = "failed"
+    elif queue is None:
+        upload = "-"
+    else:
+        upload = "{:d} queued".format(queue)
+    disk = "{:s}G".format(_gb(values['disk_free'])) if values['disk_free'] is not None else "?"
 
-    return _overviewFormat(["{:d}".format(index), snap['station_id'][:7], running, phase, ff, age, verdict, stars,
-                            waiting, str(queue) if queue is not None else "?", disk])
+    return _overviewFormat(["{:d}".format(index), snap['station_id'], state, sky_text,
+                            _cell(images, "capture"), _cell(newest, "capture"), _cell(detect, "detection"),
+                            _cell(upload, "upload"), _cell(disk, "disk")])
+
+
+def overviewLog(snaps):
+    """ The warnings, errors and crashes of all cameras in time order; a message logged by several cameras in the
+        same minute is given once with all of them, and the exact repeats of a camera once.
+
+    Arguments:
+        snaps: [list] The values of the screen of each camera.
+
+    Return:
+        [list] (time, level, message, crash, cameras) of each line, the oldest first.
+    """
+
+    groups = collections.OrderedDict()
+    # The problems of each camera, grouped by the minute, the level and the message
+    for snap in snaps:
+        for line_time, level, msg, crash in logEntries(snap['log']):
+            if (not crash) and (level not in ("WARNING", "ERROR", "CRITICAL")):
+                continue
+
+            minute = line_time.replace(second=0) if line_time else None
+            key = (minute, level, msg, crash)
+            cameras = groups.setdefault(key, [])
+            if snap['station_id'] not in cameras:
+                cameras.append(snap['station_id'])
+
+    entries = [(minute, level, msg, crash, cameras) for (minute, level, msg, crash), cameras in groups.items()]
+
+    return sorted(entries, key=lambda e: e[0] or datetime.datetime.min)
 
 
 def renderOverview(snaps, width=80, height=24, paint=None):
@@ -2366,7 +2979,7 @@ def renderOverview(snaps, width=80, height=24, paint=None):
     Keyword arguments:
         width: [int] Width of the screen. 80 by default.
         height: [int] Height of the screen. 24 by default.
-        paint: [Painter] Colours the text. None for plain text.
+        paint: [Painter] Colours the text. None for plain text with Unicode.
 
     Return:
         [list] The lines of the screen.
@@ -2376,33 +2989,267 @@ def renderOverview(snaps, width=80, height=24, paint=None):
         paint = Painter(colour=False)
 
     now = snaps[0]['now'] if snaps else RmsDateTime.utcnow()
-    lines = ["{:s}  {:d} cameras  {:s} UTC".format(paint("RMS live status", 'bold'), len(snaps),
-                                                  now.strftime("%Y-%m-%d %H:%M:%S")),
-             "A camera's number shows its details, 0 this overview, q quits",
-             "",
+    keys = "1{:s}{:d} details  ? help  q quit".format(paint.sym('dash'), len(snaps))
+    lines = [_titleBar(paint, "RMS  {:d} cameras".format(len(snaps)), _titleRight(paint, now, keys), width),
              paint(_overviewFormat([title for title, _, _ in OVERVIEW_COLUMNS]), 'bold')]
 
     for i, snap in enumerate(snaps):
         lines.append(overviewRow(i + 1, snap, paint))
 
-    # The most recent warnings and errors of all cameras
-    problems = []
-    for snap in snaps:
-        for line_time, level, _, msg in snap['log'].lines:
-            if level in ("WARNING", "ERROR", "CRITICAL"):
-                problems.append((line_time or datetime.datetime.min, snap['station_id'], level, msg))
+    # The most recent warnings and errors of all cameras, the newest at the bottom
+    room = height - len(lines) - 1
+    if room >= 0:
+        lines.append(_sectionRule(paint, "LOG", width, "recent warnings and errors"))
+        entries = overviewLog(snaps)
+        if room > 0:
+            for line_time, level, msg, crash, cameras in entries[-room:]:
+                names = ",".join(cameras) if len(cameras) <= 2 else "{:d} cameras".format(len(cameras))
+                lines.append(_entryText(paint, line_time, level, msg, crash, now, camera=names))
 
-    room = height - len(lines) - 2
-    # The newest problems at the bottom
-    if room > 0:
-        lines.append("")
-        lines.append(paint("Recent warnings and errors", 'bold'))
-        for line_time, station_id, level, msg in sorted(problems)[-room:]:
-            lines.append(paint("{:s} {:s} {:s} {:s}".format(line_time.strftime("%H:%M:%S"), station_id,
-                                                            LOG_LEVEL_SHORT.get(level, "?"), msg),
-                               'yellow' if level == "WARNING" else 'red'))
+    return [fitLine(line, width, paint.sym('ellipsis')) for line in lines[:height]]
 
-    return [fitLine(line, width) for line in lines[:height]]
+
+
+### The help screen ###
+
+def _ruleTexts(line):
+    """ The rules of the marks of a line as help text, e.g. '{problem} RMS is not running.' """
+
+    return " ".join("{{{:s}}} {:s}.".format(mark, text) for rule_line, mark, text, _ in MARK_RULES
+                    if rule_line == line)
+
+
+def _helpBlocks(snap, overview):
+    """ The blocks of the help screen: (title, rows), each row (mark, label, text). The texts can have the
+        symbols of the screen as {name} (marks, ge, deg, minus, arrow).
+
+    Arguments:
+        snap: [dict] The values of the screen of the camera (the first one on the overview).
+        overview: [bool] The help of the overview of a multi-camera station.
+
+    Return:
+        [list] The blocks.
+    """
+
+    from RMS.Astrometry import AutoCalibration
+
+    sky = snap['sky']
+    min_stars = "ff_min_stars, {:d} here".format(sky['cloudy_below']) if not overview else "ff_min_stars"
+    blocks = []
+
+    blocks.append(("HOW TO READ THIS SCREEN", [
+        (None, "Marks", "Each line starts with a mark: {ok} fine, {check} have a look, {problem} needs "
+                        "attention, {info} for information. A line gets the worst mark of its rules below, {ok} "
+                        "when none of them holds."),
+        (None, "Times", "in UTC. Ages count back from now: 37 s, 12 min, 1h05m."),
+        (None, "Keys", "? or h this help, q quit. With several cameras: 1-9 a camera, 0 the overview."),
+        (None, "Safe", "the screen only reads files, never writes or locks any, so it can't disturb the "
+                       "capture. It refreshes every {:d} s.".format(REFRESH_INTERVAL)),
+    ]))
+
+    if overview:
+        blocks.append(("OVERVIEW", [
+            (None, "Rows", "one camera each. State and Sky as on the top two lines of the camera's own screen; "
+                           "Images saved/expected; Newest image's age; Detect: images waiting for the detection; "
+                           "Upload: files queued; Disk: free space. A value in colour has a mark on the camera's "
+                           "screen."),
+            (None, "Log", "warnings, errors and crashes of all cameras; a message logged by several cameras in "
+                          "the same minute is shown once with their names."),
+        ]))
+
+    blocks.append(("TOP LINE", [
+        (None, "State", "what RMS does now: the last step it wrote into the station log, for how long, and the "
+                        "capture window or the next capture. Running: the PID in the capture's lock file is a "
+                        "capture process. " + _ruleTexts("state")),
+    ]))
+
+    blocks.append(("SKY", [
+        (None, "", "From the stars the detection found in the last {:d} images (the detection backups "
+                   "rms_queue_bkup_*.pickle of the night, else the 'Detected stars' lines of the log).".format(
+                       RECENT_FF_COUNT)),
+        (MARK_OK, "CLEAR", "most of them have {{ge}} {:.0f} % of the stars of tonight's best images (and "
+                           "{{ge}} {:d}), spread over {{ge}} {:.0f} % of the image outside the mask: the rule the "
+                           "automatic calibration uses to pick clear images (clearChunks).".format(
+                               100*AutoCalibration.CLEAR_STARS_SHARE, AutoCalibration.MIN_CLEAR_STARS,
+                               100*AutoCalibration.CLEAR_COVERAGE)),
+        (MARK_CHECK, "HAZY", "hazy or partly cloudy: more stars than cloudy, but fewer than usual tonight or "
+                             "only in part of the image."),
+        (MARK_PROBLEM, "CLOUDY", "fewer stars per image than {:s}: the detection doesn't search those images for "
+                                 "meteors.".format(min_stars)),
+        (MARK_INFO, "NO DATA", "twilight (Sun above {{minus}}{:.0f}{{deg}}: too bright to tell clouds), no image "
+                               "detected for {:d} min, or the detection runs at the end of the night "
+                               "(postprocess_at_end).".format(abs(TWILIGHT_SUN_ALT), SKY_STALE_AGE//60)),
+        (None, "Tonight", "the stars of every image since the capture start, the oldest on the left; a dip is a "
+                          "cloud. FWHM: the median width of the stars (larger: out of focus or haze)."),
+    ]))
+
+    blocks.append(("PIPELINE", [
+        (None, "Capture", "images saved tonight (one per 256 frames) against the number expected since the "
+                          "start, the age of the newest, frames dropped (frame time files in TimeFiles). "
+                          + _ruleTexts("capture")),
+        (None, "Camera", "ping of an IP camera once a minute; camera errors, reconnections and capture restarts "
+                         "from the log. " + _ruleTexts("camera")),
+        (None, "Detection", "images the detection finished and waiting, meteor candidates before the "
+                            "machine-learning filter, fireball clips (FR files). " + _ruleTexts("detection")),
+        (None, "Upload", "files in the upload queue (FILES_TO_UPLOAD.inf), the last upload and failure from the "
+                         "log. " + _ruleTexts("upload")),
+    ]))
+
+    blocks.append(("SYSTEM", [
+        (None, "Disk", "free space of the data folder against the space the capture needs for a night. "
+                       + _ruleTexts("disk")),
+        (None, "Computer", "load of the last minute, memory free, CPU temperature. " + _ruleTexts("computer")),
+        (None, "Clock", "from chrony or systemd on this computer (no time server is asked), once a minute; not "
+                        "shown if neither answers. " + _ruleTexts("clock")),
+        (None, "Last night", "the last finished night in the observation database: images saved/expected, "
+                             "meteors after the machine-learning filter, crashes. " + _ruleTexts("last_night")),
+    ]))
+
+    blocks.append(("LOG", [
+        (None, "Counts", "crashes (Python tracebacks), errors and warnings in the station log since RMS "
+                         "started. " + _ruleTexts("log") + " Below: the last lines of the log, the newest at "
+                         "the bottom, each with the mark of its level."),
+    ]))
+
+    # Where the values of this camera come from
+    if not overview:
+        log = snap['log']
+        rows = [(None, "Night", _shortPath(snap['night_dir']) or "no night folder yet"),
+                (None, "Log", _shortPath(log.path) or "no station log found")]
+        if snap['pid']:
+            rows.append((None, "Process", "PID {:d} (from the {:s})".format(snap['pid'], snap['pid_source'])))
+        if snap.get('config_file'):
+            rows.insert(0, (None, "Config", _shortPath(snap['config_file'])))
+        blocks.append(("THIS CAMERA", rows))
+
+    return blocks
+
+
+def _shortPath(path):
+    """ A path with the home folder as ~, None if there is none. """
+
+    if not path:
+        return None
+
+    home = os.path.expanduser("~")
+    if home and (home != "~") and path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+
+    return path
+
+
+def _withSymbols(word, symbols):
+    """ A word of the help with its symbols ({name}) put in; a word with other braces stays as it is. """
+
+    try:
+        return word.format(**symbols)
+    except (KeyError, IndexError, ValueError):
+        return word
+
+
+def _wrapWords(paint, text, width):
+    """ Wrap a help text to the width, with the symbols ({name}) put in.
+
+    Arguments:
+        paint: [Painter] Colours the text.
+        text: [str] The text.
+        width: [int] Characters per line.
+
+    Return:
+        [list] The lines.
+    """
+
+    symbols = dict(paint.symbols)
+    for mark in MARK_ORDER:
+        symbols[mark] = paint.mark(mark)
+
+    lines = []
+    current = []
+    length = 0
+    # Fill each line with as many words as fit
+    for word in text.split():
+        word = _withSymbols(word, symbols)
+
+        n = visibleLength(word)
+        if (n > width) and ("\033[" not in word):
+            word = paint.sym('ellipsis') + word[-(width - len(paint.sym('ellipsis'))):]
+            n = visibleLength(word)
+
+        if current and (length + 1 + n > width):
+            lines.append(" ".join(current))
+            current, length = [], 0
+
+        length += n + (1 if current else 0)
+        current.append(word)
+
+    if current:
+        lines.append(" ".join(current))
+
+    return lines
+
+
+def renderHelp(snaps, selected, width=80, height=24, paint=None, page=0):
+    """ The help screen: what each line means, the rules of the marks, the thresholds with their config names,
+        where the values come from, and the keys. Long help is cut into pages of the screen height.
+
+    Arguments:
+        snaps: [list] The values of the screen of each camera.
+        selected: [int] The camera shown (its index), None for the overview.
+
+    Keyword arguments:
+        width: [int] Width of the screen. 80 by default.
+        height: [int] Height of the screen. 24 by default.
+        paint: [Painter] Colours the text. None for plain text with Unicode.
+        page: [int] The page shown. 0 by default.
+
+    Return:
+        (lines, pages): [tuple] The lines of the screen and the number of pages.
+    """
+
+    if paint is None:
+        paint = Painter(colour=False)
+
+    snap = snaps[selected if selected is not None else 0]
+    text_width = max(10, width - 3 - LABEL_WIDTH)
+
+    # Pages which fit the screen below the title and above the footer, filled line by line; a block which goes
+    #   over to the next page starts it with its title again, and a block's title is never left at the bottom
+    capacity = max(2, height - 2)
+    pages = [[]]
+    for title, rows in _helpBlocks(snap, selected is None):
+
+        # The block's lines: its rows with the wrapped text under the label
+        lines = []
+        for mark, label, text in rows:
+            wrapped = _wrapWords(paint, text, text_width)
+            lines.append(_row(paint, mark, label, wrapped[0] if wrapped else ""))
+            lines += [_row(paint, None, "", line) for line in wrapped[1:]]
+
+        if len(pages[-1]) + 2 > capacity:
+            pages.append([])
+        pages[-1].append(_sectionRule(paint, title, width))
+
+        for line in lines:
+            if len(pages[-1]) >= capacity:
+                pages.append([_sectionRule(paint, title, width, "continued")])
+            pages[-1].append(line)
+
+    page = max(0, min(page, len(pages) - 1))
+
+    # The title, the page and the footer with the keys
+    left = "RMS  {:s}  help".format(snap['station_id'] if selected is not None else "{:d} cameras".format(
+        len(snaps)))
+    if len(pages) > 1:
+        left += " {:d}/{:d}".format(page + 1, len(pages))
+        footer = " space: next page   any other key: back" if page + 1 < len(pages) else " any key: back"
+    else:
+        footer = " any key: back"
+
+    lines = [_titleBar(paint, left, _titleRight(paint, snap['now'], ""), width)] + pages[page]
+    lines += [""]*max(0, height - 1 - len(lines))
+    lines.append(paint(footer, 'bold'))
+
+    return [fitLine(line, width, paint.sym('ellipsis')) for line in lines[:height]], len(pages)
 
 
 
@@ -2489,7 +3336,7 @@ def quietRefresh(monitors, force_slow=False):
         return [monitor.refresh(force_slow=force_slow) for monitor in monitors]
 
 
-def runLive(configs, interval=REFRESH_INTERVAL, colour=True):
+def runLive(configs, interval=REFRESH_INTERVAL, colour=True, unicode_ok=None):
     """ Show the live screen until q (or Ctrl+C) is pressed.
 
     Arguments:
@@ -2498,13 +3345,18 @@ def runLive(configs, interval=REFRESH_INTERVAL, colour=True):
     Keyword arguments:
         interval: [float] Refresh interval (s). REFRESH_INTERVAL by default.
         colour: [bool] Use colours. True by default.
+        unicode_ok: [bool] Use the Unicode symbols. None to use them if the output can show them.
     """
 
     monitors = [StationMonitor(config) for config in configs]
-    paint = Painter(colour=colour, unicode_ok=_unicodeOutput())
+    paint = Painter(colour=colour, unicode_ok=_unicodeOutput() if unicode_ok is None else unicode_ok)
 
     # One camera shows its details, several start with the overview
     selected = 0 if len(monitors) == 1 else None
+
+    # The help page shown (None for no help), and the number of pages of the help as last drawn
+    help_page = None
+    help_pages = 1
 
     out = sys.stdout
     keys = KeyReader()
@@ -2522,7 +3374,7 @@ def runLive(configs, interval=REFRESH_INTERVAL, colour=True):
 
         while True:
 
-            # Refresh the values every interval, redraw also when the terminal size changes
+            # Refresh the values every interval, redraw also when the terminal size changes or after a key
             size = shutil.get_terminal_size((80, 24))
             mono = time.monotonic()
             if (last_refresh is None) or (mono - last_refresh >= interval):
@@ -2534,10 +3386,13 @@ def runLive(configs, interval=REFRESH_INTERVAL, colour=True):
 
             if redraw:
                 width, height = size.columns, size.lines
-                if selected is None:
+                if help_page is not None:
+                    lines, help_pages = renderHelp(snaps, selected, width, height, paint, page=help_page)
+                elif selected is None:
                     lines = renderOverview(snaps, width, height, paint)
                 else:
-                    lines = renderDetail(snaps[selected], width, height, paint)
+                    camera = (selected + 1, len(monitors)) if len(monitors) > 1 else None
+                    lines = renderDetail(snaps[selected], width, height, paint, camera=camera)
 
                 # Overwrite the screen from the top, clearing each line and the rest of the screen
                 out.write("\033[H" + "".join(line + "\033[K\r\n" for line in lines[:-1]))
@@ -2547,22 +3402,32 @@ def runLive(configs, interval=REFRESH_INTERVAL, colour=True):
                 out.flush()
                 last_size = size
 
-            # Keys: q quits; on a multi-camera station a number shows a camera, 0 the overview
             key = keys.read(0.5)
             if not key:
                 continue
 
             key = key[-1]
+            last_size = None
+
+            # On the help, space shows the next page and any other key goes back
+            if help_page is not None:
+                help_page = help_page + 1 if (key == " ") and (help_page + 1 < help_pages) else None
+                continue
+
+            # q quits, ? or h shows the help
             if key in ("q", "Q"):
                 break
 
+            if key in ("?", "h", "H"):
+                help_page = 0
+                continue
+
+            # On a multi-camera station a number shows a camera, 0 the overview
             if len(monitors) > 1:
                 if key == "0":
                     selected = None
-                    last_size = None
                 elif key.isdigit() and (1 <= int(key) <= len(monitors)):
                     selected = int(key) - 1
-                    last_size = None
 
     # Ctrl+C quits like q
     except KeyboardInterrupt:
@@ -2595,7 +3460,7 @@ def stationConfigs(stations_dir=STATIONS_DIR):
             if os.path.isfile(os.path.join(stations_dir, name, ".config"))]
 
 
-def renderOnce(configs, width=None, height=None, colour=False):
+def renderOnce(configs, width=None, height=None, colour=False, unicode_ok=None):
     """ The screen rendered once as text (e.g. to check it without a terminal).
 
     Arguments:
@@ -2605,6 +3470,7 @@ def renderOnce(configs, width=None, height=None, colour=False):
         width: [int] Width of the screen. The terminal width by default.
         height: [int] Height of the screen. The terminal height by default.
         colour: [bool] Use colours. False by default.
+        unicode_ok: [bool] Use the Unicode symbols. None to use them if the output can show them.
 
     Return:
         [str] The screen.
@@ -2613,7 +3479,7 @@ def renderOnce(configs, width=None, height=None, colour=False):
     size = shutil.get_terminal_size((80, 24))
     width = width or size.columns
     height = height or size.lines
-    paint = Painter(colour=colour, unicode_ok=_unicodeOutput())
+    paint = Painter(colour=colour, unicode_ok=_unicodeOutput() if unicode_ok is None else unicode_ok)
 
     # All the detection backups are read at once
     monitors = [StationMonitor(config) for config in configs]
