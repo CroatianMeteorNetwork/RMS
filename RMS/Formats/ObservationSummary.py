@@ -972,9 +972,10 @@ def getEphemTimesFromCaptureDirectory(config, capture_directory):
 def countKeyStringsInLogs(session_start, config, key_string="Traceback (most recent call last)"):
     """Count the number of occurences of key_string in log files from the current session.
 
-    Scans all log files in the log directory that were modified after the session's
-    start_time (from the observation database) for lines containing 'Traceback
-    (most recent call last)'.
+    Scans the station's log files (log_<stationID>_...) in the log directory that were modified
+    after the session's start_time (from the observation database) for lines containing key_string.
+    The logs of the other tools in the same directory (reprocess_log_..., detection_log_...,
+    checkfit_log_...) are not counted.
 
     Arguments:
         session_start: [datetime] Time object for session start
@@ -997,7 +998,10 @@ def countKeyStringsInLogs(session_start, config, key_string="Traceback (most rec
     log_pattern = "log_{}_".format(config.stationID)
 
     for filename in sorted(os.listdir(log_dir)):
-        if not filename.endswith(".log") or log_pattern not in filename:
+
+        # Only the station's own logs count. The logs of the other tools in the same directory carry the
+        #   same name after their prefix (e.g. reprocess_log_<stationID>_...)
+        if not filename.endswith(".log") or not filename.startswith(log_pattern):
             continue
 
         filepath = os.path.join(log_dir, filename)
