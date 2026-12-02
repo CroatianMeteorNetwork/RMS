@@ -474,7 +474,7 @@ class StarLightCurves(object):
             self.field.refresh(t_next, w, h)
 
 
-    def blockHeader(self, ff_name, platepar_name, offset, t_row_ns, exp_s, seq_first, seq_last):
+    def blockHeader(self, ff_name, platepar_name, offset, t_row_ns, exp_s, seq_first, seq_last, sei=None):
         """ The JSON header of one block's file (saveBlock).
 
         Arguments:
@@ -486,9 +486,26 @@ class StarLightCurves(object):
             exp_s: [float] Exposure of the block's frames [s], nan if unknown.
             seq_first, seq_last: [int] Camera frame_seq of the block's first and last frame, -1 if
                 unknown.
+
+        Keyword arguments:
+            sei: [dict] The block's camera provenance (RMS.SEIBlockMeta fields, or an FF's), None if
+                there is none. With its gains known the header also takes 'again', 'dgain', 'ispdgain'
+                (the block's means) and 'light', 'light_min', 'light_max': exposure [s] times the three
+                gains, from the means and from the block's least and greatest of each. The fluxes are as
+                measured, not scaled: where the exposure or gain is being driven (twilight), a reader
+                divides by 'light' to compare blocks.
         """
 
-        return {'schema_version': SCHEMA_VERSION, 'stationID': self.config.stationID, 'ff': ff_name,
+        gains = {}
+        if sei and (sei.get('again', 0) > 0) and (sei.get('exp_mean', 0) > 0):
+            dg = lambda key: float(sei[key]) if sei.get(key, 0) > 0 else 1.0
+            ag, dgn, ig = float(sei['again']), dg('dgain'), dg('ispdgain')
+            gains = {'again': ag, 'dgain': dgn, 'ispdgain': ig, 'light': float(sei['exp_mean'])*ag*dgn*ig}
+            if (sei.get('again_min', 0) > 0) and (sei.get('exp_min', 0) > 0):
+                gains['light_min'] = float(sei['exp_min'])*float(sei['again_min'])*dg('dgain_min')*dg('ispdgain_min')
+                gains['light_max'] = float(sei['exp_max'])*float(sei['again_max'])*dg('dgain_max')*dg('ispdgain_max')
+
+        header = {'schema_version': SCHEMA_VERSION, 'stationID': self.config.stationID, 'ff': ff_name,
                 'catalog': self.field.catalog_name, 'lim_mag': self.field.lim_mag,
                 'platepar': platepar_name, 'response': self.response_id,
                 'hot_pixels': int(len(self.hot_pixels)), 'gamma': self.config.gamma,
@@ -499,6 +516,9 @@ class StarLightCurves(object):
                     SUB_FRAMES),
                 'offset': offset, 't_row_ns': int(t_row_ns), 'exp_s': float(exp_s),
                 'seq_first': int(seq_first), 'seq_last': int(seq_last)}
+        header.update(gains)
+
+        return header
 
 
     def fitOffset(self, ave_lin, x_mid, y_mid, mag):

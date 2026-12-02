@@ -644,6 +644,10 @@ def recalibratePlateparsForFF(
             # Mark the platepar to indicate that it was automatically recalibrated on an individual FF file
             working_platepar.auto_recalibrated = True
 
+            # The FF the photometric offset was fitted on: a platepar handed on to an FF whose own fit
+            #   failed keeps it, and with it the light the offset is for (NightLight)
+            working_platepar.mag_lev_ff = ff_name
+
             recalibrated_platepars[ff_name] = working_platepar
             prev_platepar = working_platepar
 
@@ -761,6 +765,114 @@ def recalibrateSelectedFF(dir_path, ff_file_names, calstars_data, config, lim_ma
         f.write(out_str)
 
     return recalibrated_platepars
+
+
+# The night's FFs sampled for the light (exposure x gains) its photometric offsets refer to
+LIGHT_REFERENCE_SAMPLES = 60
+
+# Lights within this of the reference are taken as the reference (the gains are rounded in the FF header)
+LIGHT_SAME = 0.01
+
+
+def ffLight(dir_path, ff_name):
+    """ The light an FF block was taken with: exposure [s] times the analog, sensor digital and ISP digital
+        gains, the block's means from the camera's provenance in the FF header (RMS.Formats.FFfits).
+
+    Arguments:
+        dir_path: [str] Directory of the FF file.
+        ff_name: [str] Name of the FF file.
+
+    Return:
+        [float] exposure x gains, or None when the file is not there, is not a FITS file or does not carry
+            them.
+    """
+
+    if not ff_name.endswith('.fits'):
+        return None
+
+    try:
+        from astropy.io import fits
+        head = fits.getheader(os.path.join(dir_path, ff_name), 0)
+        exposure, again = float(head.get('EXPTIME', 0)), float(head.get('AGAIN', 0))
+        if (exposure <= 0) or (again <= 0):
+            return None
+        dgain, ispdgain = float(head.get('DGAIN', 0)), float(head.get('ISPDGAIN', 0))
+        return exposure*again*(dgain if dgain > 0 else 1.0)*(ispdgain if ispdgain > 0 else 1.0)
+
+    except Exception:
+        return None
+
+
+class NightLight(object):
+    def __init__(self, dir_path, ff_names):
+        """ The light (exposure x gains) of a night's FFs against the night's own usual light.
+
+        A camera whose exposure or gain is driven through twilight takes some blocks with less light than
+        the rest of the night. A star's or a meteor's intensity scales with it, so a photometric offset
+        fitted on one block holds for that block only: it is lower by 2.5 log10(usual light/block light)
+        than the one of a block taken with the usual light. magOffset() is that difference, which lets
+        offsets of blocks taken with different light be averaged, and an offset be carried to a block it
+        was not fitted on. Blocks whose FF does not say what they were taken with (other cameras, older
+        files) read 0, which is what was assumed for every block before.
+
+        Arguments:
+            dir_path: [str] Directory of the night's FF files.
+            ff_names: [list] FF files of the night (the CALSTARS ones): LIGHT_REFERENCE_SAMPLES of them,
+                evenly spaced, give the usual light (their median).
+        """
+
+        self.dir_path = dir_path
+        self.cache = {}
+
+        ff_names = sorted(ff_names)
+        step = max(1, len(ff_names)//LIGHT_REFERENCE_SAMPLES)
+        lights = [self.light(ff_name) for ff_name in ff_names[::step]]
+        lights = [light for light in lights if light is not None]
+        self.reference = float(np.median(lights)) if lights else None
+
+
+    def light(self, ff_name):
+        """ The FF's light, None if unknown. """
+
+        if ff_name not in self.cache:
+            self.cache[ff_name] = ffLight(self.dir_path, ff_name)
+
+        return self.cache[ff_name]
+
+
+    def known(self, ff_name):
+        """ Whether the FF says what it was taken with. """
+
+        return (self.reference is not None) and (self.light(ff_name) is not None)
+
+
+    def magOffset(self, ff_name):
+        """ 2.5 log10(usual light/the FF's light) [mag]: what the photometric offset of a block taken with
+            the usual light is above this FF's. 0 when unknown or within LIGHT_SAME of the usual light.
+        """
+
+        if not self.known(ff_name):
+            return 0.0
+
+        ratio = self.reference/self.light(ff_name)
+
+        return 2.5*np.log10(ratio) if abs(ratio - 1.0) > LIGHT_SAME else 0.0
+
+
+    def fittedOn(self, platepar):
+        """ The FF a platepar's photometric offset is for (its mag_lev_ff), None for one that was not
+            fitted on a block of this night: its offset is for the usual light.
+        """
+
+        return getattr(platepar, 'mag_lev_ff', None)
+
+
+    def platepar2Usual(self, platepar):
+        """ What is added to a platepar's photometric offset to have the usual light's [mag]. """
+
+        ff_name = self.fittedOn(platepar)
+
+        return self.magOffset(ff_name) if ff_name is not None else 0.0
 
 
 def recalibrateIndividualFFsAndApplyAstrometry(
@@ -958,6 +1070,13 @@ def recalibrateIndividualFFsAndApplyAstrometry(
 
         ### Average out photometric offsets within the given neighbourhood size ###
 
+        # The offsets are averaged as they would be with the night's usual light, and each FF takes the
+        #   average back at its own light (see NightLight): the neighbours of a block taken while the
+        #   exposure or gain was being driven were taken with another light
+        night_light = NightLight(dir_path, calstars_ffs)
+        for ff_name_tmp in recalibrated_platepars:
+            recalibrated_platepars[ff_name_tmp].light_mag_offset = float(night_light.magOffset(ff_name_tmp))
+
         # Go through the list of FF files with detections
         for meteor_entry in meteor_list:
 
@@ -997,9 +1116,16 @@ def recalibrateIndividualFFsAndApplyAstrometry(
                 # plain mean it would poison the zero-point (and thus the meteor
                 # magnitudes) of every neighbouring frame. NaN frames instead RECEIVE the
                 # neighbourhood estimate.
-                valid = [(mt, st) for mt, st in
-                         zip(photom_offset_tmp_list, photom_offset_std_tmp_list)
-                         if np.isfinite(mt) and np.isfinite(st)]
+                # A neighbour that does not say what light it was taken with is left out where the others
+                # were taken with another light than the night's usual one: it probably was as well
+                pps = [recalibrated_platepars[ff_name_tmp] for ff_name_tmp in neighboring_ffs]
+                lights_differ = any(night_light.magOffset(ff_name_tmp) != 0 for ff_name_tmp in neighboring_ffs) \
+                    or any(night_light.platepar2Usual(pp_tmp) != 0 for pp_tmp in pps)
+                light_known = lambda ff_name_tmp: (ff_name_tmp is None) or night_light.known(ff_name_tmp)
+                valid = [(mt + night_light.platepar2Usual(pp_tmp), st) for mt, st, pp_tmp in
+                         zip(photom_offset_tmp_list, photom_offset_std_tmp_list, pps)
+                         if np.isfinite(mt) and np.isfinite(st)
+                         and (light_known(night_light.fittedOn(pp_tmp)) or not lights_differ)]
 
                 if len(valid):
 
@@ -1015,7 +1141,11 @@ def recalibrateIndividualFFsAndApplyAstrometry(
                     # Assign the new photometric offset and standard deviation to all FFs
                     # used for computation
                     for ff_name_tmp in neighboring_ffs:
-                        recalibrated_platepars[ff_name_tmp].mag_lev = photom_offset_new
+                        if lights_differ and not night_light.known(ff_name_tmp):
+                            continue
+                        recalibrated_platepars[ff_name_tmp].mag_lev = float(
+                            photom_offset_new - night_light.magOffset(ff_name_tmp))
+                        recalibrated_platepars[ff_name_tmp].mag_lev_ff = ff_name_tmp
                         recalibrated_platepars[ff_name_tmp].mag_lev_stddev = photom_offset_std_new
 
                 else:
@@ -1050,6 +1180,15 @@ def recalibrateIndividualFFsAndApplyAstrometry(
             else:
                 log.info('Could not find a recalibrated platepar for: {:s}, using default platepar.'.format(ff_name))
                 working_platepar = platepar
+
+            # The photometric offset is for the light of the block it was fitted on (the default platepar's:
+            #   the night's usual light); the meteor's block may have been taken with another (NightLight)
+            light_diff = night_light.magOffset(ff_name) - night_light.platepar2Usual(working_platepar)
+            if light_diff != 0:
+                working_platepar = copy.deepcopy(working_platepar)
+                working_platepar.mag_lev = float(working_platepar.mag_lev - light_diff)
+                log.info('    Photometric offset {:+.2f} mag for the light of the block ({:.2f} of the night\'s usual)'.format(
+                    -light_diff, 10**(-0.4*night_light.magOffset(ff_name))))
 
             # Apply the recalibrated platepar to meteor centroids
             meteor_picks = applyPlateparToCentroids(

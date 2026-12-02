@@ -14,7 +14,7 @@ log = getLogger("rmslogger")
 
 # Sun altitude (in degrees) that defines the switch point.
 # Negative numbers mean the Sun is below the horizon.
-SWITCH_HORIZON_DEG = "-9"  # Used for continuous capture mode switching
+SWITCH_HORIZON_DEG = "-6"  # Used for continuous capture mode switching (was -9 until 2026-12-02: trial, the cameras' exposure is driven through twilight by podcontrol)
 CAPTURE_HORIZON_DEG = "-5:26"  # Used for standard capture start/stop (matches CaptureDuration.py)
 
 # Buffer time (seconds) to account for capture pipeline shutdown inertia.
@@ -82,7 +82,7 @@ def captureModeSwitcher(config, daytime_mode, camera_mode_switch_trigger, stop_e
             o.long = str(config.longitude)
             o.elevation = config.elevation
 
-            # The Sun should be about 9 degrees below the horizon when the capture modes switch
+            # The Sun is SWITCH_HORIZON_DEG below the horizon when the capture modes switch
             o.horizon = SWITCH_HORIZON_DEG
 
             # Set the current time
@@ -196,7 +196,7 @@ def lastNightToDaySwitch(config, whenUtc=None):
         whenUtc = RmsDateTime.utcnow()
 
     # Use different horizon based on capture mode:
-    # - Continuous capture: mode switches at -9 degrees
+    # - Continuous capture: mode switches at SWITCH_HORIZON_DEG
     # - Standard capture: capture ends at -5:26 degrees
     if config.continuous_capture:
         horizon = SWITCH_HORIZON_DEG

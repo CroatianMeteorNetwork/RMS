@@ -9,7 +9,7 @@ import os
 from RMS.Misc import RmsDateTime
 
 
-SWITCH_HORIZON_DEG = "-9"  # Used for continuous capture mode switching
+SWITCH_HORIZON_DEG = "-6"  # Used for continuous capture mode switching (was -9 until 2026-12-02: trial, the cameras' exposure is driven through twilight by podcontrol)
 CAPTURE_HORIZON_DEG = "-5:26"  # Used for standard capture start/stop (matches CaptureDuration.py)
 
 def captureDuration(lat, lon, elevation, current_time=None, continuous_capture=None, sun_angle=None,  max_hours=23):
@@ -29,7 +29,7 @@ def captureDuration(lat, lon, elevation, current_time=None, continuous_capture=N
             than this, the duration is set to this value. 23 by default, to give enough time for the
             rest of the processing.
         continuous_capture: [bool] If False the sun rise angle is set to -5:26 degrees below the horizon.
-                                   If True the sun rise angle is set to -9 degrees
+                                   If True the sun rise angle is SWITCH_HORIZON_DEG
                                    If None then the value in sun_angle is used
         sun_angle: [str] Sun angle in deg:min below the horizon. Default -5:26 degrees below the horizon
 

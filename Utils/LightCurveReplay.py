@@ -725,7 +725,7 @@ def compressorRun(args):
         h_lc = json.loads(str(d['header']))
         h_direct = json.loads(json.dumps(direct.blockHeader(os.path.basename(ff_path), config.platepar_name,
                                          res['offset'], meta['t_row_ns'], meta['exp_mean'],
-                                         meta['seq_first'], meta['seq_last'])))
+                                         meta['seq_first'], meta['seq_last'], sei=meta)))
         if h_lc != h_direct:
             diff.append('header')
 

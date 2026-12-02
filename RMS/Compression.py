@@ -692,7 +692,7 @@ class Compressor(multiprocessing.Process):
                     header = light_curves.blockHeader(filename, self.config.platepar_name,
                         lc_res['offset'], max(sm.get('t_row_ns', 0), 0),
                         sm['exp_mean'] if sm.get('exp_mean', 0) > 0 else float('nan'),
-                        sm.get('seq_first', -1), sm.get('seq_last', -1))
+                        sm.get('seq_first', -1), sm.get('seq_last', -1), sei=seiMeta)
                     saveBlock(os.path.join(self.data_dir, "LC_" + filename_millis + ".npz"), lc_res,
                         t_frames, header)
                     t_save = time.time() - t_lc_save
