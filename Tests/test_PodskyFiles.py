@@ -129,3 +129,53 @@ def test_no_manifest_in_the_time_range_is_said_in_the_archive(tmp_path):
         note = json.loads(tar.extractfile("FramesFiles/" + os.path.basename(PodskyFiles.notePath(mp4))).read()
                           .decode())
     assert note["present"] is False and "no manifest" in note["reason"]
+
+
+def _makeNight(state_dir, night="20261129", t_first=T_END + 900, t_last=T_END + 40000):
+    """ A night of podsky's files with its manifest: the camera's night map alone. """
+
+    night_dir = os.path.join(str(state_dir), "nights", night)
+    os.makedirs(night_dir)
+
+    content = b"night maps"*500
+    with open(os.path.join(night_dir, STATION + ".sky"), "wb") as f:
+        f.write(content)
+    with open(os.path.join(night_dir, "maps.bin"), "wb") as f:           # the pod's own record: not listed
+        f.write(b"pod")
+
+    with open(os.path.join(night_dir, STATION + ".night.json"), "w") as f:
+        json.dump({"layout": 1, "station": STATION, "night": night, "podsky": "0.1.0",
+                   "files": [{"name": STATION + ".sky", "kind": "product", "bytes": len(content),
+                              "sha256": hashlib.sha256(content).hexdigest()}],
+                   "health": {"records": 3, "missing": 0, "t_first": t_first, "t_last": t_last}}, f)
+
+    return night_dir
+
+
+def test_the_nights_timelapse_takes_the_nights_files_and_not_the_days(tmp_path):
+    state = tmp_path/"state"
+    _makeDay(state)
+    _makeNight(state)
+
+    # The night that follows the day: 2026-11-29 23:45:00 to 2026-11-30 11:00:00 UTC
+    night_video = STATION + "_20261129-234500_to_20261130-110000_frames_timelapse.mp4"
+    files, note = PodskyFiles.podskyFilesForTimelapse(str(state), STATION, "/x/" + night_video)
+
+    assert [name for _, name in files] == ["podsky/nights/20261129/" + STATION + ".night.json",
+                                           "podsky/nights/20261129/" + STATION + ".sky"]
+    assert note["present"] and note["days"] == [] and [n["night"] for n in note["nights"]] == ["20261129"]
+    assert note["nights"][0]["files"][0]["path"] == "podsky/nights/20261129/" + STATION + ".sky"
+    assert "the night of 20261129" in PodskyFiles.describe(note)
+
+    # The day's timelapse takes the day's alone
+    files, note = PodskyFiles.podskyFilesForTimelapse(str(state), STATION, "/x/" + VIDEO)
+    assert all(name.startswith("podsky/20261129/") for _, name in files) and len(files) == 4
+    assert note["nights"] == [] and [d["day"] for d in note["days"]] == ["20261129"]
+
+
+def test_a_state_directory_with_nights_alone_is_read(tmp_path):
+    state = tmp_path/"state"
+    _makeNight(state)
+    night_video = STATION + "_20261129-234500_to_20261130-110000_frames_timelapse.mp4"
+    files, note = PodskyFiles.podskyFilesForTimelapse(str(state), STATION, "/x/" + night_video)
+    assert note["present"] and len(files) == 2

@@ -11,6 +11,10 @@ listed file against its size and checksum, and returns the files to put in the a
 that says what was put in and what was not, and why. The note goes into the archive too, so the archive
 says for itself whether it carries podsky's files.
 
+A camera's night has the same under <state>/nights/<YYYYMMDD>/<ID>.night.json (the night named by its evening's
+date): the pod's night map on the camera's blocks, <ID>.sky. It goes into the archive of the night's timelapse
+under podsky/nights/<night>/, and the note lists it under "nights".
+
 Nothing of podsky is imported: a manifest is JSON.
 """
 
@@ -28,8 +32,8 @@ from RMS.Logger import getLogger
 log = getLogger("rmslogger")
 
 
-# Layout of the note written into the archive
-NOTE_LAYOUT = 1
+# Layout of the note written into the archive (2: "nights" beside "days")
+NOTE_LAYOUT = 2
 
 # The note's file name ends with this, in place of the timelapse's frames_timelapse.mp4
 NOTE_SUFFIX = "podsky.json"
@@ -39,6 +43,11 @@ MANIFEST_SUFFIX = ".day.json"
 
 # Directory of podsky's files inside the archive, under the archive's top directory
 ARCHIVE_DIR = "podsky"
+
+# What podsky keeps per camera: (the note's list, the state directory's subdirectory, the manifest's suffix, the
+#   key of the directory's name in the note's entry, the directories under ARCHIVE_DIR in the archive)
+KINDS = [("days", "days", MANIFEST_SUFFIX, "day", []),
+         ("nights", "nights", ".night.json", "night", ["nights"])]
 
 _RANGE_RE = re.compile(r"_(\d{8}-\d{6})_to_(\d{8}-\d{6})_")
 
@@ -109,15 +118,16 @@ def _candidateDays(t_start, t_end):
     return [(first + datetime.timedelta(days=i)).strftime("%Y%m%d") for i in range((last - first).days + 1)]
 
 
-def _checkDay(day_dir, day, manifest_name, manifest):
+def _checkDay(day_dir, day, manifest_name, manifest, key="day", archive_sub=()):
     """ Check a manifest's files. Returns (files, entry): the (path, name in the archive) pairs of the
-    manifest and of the files that are there and whole, and the note's entry for the day.
+    manifest and of the files that are there and whole, and the note's entry for the day (or the night:
+    key is the entry's key for the directory's name, archive_sub the directories above it in the archive).
     """
 
-    in_archive = lambda name: "/".join([ARCHIVE_DIR, day, name])
+    in_archive = lambda name: "/".join([ARCHIVE_DIR] + list(archive_sub) + [day, name])
 
     files = [(os.path.join(day_dir, manifest_name), in_archive(manifest_name))]
-    entry = {"day": day, "manifest": in_archive(manifest_name), "podsky": manifest.get("podsky"),
+    entry = {key: day, "manifest": in_archive(manifest_name), "podsky": manifest.get("podsky"),
              "health": manifest.get("health"), "files": [], "left_out": []}
 
     for listed in manifest.get("files", []):
@@ -166,11 +176,11 @@ def podskyFilesForTimelapse(state_dir, station_id, video_path):
     """
 
     state_dir = os.path.expanduser(state_dir) if state_dir else state_dir
-    if (not state_dir) or (not os.path.isdir(os.path.join(state_dir, "days"))):
+    if (not state_dir) or (not any(os.path.isdir(os.path.join(state_dir, kind[1])) for kind in KINDS)):
         return None, None
 
     note = {"layout": NOTE_LAYOUT, "station": station_id, "video": os.path.basename(video_path),
-            "present": False, "days": []}
+            "present": False, "days": [], "nights": []}
 
     time_range = timelapseTimeRange(video_path)
     if time_range is None:
@@ -182,34 +192,37 @@ def podskyFilesForTimelapse(state_dir, station_id, video_path):
 
     files = []
     unreadable = []
-    manifest_name = station_id + MANIFEST_SUFFIX
 
-    for day in _candidateDays(t_start, t_end):
+    for note_list, sub_dir, suffix, key, archive_sub in KINDS:
 
-        day_dir = os.path.join(state_dir, "days", day)
-        manifest_path = os.path.join(day_dir, manifest_name)
-        if not os.path.isfile(manifest_path):
-            continue
+        manifest_name = station_id + suffix
 
-        try:
-            with open(manifest_path) as f:
-                manifest = json.load(f)
-            health = manifest.get("health") or {}
-            first, last = health.get("t_first"), health.get("t_last")
+        for day in _candidateDays(t_start, t_end):
 
-        except (IOError, OSError, ValueError, AttributeError):
-            unreadable.append(day)
-            continue
+            day_dir = os.path.join(state_dir, sub_dir, day)
+            manifest_path = os.path.join(day_dir, manifest_name)
+            if not os.path.isfile(manifest_path):
+                continue
 
-        # The day's maps have to fall in the timelapse's time range
-        if (first is None) or (last is None) or (last < t_start) or (first > t_end):
-            continue
+            try:
+                with open(manifest_path) as f:
+                    manifest = json.load(f)
+                health = manifest.get("health") or {}
+                first, last = health.get("t_first"), health.get("t_last")
 
-        day_files, entry = _checkDay(day_dir, day, manifest_name, manifest)
-        files += day_files
-        note["days"].append(entry)
+            except (IOError, OSError, ValueError, AttributeError):
+                unreadable.append(day if sub_dir == "days" else "/".join([sub_dir, day]))
+                continue
 
-    note["present"] = len(note["days"]) > 0
+            # The maps have to fall in the timelapse's time range
+            if (first is None) or (last is None) or (last < t_start) or (first > t_end):
+                continue
+
+            day_files, entry = _checkDay(day_dir, day, manifest_name, manifest, key=key, archive_sub=archive_sub)
+            files += day_files
+            note[note_list].append(entry)
+
+    note["present"] = (len(note["days"]) + len(note["nights"])) > 0
 
     if unreadable:
         note["unreadable_manifests"] = unreadable
@@ -244,12 +257,13 @@ def describe(note):
     if not note["present"]:
         return "no podsky files: {}".format(note.get("reason", ""))
 
-    n_files = sum(len(d["files"]) for d in note["days"])
-    n_bytes = sum(f["bytes"] for d in note["days"] for f in d["files"])
-    left_out = ["{} ({})".format(f["name"], f["why"]) for d in note["days"] for f in d["left_out"]]
+    entries = note["days"] + note.get("nights", [])
+    n_files = sum(len(d["files"]) for d in entries)
+    n_bytes = sum(f["bytes"] for d in entries for f in d["files"])
+    left_out = ["{} ({})".format(f["name"], f["why"]) for d in entries for f in d["left_out"]]
 
-    line = "podsky files of {}: {:d} files, {:.0f} MB".format(", ".join(d["day"] for d in note["days"]), n_files,
-                                                              n_bytes/1e6)
+    names = [d["day"] for d in note["days"]] + ["the night of " + d["night"] for d in note.get("nights", [])]
+    line = "podsky files of {}: {:d} files, {:.0f} MB".format(", ".join(names), n_files, n_bytes/1e6)
     if left_out:
         line += "; left out: " + ", ".join(left_out)
 
