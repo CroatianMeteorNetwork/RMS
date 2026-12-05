@@ -218,6 +218,12 @@ def podskyFilesForTimelapse(state_dir, station_id, video_path):
             if (first is None) or (last is None) or (last < t_start) or (first > t_end):
                 continue
 
+            # A night's range is the pod's, the same for every camera, and the cameras switch one after
+            #   another: it reaches a minute or so into this camera's day on either side. The night belongs
+            #   to the timelapse that holds its middle, so a day's timelapse never takes one
+            if (sub_dir == "nights") and not (t_start <= 0.5*(first + last) <= t_end):
+                continue
+
             day_files, entry = _checkDay(day_dir, day, manifest_name, manifest, key=key, archive_sub=archive_sub)
             files += day_files
             note[note_list].append(entry)

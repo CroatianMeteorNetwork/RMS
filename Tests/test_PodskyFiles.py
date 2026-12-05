@@ -179,3 +179,21 @@ def test_a_state_directory_with_nights_alone_is_read(tmp_path):
     night_video = STATION + "_20261129-234500_to_20261130-110000_frames_timelapse.mp4"
     files, note = PodskyFiles.podskyFilesForTimelapse(str(state), STATION, "/x/" + night_video)
     assert note["present"] and len(files) == 2
+
+
+def test_a_night_that_reaches_into_the_cameras_day_stays_with_the_nights_timelapse(tmp_path):
+    # The night's range is the pod's: the cameras switch one after another, so it runs past this camera's
+    #   switch to day at one end and starts before its switch to night at the other
+    state = tmp_path/"state"
+    _makeDay(state)
+    _makeNight(state, night="20261128", t_first=T_START - 46700, t_last=T_START + 41)
+    _makeNight(state, night="20261129", t_first=T_END - 54, t_last=T_END + 46700)
+
+    files, note = PodskyFiles.podskyFilesForTimelapse(str(state), STATION, "/x/" + VIDEO)
+    assert note["nights"] == [] and [d["day"] for d in note["days"]] == ["20261129"]
+    assert all(name.startswith("podsky/20261129/") for _, name in files)
+
+    # Each night goes to the timelapse of its own night, whose range it also overruns
+    night_video = STATION + "_20261129-234500_to_20261130-110000_frames_timelapse.mp4"
+    files, note = PodskyFiles.podskyFilesForTimelapse(str(state), STATION, "/x/" + night_video)
+    assert [n["night"] for n in note["nights"]] == ["20261129"] and note["days"] == []
