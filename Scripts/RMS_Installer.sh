@@ -31,7 +31,7 @@ sudo apt-get -y upgrade
 # Install all required packages
 sudo apt-get install -y \
     git wget zip openssh-server \
-    python3 python3-dev python3-pip python3-tk python3-pil \
+    python3 python3-dev python3-pip python3-tk python3-pil python3-pil.imagetk \
     mplayer \
     socat chrony \
     imagemagick ffmpeg \
