@@ -760,11 +760,6 @@ class Config:
         self.timelapse_generate_captured = True
         self.timelapse_generate_from_frames = True
 
-        # Render the transparency demo video (stills side-by-side with the
-        # transparency overlay and per-star evidence markers) during morning
-        # processing. Kept on station, never uploaded.
-        self.transparency_demo_video = True
-
         # Concurrent flux stages allowed per MACHINE, across every station on it.
         # Co-located cameras share a sunrise, so their night processing reaches its
         # heavy phase together, and that phase's cost is set by the night's star
@@ -2125,9 +2120,6 @@ def parseTimelapse(config, parser):
 
     if parser.has_option(section, "timelapse_generate_from_frames"):
         config.timelapse_generate_from_frames = parser.getboolean(section, "timelapse_generate_from_frames")
-
-    if parser.has_option(section, "transparency_demo_video"):
-        config.transparency_demo_video = parser.getboolean(section, "transparency_demo_video")
 
     if parser.has_option(section, "timelapse_frames_crf"):
         config.timelapse_frames_crf = parser.getint(section, "timelapse_frames_crf")

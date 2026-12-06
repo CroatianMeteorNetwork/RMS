@@ -205,13 +205,13 @@ def sampleStillsForNight(config, image_blocks, night_dir):
                 knots.append((FFfile.filenameToDatetime(ff_name), pp))
         knots.sort(key=lambda kv: kv[0])
 
-    # Static fallback, same rationale as the scoring pass and the demo
-    # renderer: on nights too starved to recalibrate, pixel-level positions
-    # from the nightly platepar are plenty for stills membership - and those
-    # are exactly the nights whose transparency evidence is most valuable.
-    # Without this the whole chain died here: scoring and both maps fell back
-    # fine, but no sidecar meant no demo video (observed fleet-wide on
-    # overcast nights). Provenance travels in the sidecar header.
+    # Static fallback, same rationale as the scoring pass: on nights too
+    # starved to recalibrate, pixel-level positions from the nightly platepar
+    # are plenty for stills membership - and those are exactly the nights
+    # whose transparency evidence is most valuable. Without this the whole
+    # chain died here: scoring and both maps fell back fine, but there was no
+    # sidecar (observed fleet-wide on overcast nights). Provenance travels in
+    # the sidecar header.
     pp_source = "recalibrated"
     if not knots:
         from RMS.Formats.Platepar import findBestPlatepar

@@ -149,8 +149,7 @@ def computeTreeSeries(config, night_dir, header, frames, stars, calibration=None
             the TransparencyMap schema, plus the LEAF channel - each leaf's
             anchor star id and its per-frame posterior-mode dm. The cells are
             the consumer product; the leaves are the estimator's native
-            resolution (rendered by the demo video, and the basis of any
-            future finer-grained consumer). None if the product predates
+            resolution (the basis of any future finer-grained consumer). None if the product predates
             schema v4.
     """
 

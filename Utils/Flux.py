@@ -1695,7 +1695,7 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
         # fuses the instantaneous stills detections into its evidence (the
         # 10 s maxpixel window alone under-reads thin fast cloud - measured
         # on the A6 parity lab). The frames step later reuses this sidecar
-        # for the demo video instead of re-sampling. Guarded - never blocks.
+        # instead of re-sampling. Guarded - never blocks.
         try:
             import datetime as _dt
             from Utils.GenerateTimelapse import listImageBlocksBefore
@@ -1766,28 +1766,6 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
             computeAndSaveTreeMap(config, dir_path)
         except Exception as e:
             log.warning("Could not compute the tree transparency map: {}".format(e))
-
-        # Render the demo video HERE, where its prerequisites provably exist:
-        # the map was just written, the sidecar was sampled above, and the
-        # stills are still on disk (the sampler read them moments ago). The
-        # frames-step call in Reprocess remains as a fallback but its timing
-        # relative to scoring varies by capture mode - on continuous stations
-        # it can run before the map exists and skip silently (observed: no
-        # station videos while every prerequisite passed individually).
-        # generateDemoVideo is idempotent, so double invocation is harmless.
-        if getattr(config, "transparency_demo_video", False):
-            try:
-                from Utils.StillsSampler import sidecarFileName as _scName
-                _sc = os.path.join(dir_path, _scName(
-                    os.path.basename(os.path.normpath(dir_path))))
-                if os.path.isfile(_sc):
-                    from Utils.TransparencyDemoVideo import generateDemoVideo
-                    _v = generateDemoVideo(config, dir_path, _sc)
-                    if _v:
-                        log.info("Transparency demo video: {:s}".format(
-                            os.path.basename(_v)))
-            except Exception as e:
-                log.warning("Transparency demo video failed: {}".format(e))
 
         # Fold the night into the trailing per-star calibration (measured
         # rates/baselines per star per channel + the nightly extinction slope)
@@ -5289,7 +5267,7 @@ def prepareFluxFiles(config, dir_path, ftpdetectinfo_path, mask=None, platepar=N
     #
     # Held under the machine-wide flux slot gate: everything expensive in the night's
     # processing lives below this call - the dense per-frame scoring, the stills
-    # sampler, the transparency map, the tree estimator and the demo video - and
+    # sampler, the transparency map and the tree estimator - and
     # co-located stations reach it within minutes of each other because they share a
     # sunrise. Their peaks are set by star-record count, not camera resolution, so they
     # do not shrink with the hardware and six of them coinciding is what OOM-kills a
