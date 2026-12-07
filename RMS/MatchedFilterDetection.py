@@ -6639,6 +6639,12 @@ LIVE_MEASURE_MARGIN_BLOCKS = 2
 #   middle of it (see LiveMatchedFilterRunner): the tracks of the last published piece are matched there
 LIVE_RESUME_BLOCKS = 2
 
+# The sky quality of an input processed live is made again when a block which is searched (with the chunk after
+#   it) or a piece which is published ends more than this many blocks after the chunks it was made from (see
+#   updateSky): it takes a few seconds, so it is not made with every read, and the clouded regions of the blocks
+#   after its chunks are those of its last chunk
+LIVE_SKY_LAG_BLOCKS = 1
+
 # Usual length of an input (s): a pixel is persistent in a fraction of the runs of the whole input (see
 #   removePersistent), which an input still being written doesn't have yet
 LIVE_INPUT_SECONDS = 600.0
@@ -6774,13 +6780,14 @@ class LiveMatchedFilterRunner(object):
         start_frame = int(start_frame)
         self.first_block = max(start_frame//self.n_block - LIVE_RESUME_BLOCKS, 0) if start_frame else 0
 
-        # The frames read so far, the stars of their whole chunks, and the sky quality from them (made once per
-        #   piece, from the chunks done so far, see updateSky)
+        # The frames read so far, the stars of their whole chunks, and the sky quality from them (made again when it
+        #   is needed, from the chunks done so far, see updateSky), with the end of its chunks
         self.frames_end = self.first_block*self.n_block
         self.star_list, self.star_firsts = [], []
         self.done_chunks = self.frames_end//img_handle.chunk_frames
         self.sky_map = None
         self.sky_chunks = None
+        self.sky_end = 0
 
         # The star catalog and the recalibrated platepar of the sky quality, kept from its first time (see
         #   SkyQualityMap)
@@ -6900,7 +6907,7 @@ class LiveMatchedFilterRunner(object):
 
     def updateStars(self, end):
         """ Extract the stars of the new whole chunks of the frames read (all chunks at the end of the input). The
-            sky quality is made from the first stars, and then once per piece (see updateSky).
+            sky quality is made from the first stars, and then when it is needed (see updateSky).
 
         Arguments:
             end: [int] The frame after the last frame read.
@@ -6926,11 +6933,20 @@ class LiveMatchedFilterRunner(object):
             self.updateSky()
 
 
-    def updateSky(self):
+    def updateSky(self, end=None):
         """ The sky quality from all stars so far, as for a segment of an input (see detectMatchedFilterSegments),
-            if there are stars of new chunks since it was made. It takes a few seconds, so it is made once per
-            piece (see publish), not with every read. """
+            if there are stars of new chunks since it was made. It takes a few seconds, so it is not made with
+            every read: only when it is needed for frames more than LIVE_SKY_LAG_BLOCKS blocks after the chunks
+            it was made from.
 
+        Keyword arguments:
+            end: [int] The end of the frames for which the sky quality is needed. None by default (it is made if
+                there are new chunks).
+        """
+
+        if (end is not None) and (self.sky_map is not None) \
+                and (end <= self.sky_end + LIVE_SKY_LAG_BLOCKS*self.n_block):
+            return
         if (not self.star_list) or (self.sky_chunks == self.done_chunks):
             return
 
@@ -6940,7 +6956,10 @@ class LiveMatchedFilterRunner(object):
                                   frame_range=(self.first_block*self.n_block, self.frames_end), update=False,
                                   calibration=self.sky_calibration)
         self.sky_chunks = self.done_chunks
+        self.sky_end = self.done_chunks*self.img_handle.chunk_frames
         self.timing['sky'] += time() - t1
+        if self.detector is not None:
+            self.detector.sky_map = self.sky_map
 
 
     def searchBlocks(self):
@@ -7029,6 +7048,10 @@ class LiveMatchedFilterRunner(object):
         #   hits of every block are kept for the pieces
         while (self.searched < self.smoothed) and ((self.searched + 1 < self.smoothed) or self.finished):
             k = self.searched
+
+            # The clouded regions of the block (and of the chunk after it) from a recent sky quality
+            self.updateSky(end=det.block_ends[k] + self.img_handle.chunk_frames)
+
             t1 = time()
             self.block_hits[k] = det.searchBlockAt(k)
             self.timing['search'] += time() - t1
@@ -7135,10 +7158,6 @@ class LiveMatchedFilterRunner(object):
         if not self.ready():
             return None
 
-        # The sky quality from the stars so far, once per piece
-        self.updateSky()
-        self.detector.sky_map = self.sky_map
-
         t0 = time()
         config, n_block = self.config, self.n_block
         det = self.detector
@@ -7146,6 +7165,12 @@ class LiveMatchedFilterRunner(object):
         end = min(self.pieceEnd(), self.searchedEnd())
         if self.finished and (self.searchedEnd() - end < n_block):
             end = self.searchedEnd()
+
+        # The sky quality of the piece and the blocks after it (from the stars so far, if it was made from chunks
+        #   which end too early, see updateSky)
+        self.updateSky(end=(min(self.searchedEnd(), end + LIVE_LOOKAHEAD_BLOCKS*n_block)
+                            + self.img_handle.chunk_frames))
+        self.detector.sky_map = self.sky_map
 
         # The window of the piece: the blocks before it, its blocks and LIVE_LOOKAHEAD_BLOCKS blocks after it (the
         #   tracks of the previous piece which continue in this one are matched in the frames which both windows
