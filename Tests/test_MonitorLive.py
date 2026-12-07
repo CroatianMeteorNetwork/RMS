@@ -1,0 +1,353 @@
+"""
+Tests of the live processing of the monitor (RMS.MonitorProcessFrameInterface, monitor_live): a file which is still
+being recorded is followed by a live worker and published in pieces, each in its own results directory with the
+recalibrated platepars written last, every piece once (also after a restart or when the file grows again after its
+end); the monitor continues the files whose live processing stopped, and doesn't take the results of the pieces
+for files; the night report joins the pieces of a track into one detection.
+"""
+
+import json
+import os
+import re
+import shutil
+import time
+
+import numpy as np
+import pytest
+
+import RMS.ConfigReader as cr
+import RMS.MonitorProcessFrameInterface as mpfi
+from RMS.Formats import FTPdetectinfo
+from RMS.Formats.FFfile import constructFFName, filenameToDatetime
+from RMS.MonitorNightReport import joinLinkedTracks, pieceLinks, readDoneFlag
+
+from Tests.test_VidLive import SlowWriter, recording, writeFrames
+
+
+def liveConfig(tmp_path, end_wait=1.0, piece_frames=1024):
+    """ A config file for live processing (from the config template), and its path. """
+
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.config')) as f:
+        text = f.read()
+
+    values = {'monitor_live': 'true', 'monitor_live_end_wait': str(end_wait),
+              'monitor_live_piece_frames': str(piece_frames), 'mf_enable': 'true', 'mf_replace_detection': 'true',
+              'mf_gpu': 'off', 'monitor_save_images': 'false', 'monitor_auto_calibration': 'false'}
+    for key, value in values.items():
+        text = re.sub(r'^' + key + r':.*$', '{}: {}'.format(key, value), text, flags=re.M)
+
+    path = str(tmp_path/'live.config')
+    with open(path, 'w') as f:
+        f.write(text)
+
+    return path
+
+
+def test_live_capable():
+
+    config = cr.Config()
+    config.monitor_live = config.mf_enable = config.mf_replace_detection = True
+    assert mpfi.liveCapable(config, 'vid')
+    assert mpfi.liveCapable(config, 'VID')
+
+    # Only .vid files, and only with the matched filter replacing the normal detection
+    assert not mpfi.liveCapable(config, 'mkv')
+    config.mf_replace_detection = False
+    assert not mpfi.liveCapable(config, 'vid')
+
+    # Off by default
+    assert not mpfi.liveCapable(cr.Config(), 'vid')
+
+
+def test_live_files(tmp_path):
+    output_dir = str(tmp_path/'out')
+    config = cr.Config()
+    config.monitor_live = config.mf_enable = config.mf_replace_detection = True
+
+    def resultsDir(uid, state, done=False):
+        path = os.path.join(output_dir, '2026', '202612', '20261207', uid)
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, mpfi.LIVE_STATE_NAME), 'w') as f:
+            json.dump(state, f)
+        if done:
+            with open(os.path.join(path, 'done.flag'), 'w') as f:
+                json.dump({'night': 'n'}, f)
+        return path
+
+    stopped = resultsDir('a', {'finished': False, 'pieces': []})
+    ended = resultsDir('b', {'finished': True, 'size_bytes': 100}, done=True)
+    live = mpfi.LiveFiles(output_dir, config, 'vid')
+    for path in (stopped, ended):
+        live.note(path, os.listdir(path))
+    live.note(str(tmp_path), [])
+
+    # A file whose live processing stopped is continued whatever its size, a file which ended only if it grew
+    input_b = str(tmp_path/'b.vid')
+    with open(input_b, 'wb') as f:
+        f.write(bytes(100))
+    assert live.continues('a', str(tmp_path/'a.vid'))
+    assert not live.continues('b', input_b)
+    with open(input_b, 'ab') as f:
+        f.write(bytes(10))
+    assert live.continues('b', input_b)
+    assert not live.continues('c', input_b)
+
+    # After its worker, the state of a file is read again
+    resultsDir('a', {'finished': True, 'size_bytes': 5}, done=True)
+    live.finished('a')
+    assert 'a' not in live.unfinished and (live.ended['a'] == 5)
+
+    # Nothing is continued without live processing
+    assert not mpfi.LiveFiles(output_dir, cr.Config(), 'vid').continues('a', str(tmp_path/'a.vid'))
+
+
+def test_live_busy(tmp_path):
+    old, new = str(tmp_path/'old.vid'), str(tmp_path/'new.vid')
+    for path, mtime in ((old, 1000.0), (new, 2000.0)):
+        with open(path, 'wb') as f:
+            f.write(b'x')
+        os.utime(path, (mtime, mtime))
+
+    # A newer file gets a live worker while the older one ends, not the other way round
+    assert not mpfi.liveBusy(new, [old])
+    assert mpfi.liveBusy(old, [new])
+    assert mpfi.liveBusy(new, [new])
+    assert not mpfi.liveBusy(new, [])
+
+
+def test_piece_results():
+
+    # The results of a piece are not those of a file
+    assert mpfi.isPieceResults(['done.flag', mpfi.PIECE_DONE_NAME])
+    assert not mpfi.isPieceResults(['done.flag', 'FTPdetectinfo_XX0001_20261207_010203_000000.txt'])
+
+
+class _Buffer(object):
+    """ The frames of an input for the results of a piece: their times and the frame rate. """
+
+    input_type = 'vid'
+    fps = 32.0
+    beginning_datetime = filenameToDatetime('FF_XX0001_20261207_010203_000_0000000.fits')
+    vid_time_model = None
+
+    def currentFrameTime(self, frame_no=None, dt_obj=False):
+        import datetime
+        return self.beginning_datetime + datetime.timedelta(seconds=frame_no/self.fps)
+
+
+class _Runner(object):
+    """ A runner whose pieces are given (see LivePublisher). """
+
+    def __init__(self):
+        self.buffer = self.img_handle = _Buffer()
+        self.frames_end = 0
+        self.published = 0
+        self.n_pieces = 0
+
+    def resumeState(self):
+        return {'next_frame': self.published, 'n_pieces': self.n_pieces, 'open_tracks': [], 'last_window': []}
+
+
+def piece(index, first, end, tracks):
+    """ A piece with a detection of every given track (its rows over the frames of the piece). """
+
+    from RMS.MatchedFilterDetection import LivePiece
+
+    detections, links = [], []
+    for track in tracks:
+        frames = np.arange(first, end, 8, dtype=np.float64)
+        rows = np.column_stack([frames, 100 + 0.1*frames, 200 + 0.05*frames, np.full(len(frames), 500.0),
+                                np.full(len(frames), 10.0), np.full(len(frames), 8.0), np.zeros(len(frames))])
+        detections.append([1.0, 2.0, rows])
+        links.append({'track': track, 'continued': first > 0, 'continues': True})
+
+    return LivePiece(index, first, end, detections, links, [], {'piece': index, 'searched': True,
+                                                                 'timing_s': {'total': 1.0}})
+
+
+def test_publisher(tmp_path, monkeypatch):
+    output_dir = str(tmp_path/'out')
+    results_dir = os.path.join(output_dir, '2026', '202612', '20261207', 'dump_01')
+    os.makedirs(results_dir)
+    config_path = liveConfig(tmp_path)
+    config = cr.parse(config_path)
+    config.stationID = 'XX0001'
+    platepar_path = str(tmp_path/'platepar_cmn2010.cal')
+    with open(platepar_path, 'w') as f:
+        f.write('{}')
+
+    # The recalibration writes the recalibrated platepars to the name it is given (a temporary one), and checks
+    #   that the platepars are not there yet under their own name
+    calls = []
+
+    def recalibrate(piece_dir, recal_config, proc_log=None):
+        assert recal_config.platepars_recalibrated_name != config.platepars_recalibrated_name
+        assert not os.path.isfile(os.path.join(piece_dir, config.platepars_recalibrated_name))
+        with open(os.path.join(piece_dir, recal_config.platepars_recalibrated_name), 'w') as f:
+            json.dump({}, f)
+        calls.append(piece_dir)
+
+    monkeypatch.setattr(mpfi, 'recalibrateResults', recalibrate)
+
+    runner = _Runner()
+    publisher = mpfi.LivePublisher('/in/dump_01.vid', results_dir, output_dir, 'dump_01', config, config_path, runner,
+                                   128, {'night': 'n'}, platepar_path=platepar_path)
+    record = publisher.publish(piece(0, 0, 1024, ['dump_01:0:1']))
+
+    # The piece next to the results of the file, with the results of a file, complete
+    piece_dir = publisher.pieceDir(0)
+    assert os.path.basename(piece_dir) == 'dump_01_f000000'
+    assert os.path.dirname(piece_dir) == os.path.dirname(results_dir)
+    files = sorted(os.listdir(piece_dir))
+    assert [f for f in files if f.startswith('FTPdetectinfo_')] == ['FTPdetectinfo_XX0001_20261207_010203_000000.txt']
+    assert any(f.startswith('CALSTARS_') for f in files)
+    for name in (config.platepars_recalibrated_name, mpfi.PIECE_DONE_NAME, 'done.flag', 'platepar_cmn2010.cal',
+                 'live.config', 'matched_filter_done.json'):
+        assert name in files
+    assert not any(f.endswith('.tmp') for f in files)
+    assert calls == [piece_dir]
+
+    # The links with the names of the detections in the FTPdetectinfo, the done flag of a piece
+    with open(os.path.join(piece_dir, 'matched_filter_done.json')) as f:
+        summary = json.load(f)
+    entry = FTPdetectinfo.readFTPdetectinfo(piece_dir, files[[f.startswith('FTPdetectinfo_') for f in files].index(
+        True)])[0]
+    assert summary['links'][0]['track'] == 'dump_01:0:1'
+    assert (summary['links'][0]['ff_name'], summary['links'][0]['meteor_no']) == (entry[0], int(entry[2]))
+    assert summary['total_frames'] == 1024
+    assert readDoneFlag(piece_dir)['live_piece']['first_frame'] == 0
+    assert pieceLinks(piece_dir, readDoneFlag(piece_dir)) == {(entry[0], 1): 'dump_01:0:1'}
+
+    # The piece is in the state, with its delay
+    with open(os.path.join(results_dir, mpfi.LIVE_STATE_NAME)) as f:
+        state = json.load(f)
+    assert [p['dir'] for p in state['pieces']] == [os.path.relpath(piece_dir, output_dir)]
+    assert record['delay_s'] is not None
+
+    # A piece recorded in the state whose results are not complete (the processing stopped) is completed once,
+    #   with the recalibrated platepars renamed last
+    publisher.publish(piece(1, 1024, 2048, ['dump_01:0:1']))
+    piece_dir_1 = publisher.pieceDir(1024)
+    name = config.platepars_recalibrated_name
+    os.replace(os.path.join(piece_dir_1, name), os.path.join(piece_dir_1, name + '.tmp'))
+    for file_name in ('done.flag', mpfi.PIECE_DONE_NAME):
+        os.remove(os.path.join(piece_dir_1, file_name))
+    with open(os.path.join(results_dir, mpfi.LIVE_STATE_NAME)) as f:
+        state = json.load(f)
+    again = mpfi.LivePublisher('/in/dump_01.vid', results_dir, output_dir, 'dump_01', config, config_path, runner,
+                               128, {'night': 'n'}, platepar_path=platepar_path, state=state)
+    done_time = os.path.getmtime(os.path.join(piece_dir, 'done.flag'))
+    for rec in again.state['pieces']:
+        again.complete(rec)
+    assert os.path.isfile(os.path.join(piece_dir_1, name))
+    assert os.path.isfile(os.path.join(piece_dir_1, 'done.flag'))
+    assert os.path.getmtime(os.path.join(piece_dir, 'done.flag')) == done_time
+    assert calls == [piece_dir, piece_dir_1]
+
+
+def test_join_linked_tracks():
+    t0 = filenameToDatetime('FF_XX0001_20261207_010203_000_0000000.fits')
+    import datetime
+    ff_a = constructFFName('XX0001', t0)
+    ff_b = constructFFName('XX0001', t0 + datetime.timedelta(seconds=32.0))
+    calibration = 'Recalibrated'
+
+    def entry(ff_name, frames, cal=calibration):
+        return [ff_name, 1, 1.0, 2.0, [[f, 1.0, 2.0] for f in frames], 32.0, cal]
+
+    meteors = [entry(ff_a, [1000, 1010, 1020]), entry(ff_b, [0, 10]), entry(ff_b, [5, 6], cal=None),
+               entry(ff_a, [3, 4])]
+    joined, sources = joinLinkedTracks(meteors, ['t1', 't1', 't2', None], sources=['a', 'b', 'b', 'c'])
+
+    # The two pieces of the track are one detection named by the first piece, the frames of the second one
+    #   counted from its name (32 s later); the others stay
+    assert len(joined) == 3
+    assert joined[0][0] == ff_a
+    assert [line[0] for line in joined[0][4]] == pytest.approx([1000, 1010, 1020, 1024, 1034])
+    assert joined[0][6] == calibration
+    assert sources == ['a', 'b', 'c']
+
+    # A track with an uncalibrated piece is not calibrated
+    joined, _ = joinLinkedTracks([entry(ff_a, [1]), entry(ff_b, [2], cal=None)], ['t', 't'])
+    assert (len(joined) == 1) and (joined[0][6] is None)
+
+
+def test_live_status(tmp_path):
+    results_dir = str(tmp_path)
+    assert mpfi.liveStatus(results_dir) is None
+
+    state = {'unique_id': 'dump_01', 'frames_read': 4096,
+             'pieces': [{'delay_s': 40.0 + i, 'compute_s': 16.0, 'real_s': 32.0, 'published_utc': 'x'}
+                        for i in range(3)]}
+    with open(os.path.join(results_dir, mpfi.LIVE_STATE_NAME), 'w') as f:
+        json.dump(state, f)
+
+    status = mpfi.liveStatus(results_dir)
+    assert status['pieces'] == 3
+    assert status['last_delay_s'] == 42.0
+    assert status['delay_s_recent']['median'] == 41.0
+    assert status['compute_to_real_recent'] == 0.5
+
+
+def pieceDirs(output_dir):
+    """ The results directories of the pieces in the output directory, {first frame: path}. """
+
+    out = {}
+    for root, dirs, files in os.walk(output_dir):
+        if mpfi.PIECE_DONE_NAME in files:
+            out[int(root.rsplit('_f', 1)[1])] = root
+
+    return out
+
+
+def test_process_live_file(tmp_path):
+    """ A synthetic recording processed live: it is published in pieces while it is written, ends when a newer
+        file appears, and when it grows again after its end it is continued with new pieces, none published twice.
+        The frames have no stars, so nothing is detected. """
+
+    config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
+    input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
+    input_dir.mkdir()
+    path = str(input_dir/'dump_00000001_01F.vid')
+    frames = recording(2200)
+
+    # The recording is written while it is processed, then the next file appears
+    writeFrames(path, frames[:40], mode='wb')
+    writer = SlowWriter(path, frames[40:1400], delay=0.001)
+    writer.start()
+
+    def newer():
+        writer.join()
+        time.sleep(0.5)
+        writeFrames(str(input_dir/'dump_00000002_01F.vid'), frames[:2], mode='wb')
+
+    import threading
+    threading.Thread(target=newer, daemon=True).start()
+    assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+
+    # Whole pieces of 512 frames, the last one to the end of the file, with the done flag of the file at its end
+    pieces = pieceDirs(output_dir)
+    assert sorted(pieces) == [0, 512, 1024]
+    results_dir = mpfi.findLiveDir(output_dir, 'dump_00000001_01F')
+    info = readDoneFlag(results_dir)
+    assert info['live'] and (info['frames'] == 1400) and (info['size_bytes'] == os.path.getsize(path))
+    assert not any(f.startswith(('FTPdetectinfo_', 'CALSTARS_')) for f in os.listdir(results_dir))
+    with open(os.path.join(pieces[1024], mpfi.PIECE_DONE_NAME)) as f:
+        assert json.load(f)['end_frame'] == 1400
+    times = {first: os.path.getmtime(os.path.join(p, 'done.flag')) for first, p in pieces.items()}
+
+    # The file grows again: it is continued after the last piece, nothing is published again
+    live = mpfi.LiveFiles(output_dir, cr.parse(config_path), 'vid')
+    live.finished('dump_00000001_01F')
+    assert not live.continues('dump_00000001_01F', path)
+    writeFrames(path, frames[1400:2200])
+    assert live.continues('dump_00000001_01F', path)
+    assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    pieces = pieceDirs(output_dir)
+    assert sorted(pieces) == [0, 512, 1024, 1400, 1536]
+    assert all(os.path.getmtime(os.path.join(pieces[first], 'done.flag')) == t for first, t in times.items())
+    assert readDoneFlag(results_dir)['frames'] == 2200
+    with open(os.path.join(results_dir, mpfi.LIVE_STATE_NAME)) as f:
+        state = json.load(f)
+    assert state['finished'] and (state['next_frame'] == 2200)
+    assert [p['first_frame'] for p in state['pieces']] == [0, 512, 1024, 1400, 1536]
