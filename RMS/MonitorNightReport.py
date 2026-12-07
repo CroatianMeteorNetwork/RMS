@@ -639,6 +639,141 @@ def detectedImageNames(meteor_list, image_names):
     return sorted(detected)
 
 
+def pieceLinks(results_path, info):
+    """ The identities of the tracks of the detections of a piece of a file processed live (see
+        MonitorProcessFrameInterface.LivePublisher), whose tracks continue over the pieces.
+
+    Arguments:
+        results_path: [str] Results directory.
+        info: [dict] Its done flag.
+
+    Return:
+        [dict] {(FF name, meteor number): track identity}, empty for the results of a whole file.
+    """
+
+    if not info.get('live_piece'):
+        return {}
+
+    try:
+        with open(os.path.join(results_path, MF_DONE_NAME)) as f:
+            links = json.load(f).get('links', [])
+    except (OSError, ValueError):
+        log.warning("The links of the tracks of {:s} could not be read".format(results_path))
+        return {}
+
+    return {(link['ff_name'], int(link['meteor_no'])): link['track'] for link in links
+            if ('ff_name' in link) and ('meteor_no' in link)}
+
+
+def joinLinkedTracks(meteor_list, tracks, sources=None):
+    """ Join the detections of the pieces of a file processed live which are one track (the same identity, see
+        pieceLinks) into one detection, so the night has one detection per object. The joined detection is named
+        by the first piece of the track, and the frames of the measurements of the later pieces are counted from
+        the time of its name.
+
+    Arguments:
+        meteor_list: [list] Detections as [ff_name, meteor_No, rho, phi, measurements, fps, calibration], the
+            measurements rows [frame, x, y, ...] relative to the time of the FF name.
+        tracks: [list] The track identity of every detection, None for a detection which is not part of a track
+            over pieces.
+
+    Keyword arguments:
+        sources: [list] Anything of every detection (e.g. its results directory), kept with the joined detection
+            from its first piece. None by default.
+
+    Return:
+        (meteor_list, sources): [tuple] The detections, with the tracks over pieces joined, and their sources
+            (None without sources).
+    """
+
+    sources = list(sources) if sources is not None else [None]*len(meteor_list)
+
+    # The detections of every track over pieces
+    groups = collections.OrderedDict()
+    for i, track in enumerate(tracks):
+        if track is not None:
+            groups.setdefault(track, []).append(i)
+
+    joined, dropped = {}, set()
+    for track, members in groups.items():
+        if len(members) < 2:
+            continue
+
+        # The first piece names the joined detection, the measurements of the later pieces are moved to the time
+        #   of its name
+        members = sorted(members, key=lambda i: (filenameToDatetime(meteor_list[i][0]), meteor_list[i][4][0][0]))
+        first = meteor_list[members[0]]
+        t_first = filenameToDatetime(first[0])
+        fps = first[5] if first[5] else None
+        meas = []
+        for i in members:
+            entry = meteor_list[i]
+            entry_fps = entry[5] if entry[5] else fps
+            shift = (filenameToDatetime(entry[0]) - t_first).total_seconds()*fps if fps else 0.0
+            for line in entry[4]:
+                meas.append([line[0]*fps/entry_fps + shift if fps else line[0]] + list(line[1:]))
+        meas.sort(key=lambda line: line[0])
+
+        # The joined detection is calibrated if all of its pieces are
+        calibration = first[6] if all(meteor_list[i][6] is not None for i in members) else None
+        joined[members[0]] = [first[0], first[1], first[2], first[3], meas, first[5], calibration]
+        dropped.update(members[1:])
+
+    out = [joined.get(i, entry) for i, entry in enumerate(meteor_list) if i not in dropped]
+    out_sources = [src for i, src in enumerate(sources) if i not in dropped]
+
+    return out, out_sources
+
+
+def writeJoinedECSV(ecsv_dir, meteor_list, sources, config):
+    """ Write the ECSV files of the calibrated detections of the pieces of files processed live (with the tracks
+        over pieces joined, see joinLinkedTracks), with the recalibrated platepar of the first piece of every
+        detection which is nearest in time.
+
+    Arguments:
+        ecsv_dir: [str] ECSV directory of the night.
+        meteor_list: [list] Detections (see joinLinkedTracks).
+        sources: [list] Results directory of every detection, None for a detection which is not of a piece.
+        config: [Config] Configuration.
+
+    Return:
+        [int] Number of ECSV files written.
+    """
+
+    from RMS.Astrometry.ApplyRecalibrate import writeMeteorECSV
+
+    used_names = set(os.listdir(ecsv_dir)) if os.path.isdir(ecsv_dir) else set()
+    platepars = {}
+    written = 0
+    for entry, source in zip(meteor_list, sources):
+        ff_name, _, _, _, meas, fps, calibration = entry
+        if (source is None) or (calibration is None) or (not fps):
+            continue
+
+        # The recalibrated platepars of the piece (read once), or its platepar
+        if source not in platepars:
+            try:
+                with open(os.path.join(source, config.platepars_recalibrated_name)) as f:
+                    platepars[source] = json.load(f)
+            except (OSError, ValueError):
+                platepars[source] = {}
+        recalibrated = platepars[source]
+        platepar = Platepar()
+        if recalibrated:
+            t = filenameToDatetime(ff_name)
+            name = min(recalibrated, key=lambda n: abs((filenameToDatetime(n) - t).total_seconds()))
+            platepar.loadFromDict(recalibrated[name], use_flat=config.use_flat)
+        elif platepar.read(os.path.join(source, config.platepar_name), use_flat=config.use_flat) is False:
+            continue
+
+        os.makedirs(ecsv_dir, exist_ok=True)
+        if writeMeteorECSV(ecsv_dir, config.stationID, ff_name, platepar, np.array(meas, dtype=np.float64), fps,
+                           used_names, log) is not None:
+            written += 1
+
+    return written
+
+
 def mergeNightResults(night_dir, output_dir, results, config):
     """ Merge the CALSTARS, FTPdetectinfo and recalibrated platepars of all files of the night into one file
         each in the night directory, collect the ECSV files into its ECSV directory, and copy the platepar,
@@ -690,11 +825,15 @@ def mergeNightResults(night_dir, output_dir, results, config):
     #   uncalibrated, the others are marked as recalibrated
     calibration = "Recalibrated with RMS on: " + RmsDateTime.utcnow().strftime("%Y-%m-%d %H:%M:%S.%f UTC")
     meteor_list = []
-    for results_path in results_paths:
+    tracks, sources = [], []
+    for results_dir, results_path in zip(sorted(results), results_paths):
 
         ftpdetectinfo_names = [file_name for file_name in sorted(os.listdir(results_path))
                                if file_name.startswith('FTPdetectinfo_')
                                and FTPdetectinfo.validDefaultFTPdetectinfo(file_name)]
+
+        # The tracks over the pieces of a file processed live
+        links = pieceLinks(results_path, results[results_dir])
 
         for ftpdetectinfo_name in ftpdetectinfo_names:
 
@@ -705,6 +844,11 @@ def mergeNightResults(night_dir, output_dir, results, config):
                 calibrated = all(line[0] == 1 for line in meteor_meas)
                 meteor_list.append([ff_name, meteor_No, rho, phi, [line[1:] for line in meteor_meas],
                                     meteor_fps, calibration if calibrated else None])
+                tracks.append(links.get((ff_name, int(meteor_No))))
+                sources.append(results_path if results[results_dir].get('live_piece') else None)
+
+    # The detections of a track over the pieces of a file processed live are one detection
+    meteor_list, sources = joinLinkedTracks(meteor_list, tracks, sources=sources)
 
     ftpdetectinfo_name = 'FTPdetectinfo_{:s}.txt'.format(night_name)
     FTPdetectinfo.writeFTPdetectinfo(sorted(meteor_list, key=lambda entry: (entry[0], entry[1])), night_dir,
@@ -734,7 +878,12 @@ def mergeNightResults(night_dir, output_dir, results, config):
     if os.path.isdir(ecsv_dir):
         shutil.rmtree(ecsv_dir)
 
-    for results_path in results_paths:
+    for results_dir, results_path in zip(sorted(results), results_paths):
+
+        # The detections of the pieces of a file processed live are written below, with their tracks joined
+        if results[results_dir].get('live_piece'):
+            continue
+
         for ecsv_path in sorted(glob.glob(os.path.join(results_path, '*.ecsv'))):
 
             os.makedirs(ecsv_dir, exist_ok=True)
@@ -747,6 +896,9 @@ def mergeNightResults(night_dir, output_dir, results, config):
                 file_name = '{:s}_{:d}{:s}'.format(base_name, collision, ext)
 
             shutil.copy2(ecsv_path, os.path.join(ecsv_dir, file_name))
+
+    if config.monitor_save_ecsv:
+        writeJoinedECSV(ecsv_dir, meteor_list, sources, config)
 
 
     ### Copy the platepar, the config and the mask ###
