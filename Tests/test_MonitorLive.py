@@ -351,3 +351,37 @@ def test_process_live_file(tmp_path):
         state = json.load(f)
     assert state['finished'] and (state['next_frame'] == 2200)
     assert [p['first_frame'] for p in state['pieces']] == [0, 512, 1024, 1400, 1536]
+
+
+def test_process_live_file_bad_frame(tmp_path, monkeypatch):
+    """ A frame which stays wrong (a header of another kind) ends the live processing as a failure, with the pieces
+        before it published and recorded, so it is continued after them (the failed files are retried). """
+
+    import RMS.Formats.FrameInterface as fi
+    from Tests.test_VidLive import frameBytes
+    from Tests.test_VidTimeRepair import regular
+
+    monkeypatch.setattr(fi, 'LIVE_RETRY_WAIT', 0.0)
+    config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
+    input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
+    input_dir.mkdir()
+    path = str(input_dir/'dump_00000001_01F.vid')
+
+    times, counters = regular(2600)
+    frames = [frameBytes(k, times[k], counters[k]) for k in range(2600)]
+    frames[2300] = frameBytes(2300, times[2300], counters[2300], magic=0x20000)
+    writeFrames(path, frames[:40], mode='wb')
+    writer = SlowWriter(path, frames[40:], delay=0.001)
+    writer.start()
+    assert not mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    writer.join()
+
+    # The pieces before the frame are published, the file has no done flag, and its state is not finished
+    assert sorted(pieceDirs(output_dir)) == [0, 512]
+    results_dir = mpfi.findLiveDir(output_dir, 'dump_00000001_01F')
+    assert not os.path.isfile(os.path.join(results_dir, 'done.flag'))
+    with open(os.path.join(results_dir, mpfi.LIVE_STATE_NAME)) as f:
+        assert not json.load(f).get('finished')
+    live = mpfi.LiveFiles(output_dir, cr.parse(config_path), 'vid')
+    live.finished('dump_00000001_01F')
+    assert live.continues('dump_00000001_01F', path)
