@@ -1318,17 +1318,21 @@ class InputTypeUWOVid(InputType):
             counter (see Vid.frameTimeModel), then frame_time_offset.
 
         Keyword arguments:
-            frame_read: [bool] Whether a frame (or its header) was read (at the end of the file only the offset
-                is applied). True by default.
+            frame_read: [bool] Whether a frame (or its header) was read. At the end of the file nothing was read
+                and self.vid still holds the previous frame, whose time is already corrected, so nothing is
+                changed. True by default.
         """
 
+        # Nothing was read (the end of the file): the time of the previous frame is not corrected again
+        if not frame_read:
+            return
+
         # A seconds field off by whole seconds is corrected from the frame counter, before frame_time_offset
-        if frame_read:
-            if repairVidFrameTime(self.vid, self.vid_time_model) != 0:
-                if not self.vid_repaired_frames:
-                    log.info('Frames of {:s} with the seconds field of the timestamp off, corrected from the '
-                             'frame counter (the first at frame counter {:d})'.format(self.file_name, self.vid.seq))
-                self.vid_repaired_frames.add(self.vid.seq)
+        if repairVidFrameTime(self.vid, self.vid_time_model) != 0:
+            if not self.vid_repaired_frames:
+                log.info('Frames of {:s} with the seconds field of the timestamp off, corrected from the '
+                         'frame counter (the first at frame counter {:d})'.format(self.file_name, self.vid.seq))
+            self.vid_repaired_frames.add(self.vid.seq)
 
         self.vid.ts, self.vid.tu = self.offsetUnixTime(self.vid.ts, self.vid.tu)
 
