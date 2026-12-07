@@ -495,7 +495,7 @@ class CaptureHarness(object):
             name = os.path.basename(night_data_dir)
             return night_data_dir, name + '_detected.tar.bz2', None, None, None
 
-        def fakeProcessFramesFiles(config, cutoff_utc=None):
+        def fakeProcessFramesFiles(config, cutoff_utc=None, keep_from_utc=None):
             harness.timelapse_cutoffs.append(cutoff_utc)
             harness.events.append('timelapse')
             return ['timelapse_{:d}.tar'.format(len(harness.timelapse_cutoffs))]
