@@ -233,6 +233,25 @@ def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL):
     return headers, raw.reshape(n_read, ht, wid)
 
 
+def dropFromPageCache(fid, first, n_frames, seqlen):
+    """ Drop frames of a file from the page cache, so the next read of them reads the file again (e.g. on the
+        network file system of a recorder, where pages read while the frames were being written can be stale).
+
+    Arguments:
+        fid: [file handle] File handle to the vid file.
+        first: [int] First frame.
+        n_frames: [int] Number of frames.
+        seqlen: [int] Size of one frame in bytes.
+    """
+
+    # Not every system can drop pages of a file, the read is then only repeated
+    if hasattr(os, 'posix_fadvise'):
+        try:
+            os.posix_fadvise(fid.fileno(), first*seqlen, n_frames*seqlen, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            return
+
+
 def setHeader(st, header):
     """ Put the fields of one header read by readFrames into the given structure, as readFrame does.
 
@@ -266,7 +285,7 @@ MAX_DENSE_HEADERS = 1024
 
 
 def frameTimeModel(fid, n_samples=64, tolerance=0.1, max_run=3, max_run_frames=MAX_OFF_RUN_FRAMES,
-                   step_frames=DENSE_STEP_FRAMES, max_dense=MAX_DENSE_HEADERS):
+                   step_frames=DENSE_STEP_FRAMES, max_dense=MAX_DENSE_HEADERS, n_frames=None):
     """ A model of the frame timestamps of a vid file from its frame counter. The timestamps are written as the
         time of the first frame plus the counter times the frame period, so the time of any frame follows from
         its counter. A few frames can have a seconds field off by whole seconds (the microseconds stay right),
@@ -290,6 +309,9 @@ def frameTimeModel(fid, n_samples=64, tolerance=0.1, max_run=3, max_run_frames=M
         step_frames: [int] Finest spacing (frames) of the headers read between sampled frames off the model
             when the samples alone can't give it. DENSE_STEP_FRAMES by default.
         max_dense: [int] Most headers read besides the sampled frames. MAX_DENSE_HEADERS by default.
+        n_frames: [int] Number of frames the model is built from, the first ones of the file, e.g. those of a
+            file which is still being written (see InputTypeUWOVid.refreshTimeModel). None by default (all whole
+            frames of the file).
 
     Return:
         [tuple] (counter, seconds, offset, period, counters, residuals) of the model (see fitTimeModel): the time
@@ -309,7 +331,7 @@ def frameTimeModel(fid, n_samples=64, tolerance=0.1, max_run=3, max_run_frames=M
         if len(header) < 7 or header[1] == 0:
             return None
         seqlen = int(header[1])
-        n_frames = file_size//seqlen
+        n_frames = file_size//seqlen if (n_frames is None) else min(int(n_frames), file_size//seqlen)
         if n_frames < 8:
             return None
 

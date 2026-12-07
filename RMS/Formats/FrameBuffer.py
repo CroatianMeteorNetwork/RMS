@@ -259,9 +259,13 @@ class SegmentBuffer(object):
     ### The frame interface for the frames of the segment ###
 
     def setFrame(self, fr_num):
-        """ Set the current frame (as in the whole input). """
+        """ Set the current frame (as in the whole input). The frame numbers of an input which is still being
+            written don't wrap around: a frame which is not written yet is an error when it is read. """
 
-        self.current_frame = fr_num%self.img_handle.total_frames
+        if getattr(self.img_handle, 'live', False):
+            self.current_frame = int(fr_num)
+        else:
+            self.current_frame = fr_num%self.img_handle.total_frames
 
 
     def loadFrame(self, avepixel=False):
@@ -301,9 +305,12 @@ class SegmentBuffer(object):
 
 
     def nextChunk(self):
-        """ Go to the next chunk of frames (as in the whole input). """
+        """ Go to the next chunk of frames (as in the whole input, without wrapping around in an input which is
+            still being written). """
 
-        self.current_frame_chunk = (self.current_frame_chunk + 1)%self.img_handle.total_fr_chunks
+        self.current_frame_chunk += 1
+        if not getattr(self.img_handle, 'live', False):
+            self.current_frame_chunk %= self.img_handle.total_fr_chunks
         self.current_frame = self.current_frame_chunk*self.img_handle.chunk_frames
 
 
