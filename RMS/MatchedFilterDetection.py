@@ -810,8 +810,9 @@ class MatchedFilterDetector(object):
         #   LiveMatchedFilterRunner)
         self.measure_from = None
 
-        # The tracks which continue tracks already published are measured only from this frame, as (frame, rows of
-        #   the published tracks, tolerance in unbinned px), None for whole tracks (see cropContinued)
+        # The tracks of objects measured already (e.g. by the previous piece of an input published in pieces) are
+        #   measured only from this frame, as (frame, rows of the measured tracks [frame, x, y, ...] in unbinned px,
+        #   tolerance in unbinned px), None for whole tracks (see cropContinued)
         self.continued_from = None
 
         # The first block which is searched (an input processed live from the middle of it, see
@@ -3051,7 +3052,7 @@ class MatchedFilterDetector(object):
             tracks = [tr for tr in tracks if np.max(tr[:, 0] + tr[:, 6]) >= self.measure_from]
             faint = [chain for chain in faint if np.max(chain[0][:, 0] + chain[0][:, 6]) >= self.measure_from]
 
-        # The tracks which continue published tracks are measured only from the given frame
+        # The tracks of objects measured already are measured only from the given frame
         if self.continued_from is not None:
             tracks = self.cropContinued(tracks)
             faint = [(chain, n) for chain, (_, n) in zip(self.cropContinued([c[0] for c in faint]), faint)]
@@ -3085,9 +3086,11 @@ class MatchedFilterDetector(object):
                     continue
                 cent = cent[clear]
 
-            # Only tracks which last and move long enough are kept
-            if (cent[-1, 0] - cent[0, 0] < self.opts.min_frames) \
-                    or (np.hypot(*(cent[-1, 1:3] - cent[0, 1:3])) < self.minDisplacement()):
+            # Only tracks which last and move long enough are kept (the rest of a published track lasted and moved
+            #   long enough as a whole, see cropContinued)
+            continued = self.isContinued(cent)
+            if (not continued) and ((cent[-1, 0] - cent[0, 0] < self.opts.min_frames)
+                                    or (np.hypot(*(cent[-1, 1:3] - cent[0, 1:3])) < self.minDisplacement())):
                 continue
 
             # One row per frame: the intensity of every frame, at the position on the track
@@ -3111,8 +3114,9 @@ class MatchedFilterDetector(object):
             #   the object over empty sky), and what is left has to be a detection: enough rows, lasting and
             #   moving long enough
             cent = trimFaintEnds(cent)
-            if (len(cent) < max(2, self.opts.min_centroids)) or (cent[-1, 0] - cent[0, 0] < self.opts.min_frames) \
-                    or (np.hypot(*(cent[-1, 1:3] - cent[0, 1:3])) < self.minDisplacement()):
+            if (len(cent) < max(2, self.opts.min_centroids)) or ((not continued) and (
+                    (cent[-1, 0] - cent[0, 0] < self.opts.min_frames)
+                    or (np.hypot(*(cent[-1, 1:3] - cent[0, 1:3])) < self.minDisplacement()))):
                 continue
 
             # Unbinned coordinates, and the intensity of the unbinned image (averaged bins hold the mean of the
@@ -3144,17 +3148,17 @@ class MatchedFilterDetector(object):
 
 
     def cropContinued(self, tracks):
-        """ The tracks which continue tracks already published (see continued_from) without their hits before the
-            first frame to measure: their rows before it are published, and the measurement of the rest only needs
-            the frames from there (a margin before the new rows, for the fits). A track keeps enough hits to last
-            and move twice as far as a detection has to. A track which is not near a published one in the frames
-            before the first frame to measure is kept whole.
+        """ The tracks of objects measured already (see continued_from) without their hits before the first frame
+            to measure: their rows before it were published (or left out), and the measurement of the rest only
+            needs the frames from there (a margin before the new rows, for the fits). A track keeps at least three
+            hits. A track which is not near a measured one in the frames before the first frame to measure is kept
+            whole. The rest of a track doesn't have to last and move as far as a detection (see isContinued).
 
         Arguments:
             tracks: [list] Tracks of hits, rows [frame, x, y, z, vx, vy, run] in the binned image.
 
         Return:
-            [list] The tracks, cut where they continue published tracks.
+            [list] The tracks, cut where they continue measured tracks.
         """
 
         if (self.continued_from is None) or (not tracks):
@@ -3171,24 +3175,39 @@ class MatchedFilterDetector(object):
                 out.append(tr)
                 continue
 
-            # The hits before it near a published track (as in nearAny, in unbinned px)
+            # The hits before it near a measured track (as in nearAny, in unbinned px)
             before = tr[tr[:, 0] < frame]
             xy = before[:, 1:3]*b + (b - 1)/2.0
             if not nearAny(np.column_stack([before[:, 0], xy]), published, tolerance):
                 out.append(tr)
                 continue
 
-            # The hits from the first frame to measure, or from an earlier hit if they don't last and move long
-            #   enough (searched from the end of the track)
-            start = None
-            for i in range(len(tr) - 1, -1, -1):
-                if (len(tr) - i >= 3) and (tr[-1, 0] - tr[i, 0] >= 2*self.opts.min_frames) \
-                        and (np.hypot(*(tr[-1, 1:3] - tr[i, 1:3])) >= 2*self.minDisplacement()):
-                    start = min(frame, tr[i, 0])
-                    break
-            out.append(tr[tr[:, 0] >= start] if start is not None else tr)
+            # The hits from the first frame to measure, at least the last three
+            start = min(frame, tr[max(len(tr) - 3, 0), 0])
+            out.append(tr[tr[:, 0] >= start])
 
         return out
+
+
+    def isContinued(self, cent):
+        """ Whether a measured detection continues a track measured already (see continued_from): it is near one
+            of them in the frames they share (see nearAny). Such a detection is the rest of a track which lasted
+            and moved long enough as a whole, so its rest doesn't have to (see cropContinued).
+
+        Arguments:
+            cent: [ndarray] Rows of the detection, [frame, x, y, ...] in the binned image.
+
+        Return:
+            [bool] True if it continues a measured track, always False without continued_from.
+        """
+
+        if self.continued_from is None:
+            return False
+
+        _, published, tolerance = self.continued_from
+        b = self.det_bin
+
+        return nearAny(np.column_stack([cent[:, 0], cent[:, 1:3]*b + (b - 1)/2.0]), published, tolerance)
 
 
     def apertureCorrection(self, star_list, first_frames=None):
@@ -7141,12 +7160,12 @@ class LiveMatchedFilterRunner(object):
         view.measure_from = first - n_block
         win_first, win_end = view.frame_first, view.frame_end
 
-        # The tracks which continue the published tracks of the previous piece are measured from a margin before
-        #   the piece (their rows before it are published)
+        # The tracks of the objects which the previous piece measured are measured from a margin before the piece:
+        #   their rows before it were published by the previous piece (or left out there), a track near them is
+        #   published from the first frame of the piece (see below)
         tolerance = 3*2.355*view.psf_sigma*view.det_bin
-        published_tracks = [cent for track, cent in self.open_tracks if track is not None]
-        if published_tracks:
-            view.continued_from = (first - LIVE_MEASURE_MARGIN_BLOCKS*n_block, published_tracks, tolerance)
+        if self.last_window:
+            view.continued_from = (first - LIVE_MEASURE_MARGIN_BLOCKS*n_block, self.last_window, tolerance)
 
         # The chunks of the window need enough stars, as a segment of an input (see detectMatchedFilterSegments)
         chunk_frames = self.img_handle.chunk_frames
