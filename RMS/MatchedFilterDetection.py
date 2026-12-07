@@ -800,6 +800,16 @@ class MatchedFilterDetector(object):
         self.persistence_full = None
         self.persistence_full_frames = 0
 
+        # Number of frames of the input whose runs the fraction of the persistent pixels refers to (see
+        #   removePersistent), None for all frames of the input (an input which is still being written doesn't have
+        #   them all yet, see LiveMatchedFilterRunner)
+        self.persistence_total = None
+
+        # The first frame of the tracks which are measured (see detectFromHits), None for all of them (of an input
+        #   published in pieces, the tracks which ended before a piece were measured by the pieces before it, see
+        #   LiveMatchedFilterRunner)
+        self.measure_from = None
+
 
     ### Frames ###
 
@@ -1808,7 +1818,8 @@ class MatchedFilterDetector(object):
         #   the input (its segments so far), the fraction is of the runs of the whole input: the counts only grow,
         #   so these pixels are persistent over the whole input too (the others are judged at its end, see
         #   removePersistentDetections)
-        scale = max(1.0, self.total_frames/float(self.persistence_frames or self.total_frames))
+        total = self.persistence_total or self.total_frames
+        scale = max(1.0, total/float(self.persistence_frames or total))
         persistent = persistentMasks({key: (counts, self.persistence_runs[key]*scale)
                                       for key, counts in self.persistence_counts.items()}, self.opts.persistence)
 
@@ -3023,6 +3034,11 @@ class MatchedFilterDetector(object):
 
         # Faint objects: chains of the hits down to the faint threshold away from these tracks, measured with them
         faint = self.faintTracks(hits, tracks)
+
+        # Only the tracks and the chains whose runs reach the first frame to measure, if one is given
+        if self.measure_from is not None:
+            tracks = [tr for tr in tracks if np.max(tr[:, 0] + tr[:, 6]) >= self.measure_from]
+            faint = [chain for chain in faint if np.max(chain[0][:, 0] + chain[0][:, 6]) >= self.measure_from]
 
         # Pass 2: measure the tracks on the unbinned frames (the positions, verification and photometry)
         t1 = time()
@@ -5110,7 +5126,7 @@ class TrackMeasurement(object):
 
 
 def skyQuality(img_handle, config, star_list, platepar, reference_dir=None, input_name='', frame_range=None,
-               update=True):
+               update=True, calibration=None):
     """ The sky quality of an input from its stars (see RMS.Routines.SkyQuality), with mf_cloud_filter. With a
         reference directory, the clear-sky reference of the camera there is used and updated with this input, and
         its conditions are added to the log there.
@@ -5129,6 +5145,8 @@ def skyQuality(img_handle, config, star_list, platepar, reference_dir=None, inpu
             segment, see RMS.Formats.FrameBuffer). None by default (the whole input).
         update: [bool] Update the reference and the log with this input. False for a part of an input, as they
             are updated once for the whole input. True by default.
+        calibration: [dict] The star catalog and the recalibrated platepar of an earlier sky quality of the input,
+            kept in it (see SkyQualityMap). None by default.
 
     Return:
         [SkyQualityMap] The sky quality, or None without the stars or the platepar, or if it failed.
@@ -5158,7 +5176,8 @@ def skyQuality(img_handle, config, star_list, platepar, reference_dir=None, inpu
                                 first_frames=(chunkFirstFrames(star_list, img_handle,
                                                                frame_range=(first_frame, end_frame))
                                               if hasattr(img_handle, 'chunk_frames') else None),
-                                reference=reference, input_name=input_name, first_frame=first_frame)
+                                reference=reference, input_name=input_name, first_frame=first_frame,
+                                calibration=calibration)
 
         # The stars of this input on clear sky are added to the reference, and its conditions to the log
         if update:
@@ -6516,6 +6535,633 @@ def detectMatchedFilterSegments(img_handle, config, segment_frames, mask=None, d
     runner.addFrames(img_handle.total_frames)
 
     return runner.finish()
+
+
+
+# An input which is still being written is processed live, in pieces of frames whose detections are published
+#   together (see LiveMatchedFilterRunner): the frames of a piece (32 s at 32 FPS, whole blocks of the search), the
+#   searched blocks beyond the end of a piece before it is published (the tracks which cross its end are linked and
+#   measured beyond it), and the searched blocks before a piece whose hits are linked and measured with it (a track
+#   is measured with its history, and the tracks which cross the beginning of the piece are matched with those of
+#   the previous piece there)
+LIVE_PIECE_FRAMES = 1024
+LIVE_LOOKAHEAD_BLOCKS = 1
+LIVE_BACK_BLOCKS = 8
+
+# Usual length of an input (s): a pixel is persistent in a fraction of the runs of the whole input (see
+#   removePersistent), which an input still being written doesn't have yet
+LIVE_INPUT_SECONDS = 600.0
+
+
+def copyBackground(bg):
+    """ A copy of a block background whose median and noise can be changed in place (see maskObjects) without
+        changing the original.
+
+    Arguments:
+        bg: [BlockBackground] The background.
+
+    Return:
+        [BlockBackground] The copy.
+    """
+
+    out = copy.copy(bg)
+    out.median = bg.median.copy()
+    out.noise = bg.noise.copy()
+
+    return out
+
+
+class LivePiece(object):
+    def __init__(self, index, first_frame, end_frame, detections, links, star_list, summary):
+        """ The results of a piece of an input which is still being written (see LiveMatchedFilterRunner.publish).
+
+        Arguments:
+            index: [int] Index of the piece in the input (0 for the first one).
+            first_frame: [int] First frame of the piece.
+            end_frame: [int] End of the piece (the frame after its last one).
+            detections: [list] Detections as [rho, theta, centroids], their rows as reported (see outputRows),
+                within the piece (a track which continues from the previous piece begins at the first frame of the
+                piece, a track which continues in the next one ends before its end).
+            links: [list] For every detection, a dict: 'track', the identity of the track over the pieces (see
+                LiveMatchedFilterRunner), 'continued' whether the track began in an earlier piece, and 'continues'
+                whether it goes on in the next piece.
+            star_list: [list] Stars of the chunks of frames which begin in the piece.
+            summary: [dict] Summary of the piece (see LiveMatchedFilterRunner.publish).
+        """
+
+        self.index = index
+        self.first_frame = first_frame
+        self.end_frame = end_frame
+        self.detections = detections
+        self.links = links
+        self.star_list = star_list
+        self.summary = summary
+
+
+
+class LiveMatchedFilterRunner(object):
+    def __init__(self, img_handle, config, mask=None, dark=None, flat_struct=None, platepar=None, reference_dir=None,
+                 input_name='', piece_frames=LIVE_PIECE_FRAMES, track_prefix=None, chunk_callback=None,
+                 input_frames=None):
+        """ The matched filter of an input which is still being written (e.g. a .vid file opened with live=True),
+            as its frames come. Every frame is read once (a rolling segment of the input in memory, see
+            SegmentBuffer), and every block of frames is searched once, by one detector of the whole input, as soon
+            as the backgrounds of its neighbours are known (see addFrames). The detections are published in pieces
+            (see publish): the hits of the blocks of the piece and of the blocks before it are linked into tracks,
+            measured and verified by the steps of the detection of a whole input (MatchedFilterDetector.
+            detectFromHits), and the rows within the piece are published. A track which crosses the end of a piece
+            is matched with its continuation in the next piece (as the detections of neighbouring segments of an
+            input, see stitchSegments), so its pieces carry one identity, '<track prefix>:<piece>:<n>' of the
+            piece where it began.
+
+        Arguments:
+            img_handle: [FrameInterface] Frame-based input opened with detection=True (with live=True, frames are
+                waited for, see waitForFrames).
+            config: [Config] Configuration object.
+
+        Keyword arguments:
+            mask, dark, flat_struct: Calibration, not binned (see detectMatchedFilter). None by default.
+            platepar: [Platepar] Platepar of the camera, for the sky quality (see skyQuality). None by default.
+            reference_dir: [str] Directory of the clear-sky reference of the camera, updated once at the end of the
+                input (see finish). None by default.
+            input_name: [str] Name of the input (its path), for the log of the conditions. Empty by default.
+            piece_frames: [int] Frames of a piece, made whole blocks of the search. LIVE_PIECE_FRAMES by default.
+            track_prefix: [str] Prefix of the identities of the tracks. None by default (the name of the input
+                without its extension).
+            chunk_callback: [callable] Called for every chunk of the star extraction (see
+                extractStarsImgHandle). None by default.
+            input_frames: [int] Usual number of frames of an input, which the persistent pixels refer to (see
+                removePersistent). None by default (LIVE_INPUT_SECONDS of frames).
+        """
+
+        self.img_handle = img_handle
+        self.config = config
+        self.platepar = platepar
+        self.reference_dir = reference_dir
+        self.input_name = input_name
+        self.chunk_callback = chunk_callback
+
+        # The calibration as the frames are binned (see detectMatchedFilter), unbinned for the star extraction
+        self.mask, self.dark, self.flat_struct = mask, dark, flat_struct
+        self.mf_mask, self.mf_dark, self.mf_flat = mask, dark, flat_struct
+        if config.detection_binning_factor > 1:
+            self.mf_mask, self.mf_dark, self.mf_flat = binImageCalibration(config, copy.deepcopy(mask),
+                                                                           copy.deepcopy(dark),
+                                                                           copy.deepcopy(flat_struct))
+
+        # Limit the threads of the compiled code, as for a whole input
+        if config.mf_threads > 0:
+            numba.set_num_threads(min(config.mf_threads, numba.config.NUMBA_NUM_THREADS))
+
+        # The pieces are whole blocks of the search
+        self.n_block = matchedFilterBlockFrames(config)
+        self.piece_frames = max(int(round(piece_frames/float(self.n_block))), 1)*self.n_block
+        piece_blocks = self.piece_frames//self.n_block
+
+        # The frames in memory: the blocks before a piece which are measured with it, the piece, the blocks after
+        #   it which are searched before it is published (and the two blocks whose backgrounds that takes), and a
+        #   piece read at once
+        capacity = (LIVE_BACK_BLOCKS + 2*piece_blocks + LIVE_LOOKAHEAD_BLOCKS + 3)*self.n_block
+        self.buffer = SegmentBuffer(img_handle, capacity)
+
+        # The identities of the tracks (see publish), and the number of frames of an input for the persistent
+        #   pixels
+        name = input_name or getattr(img_handle, 'file_name', '') or 'input'
+        self.track_prefix = track_prefix if track_prefix is not None \
+            else os.path.splitext(os.path.basename(name))[0]
+        self.input_frames = int(input_frames) if input_frames \
+            else int(round(LIVE_INPUT_SECONDS*(img_handle.fps or config.fps)))
+
+        # The frames read so far, the stars of their whole chunks and the sky quality from them
+        self.frames_end = 0
+        self.star_list, self.star_firsts = [], []
+        self.done_chunks = 0
+        self.sky_map = None
+
+        # The star catalog and the recalibrated platepar of the sky quality, kept from its first time (see
+        #   SkyQualityMap)
+        self.sky_calibration = {}
+
+        # The detector of the whole input (made with the first frames), the backgrounds of the blocks alone by block
+        #   index, the numbers of the blocks whose backgrounds are smoothed and which are searched, and the hits and
+        #   the faint hits of every searched block
+        self.detector = None
+        self.raw = {}
+        self.smoothed = 0
+        self.searched = 0
+        self.block_hits = {}
+        self.block_faint = {}
+
+        # The frames published so far, the pieces, the tracks of the last piece which continue after it (track
+        #   identity, None for a track left to the next piece, and its rows in the last window) and the rows of all
+        #   detections of the last window (see publish)
+        self.published = 0
+        self.n_pieces = 0
+        self.open_tracks = []
+        self.last_window = []
+
+        # The input is closing once it is written whole (see finish), finished once all its frames are read
+        self.closing = False
+        self.finished = False
+
+        # Processing time of the steps since the last piece (s)
+        self.timing = collections.defaultdict(float)
+
+
+    def windowFirst(self):
+        """ The first frame which the next piece needs: of the first block measured with it. """
+
+        return max(0, self.published//self.n_block - LIVE_BACK_BLOCKS)*self.n_block
+
+
+    def addFrames(self, end):
+        """ Read the frames of the input up to the given end (at most those which can be read, see availableFrames),
+            extract the stars of their whole chunks, and search every block whose neighbours are read (see
+            searchBlocks). The frames are read in steps of at most a piece, and no more once the next piece can be
+            published (see pieceWaiting): the frames in memory hold only the window of one piece, so the caller
+            publishes it (see publish) and adds the frames again.
+
+        Arguments:
+            end: [int] The frame after the last frame to read.
+
+        Return:
+            [int] The frames read so far.
+        """
+
+        available = getattr(self.img_handle, 'availableFrames', lambda: self.img_handle.total_frames)()
+        end = min(int(end), available)
+        while (self.frames_end < end) and (not self.pieceWaiting()):
+            self.readStep(min(end, self.frames_end + self.piece_frames))
+
+        return self.frames_end
+
+
+    def readStep(self, end):
+        """ Read the frames up to end into the rolling segment in memory (every frame once), extract the stars of the
+            new whole chunks and the sky quality from all stars so far, and search the blocks which can be searched.
+
+        Arguments:
+            end: [int] The frame after the last frame to read.
+        """
+
+        img_handle = self.img_handle
+
+        # The model of the timestamps and the frame rate from the frames written so far (see refreshTimeModel)
+        if hasattr(img_handle, 'refreshTimeModel'):
+            img_handle.refreshTimeModel()
+
+        # The new frames, keeping those which the next piece needs (as many as fit)
+        t1 = time()
+        first = min(max(self.windowFirst(), end - self.buffer.capacity), self.frames_end)
+        first = max(first, end - self.buffer.capacity)
+        self.buffer.load(first, end)
+        self.frames_end = end
+        self.timing['read_segments'] += time() - t1
+
+        # The input is finished once all its frames are read (see finish)
+        if self.closing and (end >= img_handle.total_frames):
+            self.finished = True
+
+        self.updateStars(end)
+        self.searchBlocks()
+
+
+    def updateStars(self, end):
+        """ Extract the stars of the new whole chunks of the frames read (all chunks at the end of the input), and
+            the sky quality from all stars so far, as for a segment of an input (see detectMatchedFilterSegments).
+
+        Arguments:
+            end: [int] The frame after the last frame read.
+        """
+
+        img_handle, config = self.img_handle, self.config
+        chunk_frames = img_handle.chunk_frames
+
+        t1 = time()
+        end_chunk = img_handle.total_fr_chunks if self.finished else end//chunk_frames
+        if end_chunk > self.done_chunks:
+            new_stars = extractStarsFrameInterface(self.buffer, config, chunk_frames=chunk_frames,
+                flat_struct=self.flat_struct, dark=self.dark, mask=self.mask, save_calstars=False,
+                chunk_callback=self.chunk_callback, chunk_range=(self.done_chunks, end_chunk))
+            self.star_firsts += chunkFirstFrames(new_stars, self.buffer,
+                                                 frame_range=(self.done_chunks*chunk_frames, end_chunk*chunk_frames))
+            self.star_list += new_stars
+            self.done_chunks = end_chunk
+            self.timing['stars'] += time() - t1
+
+            t1 = time()
+            self.sky_map = skyQuality(self.buffer, config, self.star_list, self.platepar,
+                                      reference_dir=self.reference_dir, input_name=self.input_name,
+                                      frame_range=(0, end), update=False, calibration=self.sky_calibration)
+            self.timing['sky'] += time() - t1
+
+
+    def searchBlocks(self):
+        """ Search every block which can be searched once: the background of a block alone is taken when it is read,
+            the background of the block smoothed over its neighbours when the next block is read (see
+            backgroundPass), and the block is searched when the next block has its background, as its frames are
+            normalized with it (see normalize). At the end of the input, the frames after the last whole block are
+            a shorter block if they hold a run of the longest length, and all blocks are searched.
+        """
+
+        config, n_block = self.config, self.n_block
+
+        # The detector of the whole input, made with the first frames (the frame rate is from them, see
+        #   MatchedFilterOptions)
+        if self.detector is None:
+            if self.frames_end < n_block:
+                return
+            det = MatchedFilterDetector(self.buffer, config, mask=self.mf_mask, dark=self.mf_dark,
+                                        flat_struct=self.mf_flat, frame_range=(0, self.frames_end))
+            det.prepareSearch()
+            det.block_starts, det.block_ends = [], []
+            det.persistence_counts, det.persistence_runs = {}, {}
+            det.persistence_frames = 0
+            self.detector = det
+        det = self.detector
+        det.total_frames = self.frames_end
+        det.sky_map = self.sky_map
+
+        # The whole blocks read so far, and at the end the frames after them as a shorter block (fewer frames
+        #   than a run of the longest length can't be searched)
+        n = self.frames_end//n_block
+        for k in range(len(det.block_starts), n):
+            det.block_starts.append(k*n_block)
+            det.block_ends.append((k + 1)*n_block)
+        if self.finished and (self.frames_end - n*n_block >= max(det.opts.run_frames + [det.opts.slow_run_frames])) \
+                and (len(det.block_starts) == n):
+            det.block_starts.append(n*n_block)
+            det.block_ends.append(self.frames_end)
+        n = len(det.block_starts)
+        if n == 0:
+            return
+        det.frame_end = det.block_ends[-1]
+
+        # The background of every new block alone
+        t1 = time()
+        new = [k for k in range(n) if (k >= self.smoothed) and (k not in self.raw)]
+        for k in new:
+            self.raw[k] = det.rawBackground(k)
+            det.backgrounds[k] = self.raw[k]
+
+        # The motion of the stars from the medians of all blocks so far (see starDrift), with which the new
+        #   backgrounds are smoothed
+        if new:
+            det._drift = det.starDrift(step=max(1, min(SLOW_REF_BLOCKS, n - 1)))
+
+        # The background of every block whose next block was read (all at the end), smoothed over its neighbours
+        while (self.smoothed < n) and ((self.smoothed + 1 < n) or self.finished):
+            k = self.smoothed
+            det.backgrounds[k] = det.smoothBackground(k, self.raw)
+            self.smoothed += 1
+        self.timing['background'] += time() - t1
+
+        # The search of every block whose next block has its background (all at the end); the hits and the faint
+        #   hits of every block are kept for the pieces
+        while (self.searched < self.smoothed) and ((self.searched + 1 < self.smoothed) or self.finished):
+            k = self.searched
+            t1 = time()
+            self.block_hits[k] = det.searchBlockAt(k)
+            self.timing['search'] += time() - t1
+            self.block_faint[k] = det.faint_parts
+            det.faint_parts = []
+            self.searched += 1
+            det.persistence_frames = det.block_ends[k]
+
+
+    def searchedEnd(self):
+        """ The end of the searched blocks (the frame after the last one). """
+
+        return self.detector.block_ends[self.searched - 1] if (self.detector is not None) and self.searched else 0
+
+
+    def pieceWaiting(self):
+        """ Whether the next whole piece can be published: its blocks and LIVE_LOOKAHEAD_BLOCKS blocks after it are
+            searched. """
+
+        return self.searchedEnd() >= self.published + self.piece_frames + LIVE_LOOKAHEAD_BLOCKS*self.n_block
+
+
+    def ready(self):
+        """ Whether the next piece can be published: its blocks and LIVE_LOOKAHEAD_BLOCKS blocks after it are
+            searched, or the input is finished and not all searched frames are published. """
+
+        if self.finished:
+            return self.searchedEnd() > self.published
+
+        return self.pieceWaiting()
+
+
+    def windowDetector(self, w0, w1):
+        """ A detector of the searched blocks w0 .. w1 - 1 of the input, numbered from 0, which links, measures and
+            verifies their hits as the detector of an input of those blocks would (see detectFromHits). It shares
+            the search products of the detector of the input (its backgrounds copied, as the measurement of slow
+            objects changes them, see maskObjects) and starts with no results of its own.
+
+        Arguments:
+            w0: [int] First block.
+            w1: [int] The block after the last one.
+
+        Return:
+            [MatchedFilterDetector] The detector of the blocks.
+        """
+
+        det = self.detector
+        view = copy.copy(det)
+
+        # The blocks of the window and their products, numbered from its first block
+        view.block_starts = det.block_starts[w0:w1]
+        view.block_ends = det.block_ends[w0:w1]
+        view.frame_first, view.frame_end = view.block_starts[0], view.block_ends[-1]
+        view.backgrounds = {k - w0: copyBackground(det.backgrounds[k]) for k in range(w0, w1)}
+        view.static_masks = {k - w0: det.static_masks[k] for k in range(w0, w1)}
+        view.line_masks = {k - w0: det.line_masks[k] for k in range(w0, w1)}
+        view.block_cache = {}
+
+        # The results of the window alone
+        view.photometry = {}
+        view.significances = []
+        view.timing = collections.defaultdict(float)
+        view.cloud_rows_removed = 0
+        view.cloud_removed_row_frames = []
+        view.cloud_detections_removed = 0
+        view.cloud_removed_frames = []
+        view.tracks_dropped = 0
+        view.tracks_measured = 0
+        view.faint_measured = 0
+        view.deviation_rejected = 0
+        view.faint_parts = [part for k in range(w0, w1) for part in self.block_faint[k]]
+        view.faint_hits = np.zeros((0, 8), dtype=np.float32)
+
+        # The persistent pixels are a fraction of the runs of a usual input (see removePersistent)
+        view.persistence_total = max(self.input_frames, self.frames_end)
+
+        return view
+
+
+    def publish(self):
+        """ Publish the next piece, if it can be (see ready). The hits of the blocks of the piece, of the
+            LIVE_BACK_BLOCKS blocks before it and of the LIVE_LOOKAHEAD_BLOCKS blocks after it are linked into
+            tracks, measured and verified (see windowDetector), the detections on persistent pixels so far are
+            removed (see removePersistentDetections), and the rows within the piece are published:
+                - a detection which is the same object as a track of the previous piece which crosses its end (see
+                  overlapDistance) continues that track, from the first frame of the piece;
+                - another detection is a new track, all its rows in the piece and before it if the previous piece
+                  found nothing near it (see nearAny), otherwise from the first frame of the piece;
+                - a new track which continues after the piece with fewer than mf_min_centroids rows in it is left to
+                  the next piece, which publishes it whole.
+
+        Return:
+            [LivePiece] The piece, None if it can't be published yet.
+        """
+
+        if not self.ready():
+            return None
+
+        t0 = time()
+        config, n_block = self.config, self.n_block
+        det = self.detector
+        first = self.published
+        end = min(first + self.piece_frames, self.searchedEnd())
+        if self.finished and (self.searchedEnd() - end < n_block):
+            end = self.searchedEnd()
+
+        # The window of the piece: the blocks before it, its blocks and LIVE_LOOKAHEAD_BLOCKS blocks after it (the
+        #   tracks of the previous piece which continue in this one are matched in the frames which both windows
+        #   measured). Blocks searched after them are left to the next pieces, so that a piece is the same however
+        #   far the reading is ahead of it
+        w0 = self.windowFirst()//n_block
+        w1 = min(self.searched, -(-end//n_block) + LIVE_LOOKAHEAD_BLOCKS)
+        view = self.windowDetector(w0, w1)
+
+        # The tracks which ended a block before the piece or earlier were measured by the pieces before it (and
+        #   published by them, or left out)
+        view.measure_from = first - n_block
+        win_first, win_end = view.frame_first, view.frame_end
+
+        # The chunks of the window need enough stars, as a segment of an input (see detectMatchedFilterSegments)
+        chunk_frames = self.img_handle.chunk_frames
+        window_stars = [entry for entry, f in zip(self.star_list, self.star_firsts)
+                        if (f >= 0) and (f < win_end) and (f + chunk_frames > win_first)]
+        max_stars = max([len(entry[1]) for entry in window_stars] + [0])
+        searched = max_stars >= config.ff_min_stars
+
+        # The tracks of the window, from the hits of its blocks (without those at persistent pixels so far)
+        detections = []
+        factor = None
+        if searched:
+            hits = view.removePersistent([h for k in range(w0, w1) for h in self.block_hits[k]])
+            detections = view.detectFromHits(hits)
+
+            # A track is not followed across a gap in the recording (see detectAcrossGaps): it is cut there
+            gaps = timeGaps(self.buffer, frame_range=(win_first, win_end))
+            if gaps:
+                detections = removeInvalidDetections(splitAtGaps(detections, gaps), view)
+
+            # The intensities on the scale of the stars so far (see detectRange)
+            if self.star_list and detections:
+                factor, n_stars = view.apertureCorrection(self.star_list)
+                if (factor is not None) and (0.5 <= factor <= 2.0):
+                    for d in detections:
+                        d[2][:, 3] *= factor
+                else:
+                    factor = None
+
+            # The detections mostly on pixels persistent in the runs so far, as a fraction of a usual input
+            scale = max(1.0, view.persistence_total/float(max(det.persistence_frames, 1)))
+            persistence = {key: (counts, det.persistence_runs[key]*scale)
+                           for key, counts in det.persistence_counts.items()}
+            detections = removePersistentDetections(detections, persistence, config.mf_persistence, det.det_bin)
+
+            # The rows as reported, and the times corrected for a rolling shutter
+            detections = correctRollingShutter(outputRows(detections, config.mf_per_frame_rows), self.buffer,
+                                               config)
+            detections.sort(key=lambda d: d[2][0, 0])
+
+        # The rows of the piece, with the identities of the tracks over the pieces
+        tolerance = 3*2.355*view.psf_sigma*view.det_bin
+        used = set()
+        published, links, open_tracks, deferred = [], [], [], 0
+        n_new = 0
+        for rho, theta, cent in detections:
+            f = cent[:, 0]
+
+            # Ended before the piece (published by an earlier piece, or left out there)
+            if f.max() < first:
+                continue
+
+            # The same object as a track of the previous piece which crosses into this one (or which it left to
+            #   this one), the nearest one in the frames which both windows measured
+            best, best_dist = None, tolerance
+            for i, (track, other) in enumerate(self.open_tracks):
+                if i in used:
+                    continue
+                dist = overlapDistance(cent, other, win_first, other[:, 0].max() + 1)
+                if (dist is not None) and (dist <= best_dist):
+                    best, best_dist = i, dist
+
+            # Its rows in the piece: continuing a track from the first frame of the piece; a new track (or one left
+            #   to this piece) whole if the previous piece found nothing near it
+            track, continued = (self.open_tracks[best][0], True) if (best is not None) else (None, False)
+            if best is not None:
+                used.add(best)
+            if continued and (track is not None):
+                start = first
+            elif (best is not None) or (f.min() >= first) or (not nearAny(cent, self.last_window, tolerance)):
+                start = f.min()
+                continued = False
+            else:
+                start = first
+            rows = cent[(f >= start) & (f < end)]
+
+            # A new track which continues after the piece with a short head in it is left to the next piece, which
+            #   finds it among the open tracks without an identity
+            continues = f.max() >= end
+            if continues and (not continued) and (len(rows) < max(2, config.mf_min_centroids)):
+                deferred += 1
+                open_tracks.append((None, cent))
+                continue
+
+            # A new track gets its identity in this piece
+            if track is None:
+                n_new += 1
+                track = '{:s}:{:d}:{:d}'.format(self.track_prefix, self.n_pieces, n_new)
+            if continues:
+                open_tracks.append((track, cent))
+            if len(rows) >= 2:
+                published.append([*view.polarLine(rows), rows])
+                links.append({'track': track, 'continued': continued, 'continues': continues})
+
+        # The tracks which continue in the next piece, and the detections of this window, for the next piece
+        self.open_tracks = open_tracks
+        self.last_window = [d[2] for d in detections]
+
+        # The stars of the chunks which begin in the piece
+        stars = [entry for entry, f in zip(self.star_list, self.star_firsts) if first <= f < end]
+
+        # The summary of the piece, with the processing time since the last piece
+        self.timing['publish'] += time() - t0
+        timing = {k: round(v, 2) for k, v in self.timing.items()}
+        timing['total'] = round(sum(self.timing.values()), 2)
+        summary = {
+            'piece': self.n_pieces, 'first_frame': int(first), 'end_frame': int(end),
+            'window': [int(win_first), int(win_end)], 'searched': bool(searched), 'max_stars': int(max_stars),
+            'detections': len(published), 'deferred': int(deferred), 'psf_sigma': view.psf_sigma,
+            'aperture_correction': (round(factor, 4) if factor is not None else None),
+            'gpu': bool(det.opts.use_gpu), 'tracks': view.summary()['tracks'] if searched else [],
+            'timing_s': timing,
+            'window_timing_s': {k: round(v, 2) for k, v in view.timing.items()},
+        }
+        piece = LivePiece(self.n_pieces, first, end, published, links, stars, summary)
+        log.info('Matched filter: piece {:d} (frames {:d}-{:d}): {:d} detections, {:.1f} s'.format(
+            self.n_pieces, first, end, len(published), timing['total']))
+
+        # The next piece, and the products of the blocks which no piece needs any more
+        self.published = end
+        self.n_pieces += 1
+        self.timing = collections.defaultdict(float)
+        self.release()
+
+        return piece
+
+
+    def release(self):
+        """ Drop the products of the blocks before the window of the next piece (the hits, the masks and the
+            backgrounds, of which only the median of the block alone is kept for the motion of the stars, see
+            starDrift), and the backgrounds alone which are smoothed already. """
+
+        det = self.detector
+        w0 = self.windowFirst()//self.n_block
+        for k in [k for k in self.block_hits if k < w0]:
+            for products in (self.block_hits, self.block_faint, det.static_masks, det.line_masks):
+                products.pop(k, None)
+            stub = BlockBackground(None, None, 0)
+            stub.raw_median = det.backgrounds[k].raw_median
+            det.backgrounds[k] = stub
+        for k in [k for k in self.raw if k < self.smoothed - 1]:
+            del self.raw[k]
+
+
+    def finish(self):
+        """ The input is finished: read and search the rest of it (see finishLive, searchBlocks), publish the pieces
+            left, and update the clear-sky reference and the log of the conditions with the stars of the whole input
+            (see skyQuality).
+
+        Return:
+            [list] The pieces published (LivePiece).
+        """
+
+        # All frames of the input written whole (see finishLive)
+        if hasattr(self.img_handle, 'finishLive'):
+            self.img_handle.finishLive()
+        self.closing = True
+        total = self.img_handle.total_frames
+        if self.frames_end >= total:
+            self.finished = True
+            self.updateStars(self.frames_end)
+            self.searchBlocks()
+
+        # The frames not read yet, a piece at a time as they are published, and with the last of them all blocks
+        #   searched (see readStep), then the pieces left
+        pieces = []
+        while True:
+            n_pieces = len(pieces)
+            while True:
+                piece = self.publish()
+                if piece is None:
+                    break
+                pieces.append(piece)
+            if self.frames_end < total:
+                self.addFrames(total)
+            elif len(pieces) == n_pieces:
+                break
+
+        # The sky reference and the log of the conditions, once with the stars of the whole input
+        if (self.detector is not None) and self.star_list:
+            skyQuality(self.buffer, self.config, self.star_list, self.platepar, reference_dir=self.reference_dir,
+                       input_name=self.input_name)
+
+        return pieces
 
 
 

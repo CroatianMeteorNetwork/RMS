@@ -1,0 +1,189 @@
+"""
+Tests of the live matched filter (RMS.MatchedFilterDetection.LiveMatchedFilterRunner) on synthetic inputs which
+grow as they are processed: every block of frames is searched once, no frame is read before it is written, the
+objects are found as in the whole input, the rows of a track which crosses the end of a piece are published by the
+pieces in turn with one identity, and a track with a short head before the end of a piece is published whole by
+the next piece.
+"""
+
+import collections
+
+import numpy as np
+import pytest
+
+import RMS.MatchedFilterDetection as mfd
+from RMS.Formats.FrameInterface import LiveFrameError
+from RMS.MatchedFilterDetection import LiveMatchedFilterRunner, MatchedFilterDetector
+
+from Tests.test_MatchedFilter import _SynthHandle, config, linearObject, truthError  # noqa: F401
+
+
+class _GrowingHandle(_SynthHandle):
+    """ A synthetic input which is still being written: only its first frames can be read, more as the test
+        writes them (see write). """
+
+    live = True
+    chunk_frames = 128
+
+    def __init__(self, objects, final_frames, **kwargs):
+        super(_GrowingHandle, self).__init__(objects, total_frames=0, **kwargs)
+        self.final_frames = final_frames
+        self.total_fr_chunks = 1
+        self.reads = collections.Counter()
+
+    def write(self, n):
+        """ n frames are written. """
+
+        self.total_frames = min(n, self.final_frames)
+
+    def availableFrames(self):
+        return self.total_frames
+
+    def finishLive(self):
+        self.total_frames = self.final_frames
+
+    def loadFrame(self, avepixel=False):
+
+        # A frame which is not written yet can't be read
+        if not (0 <= self.current_frame < self.total_frames):
+            raise LiveFrameError('frame {:d} not written yet'.format(self.current_frame))
+        self.reads[self.current_frame] += 1
+
+        return super(_GrowingHandle, self).loadFrame(avepixel)
+
+
+@pytest.fixture
+def noStars(monkeypatch):
+    """ No star extraction (the synthetic frames are searched without the stars). """
+
+    monkeypatch.setattr(mfd, 'extractStarsFrameInterface', lambda *args, **kwargs: [])
+    monkeypatch.setattr(mfd, 'chunkFirstFrames', lambda *args, **kwargs: [])
+
+
+def runLive(handle, config, step=128, piece_frames=1024):
+    """ Process a growing input as its frames are written in steps, publishing every piece which can be
+        published, then finish it.
+
+    Return:
+        (runner, pieces): The runner and the published pieces.
+    """
+
+    config.ff_min_stars = 0
+    runner = LiveMatchedFilterRunner(handle, config, piece_frames=piece_frames, track_prefix='T')
+    pieces = []
+    for n in range(step, handle.final_frames + step, step):
+        handle.write(n)
+        runner.addFrames(n)
+        while True:
+            piece = runner.publish()
+            if piece is None:
+                break
+            pieces.append(piece)
+    pieces += runner.finish()
+
+    return runner, pieces
+
+
+def tracksOf(pieces):
+    """ The rows of every track over the pieces, with the pieces which published them. """
+
+    tracks = collections.defaultdict(list)
+    for piece in pieces:
+        for det, link in zip(piece.detections, piece.links):
+            tracks[link['track']].append((piece, det[2], link))
+
+    return tracks
+
+
+def test_pieces_link_tracks_across_their_ends(config, noStars, monkeypatch):
+
+    # A track across the end of the first piece, one within it, and one later
+    across = linearObject(4.0, 20, 30, 0.08, 0.05, 600, 1500)
+    inside = linearObject(4.0, 90, 100, -0.1, 0.0, 100, 600)
+    late = linearObject(4.0, 30, 100, 0.05, -0.08, 1700, 2400)
+    handle = _GrowingHandle([across, inside, late], 2560)
+
+    # Every block is searched once
+    searched = collections.Counter()
+    search = MatchedFilterDetector.searchBlockAt
+
+    def countSearch(self, k):
+        searched[self.block_starts[k]] += 1
+        return search(self, k)
+
+    monkeypatch.setattr(MatchedFilterDetector, 'searchBlockAt', countSearch)
+    runner, pieces = runLive(handle, config)
+    assert sorted(searched) == list(range(0, 2560, 256))
+    assert set(searched.values()) == {1}
+
+    # The pieces follow each other over the whole input
+    assert [p.first_frame for p in pieces] == [0, 1024, 2048]
+    assert [p.end_frame for p in pieces] == [1024, 2048, 2560]
+
+    # Every object is one track, measured near its true positions, its rows in order and every frame once
+    tracks = tracksOf(pieces)
+    assert len(tracks) == 3
+    for obj in (across, inside, late):
+        found = [t for t, parts in tracks.items()
+                 if np.median(truthError(np.vstack([c for _, c, _ in parts]), obj)) < 1.0]
+        assert len(found) == 1
+        rows = np.vstack([c for _, c, _ in tracks[found[0]]])
+        assert np.all(np.diff(rows[:, 0]) > 0)
+        assert rows[-1, 0] - rows[0, 0] > 0.7*(obj['f1'] - obj['f0'])
+
+    # The track across the end of the first piece: published by both pieces with the identity of the first one,
+    #   each with its own rows
+    parts = [parts for parts in tracks.values() if len(parts) == 2][0]
+    (p0, c0, l0), (p1, c1, l1) = parts
+    assert (p0.index, p1.index) == (0, 1)
+    assert l0['track'] == l1['track'] == 'T:0:{:d}'.format(int(l0['track'].split(':')[-1]))
+    assert l0['continues'] and (not l0['continued']) and l1['continued'] and (not l1['continues'])
+    assert c0[-1, 0] < 1024 <= c1[0, 0]
+
+    # The pieces have the same objects as the whole input searched at once
+    whole = _SynthHandle([across, inside, late], total_frames=2560)
+    offline = mfd.outputRows(MatchedFilterDetector(whole, config).run(), config.mf_per_frame_rows)
+    assert len(offline) == 3
+
+
+def test_short_head_published_by_the_next_piece(config, noStars):
+
+    # An object which appears shortly before the end of the first piece
+    obj = linearObject(5.0, 20, 40, 0.1, 0.05, 1020, 1700)
+    handle = _GrowingHandle([obj], 2304)
+    runner, pieces = runLive(handle, config)
+
+    # The first piece leaves it to the second one, which publishes it whole as a new track
+    tracks = tracksOf(pieces)
+    assert len(tracks) == 1
+    parts = list(tracks.values())[0]
+    assert [p.index for p, _, _ in parts] == [1]
+    piece, rows, link = parts[0]
+    assert rows[0, 0] < 1024 and (not link['continued'])
+    assert link['track'] == 'T:1:1'
+    assert pieces[0].summary['deferred'] == 1
+
+
+@pytest.mark.parametrize('step', [96, 3072])
+def test_frames_read_once_and_only_when_written(config, noStars, step):
+
+    # The frames are read once each (a rolling segment in memory), never before they are written (a frame which is
+    #   not written is an error, see _GrowingHandle), also when much more is written than a piece (the frames are
+    #   read as the pieces are published)
+    obj = linearObject(4.0, 20, 30, 0.08, 0.05, 300, 1200)
+    handle = _GrowingHandle([obj], 3072)
+    runner, pieces = runLive(handle, config, step=step)
+    assert sorted(handle.reads) == list(range(3072))
+    assert max(handle.reads.values()) == 1
+    assert runner.buffer.frames_outside == 0
+
+    # The pieces follow each other over the whole input, and the object is found
+    assert [p.first_frame for p in pieces] == [0, 1024, 2048]
+    assert [p.end_frame for p in pieces] == [1024, 2048, 3072]
+    tracks = tracksOf(pieces)
+    assert len(tracks) == 1
+    rows = np.vstack([c for _, c, _ in list(tracks.values())[0]])
+    assert np.median(truthError(rows, obj)) < 1.0
+
+    # Nothing is published before its frames and the frames after it are searched
+    assert runner.publish() is None

@@ -439,7 +439,7 @@ class SkyQualityMap(object):
     def __init__(self, star_list, platepar, config, begin_time, fps, chunk_frames, n_neighbours=10,
                  max_offset=0.15, max_radius_ratio=2.0, grid_cells=32, match_radius=1.0, matched=None,
                  total_frames=None, first_frames=None, min_matched=30, reference=None, input_name='',
-                 first_frame=0):
+                 first_frame=0, calibration=None):
         """ Local sky quality of the chunks of frames of one input.
 
         Arguments:
@@ -472,6 +472,10 @@ class SkyQualityMap(object):
             input_name: [str] Name of the input (its path), for the log of the conditions. Empty by default.
             first_frame: [int] First frame of the part of the input which the stars are from, e.g. of a segment
                 (see RMS.Formats.FrameBuffer); with total_frames as its end. 0 by default (the whole input).
+            calibration: [dict] The star catalog and the recalibrated platepar of an earlier sky quality of the same
+                input, used instead of loading the catalog and recalibrating the platepar again (e.g. as an input
+                which is still being written gets its sky quality again and again), and filled with them when it is
+                empty (see matchStars). None by default (loaded and recalibrated).
         """
 
         # The options
@@ -485,6 +489,7 @@ class SkyQualityMap(object):
         self.reference = reference
         self.input_name = input_name
         self.begin_time = begin_time
+        self.calibration = calibration
 
         # The size of the image (unbinned)
         self.width, self.height = platepar.X_res, platepar.Y_res
@@ -629,36 +634,46 @@ class SkyQualityMap(object):
         if not star_list:
             return matched
 
-        # The star catalog, to the limiting magnitude of the recalibration
-        years_from_J2000 = (filenameToDatetime(star_list[0][0])
-                            - datetime.datetime(2000, 1, 1, 12, 0, 0)).total_seconds()/(365.25*24*3600)
-        catalog = StarCatalog.readStarCatalog(self.config.star_catalog_path, self.config.star_catalog_file,
-                                              years_from_J2000=years_from_J2000,
-                                              lim_mag=self.config.catalog_mag_limit + 1,
-                                              mag_band_ratios=self.config.star_catalog_band_ratios)
-        if not catalog:
-            raise CalibrationError('the star catalog could not be loaded')
-        catalog = catalog[0]
+        # The catalog and the recalibrated platepar of an earlier sky quality of the input, if given
+        cached = (self.calibration is not None) and ('platepar' in self.calibration)
+        if cached:
+            catalog, pp, i_fit = self.calibration['catalog'], self.calibration['platepar'], None
 
-        # Recalibrate the platepar on the chunk with the most stars (or the next ones, if it fails). The pointing
-        #   of a fixed camera doesn't change within a file, so this one fit is used for all chunks
-        calstars = {entry[0]: entry[1] for entry in star_list}
-        # The chunk times of the recalibration are computed with the frame rate of the config, which is set to the
-        #   one of the input
-        config = copy.deepcopy(self.config)
-        config.fps = self.fps
-        pp = None
-        for i_fit in np.argsort(-self.n_stars)[:3]:
-            ff_name = star_list[i_fit][0]
-            recalibrated = recalibratePlateparsForFF(platepar, [ff_name], calstars, catalog, config,
-                                                     ff_frames=self.chunk_frames)
-            if (ff_name in recalibrated) and recalibrated[ff_name].auto_recalibrated:
-                pp = recalibrated[ff_name]
-                break
+        else:
 
-        # Without a calibration, the stars can't be matched to the catalog
-        if pp is None:
-            raise CalibrationError('the platepar could not be recalibrated on the stars of the input')
+            # The star catalog, to the limiting magnitude of the recalibration
+            years_from_J2000 = (filenameToDatetime(star_list[0][0])
+                                - datetime.datetime(2000, 1, 1, 12, 0, 0)).total_seconds()/(365.25*24*3600)
+            catalog = StarCatalog.readStarCatalog(self.config.star_catalog_path, self.config.star_catalog_file,
+                                                  years_from_J2000=years_from_J2000,
+                                                  lim_mag=self.config.catalog_mag_limit + 1,
+                                                  mag_band_ratios=self.config.star_catalog_band_ratios)
+            if not catalog:
+                raise CalibrationError('the star catalog could not be loaded')
+            catalog = catalog[0]
+
+            # Recalibrate the platepar on the chunk with the most stars (or the next ones, if it fails). The
+            #   pointing of a fixed camera doesn't change within a file, so this one fit is used for all chunks
+            calstars = {entry[0]: entry[1] for entry in star_list}
+            # The chunk times of the recalibration are computed with the frame rate of the config, which is set
+            #   to the one of the input
+            config = copy.deepcopy(self.config)
+            config.fps = self.fps
+            pp = None
+            for i_fit in np.argsort(-self.n_stars)[:3]:
+                ff_name = star_list[i_fit][0]
+                recalibrated = recalibratePlateparsForFF(platepar, [ff_name], calstars, catalog, config,
+                                                         ff_frames=self.chunk_frames)
+                if (ff_name in recalibrated) and recalibrated[ff_name].auto_recalibrated:
+                    pp = recalibrated[ff_name]
+                    break
+
+            # Without a calibration, the stars can't be matched to the catalog
+            if pp is None:
+                raise CalibrationError('the platepar could not be recalibrated on the stars of the input')
+
+        # The whole catalog is kept for the next sky quality (its field moves with the time)
+        full_catalog = catalog
 
         # Only the catalog stars near the field are projected for every chunk: the stars near the image at any
         #   of up to 21 times spread over the input
@@ -705,11 +720,18 @@ class SkyQualityMap(object):
 
         # A calibration which matches only a few of the stars of the clearest chunk (the one it was fitted on) is
         #   not trusted: with it, every chunk would look clouded. The clearest chunk has to match at least
-        #   min_matched stars and MIN_MATCHED_FRACTION of its stars
-        n_fit = len(matched[i_fit])
-        if (n_fit < self.min_matched) or (n_fit < MIN_MATCHED_FRACTION*self.n_stars[i_fit]):
-            raise CalibrationError('only {:d} of the {:d} stars of the clearest chunk match the catalog'.format(
-                n_fit, int(self.n_stars[i_fit])))
+        #   min_matched stars and MIN_MATCHED_FRACTION of its stars (a calibration given from earlier was trusted
+        #   then)
+        if not cached:
+            n_fit = len(matched[i_fit])
+            if (n_fit < self.min_matched) or (n_fit < MIN_MATCHED_FRACTION*self.n_stars[i_fit]):
+                raise CalibrationError('only {:d} of the {:d} stars of the clearest chunk match the catalog'.format(
+                    n_fit, int(self.n_stars[i_fit])))
+
+            # The trusted calibration is kept for the next sky quality of the input
+            if self.calibration is not None:
+                self.calibration['catalog'] = full_catalog
+                self.calibration['platepar'] = pp
 
         return matched
 
