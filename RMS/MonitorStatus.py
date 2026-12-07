@@ -782,10 +782,16 @@ class MonitorStatus(object):
 
             file_result = cached[1]
 
-            # The length of the file from the times of its chunks (min)
+            # The length of the file from the times of its chunks (min). A piece of a file processed live is not a
+            #   file, and the file itself has its length in its done flag (its chunks are in its pieces)
             length_min = None
             chunks = file_result['star_chunks']
-            if chunks and file_result['chunk_s']:
+            info = results[results_dir]
+            if info.get('live_piece'):
+                length_min = None
+            elif info.get('length_min'):
+                length_min = info['length_min']
+            elif chunks and file_result['chunk_s']:
                 length_min = ((chunks[-1][0] - chunks[0][0]).total_seconds() + file_result['chunk_s'])/60.0
 
             files.append((results_dir, results[results_dir], file_result, length_min))
@@ -985,7 +991,8 @@ class MonitorStatus(object):
         # A done file which is processed again (e.g. with --force) counts as open only
         open_inputs = {os.path.abspath(file_path) for _, file_path, _ in state.get('in_progress', [])}
         open_inputs |= {os.path.abspath(path) for path, _ in queued}
-        n_done = sum(1 for _, info, _, _ in files if info.get('input_file') not in open_inputs)
+        n_done = sum(1 for _, info, _, _ in files if (info.get('input_file') not in open_inputs)
+                     and (not info.get('live_piece')))
         n_running, n_waiting, n_writing = [sum(1 for kind, night in open_nights
                                                if (kind == wanted) and (night == night_name))
                                            for wanted in ('in_progress', 'queued', 'settling')]
@@ -1062,6 +1069,11 @@ class MonitorStatus(object):
             'processing_time_min_last_hour': _percentiles([r.get('processing_min') for r in hour_records]),
             'processing_to_file_length_ratio': _percentiles(ratios),
             'recent_files': self.file_records[-RECENT_FILES:],
+
+            # The files processed live: their pieces, the delay from the light of the last frame of a piece to its
+            #   publication, and the processing time per time of the data (see MonitorProcessFrameInterface.
+            #   liveStatus)
+            'live': state.get('live', []),
         }
 
         return processing
