@@ -977,6 +977,15 @@ class Config:
         self.monitor_continuous = False
         self.monitor_continuous_chunks = 1
 
+        # Live processing of the files which are still being recorded (.vid): a growing file is followed by a
+        #   worker from the start, and its detections are published in pieces of monitor_live_piece_frames frames
+        #   (see MonitorProcessFrameInterface.processLiveFile). A file ends when it hasn't grown for
+        #   monitor_live_end_wait seconds and a newer file exists (or for LIVE_ALONE_FACTOR times as long
+        #   without one)
+        self.monitor_live = False
+        self.monitor_live_piece_frames = 1024
+        self.monitor_live_end_wait = 30.0
+
         # Keep the live status of the monitor in a JSON file in the output directory (monitor_status.json), for
         #   external monitoring, rewritten every given number of seconds and after every processed file
         self.monitor_status = True
@@ -2809,6 +2818,15 @@ def parseMonitorProcessing(config, parser):
 
     if parser.has_option(section, "monitor_continuous_chunks"):
         config.monitor_continuous_chunks = max(parser.getint(section, "monitor_continuous_chunks"), 1)
+
+    if parser.has_option(section, "monitor_live"):
+        config.monitor_live = parser.getboolean(section, "monitor_live")
+
+    if parser.has_option(section, "monitor_live_piece_frames"):
+        config.monitor_live_piece_frames = max(parser.getint(section, "monitor_live_piece_frames"), 1)
+
+    if parser.has_option(section, "monitor_live_end_wait"):
+        config.monitor_live_end_wait = max(parser.getfloat(section, "monitor_live_end_wait"), 1.0)
 
     if parser.has_option(section, "monitor_staging_dir"):
         staging_dir = parser.get(section, "monitor_staging_dir").strip()
