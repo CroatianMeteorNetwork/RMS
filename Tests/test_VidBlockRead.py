@@ -120,3 +120,25 @@ def test_segment_as_one_at_a_time(tmp_path, monkeypatch):
     for (frames_a, times_a), (frames_b, times_b) in zip(segment(True), segment(False)):
         assert np.array_equal(frames_a, frames_b)
         assert times_a == times_b
+
+
+@pytest.mark.parametrize("fail_at", [0, 3, 15])
+def test_chunk_size_after_failed_read(tmp_path, monkeypatch, fail_at):
+    path = tmp_path/'test.vid'
+    writeTestVid(path)
+    handle = InputTypeUWOVid(str(path), cr.Config(), chunk_frames=16)
+
+    # A frame which can't be read ends the chunk: its size is the number of frames read before it
+    read = handle.readNextFrame
+    calls = []
+
+    def failing(metadata_only=False):
+        calls.append(1)
+        if len(calls) > fail_at:
+            return None
+        return read(metadata_only=metadata_only)
+
+    monkeypatch.setattr(handle, 'readNextFrame', failing)
+    handle.loadChunk(first_frame=32)
+    assert handle.current_fr_chunk_size == fail_at
+    assert len(handle.frame_chunk_unix_times) == fail_at

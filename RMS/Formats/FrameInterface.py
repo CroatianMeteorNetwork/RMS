@@ -1545,7 +1545,8 @@ class InputTypeUWOVid(InputType):
 
         self.frame_chunk_unix_times = []
 
-        # Load the chunk of frames
+        # Load the chunk of frames, counting the frames which were read
+        n_read = 0
         for i in range(frames_to_read):
 
             try:
@@ -1556,6 +1557,7 @@ class InputTypeUWOVid(InputType):
             # If the end of the vid file was reached, stop the loop
             if frame is None:
                 break
+            n_read += 1
 
             frame = frame.astype(np.uint16)
 
@@ -1584,7 +1586,8 @@ class InputTypeUWOVid(InputType):
             if unix_time_lst not in self.utime_frame_dict:
                 self.utime_frame_dict[first_frame + i] = unix_time_lst
 
-        self.current_fr_chunk_size = i + 1
+        # The size of the chunk is the number of frames read (fewer if a frame could not be read)
+        self.current_fr_chunk_size = n_read
 
         # Finish making the fake FF file
         ff_struct_fake.finish()
