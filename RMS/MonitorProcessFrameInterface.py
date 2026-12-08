@@ -24,9 +24,11 @@ import copy
 import datetime
 import gc
 import glob
+import gzip
 import hashlib
 import json
 import os
+import pickle
 import re
 import shutil
 import sys
@@ -1701,6 +1703,11 @@ LIVE_STATE_NAME = 'live_state.json'
 # Summary of a file processed live, in its results directory once the file has ended
 LIVE_SUMMARY_NAME = 'live_summary.json'
 
+# Running state of the matched filter of a file processed live after its last published piece, in its results
+#   directory next to its state, with which a resumed processing continues as if it had not stopped (see
+#   LiveMatchedFilterRunner.runnerState)
+LIVE_RUNNER_NAME = 'live_runner.pkl.gz'
+
 # Record of a published piece, in its results directory, written after its results
 PIECE_DONE_NAME = 'piece_done.json'
 
@@ -1772,7 +1779,7 @@ def removeLiveResults(results_dir):
     for path in pieces:
         shutil.rmtree(path, ignore_errors=True)
 
-    for name in (LIVE_STATE_NAME, LIVE_SUMMARY_NAME):
+    for name in (LIVE_STATE_NAME, LIVE_SUMMARY_NAME, LIVE_RUNNER_NAME):
         if os.path.isfile(os.path.join(results_dir, name)):
             os.remove(os.path.join(results_dir, name))
     shutil.rmtree(os.path.join(results_dir, LIVE_CALIBRATION_DIR), ignore_errors=True)
@@ -1805,6 +1812,58 @@ def readLiveState(results_dir):
         return None
 
     return readStateFile(path, None)
+
+
+def writeRunnerState(results_dir, runner):
+    """ Write the running state of the matched filter of a file processed live (see LIVE_RUNNER_NAME), atomically.
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+        runner: [LiveMatchedFilterRunner] The matched filter of the file.
+    """
+
+    path = os.path.join(results_dir, LIVE_RUNNER_NAME)
+    with gzip.open(path + '.tmp', 'wb', compresslevel=1) as f:
+        pickle.dump(runner.runnerState(), f, protocol=4)
+    os.replace(path + '.tmp', path)
+
+
+def readRunnerState(results_dir, next_frame, proc_log=None):
+    """ Read the running state of the matched filter of a file processed live (see LIVE_RUNNER_NAME), if it is of
+        this version and of the last published piece.
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+        next_frame: [int] The frame where the next piece begins (from the state of the file).
+
+    Keyword arguments:
+        proc_log: [Logger] Logger, the module logger if None.
+
+    Return:
+        [dict] The running state, None if there is none which can be used (the processing resumes with a few blocks
+            of context then, and without the state of the frames before).
+    """
+
+    from RMS.MatchedFilterDetection import LIVE_STATE_VERSION
+
+    proc_log = log if proc_log is None else proc_log
+
+    # The state, if it can be read
+    path = os.path.join(results_dir, LIVE_RUNNER_NAME)
+    try:
+        with gzip.open(path, 'rb') as f:
+            state = pickle.load(f)
+    except Exception as e:
+        proc_log.warning("The running state {} can't be read ({}), resuming without it".format(path, repr(e)))
+        return None
+
+    # Only of this version, and of the last published piece
+    if (not isinstance(state, dict)) or (state.get('runner_version') != LIVE_STATE_VERSION) \
+            or (state.get('next_frame') != next_frame):
+        proc_log.warning("The running state {} is of another version or piece, resuming without it".format(path))
+        return None
+
+    return state
 
 
 def findLiveDir(output_dir, unique_id):
@@ -1914,7 +1973,8 @@ class LivePublisher(object):
         self.image_saver = image_saver
         self.proc_log = log if proc_log is None else proc_log
 
-        # The state of the file, with the pieces published so far
+        # The state of the file, with the pieces published so far, and the piece of the last running state written
+        self.runner_saved = None
         self.state = state if state is not None else {}
         self.state.setdefault('input_file', os.path.abspath(file_path))
         self.state.setdefault('unique_id', unique_id)
@@ -1938,6 +1998,16 @@ class LivePublisher(object):
         model = getattr(self.runner.img_handle, 'vid_time_model', None)
         self.state['time_model'] = [float(v) for v in model[:4]] if model is not None else None
         self.state['updated_utc'] = RmsDateTime.utcnow().strftime('%Y-%m-%d %H:%M:%S.%f')
+
+        # The saved image pairs of the chunks, to which the detections of the next pieces are assigned
+        if self.image_saver is not None:
+            self.state['chunk_images'] = [list(entry) for entry in self.image_saver.chunk_images]
+
+        # The running state of the matched filter first (once per piece), then the state of the file which refers to
+        #   it (a running state of another piece is not used, see readRunnerState)
+        if self.runner_saved != self.runner.published:
+            writeRunnerState(self.results_dir, self.runner)
+            self.runner_saved = self.runner.published
         _writeJSON(os.path.join(self.results_dir, LIVE_STATE_NAME), self.state)
 
 
@@ -2248,18 +2318,25 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
         #   grows again is written again at its new end
         state = readLiveState(results_dir)
         start_frame = int(state.get('next_frame', 0)) if state else 0
+        resume = None
         if state:
             proc_log.info("Resuming after {:d} published pieces, at frame {:d}".format(len(state.get('pieces', [])),
                                                                                       start_frame))
             state['finished'] = False
+
+            # With the running state of the matched filter, as if it had not stopped, otherwise only the tracks
+            #   of the last piece (see LiveMatchedFilterRunner); the detections keep their image pairs
+            if start_frame > 0:
+                resume = readRunnerState(results_dir, start_frame, proc_log=proc_log) or state
+            if image_saver is not None:
+                image_saver.chunk_images = [tuple(entry) for entry in state.get('chunk_images', [])]
 
         # The matched filter of the growing file, and the publisher of its pieces
         runner = LiveMatchedFilterRunner(img_handle, config, mask=mask, dark=dark, flat_struct=flat_struct,
                                          platepar=readPlatepar(results_platepar_path), reference_dir=output_dir,
                                          input_name=os.path.abspath(file_path),
                                          piece_frames=config.monitor_live_piece_frames, track_prefix=file_base,
-                                         chunk_callback=image_saver, start_frame=start_frame,
-                                         resume=(state if start_frame > 0 else None))
+                                         chunk_callback=image_saver, start_frame=start_frame, resume=resume)
         publisher = LivePublisher(file_path, results_dir, output_dir, file_base, config, config_path, runner,
                                   chunk_frames, done_info, platepar_path=results_platepar_path,
                                   image_saver=image_saver, state=state, proc_log=proc_log)

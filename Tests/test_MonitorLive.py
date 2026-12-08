@@ -162,6 +162,10 @@ class _Runner(object):
         self.published = 0
         self.n_pieces = 0
 
+    def runnerState(self):
+        """ The running state of the runner (see LiveMatchedFilterRunner.runnerState). """
+        return {'runner_version': 1, 'next_frame': self.published}
+
     def resumeState(self):
         """ The state of the runner (see LiveMatchedFilterRunner.resumeState). """
         return {'next_frame': self.published, 'n_pieces': self.n_pieces, 'open_tracks': [], 'last_window': []}
@@ -485,3 +489,35 @@ def test_force_processes_live_file_whole(tmp_path):
     info = readDoneFlag(results_dir)
     assert ('live' not in info) and (info['input_file'] == os.path.abspath(path))
     assert os.path.isfile(os.path.join(other, 'done.flag'))
+
+
+def test_runner_state_fallback(tmp_path):
+    """ The running state is used only if it is of this version and of the last published piece; a missing,
+        damaged, old or other state is not (the processing resumes with a few blocks of context then). """
+
+    import gzip
+    import pickle
+
+    from RMS.MatchedFilterDetection import LIVE_STATE_VERSION
+
+    results_dir = str(tmp_path)
+    path = os.path.join(results_dir, mpfi.LIVE_RUNNER_NAME)
+
+    def write(state):
+        """ Write a running state as the monitor does. """
+        with gzip.open(path, 'wb') as f:
+            pickle.dump(state, f)
+
+    # Missing, damaged
+    assert mpfi.readRunnerState(results_dir, 1024) is None
+    with open(path, 'wb') as f:
+        f.write(b'not a state')
+    assert mpfi.readRunnerState(results_dir, 1024) is None
+
+    # Of another version, of another piece, and the right one
+    write({'runner_version': LIVE_STATE_VERSION + 1, 'next_frame': 1024})
+    assert mpfi.readRunnerState(results_dir, 1024) is None
+    write({'runner_version': LIVE_STATE_VERSION, 'next_frame': 2048})
+    assert mpfi.readRunnerState(results_dir, 1024) is None
+    write({'runner_version': LIVE_STATE_VERSION, 'next_frame': 1024})
+    assert mpfi.readRunnerState(results_dir, 1024)['next_frame'] == 1024
