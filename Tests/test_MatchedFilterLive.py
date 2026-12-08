@@ -313,6 +313,7 @@ def test_aperture_correction_stars_at_their_frames_after_a_gap(config, monkeypat
     from RMS.Formats.FFfile import constructFFName, filenameToDatetime
     from Tests.test_MatchedFilter import _GapHandle
 
+    # An input processed live, with a gap in its recording
     class _GrowingGapHandle(_GapHandle):
         """ A growing input with a gap in the recording after frame 600 (2000 frames missing). """
 
@@ -320,8 +321,9 @@ def test_aperture_correction_stars_at_their_frames_after_a_gap(config, monkeypat
         chunk_frames = 128
 
         def __init__(self, objects, final_frames):
-            """ The input, none of its frames written yet. """
+            """ The input, all of its frames written. """
 
+            # The frames with the gap, and their chunks
             super(_GrowingGapHandle, self).__init__(objects, 600, 2000, total_frames=final_frames)
             self.final_frames = final_frames
             self.total_frames = final_frames

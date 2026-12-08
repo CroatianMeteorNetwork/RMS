@@ -654,8 +654,9 @@ def test_chunk_of_two_pieces_merged_once(tmp_path):
 def test_growth_during_the_end_continued(tmp_path, monkeypatch):
     """ A file which grows again while its last pieces are published (after the end of its frames was fixed) is
         recorded with the frames which were processed, so the frames written meanwhile are continued with new
-        pieces, none published twice; frames of a frame not written whole don't continue it. """
+        pieces, none published twice; a part of a frame written after them doesn't continue it. """
 
+    # A recording of 1400 frames so far
     config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
     input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
     input_dir.mkdir()
