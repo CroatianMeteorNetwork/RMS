@@ -417,11 +417,14 @@ def test_zero_filled_first_frame_read_again(tmp_path, monkeypatch, noWait, fixed
     # Dropping the frames from the page cache: the frame is written whole meanwhile, or not
     def drop(fid, first, n_frames, seqlen):
         """ The frame written whole when its pages are dropped (if it gets fixed). """
+
+        # The writer finishes the frame
         if fixed:
             with open(path, 'r+b') as f:
                 f.seek(20*SEQLEN)
                 f.write(frames[20])
 
+    # Read again until it is whole (as the file read as usual), or a failure of the read if it stays zero-filled
     monkeypatch.setattr(fi, 'dropFromPageCache', drop)
     handle = openLive(path, live_read_tries=3)
     if fixed:

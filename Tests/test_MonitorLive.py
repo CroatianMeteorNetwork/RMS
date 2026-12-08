@@ -595,6 +595,7 @@ def test_piece_calibrated_only_with_astrometry(tmp_path, monkeypatch, astrometry
     """ A piece is marked calibrated in its done flag only if its detections got the astrometry (the recalibration
         skips them without the stars of a chunk). """
 
+    # The results directory of a file, its config and its platepar
     output_dir = str(tmp_path/'out')
     results_dir = os.path.join(output_dir, '2026', '202612', '20261207', 'dump_01')
     os.makedirs(results_dir)
