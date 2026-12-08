@@ -85,6 +85,14 @@ FORGET_S = 2*86400
 # A window whose frames could not be packed this many times is given up
 MAX_PACK_ERRORS = 3
 
+# Safety limit: at most MAX_FRAMES_PER_DAY frames are sent in any LIMIT_PERIOD_S; a window which would go over it is
+#   skipped, so that a wrong schedule can never make a camera send much
+MAX_FRAMES_PER_DAY = 1000
+LIMIT_PERIOD_S = 86400
+
+# Windows whose frames count towards the limit (sent, about to be sent, or would have been in the dry run)
+LIMIT_STATUSES = ("packed", "handed_over", "upload_failed", "dry_run")
+
 # Time the worker is given to stop, and the longest wait for the state lock
 STOP_TIMEOUT_S = 5
 LOCK_TIMEOUT_S = 120
@@ -643,10 +651,21 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
             if (not flush) and (not complete) and (not later) and (now < w["end"] + SETTLE_MAX_S):
                 continue
 
+            # Frames counted towards the limit in the period before this window ended
+            sent = sum(v.get("n_frames", 0) for v in windows.values() if (v.get("status") in LIMIT_STATUSES)
+                and (v["end"] > w["end"] - LIMIT_PERIOD_S))
+
             # A window without frames (capture off, disk problem) is marked and not uploaded
             if not frames:
                 w["status"] = "no_frames"
                 log.info("Requested window {:s}: no frames saved".format(window_str))
+
+            # A window which would go over the limit is skipped
+            elif sent + len(frames) > MAX_FRAMES_PER_DAY:
+                w["status"] = "over_limit"
+                w["n_frames_skipped"] = len(frames)
+                log.warning("Requested window {:s}: {:d} frames skipped, {:d} already sent in the last {:.0f} h "
+                    "(limit {:d})".format(window_str, len(frames), sent, LIMIT_PERIOD_S/3600, MAX_FRAMES_PER_DAY))
 
             # Dry run: only log the frames
             elif mode == "dry_run":
@@ -721,7 +740,7 @@ def requestsDir(config):
 
 
 def effectiveMode(config, upload_manager):
-    """ What is done with the frames: the configured mode, the outbox if the upload is not possible.
+    """ What is done with the frames: the configured mode, only logging if the upload is not possible.
 
     Arguments:
         config: [Config] Configuration.
@@ -735,9 +754,9 @@ def effectiveMode(config, upload_manager):
     if mode not in MODES:
         mode = DEFAULT_MODE
 
-    # Without an upload the files stay in the outbox
+    # Without an upload the windows are only logged (nothing would ever take the files from the outbox)
     if (mode == "upload") and ((upload_manager is None) or (not getattr(config, "upload_enabled", True))):
-        mode = "outbox"
+        mode = "dry_run"
 
     return mode
 

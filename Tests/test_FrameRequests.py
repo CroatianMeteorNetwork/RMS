@@ -581,13 +581,54 @@ def test_modes_and_no_frames(tmp_path):
     assert sorted(w["status"] for w in state.data["windows"].values()) == ["handed_over", "no_frames"]
 
 
+def test_daily_limit(tmp_path, caplog):
+    """ At most MAX_FRAMES_PER_DAY frames are sent in any LIMIT_PERIOD_S: a window which would go over the limit is
+        skipped whole and logged, and the frames count again once the period has passed. """
+
+    frames_dir = str(tmp_path/"FramesFiles")
+    outbox = str(tmp_path/"outbox")
+
+    # Frames every 5 s: 400 in each of the first two windows, 300 in the third, 100 in the fourth, a day later
+    t0 = unix("2026-12-08 01:00:00")
+    spans = [(t0, t0 + 1995), (t0 + 3600, t0 + 3600 + 1995), (t0 + 7200, t0 + 7200 + 1495),
+        (t0 + 86400 + 3000, t0 + 86400 + 3000 + 495)]
+    for a, b in spans:
+        writeFrames(frames_dir, a, b + 10)
+
+    state = fr.State(str(tmp_path/"state.json"))
+    fr.updateWindows(state, schedule(spans), t0 - 60)
+
+    taken = []
+    with caplog.at_level(logging.WARNING, logger="rmslogger"):
+        fr.processWindows(state, STATION, frames_dir, outbox, "upload", spans[2][1] + 60,
+            upload=lambda p: taken.append(p) or True)
+
+    windows = sorted(state.data["windows"].values(), key=lambda w: w["start"])
+    assert [w.get("n_frames") for w in windows[:2]] == [400, 400]
+    assert [w["status"] for w in windows[:3]] == ["handed_over", "handed_over", "over_limit"]
+    assert windows[2]["n_frames_skipped"] == 300 and len(taken) == 2
+    assert len([r for r in caplog.records if "limit 1000" in r.getMessage()]) == 1
+
+    # A day later the earlier windows no longer count
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", spans[3][1] + 60,
+        upload=lambda p: taken.append(p) or True)
+    assert windows[3]["status"] == "handed_over" and len(taken) == 3
+
+    # The dry run counts the same way
+    state = fr.State(str(tmp_path/"dry"/"state.json"))
+    fr.updateWindows(state, schedule(spans[:3]), t0 - 60)
+    fr.processWindows(state, STATION, frames_dir, outbox, "dry_run", spans[2][1] + 60)
+    assert sorted(w["status"] for w in state.data["windows"].values()) == ["dry_run", "dry_run", "over_limit"]
+
+
 def test_effective_mode(tmp_path):
-    """ Upload falls back to the outbox without an upload manager or with the upload disabled. """
+    """ Upload falls back to only logging without an upload manager or with the upload disabled. """
 
     manager = object()
     assert fr.effectiveMode(makeConfig(tmp_path), manager) == "upload"
-    assert fr.effectiveMode(makeConfig(tmp_path), None) == "outbox"
-    assert fr.effectiveMode(makeConfig(tmp_path, upload_enabled=False), manager) == "outbox"
+    assert fr.effectiveMode(makeConfig(tmp_path), None) == "dry_run"
+    assert fr.effectiveMode(makeConfig(tmp_path, upload_enabled=False), manager) == "dry_run"
+    assert fr.effectiveMode(makeConfig(tmp_path, frame_requests_mode="outbox"), None) == "outbox"
     assert fr.effectiveMode(makeConfig(tmp_path, frame_requests_mode="dry_run"), manager) == "dry_run"
     assert fr.effectiveMode(makeConfig(tmp_path, frame_requests_mode="bogus"), manager) == "upload"
 
@@ -717,7 +758,7 @@ def requestThreads():
 
 
 def test_off_starts_nothing(tmp_path, monkeypatch, caplog):
-    """ Off (the default), or without saved frames: no worker, no request. """
+    """ On by default; opted out, or without saved frames: no worker, no request. """
 
     def noNetwork(*args, **kwargs):
         raise AssertionError("network used")
@@ -725,9 +766,13 @@ def test_off_starts_nothing(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(fr, "urlopen", noNetwork)
 
     config = cr.parse(REPO_CONFIG)
-    assert config.frame_requests is False
+    assert config.frame_requests is True
     assert config.frame_requests_mode == "upload"
     assert not hasattr(config, "frame_requests_url")
+    assert cr.Config().frame_requests is True
+
+    # Opted out
+    config.frame_requests = False
 
     assert fr.startFrameRequests(config, None) is None
     assert fr.flushEndedWindows(config) == 0
@@ -747,7 +792,7 @@ def test_config_options(tmp_path):
     with open(REPO_CONFIG) as f:
         text = f.read()
 
-    text = text.replace("frame_requests: false", "frame_requests: true")
+    assert "frame_requests: true" in text
     text = text.replace("frame_requests_mode: upload", "frame_requests_mode: Dry_Run ")
     path = str(tmp_path/".config")
     with open(path, "w") as f:
@@ -759,6 +804,11 @@ def test_config_options(tmp_path):
     with open(path, "w") as f:
         f.write(text.replace("frame_requests_mode: Dry_Run ", "frame_requests_mode: sometimes"))
     assert cr.parse(path).frame_requests_mode == "upload"
+
+    # Opting out
+    with open(path, "w") as f:
+        f.write(text.replace("frame_requests: true", "frame_requests: false"))
+    assert cr.parse(path).frame_requests is False
 
 
 def test_worker_unreachable_server_start_stop(tmp_path, monkeypatch):

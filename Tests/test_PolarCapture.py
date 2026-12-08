@@ -431,6 +431,7 @@ class CaptureHarness(object):
         self.config.continuous_capture = True
         self.config.mask_download_permissive = False
         self.config.save_frames = True
+        self.config.frame_requests = False
         self.config.save_frame_times = False
         self.config.raw_video_save = False
         self.config.timelapse_generate_from_frames = True

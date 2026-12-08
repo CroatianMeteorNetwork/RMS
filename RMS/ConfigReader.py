@@ -464,11 +464,12 @@ class Config:
         self.upload_mode = 1
 
         # Frame requests: send the single frames saved during the time windows requested for the camera soon
-        #   after each window ends (see RMS/FrameRequests.py). Needs save_frames
-        self.frame_requests = False
+        #   after each window ends (see RMS/FrameRequests.py). On by default (false opts out), needs save_frames
+        self.frame_requests = True
 
         # What is done with the frames of an ended window: 'dry_run' (only log), 'outbox' (pack them into
-        #   data_dir/FrameRequests/outbox), 'upload' (pack them and put them up for the normal upload)
+        #   data_dir/FrameRequests/outbox), 'upload' (pack them and put them up for the normal upload; only
+        #   logged if the station does not upload)
         self.frame_requests_mode = "upload"
 
         self.event_monitor_enabled = True
