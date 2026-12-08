@@ -699,6 +699,7 @@ def test_links_named_when_a_detection_is_not_in_the_ftpdetectinfo(tmp_path):
         FTPdetectinfo was written, also when the FTPdetectinfo can't be read back with all detections (a detection
         without a valid centroid is not read). """
 
+    # The results directory of a file and its config
     output_dir = str(tmp_path/'out')
     results_dir = os.path.join(output_dir, '2026', '202612', '20261207', 'dump_01')
     os.makedirs(results_dir)
@@ -720,3 +721,43 @@ def test_links_named_when_a_detection_is_not_in_the_ftpdetectinfo(tmp_path):
     name = [n for n in os.listdir(publisher.pieceDir(0)) if n.startswith('FTPdetectinfo_')][0]
     entries = FTPdetectinfo.readFTPdetectinfo(publisher.pieceDir(0), name)
     assert [(e[0], int(e[2])) for e in entries] == [(links[0]['ff_name'], 1), (links[0]['ff_name'], 3)]
+
+
+def test_recalibration_replaces_the_ftpdetectinfo_whole(tmp_path, monkeypatch):
+    """ The recalibration of a results directory (also of published pieces, again at the end of a live file or by
+        the backfill) writes the FTPdetectinfo and the ECSV files elsewhere and puts them in place by renames, so
+        a reader of the results never sees them partly written; the recalibrated platepars come last. """
+
+    config = cr.Config()
+    results_dir = str(tmp_path)
+    ftp_name = 'FTPdetectinfo_XX0001_20261207_010203_000000.txt'
+    for name, text in ((ftp_name, 'old detections'), ('CALSTARS_XX0001.txt', 'stars'),
+                       (config.platepar_name, '{}')):
+        with open(os.path.join(results_dir, name), 'w') as f:
+            f.write(text)
+
+    def applyRecalibrate(path, recal_config, **kwargs):
+        """ The recalibration, which rewrites the FTPdetectinfo and writes an ECSV file next to it, while the
+            results directory still has the old ones whole. """
+
+        # The results directory is untouched while the recalibration writes
+        with open(os.path.join(results_dir, ftp_name)) as f:
+            assert f.read() == 'old detections'
+        assert os.path.dirname(path) != results_dir
+
+        # The recalibrated detections, their ECSV file and the recalibrated platepars
+        work = os.path.dirname(path)
+        assert sorted(os.listdir(work)) == sorted([ftp_name, 'CALSTARS_XX0001.txt', config.platepar_name])
+        for name, text in ((os.path.basename(path), 'new detections'), ('a.ecsv', 'ecsv'),
+                           (recal_config.platepars_recalibrated_name, '{}')):
+            with open(os.path.join(work, name), 'w') as f:
+                f.write(text)
+
+    monkeypatch.setattr(mpfi, 'applyRecalibrate', applyRecalibrate)
+    mpfi.recalibrateAtomic(os.path.join(results_dir, ftp_name), config, load_all=True, ecsv_out=True)
+
+    # The new files in place, nothing of the work left
+    with open(os.path.join(results_dir, ftp_name)) as f:
+        assert f.read() == 'new detections'
+    assert sorted(os.listdir(results_dir)) == sorted([ftp_name, 'CALSTARS_XX0001.txt', config.platepar_name, 'a.ecsv',
+                                                      config.platepars_recalibrated_name])

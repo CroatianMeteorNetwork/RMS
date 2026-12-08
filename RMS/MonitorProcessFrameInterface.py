@@ -844,10 +844,15 @@ def copyAtomic(src_path, dst_path):
     os.replace(dst_path + '.tmp', dst_path)
 
 
+# Hidden subdirectory of a results directory in which its detections are recalibrated (see recalibrateAtomic)
+RECALIBRATION_WORK_DIR = '.recalibration'
+
+
 def recalibrateAtomic(ftp_path, config, keep_temp=False, **kwargs):
-    """ Recalibrate the detections of an FTPdetectinfo (ApplyRecalibrate) with the recalibrated platepars written
-        to a temporary file, which is renamed at the end, so the readers of the results (which wait for the
-        recalibrated platepars) never see them partly written.
+    """ Recalibrate the detections of an FTPdetectinfo (ApplyRecalibrate) in a subdirectory of its results
+        directory, with copies of the inputs, and put what it writes (the FTPdetectinfo, its backup, the ECSV
+        files) in place by renames, the recalibrated platepars last, so a reader of the results (e.g. of a
+        published piece recalibrated again) never sees a file partly written.
 
     Arguments:
         ftp_path: [str] Path of the FTPdetectinfo.
@@ -859,16 +864,43 @@ def recalibrateAtomic(ftp_path, config, keep_temp=False, **kwargs):
         Other arguments of applyRecalibrate.
     """
 
-    # The recalibrated platepars of the recalibration go to the temporary file
+    from RMS.Formats.FTPdetectinfo import validDefaultFTPdetectinfo
+
+    # The inputs of the recalibration in its subdirectory: the stars, the platepar and the detections (all of the
+    #   directory with load_all)
+    results_dir = os.path.dirname(os.path.abspath(ftp_path))
+    work_dir = os.path.join(results_dir, RECALIBRATION_WORK_DIR)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    os.makedirs(work_dir)
+    inputs = set()
+    for file_name in os.listdir(results_dir):
+        read_only = (file_name.startswith('CALSTARS') and file_name.endswith('.txt')) \
+            or (file_name == config.platepar_name)
+        detections = (file_name == os.path.basename(ftp_path)) \
+            or (kwargs.get('load_all') and validDefaultFTPdetectinfo(file_name))
+        if read_only:
+            inputs.add(file_name)
+        if read_only or detections:
+            shutil.copy2(os.path.join(results_dir, file_name), os.path.join(work_dir, file_name))
+
+    # The recalibration there, with the recalibrated platepars in a temporary file
     name = config.platepars_recalibrated_name
     recal_config = copy.copy(config)
     recal_config.platepars_recalibrated_name = name + '.tmp'
-    applyRecalibrate(ftp_path, recal_config, **kwargs)
+    try:
+        applyRecalibrate(os.path.join(work_dir, os.path.basename(ftp_path)), recal_config, **kwargs)
 
-    # Renamed when the recalibration is done
-    tmp_path = os.path.join(os.path.dirname(ftp_path), name + '.tmp')
-    if (not keep_temp) and os.path.isfile(tmp_path):
-        os.replace(tmp_path, os.path.join(os.path.dirname(ftp_path), name))
+        # What it wrote, renamed into the results directory (not the copies of the stars and the platepar), and
+        #   the recalibrated platepars last (left in their temporary file with keep_temp)
+        for file_name in sorted(os.listdir(work_dir)):
+            if (file_name not in inputs) and (file_name != name + '.tmp'):
+                os.replace(os.path.join(work_dir, file_name), os.path.join(results_dir, file_name))
+        if os.path.isfile(os.path.join(work_dir, name + '.tmp')):
+            os.replace(os.path.join(work_dir, name + '.tmp'),
+                       os.path.join(results_dir, (name + '.tmp') if keep_temp else name))
+
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, matched_filter=False,
