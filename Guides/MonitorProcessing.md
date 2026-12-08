@@ -496,6 +496,10 @@ detections in pieces of `monitor_live_piece_frames` frames, each about a minute 
 - After a restart of the monitor (or a failure of the worker), the file is continued after its last published
   piece: no piece is published twice. Files which are complete when they are found are processed whole, as
   without `monitor_live`.
+- With `--force`, a file processed live is processed whole again like any other file, into its results directory.
+  Its piece directories, `live_state.json`, `live_summary.json` and `calibration/` are **removed** once the whole
+  results are complete (its `done.flag` is removed when it starts, so until then the pieces are its results), so
+  the night report never sees its detections twice.
 - The status (`monitor_status.json`, `processing.live`) has the delay from the light of the last frame of the
   recent pieces to their publication and the processing time per time of the data.
 

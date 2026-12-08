@@ -411,3 +411,36 @@ def test_process_live_file_bad_frame(tmp_path, monkeypatch):
     live = mpfi.LiveFiles(output_dir, cr.parse(config_path), 'vid')
     live.finished('dump_00000001_01F')
     assert live.continues('dump_00000001_01F', path)
+
+
+def test_force_processes_live_file_whole(tmp_path):
+    """ A file processed live which is processed again whole (--force) gets the whole results in its results
+        directory, and its pieces, state and summary are removed then (not before, so it always has one set of
+        results); a directory named like a piece which has the results of another input stays. """
+
+    config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
+    input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
+    input_dir.mkdir()
+    path = str(input_dir/'dump_00000001_01F.vid')
+    writeFrames(path, recording(1400), mode='wb')
+    assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    results_dir = mpfi.findLiveDir(output_dir, 'dump_00000001_01F')
+    assert len(mpfi.livePieceDirs(results_dir)) == 3
+
+    # The results of another input whose name looks like a piece
+    other = results_dir + '_f999999'
+    os.makedirs(other)
+    with open(os.path.join(other, 'done.flag'), 'w') as f:
+        json.dump({'night': 'n'}, f)
+    assert len(mpfi.livePieceDirs(results_dir)) == 3
+
+    # Processed whole: the whole results and their done flag, no pieces, no live state
+    assert mpfi.processFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    assert pieceDirs(output_dir) == {}
+    assert mpfi.livePieceDirs(results_dir) == []
+    files = os.listdir(results_dir)
+    assert any(f.startswith('FTPdetectinfo_') for f in files) and any(f.startswith('CALSTARS_') for f in files)
+    assert not any(f in files for f in (mpfi.LIVE_STATE_NAME, mpfi.LIVE_SUMMARY_NAME, mpfi.LIVE_CALIBRATION_DIR))
+    info = readDoneFlag(results_dir)
+    assert ('live' not in info) and (info['input_file'] == os.path.abspath(path))
+    assert os.path.isfile(os.path.join(other, 'done.flag'))

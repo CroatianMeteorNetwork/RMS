@@ -1347,6 +1347,12 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
                 if os.path.isfile(os.path.join(results_dir, name)):
                     os.remove(os.path.join(results_dir, name))
 
+        # A file processed live before (processed whole again, e.g. with --force) is not done until its whole
+        #   results are: its pieces stay the results of the file until then (see removeLiveResults)
+        processed_live = os.path.isfile(os.path.join(results_dir, LIVE_STATE_NAME))
+        if processed_live and os.path.isfile(os.path.join(results_dir, DONE_FLAG_NAME)):
+            os.remove(os.path.join(results_dir, DONE_FLAG_NAME))
+
         # Initialize the logger for this process
         orig_data_dir = config.data_dir
         orig_log_dir = config.log_dir
@@ -1644,6 +1650,13 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
                              "processed again".format(file_name))
             sys.exit(CHANGED_EXIT_CODE)
 
+        # The results of a file processed live before are replaced by its whole results: its pieces and its state
+        #   are removed, so the night report and the other readers of the results don't see its detections twice
+        if processed_live:
+            removed = removeLiveResults(results_dir)
+            proc_log.info("Removed the {:d} pieces of the earlier live processing of {}".format(len(removed),
+                                                                                              file_name))
+
         # Create the done.flag file, with the info needed for the night report
         writeDoneFlag(results_dir, {
             'night': night_name,
@@ -1709,6 +1722,62 @@ LIVE_OPEN_TIMEOUT = 120.0
 
 # Number of the last pieces which the status of a live file is made from (see liveStatus)
 LIVE_STATUS_PIECES = 20
+
+
+def livePieceDirs(results_dir):
+    """ The results directories of the pieces of a file processed live: the directories next to the results
+        directory of the file named after it and the first frame of a piece (see PIECE_DIR_FORMAT) which are of the
+        file (their record or done flag says so), or which are not complete (no done flag, e.g. a piece which was
+        being published when the processing stopped).
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+
+    Return:
+        [list] Paths of the results directories of the pieces, sorted.
+    """
+
+    unique_id = os.path.basename(os.path.normpath(results_dir))
+    pattern = re.compile(re.escape(unique_id) + r'_f\d{6,}$')
+
+    pieces = []
+    for path in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.normpath(results_dir))),
+                                       glob.escape(unique_id) + '_f*')):
+        if (not pattern.match(os.path.basename(path))) or (not os.path.isdir(path)):
+            continue
+
+        # A complete piece of the file (an input with a name like a piece has results of its own, not of a piece)
+        if os.path.isfile(os.path.join(path, DONE_FLAG_NAME)):
+            if (readDoneFlag(path).get('live_piece') or {}).get('file') != unique_id:
+                continue
+
+        pieces.append(path)
+
+    return sorted(pieces)
+
+
+def removeLiveResults(results_dir):
+    """ Remove the results of the live processing of a file (see processLiveFile) when it is processed whole again
+        (e.g. with --force): the directories of its pieces, its state and summary, and the calibration judged on its
+        stars. The whole results which replace them are in its results directory.
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+
+    Return:
+        [list] Paths of the removed directories of the pieces.
+    """
+
+    pieces = livePieceDirs(results_dir)
+    for path in pieces:
+        shutil.rmtree(path, ignore_errors=True)
+
+    for name in (LIVE_STATE_NAME, LIVE_SUMMARY_NAME):
+        if os.path.isfile(os.path.join(results_dir, name)):
+            os.remove(os.path.join(results_dir, name))
+    shutil.rmtree(os.path.join(results_dir, LIVE_CALIBRATION_DIR), ignore_errors=True)
+
+    return pieces
 
 
 def isPieceResults(file_names):
@@ -3251,11 +3320,12 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
                 reporter.config.monitor_live_piece_frames))
 
         # Scan the output directory for previously completed results (done.flag), and for the files processed
-        #   live (the results of their pieces are not files)
-        if (not force) or live.enabled:
+        #   live (the results of their pieces are not files). With --force, also the files processed live are
+        #   processed whole again (their pieces are replaced, see removeLiveResults)
+        if not force:
             for root, dirs, files in walkInput(output_dir, output_dir, reporter.config):
                 live.note(root, files)
-                if (not force) and ('done.flag' in files) and (not isPieceResults(files)):
+                if ('done.flag' in files) and (not isPieceResults(files)):
                     # The parent dir name is the file base name
                     completed_base = os.path.basename(root)
                     processed_files.add(completed_base)
@@ -3263,11 +3333,6 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
             if processed_files:
                 log.info("Found {:d} previously processed file(s), skipping.".format(
                     len(processed_files)))
-
-            # A file processed live is never processed whole, also with --force, as its pieces were published
-            if force and live.ended:
-                log.info("{:d} file(s) processed live are not processed again".format(len(live.ended)))
-                processed_files |= set(live.ended)
 
         stability_tracker = {}
         stable_wait_time = 5
@@ -3838,27 +3903,21 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
         # Pre-scan the output directories for files that have already been processed 
         # (indicated by the presence of a 'done.flag'). We do this to avoid reprocessing old files. The results
-        # of the pieces of the files processed live are not files
-        for cam in cameras:
-            if force and (not live[cam['id']].enabled):
-                continue
+        # of the pieces of the files processed live are not files. With --force, also the files processed live are
+        # processed whole again (their pieces are replaced, see removeLiveResults)
+        if not force:
+            for cam in cameras:
+                for root, dirs, files in walkInput(cam['output_dir'], cam['output_dir'],
+                                                   reporters[cam['id']].config):
+                    live[cam['id']].note(root, files)
+                    if ('done.flag' in files) and (not isPieceResults(files)):
+                        # The parent directory name is typically the original base filename
+                        completed_base = os.path.basename(root)
+                        processed_files[cam['id']].add(completed_base)
 
-            for root, dirs, files in walkInput(cam['output_dir'], cam['output_dir'], reporters[cam['id']].config):
-                live[cam['id']].note(root, files)
-                if (not force) and ('done.flag' in files) and (not isPieceResults(files)):
-                    # The parent directory name is typically the original base filename
-                    completed_base = os.path.basename(root)
-                    processed_files[cam['id']].add(completed_base)
-
-            if processed_files[cam['id']]:
-                log.info("Camera {}: Found {:d} previously processed file(s).".format(
-                    cam['id'], len(processed_files[cam['id']])))
-
-            # A file processed live is never processed whole, also with --force, as its pieces were published
-            if force and live[cam['id']].ended:
-                log.info("Camera {}: {:d} file(s) processed live are not processed again".format(
-                    cam['id'], len(live[cam['id']].ended)))
-                processed_files[cam['id']] |= set(live[cam['id']].ended)
+                if processed_files[cam['id']]:
+                    log.info("Camera {}: Found {:d} previously processed file(s).".format(
+                        cam['id'], len(processed_files[cam['id']])))
 
         # Keep track of the last camera that received a process slot to facilitate round-robin tiebreaking
         last_assigned_idx = 0
