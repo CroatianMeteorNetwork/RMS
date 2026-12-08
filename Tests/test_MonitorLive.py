@@ -558,3 +558,30 @@ def test_last_pieces_recorded_one_at_a_time(tmp_path, monkeypatch):
     # Resumed, the last piece is published
     assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
     assert sorted(pieceDirs(output_dir)) == [0, 512, 1024]
+
+
+def test_given_up_live_file_not_continued(tmp_path):
+    """ A file whose live processing stopped is not continued once it is given up (it failed or was killed too
+        often), while a file which ended and grew is still continued, also after failures of earlier runs. """
+
+    output_dir = str(tmp_path/'out')
+    config = cr.Config()
+    config.monitor_live = config.mf_enable = config.mf_replace_detection = True
+    path = os.path.join(output_dir, '2026', '202612', '20261207', 'a')
+    os.makedirs(path)
+    with open(os.path.join(path, mpfi.LIVE_STATE_NAME), 'w') as f:
+        json.dump({'finished': False, 'pieces': []}, f)
+    live = mpfi.LiveFiles(output_dir, config, 'vid')
+    live.note(path, os.listdir(path))
+
+    # Continued after a failure, not after MAX_FAILURES failures or MAX_KILLS kills
+    input_a = str(tmp_path/'a.vid')
+    assert live.continues('a', input_a, {'count': 1})
+    assert not live.continues('a', input_a, {'count': mpfi.MAX_FAILURES})
+    assert not live.continues('a', input_a, {'count': 0, 'kills': mpfi.MAX_KILLS})
+
+    # A file which ended and grew
+    with open(str(tmp_path/'b.vid'), 'wb') as f:
+        f.write(bytes(10))
+    live.ended['b'] = 5
+    assert live.continues('b', str(tmp_path/'b.vid'), {'count': 1})

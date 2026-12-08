@@ -2534,19 +2534,22 @@ class LiveFiles(object):
             self.ended.pop(unique_id, None)
 
 
-    def continues(self, unique_id, file_path):
+    def continues(self, unique_id, file_path, fail=None):
         """ Whether a file is continued live: its live processing stopped before its end, or it grew after its
-            end.
+            end, unless it is given up (it failed too often, see givenUp).
 
         Arguments:
             unique_id: [str] ID of the file.
             file_path: [str] Path of the file.
 
+        Keyword arguments:
+            fail: [dict] The record of the failures of the file (see loadFailedFiles). None by default (none).
+
         Return:
             [bool] True if it is continued live.
         """
 
-        if not self.enabled:
+        if (not self.enabled) or givenUp(fail):
             return False
 
         if unique_id in self.unfinished:
@@ -2952,10 +2955,23 @@ def loadFailedFiles(output_dir, retry_failed=False):
     else:
         failed_files = readStateFile(os.path.join(output_dir, FAILED_FILES_NAME), failed_files)
 
-    given_up = set(uid for uid, fail in failed_files.items()
-                   if (fail.get('count', 0) >= MAX_FAILURES) or (fail.get('kills', 0) >= MAX_KILLS))
+    given_up = set(uid for uid, fail in failed_files.items() if givenUp(fail))
 
     return failed_files, given_up
+
+
+def givenUp(fail):
+    """ Whether a file whose failures are recorded is given up: it failed MAX_FAILURES times, or its worker was
+        killed MAX_KILLS times (see recordFailure).
+
+    Arguments:
+        fail: [dict] The record of the failures of the file (see loadFailedFiles), None if it has none.
+
+    Return:
+        [bool] True if the file is not processed again.
+    """
+
+    return (fail is not None) and ((fail.get('count', 0) >= MAX_FAILURES) or (fail.get('kills', 0) >= MAX_KILLS))
 
 
 def saveFailedFiles(output_dir, failed_files):
@@ -3546,7 +3562,8 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
 
                 # A file whose live processing stopped before its end, or which grew after its end, is continued
                 #   live
-                if (unique_id not in active_workers) and live.continues(unique_id, file_path):
+                if (unique_id not in active_workers) and live.continues(unique_id, file_path,
+                                                                        failed_files.get(unique_id)):
                     live_files.append((False, file_path, unique_id, file_rel_path))
                     continue
 
@@ -4214,7 +4231,8 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
                     # A file whose live processing stopped before its end, or which grew after its end, is
                     #   continued live
-                    if (not active) and live[cam_id].continues(unique_id, file_path):
+                    if (not active) and live[cam_id].continues(unique_id, file_path,
+                                                               failed_files[cam_id].get(unique_id)):
                         cam_live.append((False, file_path, unique_id, file_rel_path))
                         continue
 
