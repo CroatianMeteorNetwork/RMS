@@ -358,3 +358,46 @@ def test_open_live(tmp_path):
     assert handle.live and (handle.total_frames == 9)
     with pytest.raises(ValueError):
         detectInputType(str(tmp_path/'test.mp4'), cr.Config(), live=True)
+
+
+@pytest.mark.parametrize("gap_frames", [640, 3200])
+def test_gap_in_the_recording(tmp_path, noWait, gap_frames):
+    """ A gap in the recording longer than LIVE_TIME_TOLERANCE after the model of the timestamps was built from the
+        frames before it: the frames after the gap are read (as from the whole file, which has no model then),
+        not taken for frames read while they were written. """
+
+    path = str(tmp_path/'test.vid')
+    times, counters = regular(1000, lost=[600], n_lost=gap_frames)
+    frames = [frameBytes(k, times[k], counters[k]) for k in range(1000)]
+
+    # The model from the frames before the gap, then the frames after it
+    writeFrames(path, frames[:500], mode='wb')
+    handle = openLive(path, live_read_tries=2)
+    assert handle.refreshTimeModel() is not None
+    writeFrames(path, frames[500:])
+    handle.refreshTimeModel()
+
+    # The frames across the gap, with the times of the whole file read as usual
+    frames_read, times_read = handle.loadFrameBlock(550, 100)
+    assert len(frames_read) == 100
+    offline = InputTypeUWOVid(path, cr.Config(), chunk_frames=16)
+    ref_frames, ref_times = offline.loadFrameBlock(550, 100)
+    assert times_read == ref_times
+    assert all(np.array_equal(a, b) for a, b in zip(frames_read, ref_frames))
+
+
+def test_one_frame_far_from_the_model_read_again(tmp_path, noWait):
+    """ A single frame at the moving end whose time is far from the model (not a gap: the frames after it follow
+        the model) still fails after its reads, also after the model is built again. """
+
+    path = str(tmp_path/'test.vid')
+    times, counters = regular(80)
+    frames = [frameBytes(k, times[k], counters[k]) for k in range(80)]
+    frames[45] = frameBytes(45, times[45] + 60, counters[45])
+    writeFrames(path, frames[:40], mode='wb')
+    handle = openLive(path, live_read_tries=3)
+    handle.refreshTimeModel()
+    writeFrames(path, frames[40:])
+    assert handle.refreshTimeModel() is not None
+    with pytest.raises(LiveFrameError, match='Frame 45'):
+        handle.loadFrameBlock(40, 10)

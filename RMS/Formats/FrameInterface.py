@@ -31,6 +31,7 @@ from RMS.Formats.FRbin import read as readFR, validFRName
 from RMS.Formats.Vid import readFrame as readVidFrame
 from RMS.Formats.Vid import readFrames as readVidFrames
 from RMS.Formats.Vid import dropFromPageCache
+from RMS.Formats.Vid import HEADER_DTYPE as VID_HEADER_DTYPE
 from RMS.Formats.Vid import setHeader as setVidHeader
 from RMS.Formats.Vid import VidStruct
 from RMS.Formats.Vid import frameTimeModel as vidFrameTimeModel
@@ -132,8 +133,13 @@ LIVE_READ_TRIES = 5
 LIVE_RETRY_WAIT = 0.2
 
 # A timestamp further than this (s) from the model of the timestamps is not of a frame written whole (the seconds
-#   field off by a whole second or two, which is corrected, and lost frames are well within it)
+#   field off by a whole second or two, which is corrected, and lost frames are well within it), unless the newest
+#   frames are all off alike (a longer gap in the recording, see timeModelContradicted)
 LIVE_TIME_TOLERANCE = 10.0
+
+# Number of the last frames of a growing file which have to be off the model of the timestamps alike for a gap in the
+#   recording (see timeModelContradicted)
+LIVE_GAP_CHECK_FRAMES = 4
 
 
 class LiveFrameError(IOError):
@@ -1471,15 +1477,23 @@ class InputTypeUWOVid(InputType):
     def refreshTimeModel(self):
         """ Build the model of the timestamps from the frames written so far (see Vid.frameTimeModel), and the
             frame rate from the times of the frames read so far. A model which can't be fitted (e.g. too few
-            frames yet) keeps the last one.
+            frames yet) keeps the last one, unless the newest frames don't follow it (a gap in the recording, see
+            timeModelContradicted): then there is no model, as for a whole file with the gap, and the frames are
+            not checked against it.
 
         Return:
-            [tuple] The model of the timestamps, None if there is none yet.
+            [tuple] The model of the timestamps, None if there is none.
         """
 
-        model = vidFrameTimeModel(self.vid_file, n_frames=self.availableFrames())
+        n_frames = self.availableFrames()
+        model = vidFrameTimeModel(self.vid_file, n_frames=n_frames)
         if model is not None:
             self.vid_time_model = model
+        elif (self.vid_time_model is not None) and self.timeModelContradicted(n_frames):
+            log.warning('The timestamps of the newest frames of {:s} do not follow the frame counter as the '
+                        'frames before them (a gap in the recording): their times are not checked against a model, '
+                        'as for a whole file with a gap'.format(self.file_name))
+            self.vid_time_model = None
 
         # The frame rate from the times of the frames read so far, in order
         times = [ts + tu/1000000.0 for _, (ts, tu) in sorted(self.utime_frame_dict.items())]
@@ -1488,6 +1502,46 @@ class InputTypeUWOVid(InputType):
             self.fps = fps
 
         return self.vid_time_model
+
+
+    def timeModelContradicted(self, n_frames, n_check=LIVE_GAP_CHECK_FRAMES):
+        """ Whether the newest frames of a growing file don't follow the model of the timestamps, consistently: all
+            of the last frames are off the model by more than LIVE_TIME_TOLERANCE, by the same amount (within the
+            tolerance) and with consecutive counters, as after a gap in the recording. A frame read while it was
+            written is off alone, and is read again (see liveFrameProblem).
+
+        Arguments:
+            n_frames: [int] The frames which can be read.
+
+        Keyword arguments:
+            n_check: [int] Number of the last frames checked. LIVE_GAP_CHECK_FRAMES by default.
+
+        Return:
+            [bool] True if the newest frames contradict the model.
+        """
+
+        if (self.vid_time_model is None) or (n_frames < n_check):
+            return False
+
+        # The headers of the last frames
+        headers = []
+        for k in range(n_frames - n_check, n_frames):
+            data = os.pread(self.vid_file.fileno(), VID_HEADER_DTYPE.itemsize, k*self.vid_seqlen)
+            if len(data) < VID_HEADER_DTYPE.itemsize:
+                return False
+            headers.append(np.frombuffer(data, dtype=VID_HEADER_DTYPE)[0])
+
+        # Frames of this file, one after the other
+        seq = np.array([int(h['seq']) for h in headers])
+        if any(int(h['magic']) != self.vidinfo.magic for h in headers) or np.any(np.diff(seq) != 1):
+            return False
+
+        # All off the model by the same amount, beyond the tolerance
+        counter, seconds, offset, period = self.vid_time_model[:4]
+        off = np.array([int(h['ts']) + int(h['tu'])/1000000.0 for h in headers]) \
+            - (seconds + offset + period*(seq - counter))
+
+        return bool(np.all(np.abs(off) > LIVE_TIME_TOLERANCE) and (np.ptp(off) < LIVE_TIME_TOLERANCE))
 
 
     def readLiveFrames(self, first_frame, n_frames):
