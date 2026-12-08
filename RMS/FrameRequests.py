@@ -724,8 +724,10 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
                 handled += 1
 
 
-    # Forget the windows FORGET_S after their end, with their files in the outbox
-    for key in [k for k, w in windows.items() if now > w["end"] + FORGET_S]:
+    # Forget the windows FORGET_S after their end, with their files in the outbox, but not before their frames have
+    #   stopped counting towards the daily limit
+    for key in [k for k, w in windows.items() if (now > w["end"] + FORGET_S)
+            and (now > w.get("handled_at", 0) + LIMIT_PERIOD_S)]:
 
         file_name = windows[key].get("file")
         if file_name:

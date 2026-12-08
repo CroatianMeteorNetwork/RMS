@@ -657,6 +657,20 @@ def test_daily_limit(tmp_path, caplog):
     assert [w["status"] for w in sorted(state.data["windows"].values(), key=lambda w: w["start"])] == \
         ["handed_over", "handed_over", "over_limit"]
 
+    # A window handled long after it ended is kept until its frames stop counting, and then forgotten
+    state = fr.State(str(tmp_path/"old"/"state.json"))
+    old_outbox = str(tmp_path/"old"/"outbox")
+    fr.updateWindows(state, schedule([spans[0], spans[1]]), t0 - 60)
+    handled = spans[1][1] + fr.FORGET_S - 600
+    fr.processWindows(state, STATION, frames_dir, old_outbox, "upload", handled, upload=lambda p: True)
+    fr.updateWindows(state, schedule([late[2]]), handled + 60)
+    fr.processWindows(state, STATION, frames_dir, old_outbox, "upload", handled + 3600, upload=lambda p: True)
+    statuses = {int(w["start"]): w["status"] for w in state.data["windows"].values()}
+    assert statuses == {int(spans[0][0]): "handed_over", int(spans[1][0]): "handed_over",
+        int(late[2][0]): "over_limit"}
+    fr.processWindows(state, STATION, frames_dir, old_outbox, "upload", handled + fr.LIMIT_PERIOD_S + 60)
+    assert [int(w["start"]) for w in state.data["windows"].values()] == [int(late[2][0])]
+
     # The dry run counts the same way
     state = fr.State(str(tmp_path/"dry"/"state.json"))
     fr.updateWindows(state, schedule(spans[:3]), t0 - 60)
