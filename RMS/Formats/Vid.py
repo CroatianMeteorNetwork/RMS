@@ -183,7 +183,7 @@ def readPart(fd, buffer, offset):
     return done
 
 
-def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL):
+def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL, shape=None):
     """ Read consecutive frames from the current position of the file, with a few large reads at once. The
         frames and their headers are those readFrame gives one frame at a time, but every read of a file on a busy
         disk (e.g. the network file system of a recorder) waits in its queue, so a few large reads in flight
@@ -196,6 +196,9 @@ def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL):
 
     Keyword arguments:
         parallel: [int] Most reads in flight together. READ_PARALLEL by default.
+        shape: [tuple] (ht, wid) of the frames, e.g. from the first frame of the file when a frame which is still
+            being written can have a header which is not whole (see InputTypeUWOVid.readLiveFrames). None by
+            default (from the header of the first frame read).
 
     Return:
         headers, frames: [ndarray] The headers (HEADER_DTYPE) and the frames (uint16, ht x wid each, with the
@@ -228,7 +231,7 @@ def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL):
     headers = raw.view(np.uint8)[:, :HEADER_DTYPE.itemsize].copy().view(HEADER_DTYPE).ravel()
 
     # The frames, with the first row (which holds the header) set to 0, as readFrame does
-    ht, wid = int(headers['ht'][0]), int(headers['wid'][0])
+    ht, wid = shape if (shape is not None) else (int(headers['ht'][0]), int(headers['wid'][0]))
     raw[:, :ht] = 0
 
     return headers, raw.reshape(n_read, ht, wid)

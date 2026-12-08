@@ -1571,7 +1571,8 @@ class InputTypeUWOVid(InputType):
         # Read, and read again what doesn't follow the frames before it
         for _ in range(self.live_read_tries):
             self.vid_file.seek(first_frame*seqlen)
-            headers, raw_frames = readVidFrames(self.vid_file, seqlen, n_frames)
+            headers, raw_frames = readVidFrames(self.vid_file, seqlen, n_frames,
+                                                shape=(self.vidinfo.ht, self.vidinfo.wid))
             problem = self.liveFrameProblem(first_frame, headers, n_frames)
             if problem is None:
                 break
@@ -1593,8 +1594,9 @@ class InputTypeUWOVid(InputType):
 
     def liveFrameProblem(self, first_frame, headers, n_frames):
         """ The first frame read from a growing file which is not a frame written whole: fewer frames than
-            asked, a header of another kind than the first frame of the file (magic, size of the frames), a frame
-            counter which doesn't follow the frame before it, or a timestamp far from the model of the timestamps.
+            asked, a header of another kind than the first frame of the file (magic, size and dimensions of the
+            frames), a frame counter which doesn't follow the frame before it, or a timestamp far from the model of
+            the timestamps.
 
         Arguments:
             first_frame: [int] First frame read.
@@ -1614,7 +1616,8 @@ class InputTypeUWOVid(InputType):
         previous = self.vid_counters.get(first_frame - 1)
         for k in range(n_frames):
             header = headers[k]
-            if (int(header['magic']) != self.vidinfo.magic) or (int(header['seqlen']) != self.vidinfo.seqlen):
+            if (int(header['magic']) != self.vidinfo.magic) or (int(header['seqlen']) != self.vidinfo.seqlen) \
+                    or (int(header['ht']) != self.vidinfo.ht) or (int(header['wid']) != self.vidinfo.wid):
                 return k, 'header not of a frame'
 
             # The counter goes up by one from frame to frame

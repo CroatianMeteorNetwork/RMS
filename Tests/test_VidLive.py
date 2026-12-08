@@ -402,3 +402,33 @@ def test_one_frame_far_from_the_model_read_again(tmp_path, noWait):
     assert handle.refreshTimeModel() is not None
     with pytest.raises(LiveFrameError, match='Frame 45'):
         handle.loadFrameBlock(40, 10)
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_zero_filled_first_frame_read_again(tmp_path, monkeypatch, noWait, fixed):
+    """ The first frame of a live block read which is still zero-filled (not written yet, e.g. a page of a network
+        file system ahead of the data) is read again, and read whole once it is written; if it stays zero-filled
+        the read fails with LiveFrameError (not with an error of the shape of the frames). """
+
+    path = str(tmp_path/'test.vid')
+    frames = recording(30)
+    writeFrames(path, frames[:20] + [bytes(len(frames[20]))] + frames[21:], mode='wb')
+
+    # Dropping the frames from the page cache: the frame is written whole meanwhile, or not
+    def drop(fid, first, n_frames, seqlen):
+        """ The frame written whole when its pages are dropped (if it gets fixed). """
+        if fixed:
+            with open(path, 'r+b') as f:
+                f.seek(20*SEQLEN)
+                f.write(frames[20])
+
+    monkeypatch.setattr(fi, 'dropFromPageCache', drop)
+    handle = openLive(path, live_read_tries=3)
+    if fixed:
+        frames_read, _ = handle.loadFrameBlock(20, 5)
+        offline = InputTypeUWOVid(path, cr.Config(), chunk_frames=16)
+        ref, _ = offline.loadFrameBlock(20, 5)
+        assert all(np.array_equal(a, b) for a, b in zip(frames_read, ref))
+    else:
+        with pytest.raises(LiveFrameError, match='Frame 20'):
+            handle.loadFrameBlock(20, 5)
