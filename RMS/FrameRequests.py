@@ -80,6 +80,10 @@ CHECK_INTERVAL_S = 60
 # A window is collected once a frame later than its end is on the disk (RMS writes its frames in blocks), or at the
 #   latest SETTLE_MAX_S after its end; windows are forgotten FORGET_S after their end
 SETTLE_MAX_S = 900
+
+# The capture hands the saved frames over in blocks of this many (num_raw_frames in RMS/BufferedCapture.py), so with a
+#   long frame_save_aligned_interval the frames of a window can reach the disk later than SETTLE_MAX_S after its end
+RAW_FRAME_BLOCK = 10
 FORGET_S = 2*86400
 
 # A window whose frames could not be packed this many times is given up
@@ -586,11 +590,31 @@ def packWindow(station, window, frames, outbox, schedule_generated):
     return path
 
 
-def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, flush=False, capture_stopped=None):
+def settleTime(config):
+    """ Longest wait after the end of a window for its frames: SETTLE_MAX_S, or longer if the frames are saved so
+        rarely that a block of them (RAW_FRAME_BLOCK) takes longer to fill, with two frames to spare.
+
+    Arguments:
+        config: [Config] Configuration.
+
+    Return:
+        [float] Time in seconds.
+    """
+
+    try:
+        interval = float(getattr(config, "frame_save_aligned_interval", 5.0))
+    except (TypeError, ValueError):
+        interval = 5.0
+
+    return max(SETTLE_MAX_S, (RAW_FRAME_BLOCK + 2)*interval)
+
+
+def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, flush=False, capture_stopped=None,
+        settle_s=SETTLE_MAX_S):
     """ Collect the frames of the windows which have ended, pack them and hand them over to the upload, and forget
         old windows.
 
-    A window is collected once a frame later than its end is on the disk, or SETTLE_MAX_S after its end. With flush,
+    A window is collected once a frame later than its end is on the disk, or settle_s after its end. With flush,
     every ended window is collected at once: the capture has stopped, so all its frames are on the disk. With
     capture_stopped, every window begun before the capture stopped is collected at once, with the frames there are
     (no more frames will come).
@@ -609,6 +633,8 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
         flush: [bool] Collect the ended windows without waiting for the frames. False by default.
         capture_stopped: [float] Unix time when the capture stopped and its last frames were on the disk, None
             while it runs. None by default.
+        settle_s: [float] Longest wait for the frames after the end of a window (see settleTime). SETTLE_MAX_S by
+            default.
 
     Return:
         [int] Number of windows handled.
@@ -648,7 +674,7 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
 
             # Wait until the frames are on the disk, unless flushing or they are complete
             frames, later = framesIn(frames_dir, w["start"], w["end"], station=station)
-            if (not flush) and (not complete) and (not later) and (now < w["end"] + SETTLE_MAX_S):
+            if (not flush) and (not complete) and (not later) and (now < w["end"] + settle_s):
                 continue
 
             # Frames counted towards the limit: those of the windows handled in the last LIMIT_PERIOD_S (by when
@@ -840,7 +866,7 @@ def handleWindows(config, upload_manager=None, now=None, flush=False, capture_st
         frames_dir = os.path.join(os.path.abspath(os.path.expanduser(config.data_dir)), config.frame_dir)
         handled = processWindows(state, config.stationID, frames_dir, os.path.join(base_dir, OUTBOX_DIR),
             effectiveMode(config, upload_manager), now, upload=uploadFunction(upload_manager), flush=flush,
-            capture_stopped=capture_stopped)
+            capture_stopped=capture_stopped, settle_s=settleTime(config))
 
         # Save only a changed state
         if json.dumps(state.data, sort_keys=True) != before:

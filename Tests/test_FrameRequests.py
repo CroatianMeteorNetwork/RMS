@@ -581,6 +581,34 @@ def test_modes_and_no_frames(tmp_path):
     assert sorted(w["status"] for w in state.data["windows"].values()) == ["handed_over", "no_frames"]
 
 
+def test_settle_time_follows_frame_interval(tmp_path):
+    """ With frames saved rarely, a window waits for its block of frames longer than SETTLE_MAX_S instead of being
+        given up as without frames. """
+
+    assert fr.settleTime(makeConfig(tmp_path)) == fr.SETTLE_MAX_S
+    assert fr.settleTime(makeConfig(tmp_path, frame_save_aligned_interval=5.0)) == fr.SETTLE_MAX_S
+    assert fr.settleTime(makeConfig(tmp_path, frame_save_aligned_interval=120.0)) == 12*120.0
+    assert fr.settleTime(makeConfig(tmp_path, frame_save_aligned_interval="bad")) == fr.SETTLE_MAX_S
+
+    # A 2-min window whose frames (every 120 s) are still in the capture's buffer 20 min after it ended
+    frames_dir = str(tmp_path/"FramesFiles")
+    t0 = unix("2026-12-08 04:10:00")
+    state = fr.State(str(tmp_path/"state.json"))
+    fr.updateWindows(state, schedule([(t0, t0 + 120)]), t0 - 60)
+    config = makeConfig(tmp_path, frame_save_aligned_interval=120.0)
+
+    fr.processWindows(state, STATION, frames_dir, str(tmp_path/"outbox"), "upload", t0 + 120 + 1200,
+        upload=lambda p: True, settle_s=fr.settleTime(config))
+    assert list(state.data["windows"].values())[0]["status"] == "waiting"
+
+    # The frames arrive, with a later one: the window is packed
+    writeFrames(frames_dir, t0, t0 + 240, step=120.0)
+    fr.processWindows(state, STATION, frames_dir, str(tmp_path/"outbox"), "upload", t0 + 120 + 1260,
+        upload=lambda p: True, settle_s=fr.settleTime(config))
+    w = list(state.data["windows"].values())[0]
+    assert w["status"] == "handed_over" and w["n_frames"] == 2
+
+
 def test_same_frames_not_sent_twice(tmp_path):
     """ Two windows with the same first and last saved frame (overlapping windows, or a frame gap around the edges)
         give one file: the second window is marked as a duplicate, and the first file is neither overwritten nor
