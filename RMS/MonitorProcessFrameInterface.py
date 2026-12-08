@@ -2048,21 +2048,17 @@ class LivePublisher(object):
         # The stars and the detections, named by the beginning of the piece, assigned to the saved image pairs of
         #   the chunks
         chunk_images = self.image_saver.chunk_images if (self.image_saver is not None) else None
+        meteor_names = []
         _, calstars_name, ftp_name = saveResultsFrameInterface(piece.star_list, piece.detections,
                                                                PieceHandle(buffer, first_time), config,
                                                                chunk_frames=self.chunk_frames,
-                                                               output_dir=piece_dir, chunk_images=chunk_images)
+                                                               output_dir=piece_dir, chunk_images=chunk_images,
+                                                               meteor_names=meteor_names)
 
-        # The links of the detections with the identities of their tracks over the pieces, with their names in the
-        #   FTPdetectinfo (in the order of the detections)
-        entries = FTPdetectinfo.readFTPdetectinfo(piece_dir, ftp_name) if piece.detections else []
-        links = [dict(link) for link in piece.links]
-        if len(entries) == len(links):
-            for link, entry in zip(links, entries):
-                link['ff_name'], link['meteor_no'] = entry[0], int(entry[2])
-        else:
-            self.proc_log.warning("Piece {:d}: {:d} detections, but {:d} in its FTPdetectinfo, the links have no "
-                                  "names".format(piece.index, len(links), len(entries)))
+        # The links of the detections with the identities of their tracks over the pieces, with the names of the
+        #   detections in the FTPdetectinfo as it was written (FF name and number of every detection)
+        links = [dict(link, ff_name=ff_name, meteor_no=int(meteor_no))
+                 for link, (ff_name, meteor_no) in zip(piece.links, meteor_names)]
 
         # The summary of the matched filter of the piece, as for a whole file: a searched piece has the number of
         #   frames up to its end, and the end of its last frame
@@ -2998,6 +2994,10 @@ def givenUp(fail):
 def saveFailedFiles(output_dir, failed_files):
     """ Save the record of the failed files into the output directory (see loadFailedFiles). If it can't be
         written (e.g. the disk is full), the error is logged and the record is saved with the next change.
+
+    Arguments:
+        output_dir: [str] Output directory of the monitor.
+        failed_files: [dict] The record of the failed files.
     """
 
     failed_files_path = os.path.join(output_dir, FAILED_FILES_NAME)

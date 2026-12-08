@@ -692,3 +692,31 @@ def test_growth_during_the_end_continued(tmp_path, monkeypatch):
     live.finished('dump_00000001_01F')
     writeFrames(path, [frames[0][:1000]])
     assert not live.continues('dump_00000001_01F', path)
+
+
+def test_links_named_when_a_detection_is_not_in_the_ftpdetectinfo(tmp_path):
+    """ The links of a piece name every detection in the FTPdetectinfo by its FF name and number, as the
+        FTPdetectinfo was written, also when the FTPdetectinfo can't be read back with all detections (a detection
+        without a valid centroid is not read). """
+
+    output_dir = str(tmp_path/'out')
+    results_dir = os.path.join(output_dir, '2026', '202612', '20261207', 'dump_01')
+    os.makedirs(results_dir)
+    config_path = liveConfig(tmp_path)
+    config = cr.parse(config_path)
+    config.stationID = 'XX0001'
+
+    # Three detections, the second without valid centroids
+    p = piece(0, 0, 1024, ['dump_01:0:1', 'dump_01:0:2', 'dump_01:0:3'])
+    p.detections[1][2][:, 1:3] = np.nan
+    publisher = mpfi.LivePublisher('/in/dump_01.vid', results_dir, output_dir, 'dump_01', config, config_path,
+                                   _Runner(), 128, {'night': 'n'})
+    publisher.publish(p)
+
+    # All three named, in the order they were written, the readable ones as read back
+    with open(os.path.join(publisher.pieceDir(0), 'matched_filter_done.json')) as f:
+        links = json.load(f)['links']
+    assert [(link['ff_name'], link['meteor_no']) for link in links] == [(links[0]['ff_name'], k) for k in (1, 2, 3)]
+    name = [n for n in os.listdir(publisher.pieceDir(0)) if n.startswith('FTPdetectinfo_')][0]
+    entries = FTPdetectinfo.readFTPdetectinfo(publisher.pieceDir(0), name)
+    assert [(e[0], int(e[2])) for e in entries] == [(links[0]['ff_name'], 1), (links[0]['ff_name'], 3)]
