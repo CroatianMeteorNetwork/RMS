@@ -390,6 +390,7 @@ def test_one_frame_far_from_the_model_read_again(tmp_path, noWait):
     """ A single frame at the moving end whose time is far from the model (not a gap: the frames after it follow
         the model) still fails after its reads, also after the model is built again. """
 
+    # A recording with the time of frame 45 a minute off, written after the model of the first frames
     path = str(tmp_path/'test.vid')
     times, counters = regular(80)
     frames = [frameBytes(k, times[k], counters[k]) for k in range(80)]

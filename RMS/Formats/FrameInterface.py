@@ -1485,6 +1485,7 @@ class InputTypeUWOVid(InputType):
             [tuple] The model of the timestamps, None if there is none.
         """
 
+        # The model of all frames so far; if it can't be fitted, the last one, unless the newest frames contradict it
         n_frames = self.availableFrames()
         model = vidFrameTimeModel(self.vid_file, n_frames=n_frames)
         if model is not None:

@@ -540,6 +540,8 @@ def test_last_pieces_recorded_one_at_a_time(tmp_path, monkeypatch):
 
     def failing(self, piece):
         """ The publication of a piece, which fails once for the last one. """
+
+        # The first time the last piece is published, the processing stops
         if (piece.first_frame == 1024) and (not failed):
             failed.append(1)
             raise RuntimeError('stopped')
@@ -564,6 +566,7 @@ def test_given_up_live_file_not_continued(tmp_path):
     """ A file whose live processing stopped is not continued once it is given up (it failed or was killed too
         often), while a file which ended and grew is still continued, also after failures of earlier runs. """
 
+    # A file whose live processing stopped, noted as at the start of the monitor
     output_dir = str(tmp_path/'out')
     config = cr.Config()
     config.monitor_live = config.mf_enable = config.mf_replace_detection = True

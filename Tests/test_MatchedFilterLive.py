@@ -233,10 +233,13 @@ def test_resume_with_running_state_as_uninterrupted(config, noStars):
     state = pickle.loads(pickle.dumps(runner.runnerState()))
     assert state['next_frame'] == 1024
 
+    # The same input written again from the beginning, the runner resumed with the state after the first piece (all
+    #   blocks of its window read and searched again)
     resumed_handle = _GrowingHandle(objects, 3072)
     resumed = LiveMatchedFilterRunner(resumed_handle, config, piece_frames=1024, track_prefix='T', start_frame=1024,
                                       resume=state)
     assert (resumed.first_block == 0) and (resumed.origin == 0) and (resumed.resume_searched == state['searched'])
+    # The next pieces as the frames are written
     pieces = []
     for n in range(128, 3072 + 128, 128):
         resumed_handle.write(n)
