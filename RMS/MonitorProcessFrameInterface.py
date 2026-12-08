@@ -2429,11 +2429,17 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
             'ended_utc': _utcString(RmsDateTime.utcnow()),
         }
         _writeJSON(os.path.join(results_dir, LIVE_SUMMARY_NAME), summary)
+
+        # The end of the frames which were processed (fixed when the file ended, see finishPieces), not the size of
+        #   the file now, which can have grown meanwhile: the frames written after it are continued (see LiveFiles)
         publisher.state['finished'] = True
-        publisher.state['size_bytes'] = os.path.getsize(file_path)
+        publisher.state['frames_done'] = n_frames
+        publisher.state['seqlen'] = int(img_handle.vid_seqlen)
+        publisher.state['size_bytes'] = n_frames*int(img_handle.vid_seqlen)
         publisher.saveState()
 
-        # The done flag of the file, with its size, so a file which grows again is continued
+        # The done flag of the file, with its processed frames and their size, so a file which grows again is
+        #   continued
         writeDoneFlag(results_dir, dict(done_info, calibrated=calibrated, platepar_mtime=platepar_mtime, live=True,
                                         frames=n_frames, pieces=len(records),
                                         length_min=round(n_frames/img_handle.fps/60.0, 3),
@@ -2509,7 +2515,8 @@ class LiveFiles(object):
         self.enabled = liveCapable(config, file_type)
 
         # The files whose live processing stopped before their end, {unique_id: results directory}, and the files
-        #   processed live to their end, {unique_id: size of the file at its end (bytes)}
+        #   processed live to their end, {unique_id: the size (bytes) which the file exceeds once it grew by a whole
+        #   frame}
         self.unfinished = {}
         self.ended = {}
 
@@ -2535,8 +2542,13 @@ class LiveFiles(object):
         if state is None:
             return
 
+        # A file which ended is continued once a whole frame is written after the frames processed (the size of a
+        #   state of an earlier version, without them)
         if state.get('finished'):
-            self.ended[unique_id] = state.get('size_bytes')
+            if state.get('seqlen') and (state.get('frames_done') is not None):
+                self.ended[unique_id] = (int(state['frames_done']) + 1)*int(state['seqlen']) - 1
+            else:
+                self.ended[unique_id] = state.get('size_bytes')
             self.unfinished.pop(unique_id, None)
         else:
             self.unfinished[unique_id] = results_dir

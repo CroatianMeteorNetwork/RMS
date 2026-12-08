@@ -649,3 +649,45 @@ def test_chunk_of_two_pieces_merged_once(tmp_path):
     assert mpfi.mergePieceStars(dirs, str(tmp_path/'merged'), 'CALSTARS_merged.txt', config) == 2
     merged = CALSTARS.readCALSTARS(str(tmp_path/'merged'), 'CALSTARS_merged.txt')[0]
     assert sorted(entry[0] for entry in merged) == names
+
+
+def test_growth_during_the_end_continued(tmp_path, monkeypatch):
+    """ A file which grows again while its last pieces are published (after the end of its frames was fixed) is
+        recorded with the frames which were processed, so the frames written meanwhile are continued with new
+        pieces, none published twice; frames of a frame not written whole don't continue it. """
+
+    config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
+    input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
+    input_dir.mkdir()
+    path = str(input_dir/'dump_00000001_01F.vid')
+    frames = recording(1800)
+    writeFrames(path, frames[:1400], mode='wb')
+
+    # The recording continues while the last pieces are published, then stops
+    publish = mpfi.LivePublisher.publish
+
+    def growing(self, piece):
+        """ The publication of a piece, during which the recording writes more frames (once). """
+
+        # More frames when the last piece of the first end is published
+        if (piece.end_frame == 1400) and (os.path.getsize(path) < 1800*len(frames[0])):
+            writeFrames(path, frames[1400:1800])
+        return publish(self, piece)
+
+    monkeypatch.setattr(mpfi.LivePublisher, 'publish', growing)
+    assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    results_dir = mpfi.findLiveDir(output_dir, 'dump_00000001_01F')
+    assert readDoneFlag(results_dir)['frames'] == 1400
+
+    # The frames written meanwhile are continued, after the pieces published
+    live = mpfi.LiveFiles(output_dir, cr.parse(config_path), 'vid')
+    live.finished('dump_00000001_01F')
+    assert live.continues('dump_00000001_01F', path)
+    assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    assert sorted(pieceDirs(output_dir)) == [0, 512, 1024, 1400, 1536]
+    assert readDoneFlag(results_dir)['frames'] == 1800
+
+    # Part of a frame written after the end doesn't continue the file
+    live.finished('dump_00000001_01F')
+    writeFrames(path, [frames[0][:1000]])
+    assert not live.continues('dump_00000001_01F', path)
