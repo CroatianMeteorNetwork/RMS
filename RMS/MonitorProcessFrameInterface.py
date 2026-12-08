@@ -829,9 +829,52 @@ def readPlatepar(platepar_path):
 
 
 
-def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, matched_filter=False):
+def copyAtomic(src_path, dst_path):
+    """ Copy a file so that a reader never sees it partly written: to a temporary file next to the destination,
+        which is then renamed.
+
+    Arguments:
+        src_path: [str] The file to copy.
+        dst_path: [str] The destination.
+    """
+
+    shutil.copy2(src_path, dst_path + '.tmp')
+    os.replace(dst_path + '.tmp', dst_path)
+
+
+def recalibrateAtomic(ftp_path, config, keep_temp=False, **kwargs):
+    """ Recalibrate the detections of an FTPdetectinfo (ApplyRecalibrate) with the recalibrated platepars written
+        to a temporary file, which is renamed at the end, so the readers of the results (which wait for the
+        recalibrated platepars) never see them partly written.
+
+    Arguments:
+        ftp_path: [str] Path of the FTPdetectinfo.
+        config: [Config] Configuration.
+
+    Keyword arguments:
+        keep_temp: [bool] Leave the recalibrated platepars in the temporary file (its name plus .tmp), which the
+            caller renames when the results are complete (see LivePublisher). False by default.
+        Other arguments of applyRecalibrate.
+    """
+
+    # The recalibrated platepars of the recalibration go to the temporary file
+    name = config.platepars_recalibrated_name
+    recal_config = copy.copy(config)
+    recal_config.platepars_recalibrated_name = name + '.tmp'
+    applyRecalibrate(ftp_path, recal_config, **kwargs)
+
+    # Renamed when the recalibration is done
+    tmp_path = os.path.join(os.path.dirname(ftp_path), name + '.tmp')
+    if (not keep_temp) and os.path.isfile(tmp_path):
+        os.replace(tmp_path, os.path.join(os.path.dirname(ftp_path), name))
+
+
+def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, matched_filter=False,
+                       keep_temp=False):
     """ Recalibrate the detections in the FTPdetectinfo of the results of a file (ApplyRecalibrate), which adds
         their astrometry and photometry, and if asked the completed results of the separate matched-filter pass.
+        The platepar and the recalibrated platepars are written to temporary files which are renamed (see
+        recalibrateAtomic).
 
     Arguments:
         results_dir: [str] Results directory of the file.
@@ -844,6 +887,8 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
         matched_filter: [bool] Also recalibrate the results of the separate matched-filter pass (when a new
             platepar is installed; in the processing of the file the pass already used its platepar). A failure
             there is logged and doesn't affect the normal detections. False by default.
+        keep_temp: [bool] Leave the recalibrated platepars of the detections in their temporary file (see
+            recalibrateAtomic). False by default.
 
     Return:
         [bool] True if there was an FTPdetectinfo file to recalibrate.
@@ -852,7 +897,7 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
     proc_log = log if proc_log is None else proc_log
 
     if platepar_path is not None:
-        shutil.copy2(platepar_path, os.path.join(results_dir, config.platepar_name))
+        copyAtomic(platepar_path, os.path.join(results_dir, config.platepar_name))
 
     # The detections of the file (not the backups which earlier recalibrations left)
     from RMS.Formats.FTPdetectinfo import validDefaultFTPdetectinfo
@@ -864,8 +909,8 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
 
         # Run recalibration with load_all=True. The ECSV files of the detections are saved to the results directory
         #   and collected into the night directory by the night report
-        applyRecalibrate(
-            ftpdetect_files[0], config,
+        recalibrateAtomic(
+            ftpdetect_files[0], config, keep_temp=keep_temp,
             # The calibration variation plots are made for the whole night in the night report
             generate_plot=False,
             load_all=True,
@@ -913,9 +958,9 @@ def _recalibrateMatchedFilter(results_dir, config, platepar_path, proc_log):
 
         # As for the normal detections, the platepar is copied next to them first
         proc_log.info("Running ApplyRecalibrate on: {}".format(ftp_path))
-        shutil.copy2(platepar_path, os.path.join(mf_dir, config.platepar_name))
-        applyRecalibrate(ftp_path, config, generate_plot=False, generate_ufoorbit=False,
-                         ecsv_out=config.monitor_save_ecsv)
+        copyAtomic(platepar_path, os.path.join(mf_dir, config.platepar_name))
+        recalibrateAtomic(ftp_path, config, generate_plot=False, generate_ufoorbit=False,
+                          ecsv_out=config.monitor_save_ecsv)
 
 
 def backfillCalibration(output_dir, config, night_name, proc_log=None, replaced_mtimes=None,
@@ -1890,9 +1935,7 @@ class LivePublisher(object):
         # The recalibration of the detections with the stars of the piece, and their ECSV files, as for a whole
         #   file; the recalibrated platepars go to a temporary file, which is renamed last
         if (self.platepar_path is not None) and ftp_name:
-            recal_config = copy.copy(config)
-            recal_config.platepars_recalibrated_name = config.platepars_recalibrated_name + '.tmp'
-            recalibrateResults(piece_dir, recal_config, proc_log=self.proc_log)
+            recalibrateResults(piece_dir, config, proc_log=self.proc_log, keep_temp=True)
 
         # The record of the piece, recorded in the state before the piece is complete (see complete)
         compute_s = summary.get('timing_s', {}).get('total', 0.0) + (time.time() - t0)
@@ -2202,7 +2245,7 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
             judgement_path = os.path.join(judge_dir, FILE_RESULT_NAME)
             if os.path.isfile(judgement_path):
                 for piece_dir in publisher.pieceDirs():
-                    shutil.copy2(judgement_path, os.path.join(piece_dir, FILE_RESULT_NAME))
+                    copyAtomic(judgement_path, os.path.join(piece_dir, FILE_RESULT_NAME))
 
         # The summary of the file and its state at its end
         records = publisher.state['pieces']

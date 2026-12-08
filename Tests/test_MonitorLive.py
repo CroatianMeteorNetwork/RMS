@@ -179,10 +179,10 @@ def test_publisher(tmp_path, monkeypatch):
     #   that the platepars are not there yet under their own name
     calls = []
 
-    def recalibrate(piece_dir, recal_config, proc_log=None):
-        assert recal_config.platepars_recalibrated_name != config.platepars_recalibrated_name
+    def recalibrate(piece_dir, recal_config, proc_log=None, keep_temp=False):
+        assert keep_temp
         assert not os.path.isfile(os.path.join(piece_dir, config.platepars_recalibrated_name))
-        with open(os.path.join(piece_dir, recal_config.platepars_recalibrated_name), 'w') as f:
+        with open(os.path.join(piece_dir, recal_config.platepars_recalibrated_name + '.tmp'), 'w') as f:
             json.dump({}, f)
         calls.append(piece_dir)
 
@@ -242,6 +242,35 @@ def test_publisher(tmp_path, monkeypatch):
     assert os.path.isfile(os.path.join(piece_dir_1, 'done.flag'))
     assert os.path.getmtime(os.path.join(piece_dir, 'done.flag')) == done_time
     assert calls == [piece_dir, piece_dir_1]
+
+
+def test_recalibrate_atomic(tmp_path, monkeypatch):
+    """ The recalibrated platepars are written to a temporary file which is renamed at the end (also when the
+        results are recalibrated again, e.g. with a new platepar), or left to the caller with keep_temp. """
+
+    config = cr.Config()
+    name = config.platepars_recalibrated_name
+    ftp_path = str(tmp_path/'FTPdetectinfo_XX0001_20261207_010203_000000.txt')
+    with open(str(tmp_path/name), 'w') as f:
+        json.dump({'old': 1}, f)
+
+    def applyRecalibrate(path, recal_config, **kwargs):
+
+        # The old platepars stay whole while the new ones are written
+        assert recal_config.platepars_recalibrated_name == name + '.tmp'
+        with open(str(tmp_path/name)) as f:
+            assert json.load(f) in ({'old': 1}, {'new': 1})
+        with open(os.path.join(os.path.dirname(path), recal_config.platepars_recalibrated_name), 'w') as f:
+            json.dump({'new': 1}, f)
+
+    monkeypatch.setattr(mpfi, 'applyRecalibrate', applyRecalibrate)
+    mpfi.recalibrateAtomic(ftp_path, config)
+    with open(str(tmp_path/name)) as f:
+        assert json.load(f) == {'new': 1}
+    assert not os.path.isfile(str(tmp_path/name) + '.tmp')
+
+    mpfi.recalibrateAtomic(ftp_path, config, keep_temp=True)
+    assert os.path.isfile(str(tmp_path/name) + '.tmp')
 
 
 def test_join_linked_tracks():
