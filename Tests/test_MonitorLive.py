@@ -728,6 +728,7 @@ def test_recalibration_replaces_the_ftpdetectinfo_whole(tmp_path, monkeypatch):
         the backfill) writes the FTPdetectinfo and the ECSV files elsewhere and puts them in place by renames, so
         a reader of the results never sees them partly written; the recalibrated platepars come last. """
 
+    # A results directory with its detections, stars and platepar
     config = cr.Config()
     results_dir = str(tmp_path)
     ftp_name = 'FTPdetectinfo_XX0001_20261207_010203_000000.txt'
@@ -738,7 +739,12 @@ def test_recalibration_replaces_the_ftpdetectinfo_whole(tmp_path, monkeypatch):
 
     def applyRecalibrate(path, recal_config, **kwargs):
         """ The recalibration, which rewrites the FTPdetectinfo and writes an ECSV file next to it, while the
-            results directory still has the old ones whole. """
+            results directory still has the old ones whole.
+
+        Arguments:
+            path: [str] The FTPdetectinfo which is recalibrated.
+            recal_config: [Config] Configuration of the recalibration.
+        """
 
         # The results directory is untouched while the recalibration writes
         with open(os.path.join(results_dir, ftp_name)) as f:
@@ -761,3 +767,35 @@ def test_recalibration_replaces_the_ftpdetectinfo_whole(tmp_path, monkeypatch):
         assert f.read() == 'new detections'
     assert sorted(os.listdir(results_dir)) == sorted([ftp_name, 'CALSTARS_XX0001.txt', config.platepar_name, 'a.ecsv',
                                                       config.platepars_recalibrated_name])
+
+
+def test_trailing_image_pair_before_the_last_piece(tmp_path, monkeypatch):
+    """ With the image pairs of the chunks saved, the pair of the frames after the last whole chunk (at least half
+        a chunk) is saved before the last piece is published, so its detections are assigned to it (as for a whole
+        file), not to the chunk before. """
+
+    # A recording of 1500 frames: 11 whole chunks of 128 frames and 92 frames after them
+    config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
+    with open(config_path) as f:
+        text = f.read()
+    with open(config_path, 'w') as f:
+        f.write(re.sub(r'^monitor_save_images:.*$', 'monitor_save_images: true', text, flags=re.M))
+    input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
+    input_dir.mkdir()
+    path = str(input_dir/'dump_00000001_01F.vid')
+    writeFrames(path, recording(1500), mode='wb')
+
+    # The first frames of the saved image pairs when every piece is published
+    publish = mpfi.LivePublisher.publish
+    saved = {}
+
+    def recorded(self, piece):
+        """ The publication of a piece, with the image pairs saved so far recorded. """
+        saved[piece.first_frame] = [entry[0] for entry in self.image_saver.chunk_images]
+        return publish(self, piece)
+
+    monkeypatch.setattr(mpfi.LivePublisher, 'publish', recorded)
+    assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+
+    # The pair of the trailing frames is there when the last piece (frames 1024 - 1500) is published
+    assert 1408 in saved[1024]

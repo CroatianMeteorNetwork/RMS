@@ -2404,9 +2404,17 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
         # The file has ended: the rest of its frames and the last pieces, each published (and recorded with the running
         #   state after it) before the next one is made
         proc_log.info("{} has not grown for {:.0f} s, it has ended".format(file_name, idle))
+
+        # The image pair of the frames after the last whole chunk is saved before the last pieces are published (the
+        #   frames of the file are known once the first of them is made), so their detections are assigned to it,
+        #   as for a whole file
+        trailing_saved = image_saver is None
         for piece in runner.finishPieces():
+            if not trailing_saved:
+                image_saver.saveTrailing(runner.buffer)
+                trailing_saved = True
             publisher.publish(piece)
-        if image_saver is not None:
+        if not trailing_saved:
             image_saver.saveTrailing(runner.buffer)
 
         # The calibration of the camera judged on the stars of the whole file (see autoCalibrationStep), in a
