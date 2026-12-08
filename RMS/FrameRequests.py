@@ -651,9 +651,10 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
             if (not flush) and (not complete) and (not later) and (now < w["end"] + SETTLE_MAX_S):
                 continue
 
-            # Frames counted towards the limit in the period before this window ended
+            # Frames counted towards the limit: those of the windows handled in the last LIMIT_PERIOD_S (by when
+            #   they were handled, not when the windows were, so that catching up after a restart cannot go over)
             sent = sum(v.get("n_frames", 0) for v in windows.values() if (v.get("status") in LIMIT_STATUSES)
-                and (v["end"] > w["end"] - LIMIT_PERIOD_S))
+                and (v.get("handled_at", v["end"]) > now - LIMIT_PERIOD_S))
 
             # A window without frames (capture off, disk problem) is marked and not uploaded
             if not frames:
@@ -671,6 +672,7 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
             elif mode == "dry_run":
                 w["status"] = "dry_run"
                 w["n_frames"] = len(frames)
+                w["handled_at"] = now
                 log.info("Requested window {:s}: {:d} frames (dry run, nothing packed), {:s} to {:s}".format(
                     window_str, len(frames), frames[0][1], frames[-1][1]))
 
@@ -690,6 +692,7 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
                 path = packWindow(station, w, frames, outbox, state.data.get("generated"))
                 w["file"] = os.path.basename(path)
                 w["n_frames"] = len(frames)
+                w["handled_at"] = now
 
                 if mode == "upload" and (upload is not None):
                     if upload(path):

@@ -614,8 +614,9 @@ def test_same_frames_not_sent_twice(tmp_path):
 
 
 def test_daily_limit(tmp_path, caplog):
-    """ At most MAX_FRAMES_PER_DAY frames are sent in any LIMIT_PERIOD_S: a window which would go over the limit is
-        skipped whole and logged, and the frames count again once the period has passed. """
+    """ At most MAX_FRAMES_PER_DAY frames are sent in any LIMIT_PERIOD_S, counted by when the windows were handled:
+        a window which would go over the limit is skipped whole and logged, catching up on old windows cannot go
+        over it, and the frames count again once the period has passed. """
 
     frames_dir = str(tmp_path/"FramesFiles")
     outbox = str(tmp_path/"outbox")
@@ -623,7 +624,7 @@ def test_daily_limit(tmp_path, caplog):
     # Frames every 5 s: 400 in each of the first two windows, 300 in the third, 100 in the fourth, a day later
     t0 = unix("2026-12-08 01:00:00")
     spans = [(t0, t0 + 1995), (t0 + 3600, t0 + 3600 + 1995), (t0 + 7200, t0 + 7200 + 1495),
-        (t0 + 86400 + 3000, t0 + 86400 + 3000 + 495)]
+        (t0 + 95000, t0 + 95000 + 495)]
     for a, b in spans:
         writeFrames(frames_dir, a, b + 10)
 
@@ -641,10 +642,20 @@ def test_daily_limit(tmp_path, caplog):
     assert windows[2]["n_frames_skipped"] == 300 and len(taken) == 2
     assert len([r for r in caplog.records if "limit 1000" in r.getMessage()]) == 1
 
-    # A day later the earlier windows no longer count
+    # More than a day after the first two were sent, they no longer count
     fr.processWindows(state, STATION, frames_dir, outbox, "upload", spans[3][1] + 60,
         upload=lambda p: taken.append(p) or True)
     assert windows[3]["status"] == "handed_over" and len(taken) == 3
+
+    # Catching up: windows ending more than a day apart, handled together, still share one day's limit
+    state = fr.State(str(tmp_path/"late"/"state.json"))
+    late = [spans[0], spans[1], (t0 + 98600, t0 + 98600 + 1995)]
+    writeFrames(frames_dir, late[2][0], late[2][1] + 10)
+    fr.updateWindows(state, schedule(late), t0 - 60)
+    fr.processWindows(state, STATION, frames_dir, str(tmp_path/"late"/"outbox"), "upload", late[2][1] + 60,
+        upload=lambda p: True)
+    assert [w["status"] for w in sorted(state.data["windows"].values(), key=lambda w: w["start"])] == \
+        ["handed_over", "handed_over", "over_limit"]
 
     # The dry run counts the same way
     state = fr.State(str(tmp_path/"dry"/"state.json"))
