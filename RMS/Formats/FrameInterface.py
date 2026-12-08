@@ -1448,6 +1448,7 @@ class InputTypeUWOVid(InputType):
                 the time was up.
         """
 
+        # Look at the size of the file until the frames are there, the file is finished or the time is up
         t0 = time.time()
         while True:
             n = self.availableFrames()
@@ -1549,9 +1550,11 @@ class InputTypeUWOVid(InputType):
             [tuple] (index in the frames read, reason), None if all frames are whole.
         """
 
+        # Fewer frames than asked: the read reached the end of the file
         if len(headers) < n_frames:
             return len(headers), 'only {:d} of {:d} frames read'.format(len(headers), n_frames)
 
+        # Every frame: a header of the kind of the first frame, its counter and its timestamp
         model = self.vid_time_model
         previous = self.vid_counters.get(first_frame - 1)
         for k in range(n_frames):
@@ -1784,6 +1787,9 @@ class InputTypeUWOVid(InputType):
             first_frame: [int] First frame to read.
             read_nframes: [int] Number of frames to read. If not given (None), self.chunk_frames frames will be
                 read. If -1, all frames will be read in.
+
+        Return:
+            [FFMimickInterface] The images of the chunk.
         """
 
         # If all frames should be taken, set the frame to 0
@@ -1930,7 +1936,14 @@ class InputTypeUWOVid(InputType):
             return unixTime2Date(mean_ts, mean_tu, dt_obj=dt_obj)
 
     def loadFrame(self, avepixel=False):
-        """ Load the current frame. """
+        """ Load the current frame.
+
+        Keyword arguments:
+            avepixel: [bool] Not used for .vid files. False by default.
+
+        Return:
+            [ndarray] The frame.
+        """
 
         # A frame of a growing file is read checked (see readLiveFrames), as a block of one frame
         if self.live:
@@ -1972,7 +1985,15 @@ class InputTypeUWOVid(InputType):
         return self.vid.seq
 
     def currentFrameTime(self, frame_no=None, dt_obj=False):
-        """ Return the time of the frame. """
+        """ Return the time of the frame.
+
+        Keyword arguments:
+            frame_no: [int] The frame. None by default (the current frame).
+            dt_obj: [bool] Return a datetime. False by default (a tuple).
+
+        Return:
+            [datetime or tuple] The time of the frame.
+        """
 
         if frame_no is None:
 
@@ -3401,6 +3422,8 @@ def detectInputType(input_path, config, beginning_time=None, fps=None, skip_ff_d
             will be used specified for each input type.
         live: [bool] The file is still being written (only .vid files, see InputTypeUWOVid). False by default.
 
+    Return:
+        [FrameInterface] The frame interface of the input.
     """
     
 
@@ -3529,6 +3552,8 @@ def detectInputTypeFile(input_file, config, beginning_time=None, fps=None, detec
             will be used specified for each input type.
         live: [bool] The file is still being written (only .vid files, see InputTypeUWOVid). False by default.
 
+    Return:
+        [FrameInterface] The frame interface of the file.
     """
 
     # Only .vid files can be read while they are being written

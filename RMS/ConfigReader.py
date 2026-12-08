@@ -156,6 +156,7 @@ def loadConfigFromDirectory(cml_args_config, dir_path):
 
 class Config:
     def __init__(self):
+        """ The configuration with the default values of all options (see parse). """
 
         # Get the path to the RMS root directory
         self.rms_root_dir = getRmsRootDir()
@@ -2730,6 +2731,13 @@ def parseMatchedFilter(config, parser):
 
 
 def parseMonitorProcessing(config, parser):
+    """ Read the options of the monitor (RMS.MonitorProcessFrameInterface) from the [MonitorProcessing] section.
+
+    Arguments:
+        config: [Config] Configuration, updated.
+        parser: [ConfigParser] The parsed config file.
+    """
+
     section = "MonitorProcessing"
 
     if not parser.has_section(section):

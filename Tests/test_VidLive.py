@@ -45,10 +45,13 @@ def frameBytes(k, t, counter, magic=0x10000):
         [bytes] The frame.
     """
 
+    # The timestamp in seconds and microseconds
     ts = int(np.floor(t))
     tu = int(round((t - ts)*1e6))
     if tu == 1000000:
         ts, tu = ts + 1, 0
+
+    # The header (magic, size of the frame, counter, timestamp, size of the image), then the pixels
     header = b''.join([
         np.array([magic, SEQLEN, 116, 0, counter], dtype=np.uint32).tobytes(),
         np.array([ts, tu], dtype=np.int32).tobytes(),
@@ -85,6 +88,7 @@ class SlowWriter(threading.Thread):
             delay: [float] Wait after every frame (s). 0 by default.
         """
 
+        # The file and its frames, and how many of them are written
         super(SlowWriter, self).__init__(daemon=True)
         self.path = path
         self.frames = frames
@@ -95,7 +99,9 @@ class SlowWriter(threading.Thread):
 
 
     def run(self):
+        """ Append the frames, waiting while paused. """
 
+        # Every frame in parts, flushed so a reader sees every part
         with open(self.path, 'ab') as f:
             for frame in self.frames:
                 self.running.wait()
@@ -240,11 +246,15 @@ def test_bad_frame_read_again(tmp_path, monkeypatch, noWait):
     dropped = []
 
     def drop(fid, first, n_frames, seqlen):
+        """ Dropping the frames from the page cache: frame 15 is right when it is read again. """
+
+        # The frames dropped, and frame 15 as it was written whole
         dropped.append((first, n_frames))
         with open(path, 'r+b') as f:
             f.seek(15*SEQLEN)
             f.write(frames[15][:4])
 
+    # The frames read live are those of the file read as usual, frame 15 read again once
     monkeypatch.setattr(fi, 'dropFromPageCache', drop)
     handle = openLive(path, chunk_frames=8)
     frames_read, _ = handle.loadFrameBlock(10, 10)

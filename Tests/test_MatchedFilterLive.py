@@ -26,6 +26,9 @@ class _GrowingHandle(_SynthHandle):
     chunk_frames = 128
 
     def __init__(self, objects, final_frames, **kwargs):
+        """ An input of the given objects which will have final_frames frames, none written yet, with the number of
+            reads of every frame. """
+
         super(_GrowingHandle, self).__init__(objects, total_frames=0, **kwargs)
         self.final_frames = final_frames
         self.total_fr_chunks = 1
@@ -37,12 +40,15 @@ class _GrowingHandle(_SynthHandle):
         self.total_frames = min(n, self.final_frames)
 
     def availableFrames(self):
+        """ The frames written so far. """
         return self.total_frames
 
     def finishLive(self):
+        """ The input is written whole. """
         self.total_frames = self.final_frames
 
     def loadFrame(self, avepixel=False):
+        """ The current frame, counted; an error if it is not written yet. """
 
         # A frame which is not written yet can't be read
         if not (0 <= self.current_frame < self.total_frames):
@@ -64,12 +70,22 @@ def runLive(handle, config, step=128, piece_frames=1024):
     """ Process a growing input as its frames are written in steps, publishing every piece which can be
         published, then finish it.
 
+    Arguments:
+        handle: [_GrowingHandle] The input.
+        config: [Config] Configuration.
+
+    Keyword arguments:
+        step: [int] Frames written at a time. 128 by default.
+        piece_frames: [int] Frames of a piece. 1024 by default.
+
     Return:
         (runner, pieces): The runner and the published pieces.
     """
 
+    # The runner of the input, searched without stars
     config.ff_min_stars = 0
     runner = LiveMatchedFilterRunner(handle, config, piece_frames=piece_frames, track_prefix='T')
+    # The frames written step by step, every piece published as soon as it can be, and the last pieces at the end
     pieces = []
     for n in range(step, handle.final_frames + step, step):
         handle.write(n)
@@ -108,6 +124,7 @@ def test_pieces_link_tracks_across_their_ends(config, noStars, monkeypatch):
     search = MatchedFilterDetector.searchBlockAt
 
     def countSearch(self, k):
+        """ The search of a block, counted. """
         searched[self.block_starts[k]] += 1
         return search(self, k)
 

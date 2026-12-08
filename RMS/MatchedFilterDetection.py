@@ -911,6 +911,9 @@ class MatchedFilterDetector(object):
             within the block: summed over many frames, it would make faint static patterns which change from
             block to block. Averaging over three blocks, and interpolating between the blocks in time (see
             normalize), makes it smaller and continuous.
+
+        Keyword arguments:
+            step: [int] Every step-th frame is sampled. 4 by default.
         """
 
         # The median and the noise of every block from every step-th frame (a quarter of the frames is enough for
@@ -1869,6 +1872,12 @@ class MatchedFilterDetector(object):
         Over a few blocks (tens of seconds) the stars of a narrow field move together, so the motion is one
         translation. Phase correlation finds the shift between two images from the phase of their cross-power
         spectrum, and is dominated by the many stars; a moving object or two don't change it.
+
+        Keyword arguments:
+            step: [int] Blocks between the medians which are compared. SLOW_REF_BLOCKS by default.
+
+        Return:
+            (vx, vy): [tuple] The motion of the stars (px per frame).
         """
 
         # The blocks from the first one which has a background (an input processed live from the middle of it, see
@@ -6035,6 +6044,7 @@ def nearAny(cent, others, tolerance):
         [bool] True if one of them is near.
     """
 
+    # The median distance from every other detection in the frames they share
     for other in others:
         common = cent[(cent[:, 0] >= other[:, 0].min()) & (cent[:, 0] <= other[:, 0].max())]
         if len(common) < 3:
@@ -6348,10 +6358,19 @@ class MatchedFilterRunner(object):
                  reference_dir=None, input_name='', chunk_callback=None):
         """ The stars and the matched filter of an input which is read only once, in segments held in memory (see
             RMS.Formats.FrameBuffer), as its frames come: addFrames searches the segments whose frames are there,
-            finish joins them and makes the detections of the whole input (see detectMatchedFilterSegments, which
-            describes the arguments).
+            finish joins them and makes the detections of the whole input (see detectMatchedFilterSegments).
+
+        Arguments:
+            img_handle: [FrameInterface] Frame-based input (detection=True).
+            config: [Config] Configuration object.
+            segment_frames: [int] Frames of a segment (see FrameBuffer.segmentFrames).
+
+        Keyword arguments:
+            mask, dark, flat_struct, platepar, reference_dir, input_name, chunk_callback: As for
+                detectMatchedFilterSegments.
         """
 
+        # The input, the calibration, the platepar and the sky reference, and the callback of the chunks
         self.t0 = time()
         self.img_handle = img_handle
         self.config = config
@@ -6686,6 +6705,7 @@ class LivePiece(object):
             summary: [dict] Summary of the piece (see LiveMatchedFilterRunner.publish).
         """
 
+        # The piece in the input, its detections with their tracks, its stars and its summary
         self.index = index
         self.first_frame = first_frame
         self.end_frame = end_frame
@@ -6737,6 +6757,7 @@ class LiveMatchedFilterRunner(object):
                 tracks which continue are matched. None by default.
         """
 
+        # The input, its configuration and calibration, and where the sky quality is kept
         self.img_handle = img_handle
         self.config = config
         self.platepar = platepar
@@ -6846,6 +6867,7 @@ class LiveMatchedFilterRunner(object):
         """
 
         def rows(cent):
+            """ The frames and the positions of the rows of a detection, as lists. """
             return np.round(np.asarray(cent)[:, :3], 4).tolist()
 
         return {'next_frame': int(self.published), 'n_pieces': int(self.n_pieces),
@@ -6917,6 +6939,7 @@ class LiveMatchedFilterRunner(object):
         chunk_frames = img_handle.chunk_frames
 
         t1 = time()
+        # The stars of the whole chunks read since the last time, with the first frames of the chunks
         end_chunk = img_handle.total_fr_chunks if self.finished else end//chunk_frames
         if end_chunk > self.done_chunks:
             new_stars = extractStarsFrameInterface(self.buffer, config, chunk_frames=chunk_frames,
@@ -6944,12 +6967,14 @@ class LiveMatchedFilterRunner(object):
                 there are new chunks).
         """
 
+        # Not needed (recent enough for the frames), or nothing new to make it from
         if (end is not None) and (self.sky_map is not None) \
                 and (end <= self.sky_end + LIVE_SKY_LAG_BLOCKS*self.n_block):
             return
         if (not self.star_list) or (self.sky_chunks == self.done_chunks):
             return
 
+        # The sky quality of the frames read so far, which the detector uses
         t1 = time()
         self.sky_map = skyQuality(self.buffer, self.config, self.star_list, self.platepar,
                                   reference_dir=self.reference_dir, input_name=self.input_name,
@@ -7052,6 +7077,7 @@ class LiveMatchedFilterRunner(object):
             # The clouded regions of the block (and of the chunk after it) from a recent sky quality
             self.updateSky(end=det.block_ends[k] + self.img_handle.chunk_frames)
 
+            # The search of the block, with its hits and faint hits kept
             t1 = time()
             self.block_hits[k] = det.searchBlockAt(k)
             self.timing['search'] += time() - t1
@@ -7161,6 +7187,7 @@ class LiveMatchedFilterRunner(object):
         t0 = time()
         config, n_block = self.config, self.n_block
         det = self.detector
+        # The frames of the piece: to the end of a whole piece, at the end of the input to its end
         first = self.published
         end = min(self.pieceEnd(), self.searchedEnd())
         if self.finished and (self.searchedEnd() - end < n_block):
@@ -7323,6 +7350,7 @@ class LiveMatchedFilterRunner(object):
             starDrift), and the backgrounds alone which are smoothed already. """
 
         det = self.detector
+        # The products of the blocks before the window of the next piece (only the median of a block alone stays)
         w0 = self.windowFirst()//self.n_block
         for k in [k for k in self.block_hits if k < w0]:
             for products in (self.block_hits, self.block_faint, det.static_masks, det.line_masks):
@@ -7330,6 +7358,7 @@ class LiveMatchedFilterRunner(object):
             stub = BlockBackground(None, None, 0)
             stub.raw_median = det.backgrounds[k].raw_median
             det.backgrounds[k] = stub
+        # The backgrounds alone of the blocks which are smoothed already (and whose neighbours are)
         for k in [k for k in self.raw if k < self.smoothed - 1]:
             del self.raw[k]
 

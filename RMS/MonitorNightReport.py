@@ -742,9 +742,12 @@ def writeJoinedECSV(ecsv_dir, meteor_list, sources, config):
 
     from RMS.Astrometry.ApplyRecalibrate import writeMeteorECSV
 
+    # The names of the ECSV files of the night so far, and the platepars of the pieces read so far
     used_names = set(os.listdir(ecsv_dir)) if os.path.isdir(ecsv_dir) else set()
     platepars = {}
     written = 0
+
+    # Every calibrated detection of a piece
     for entry, source in zip(meteor_list, sources):
         ff_name, _, _, _, meas, fps, calibration = entry
         if (source is None) or (calibration is None) or (not fps):
@@ -758,6 +761,8 @@ def writeJoinedECSV(ecsv_dir, meteor_list, sources, config):
             except (OSError, ValueError):
                 platepars[source] = {}
         recalibrated = platepars[source]
+
+        # The recalibrated platepar of the chunk nearest to the detection, otherwise the platepar of the piece
         platepar = Platepar()
         if recalibrated:
             t = filenameToDatetime(ff_name)
@@ -766,6 +771,7 @@ def writeJoinedECSV(ecsv_dir, meteor_list, sources, config):
         elif platepar.read(os.path.join(source, config.platepar_name), use_flat=config.use_flat) is False:
             continue
 
+        # The ECSV file of the detection, named by its first row as for a whole file
         os.makedirs(ecsv_dir, exist_ok=True)
         if writeMeteorECSV(ecsv_dir, config.stationID, ff_name, platepar, np.array(meas, dtype=np.float64), fps,
                            used_names, log) is not None:
@@ -888,6 +894,7 @@ def mergeNightResults(night_dir, output_dir, results, config):
 
             os.makedirs(ecsv_dir, exist_ok=True)
 
+            # A name which is not taken in the ECSV directory of the night yet
             base_name, ext = os.path.splitext(os.path.basename(ecsv_path))
             file_name = base_name + ext
             collision = 1

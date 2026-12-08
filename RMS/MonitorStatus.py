@@ -739,6 +739,10 @@ class MonitorStatus(object):
         """ The results of the processed files of the night, read once per file (and again when it is processed
             again).
 
+        Arguments:
+            night_name: [str] Name of the night.
+            night_start, night_end: [datetime] Beginning and end of the night (UTC).
+
         Return:
             files: [list] (results_dir, done info, file_result, file length (min)) of every file, sorted by the
                 time of the file.
@@ -910,7 +914,17 @@ class MonitorStatus(object):
 
     def _processing(self, state, now, files):
         """ Whether the processing keeps up: the files being processed and waiting, the progress of the night, when
-            the waiting files will be done, the delay, the processing times, and the failed files. """
+            the waiting files will be done, the delay, the processing times, the failed files, and the files
+            processed live.
+
+        Arguments:
+            state: [dict] State of the monitor for the camera, see build.
+            now: [datetime] The time now (UTC).
+            files: [list] The results of the files of the night (see _nightFiles).
+
+        Return:
+            [dict] The processing section of the status.
+        """
 
         # Only the processed files of the last day count, also if no file was processed for a while
         self._pruneRecords(now)

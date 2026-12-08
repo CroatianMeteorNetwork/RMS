@@ -24,8 +24,20 @@ from Tests.test_VidLive import SlowWriter, recording, writeFrames
 
 
 def liveConfig(tmp_path, end_wait=1.0, piece_frames=1024):
-    """ A config file for live processing (from the config template), and its path. """
+    """ A config file for live processing (from the config template).
 
+    Arguments:
+        tmp_path: [Path] Directory of the config file.
+
+    Keyword arguments:
+        end_wait: [float] monitor_live_end_wait (s). 1 by default.
+        piece_frames: [int] monitor_live_piece_frames. 1024 by default.
+
+    Return:
+        [str] Path of the config file.
+    """
+
+    # The template with the options of the live processing, on the CPU
     with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.config')) as f:
         text = f.read()
 
@@ -59,11 +71,15 @@ def test_live_capable():
 
 
 def test_live_files(tmp_path):
+    # The output directory, with live processing on
     output_dir = str(tmp_path/'out')
     config = cr.Config()
     config.monitor_live = config.mf_enable = config.mf_replace_detection = True
 
     def resultsDir(uid, state, done=False):
+        """ The results directory of a file processed live, with its state (and its done flag). """
+
+        # The directory of the file as the monitor names it, with the state written by its worker
         path = os.path.join(output_dir, '2026', '202612', '20261207', uid)
         os.makedirs(path, exist_ok=True)
         with open(os.path.join(path, mpfi.LIVE_STATE_NAME), 'w') as f:
@@ -73,6 +89,7 @@ def test_live_files(tmp_path):
                 json.dump({'night': 'n'}, f)
         return path
 
+    # A file whose live processing stopped, and one which ended, noted as at the start of the monitor
     stopped = resultsDir('a', {'finished': False, 'pieces': []})
     ended = resultsDir('b', {'finished': True, 'size_bytes': 100}, done=True)
     live = mpfi.LiveFiles(output_dir, config, 'vid')
@@ -130,6 +147,7 @@ class _Buffer(object):
     vid_time_model = None
 
     def currentFrameTime(self, frame_no=None, dt_obj=False):
+        """ The time of a frame, at the frame rate from the beginning. """
         import datetime
         return self.beginning_datetime + datetime.timedelta(seconds=frame_no/self.fps)
 
@@ -138,20 +156,32 @@ class _Runner(object):
     """ A runner whose pieces are given (see LivePublisher). """
 
     def __init__(self):
+        """ No piece published yet. """
         self.buffer = self.img_handle = _Buffer()
         self.frames_end = 0
         self.published = 0
         self.n_pieces = 0
 
     def resumeState(self):
+        """ The state of the runner (see LiveMatchedFilterRunner.resumeState). """
         return {'next_frame': self.published, 'n_pieces': self.n_pieces, 'open_tracks': [], 'last_window': []}
 
 
 def piece(index, first, end, tracks):
-    """ A piece with a detection of every given track (its rows over the frames of the piece). """
+    """ A piece with a detection of every given track (its rows over the frames of the piece).
+
+    Arguments:
+        index: [int] Index of the piece.
+        first, end: [int] First frame and end of the piece.
+        tracks: [list] Track identities of its detections.
+
+    Return:
+        [LivePiece] The piece.
+    """
 
     from RMS.MatchedFilterDetection import LivePiece
 
+    # A detection along a line over the piece for every track, linked to it
     detections, links = [], []
     for track in tracks:
         frames = np.arange(first, end, 8, dtype=np.float64)
@@ -165,6 +195,7 @@ def piece(index, first, end, tracks):
 
 
 def test_publisher(tmp_path, monkeypatch):
+    # The results directory of a file, its config and its platepar
     output_dir = str(tmp_path/'out')
     results_dir = os.path.join(output_dir, '2026', '202612', '20261207', 'dump_01')
     os.makedirs(results_dir)
@@ -180,6 +211,9 @@ def test_publisher(tmp_path, monkeypatch):
     calls = []
 
     def recalibrate(piece_dir, recal_config, proc_log=None, keep_temp=False):
+        """ The recalibration of a piece, which leaves the recalibrated platepars in their temporary file. """
+
+        # Not under their own name until the piece is complete
         assert keep_temp
         assert not os.path.isfile(os.path.join(piece_dir, config.platepars_recalibrated_name))
         with open(os.path.join(piece_dir, recal_config.platepars_recalibrated_name + '.tmp'), 'w') as f:
@@ -235,6 +269,7 @@ def test_publisher(tmp_path, monkeypatch):
         state = json.load(f)
     again = mpfi.LivePublisher('/in/dump_01.vid', results_dir, output_dir, 'dump_01', config, config_path, runner,
                                128, {'night': 'n'}, platepar_path=platepar_path, state=state)
+    # Completed once: the complete piece is left as it is
     done_time = os.path.getmtime(os.path.join(piece_dir, 'done.flag'))
     for rec in again.state['pieces']:
         again.complete(rec)
@@ -255,6 +290,7 @@ def test_recalibrate_atomic(tmp_path, monkeypatch):
         json.dump({'old': 1}, f)
 
     def applyRecalibrate(path, recal_config, **kwargs):
+        """ The recalibration, which writes the recalibrated platepars to the name it is given. """
 
         # The old platepars stay whole while the new ones are written
         assert recal_config.platepars_recalibrated_name == name + '.tmp'
@@ -281,6 +317,7 @@ def test_join_linked_tracks():
     calibration = 'Recalibrated'
 
     def entry(ff_name, frames, cal=calibration):
+        """ A detection of the night with the given frames. """
         return [ff_name, 1, 1.0, 2.0, [[f, 1.0, 2.0] for f in frames], 32.0, cal]
 
     meteors = [entry(ff_a, [1000, 1010, 1020]), entry(ff_b, [0, 10]), entry(ff_b, [5, 6], cal=None),
@@ -387,15 +424,18 @@ def test_process_live_file_bad_frame(tmp_path, monkeypatch):
     from Tests.test_VidLive import frameBytes
     from Tests.test_VidTimeRepair import regular
 
+    # No wait between the reads of a frame read again, and the input of the recording
     monkeypatch.setattr(fi, 'LIVE_RETRY_WAIT', 0.0)
     config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
     input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
     input_dir.mkdir()
     path = str(input_dir/'dump_00000001_01F.vid')
 
+    # A recording with a frame which stays wrong near its end
     times, counters = regular(2600)
     frames = [frameBytes(k, times[k], counters[k]) for k in range(2600)]
     frames[2300] = frameBytes(2300, times[2300], counters[2300], magic=0x20000)
+    # Written while it is processed live
     writeFrames(path, frames[:40], mode='wb')
     writer = SlowWriter(path, frames[40:], delay=0.001)
     writer.start()
@@ -422,6 +462,7 @@ def test_force_processes_live_file_whole(tmp_path):
     input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
     input_dir.mkdir()
     path = str(input_dir/'dump_00000001_01F.vid')
+    # A complete recording, processed live first
     writeFrames(path, recording(1400), mode='wb')
     assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
     results_dir = mpfi.findLiveDir(output_dir, 'dump_00000001_01F')

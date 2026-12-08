@@ -22,8 +22,17 @@ SEQLEN = WIDTH*HEIGHT*2
 
 def writeTestVid(path, n=100, partial=0):
     """ A vid file of n frames with distinct pixels and a seconds field off in a few frames, then partial bytes of
-        a frame which was not written whole. """
+        a frame which was not written whole.
 
+    Arguments:
+        path: [Path] Path of the file.
+
+    Keyword arguments:
+        n: [int] Number of frames. 100 by default.
+        partial: [int] Bytes of the partial frame at the end. 0 by default.
+    """
+
+    # The frames with the seconds field off by one in a few of them
     times, counters = regular(n)
     times[[3, 40, 41]] -= 1.0
     writeVid(str(path), times, counters, width=WIDTH, height=HEIGHT)
@@ -41,6 +50,7 @@ def writeTestVid(path, n=100, partial=0):
 def referenceFrames(path, n):
     """ The frames and the headers of the vid file read one frame at a time. """
 
+    # Every frame and its header as readFrame gives them
     frames, headers = [], []
     st = Vid.VidStruct()
     with open(str(path), 'rb') as f:
@@ -54,6 +64,7 @@ def referenceFrames(path, n):
 @pytest.mark.parametrize("first, n_frames, parallel", [(0, 64, 8), (40, 64, 8), (90, 20, 8), (95, 3, 8),
                                                        (99, 5, 3), (100, 4, 2), (10, 1, 8), (0, 100, 1)])
 def test_frames_as_read_one_at_a_time(tmp_path, first, n_frames, parallel):
+    # A file which ends with a partial frame, read in blocks from the given frame
     path = tmp_path/'test.vid'
     writeTestVid(path, partial=SEQLEN//3)
     ref_frames, ref_headers = referenceFrames(path, 100)
@@ -68,6 +79,7 @@ def test_frames_as_read_one_at_a_time(tmp_path, first, n_frames, parallel):
     assert len(frames) == expected
     assert position == (first + expected)*SEQLEN
 
+    # The frames and the headers as read one at a time
     for k in range(expected):
         st = Vid.VidStruct()
         Vid.setHeader(st, headers[k])
@@ -77,6 +89,7 @@ def test_frames_as_read_one_at_a_time(tmp_path, first, n_frames, parallel):
 
 
 def test_block_times_as_one_at_a_time(tmp_path):
+    # A file with frames whose seconds field is off
     path = tmp_path/'test.vid'
     writeTestVid(path)
 
@@ -95,6 +108,7 @@ def test_block_times_as_one_at_a_time(tmp_path):
         frames += f
         times += t
 
+    # The same frames and times, and the same frames corrected
     assert len(frames) == 100
     assert all(np.array_equal(a, b[0]) for a, b in zip(frames, ref))
     assert times == [b[1] for b in ref]
@@ -104,10 +118,14 @@ def test_block_times_as_one_at_a_time(tmp_path):
 
 
 def test_segment_as_one_at_a_time(tmp_path, monkeypatch):
+    # The segments of a file are the same read in blocks or one frame at a time
     path = tmp_path/'test.vid'
     writeTestVid(path)
 
     def segment(blocks):
+        """ Two overlapping segments read in blocks of frames, or one frame at a time. """
+
+        # The segments in memory, the second one keeping the frames it shares with the first one
         handle = InputTypeUWOVid(str(path), cr.Config(), chunk_frames=16)
         if not blocks:
             monkeypatch.setattr(handle, 'loadFrameBlock', None, raising=False)
@@ -133,6 +151,7 @@ def test_chunk_size_after_failed_read(tmp_path, monkeypatch, fail_at):
     calls = []
 
     def failing(metadata_only=False):
+        """ The read of a frame, which fails after fail_at frames. """
         calls.append(1)
         if len(calls) > fail_at:
             return None

@@ -235,6 +235,7 @@ def test_vid_end_not_corrected_again(tmp_path):
     handle.loadFrame()
     last = (handle.vid.ts, handle.vid.tu)
 
+    # Reads after the last frame
     handle.vid_file.seek(32*64*64*2)
     for metadata_only in (False, True, False):
         assert handle.readNextFrame(metadata_only=metadata_only) is None

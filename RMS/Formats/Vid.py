@@ -172,6 +172,7 @@ def readPart(fd, buffer, offset):
         [int] The number of bytes read, fewer than the buffer at the end of the file.
     """
 
+    # Read until the buffer is full or the file ends (a read can return fewer bytes than asked)
     done = 0
     while done < len(buffer):
         n = os.preadv(fd, [buffer[done:]], offset + done)

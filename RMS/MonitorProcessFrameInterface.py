@@ -1834,6 +1834,7 @@ def openLiveInput(file_path, config, chunk_frames, timeout=LIVE_OPEN_TIMEOUT):
 
     from RMS.Formats.FrameInterface import LiveFrameError
 
+    # Try to open it until its first frames are written, or the time is up
     t0 = time.time()
     while True:
         try:
@@ -1854,6 +1855,8 @@ class PieceHandle(object):
     """
 
     def __init__(self, img_handle, name_datetime):
+        """ Keep the input and the time of the piece (see PieceHandle). """
+
         self.__dict__['img_handle'] = img_handle
         self.__dict__['name_datetime'] = name_datetime
 
@@ -1897,6 +1900,7 @@ class LivePublisher(object):
             proc_log: [Logger] Logger, the module logger if None.
         """
 
+        # The file, its results, the configuration and the matched filter, and what every piece gets
         self.file_path = file_path
         self.results_dir = results_dir
         self.output_dir = output_dir
@@ -2171,6 +2175,8 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
                                                                                      beginning_datetime, start_time))
             sys.exit(SKIP_EXIT_CODE)
 
+        # The results directory of the file; a file of a night past its cutoff is skipped, unless it was processed live
+        #   before (it is continued)
         results_dir = resultsDirPath(output_dir, beginning_datetime, file_base)
         night_name, _, night_end = nightInfo(config, beginning_datetime)
         if config.monitor_night_cutoff_hours > 0:
@@ -2297,7 +2303,11 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
             mergePieceStars(publisher.pieceDirs(), judge_dir, 'CALSTARS_{:s}_{:s}.txt'.format(
                 config.stationID, beginning_datetime.strftime("%Y%m%d_%H%M%S_%f")), config)
 
+            # A new platepar recalibrates every piece of the file
             def recalibratePieces(new_platepar_path):
+                """ Recalibrate every piece of the file with a new platepar, and mark it in its done flag. """
+
+                # The recalibrated platepars of every piece written again (atomically, see recalibrateResults)
                 for piece_dir in publisher.pieceDirs():
                     recalibrateResults(piece_dir, config, platepar_path=new_platepar_path, proc_log=proc_log)
                     info = readDoneFlag(piece_dir)
@@ -2427,7 +2437,12 @@ class LiveFiles(object):
 
 
     def update(self, unique_id, results_dir):
-        """ Note the state of a file processed live, from its results directory (None if it has none yet). """
+        """ Note the state of a file processed live, from its results directory.
+
+        Arguments:
+            unique_id: [str] ID of the file.
+            results_dir: [str] Its results directory, None if it has none yet.
+        """
 
         state = readLiveState(results_dir) if results_dir else None
         if state is None:
@@ -2443,7 +2458,15 @@ class LiveFiles(object):
 
     def continues(self, unique_id, file_path):
         """ Whether a file is continued live: its live processing stopped before its end, or it grew after its
-            end. """
+            end.
+
+        Arguments:
+            unique_id: [str] ID of the file.
+            file_path: [str] Path of the file.
+
+        Return:
+            [bool] True if it is continued live.
+        """
 
         if not self.enabled:
             return False
@@ -2531,6 +2554,7 @@ def liveWorkerStatus(workers):
         [list] The status of every live file whose state is known.
     """
 
+    # The status of the files of the live workers, from their states
     out = []
     for uid, (_, proc) in sorted(workers.items()):
         if getattr(proc, 'live', False):
@@ -3489,6 +3513,7 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
             # 3. SORT STABLE FILES BY AGE (Oldest First)
             # If a file has failed before, use its last fail time for sorting to put it at the end of the queue
             def getSortTime(file_info):
+                """ The time by which a waiting file is sorted: its last change, or its last failure. """
                 mtime = file_info[1]
                 uid = file_info[2]
                 if uid in failed_files:
@@ -3509,6 +3534,7 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
                         worker_paths[uid] for uid, proc in active_workers.items() if proc.live])):
                     continue
 
+                # The worker of the file, which follows it as it is written
                 stability_tracker.pop(file_path, None)
                 log.info("Processing file {} live...".format(file_rel_path))
                 proc = startWorker(file_path,
@@ -3941,7 +3967,11 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
         def updateStatuses(stopped=False):
             """ Write the status of the cameras which are due (all of them when the monitor stops). The queue is
-                predicted for all cameras together, as they share the workers. """
+                predicted for all cameras together, as they share the workers.
+
+            Keyword arguments:
+                stopped: [bool] The monitor has stopped. False by default.
+            """
 
             if not (stopped or any(status.enabled and status.due() for status in statuses.values())):
                 return
@@ -4167,6 +4197,7 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
                 # Sort stable files chronologically (oldest files are processed first)
                 def getSortTime(file_info):
+                    """ The time by which a waiting file is sorted (see the single camera monitor). """
                     mtime = file_info[1]
                     uid = file_info[2]
                     # Failed files use their last failure time to push them to the back of the queue
@@ -4197,6 +4228,7 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                             if proc.live and (key[0] == cam_id)])):
                         continue
 
+                    # The worker of the file, which follows it as it is written
                     stability_tracker[cam_id].pop(file_path, None)
                     log.info("[{}] Processing file {} live...".format(cam_id, file_rel_path))
                     proc = startWorker(file_path,
