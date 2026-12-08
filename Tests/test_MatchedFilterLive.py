@@ -274,3 +274,32 @@ def test_input_shorter_than_a_block(config, noStars):
     assert [(p.first_frame, p.end_frame) for p in pieces] == [(0, 192)]
     assert len(pieces[0].detections) == 1
     assert np.median(truthError(pieces[0].detections[0][2], obj)) < 1.0
+
+
+def test_short_piece_has_the_stars_of_its_chunk(config, monkeypatch):
+    """ A piece in which no whole chunk of the star extraction begins (a short piece at the end of an input which
+        grew after its end, here frames 1400 - 1450 with chunks of 128 frames) gets the stars of the chunk it is in,
+        for its calibration, as a longer piece has the stars of its chunks. """
+
+    # A star list of every whole chunk, named by its first frame
+    def stars(img_handle, config, chunk_frames=128, chunk_range=(0, 0), **kwargs):
+        """ One star in every chunk. """
+        return [['FF_XX0001_20261207_000000_000_{:07d}.fits'.format(k*chunk_frames), np.ones((1, 8))]
+                for k in range(*chunk_range)]
+
+    def firsts(star_list, img_handle, frame_range=None):
+        """ The first frames of the chunks, from their names. """
+        return [int(entry[0].split('_')[-1].split('.')[0]) for entry in star_list]
+
+    monkeypatch.setattr(mfd, 'extractStarsFrameInterface', stars)
+    monkeypatch.setattr(mfd, 'chunkFirstFrames', firsts)
+
+    # The input resumed at frame 1400, which ends at 1450
+    config.ff_min_stars = 0
+    handle = _GrowingHandle([linearObject(4.0, 20, 30, 0.08, 0.05, 900, 1440)], 1450)
+    handle.write(1450)
+    runner = LiveMatchedFilterRunner(handle, config, piece_frames=1024, track_prefix='T', start_frame=1400)
+    runner.addFrames(1450)
+    pieces = runner.finish()
+    assert [(p.first_frame, p.end_frame) for p in pieces] == [(1400, 1450)]
+    assert [int(entry[0].split('_')[-1].split('.')[0]) for entry in pieces[0].star_list] == [1280]

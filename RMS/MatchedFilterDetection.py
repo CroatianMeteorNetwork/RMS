@@ -6711,7 +6711,8 @@ class LivePiece(object):
             links: [list] For every detection, a dict: 'track', the identity of the track over the pieces (see
                 LiveMatchedFilterRunner), 'continued' whether the track began in an earlier piece, and 'continues'
                 whether it goes on in the next piece.
-            star_list: [list] Stars of the chunks of frames which begin in the piece.
+            star_list: [list] Stars of the chunks of frames which begin in the piece (of the chunk which the piece
+                is in, if no chunk begins in it).
             summary: [dict] Summary of the piece (see LiveMatchedFilterRunner.publish).
         """
 
@@ -7407,8 +7408,13 @@ class LiveMatchedFilterRunner(object):
         self.open_tracks = open_tracks
         self.last_window = [d[2] for d in detections]
 
-        # The stars of the chunks which begin in the piece
+        # The stars of the chunks which begin in the piece; a piece in which no chunk begins (a short piece at the end
+        #   of an input) gets the stars of the chunk it is in, for its calibration
         stars = [entry for entry, f in zip(self.star_list, self.star_firsts) if first <= f < end]
+        if not stars:
+            before = [(f, entry) for entry, f in zip(self.star_list, self.star_firsts) if 0 <= f < first]
+            if before:
+                stars = [max(before, key=lambda item: item[0])[1]]
 
         # The summary of the piece, with the processing time since the last piece
         self.timing['publish'] += time() - t0

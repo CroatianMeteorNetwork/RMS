@@ -817,6 +817,10 @@ def mergeNightResults(night_dir, output_dir, results, config):
                                                              return_fps=True)
             star_list += stars
 
+    # A chunk once (a short piece of a file processed live has the stars of the chunk it is in, which the piece
+    #   before it has too)
+    star_list = list({entry[0]: entry for entry in reversed(star_list)}.values())[::-1]
+
     calstars_name = None
     if star_list:
         calstars_name = 'CALSTARS_{:s}.txt'.format(night_name)

@@ -588,3 +588,63 @@ def test_given_up_live_file_not_continued(tmp_path):
         f.write(bytes(10))
     live.ended['b'] = 5
     assert live.continues('b', str(tmp_path/'b.vid'), {'count': 1})
+
+
+@pytest.mark.parametrize('astrometry', [False, True])
+def test_piece_calibrated_only_with_astrometry(tmp_path, monkeypatch, astrometry):
+    """ A piece is marked calibrated in its done flag only if its detections got the astrometry (the recalibration
+        skips them without the stars of a chunk). """
+
+    output_dir = str(tmp_path/'out')
+    results_dir = os.path.join(output_dir, '2026', '202612', '20261207', 'dump_01')
+    os.makedirs(results_dir)
+    config_path = liveConfig(tmp_path)
+    config = cr.parse(config_path)
+    config.stationID = 'XX0001'
+    platepar_path = str(tmp_path/'platepar_cmn2010.cal')
+    with open(platepar_path, 'w') as f:
+        f.write('{}')
+
+    def recalibrate(piece_dir, recal_config, proc_log=None, keep_temp=False):
+        """ The recalibration, which applies the astrometry to the detections or skips it. """
+
+        # The detections written again as calibrated, and the recalibrated platepars
+        name = [n for n in os.listdir(piece_dir) if n.startswith('FTPdetectinfo_')][0]
+        if astrometry:
+            meteors = [[e[0], int(e[2]), e[9], e[10], [line[1:] for line in e[11]]]
+                       for e in FTPdetectinfo.readFTPdetectinfo(piece_dir, name)]
+            FTPdetectinfo.writeFTPdetectinfo(meteors, piece_dir, name, piece_dir, 'XX0001', 32.0,
+                                             calibration='Recalibrated with RMS', celestial_coords_given=True)
+            with open(os.path.join(piece_dir, recal_config.platepars_recalibrated_name + '.tmp'), 'w') as f:
+                json.dump({}, f)
+
+    monkeypatch.setattr(mpfi, 'recalibrateResults', recalibrate)
+    publisher = mpfi.LivePublisher('/in/dump_01.vid', results_dir, output_dir, 'dump_01', config, config_path,
+                                   _Runner(), 128, {'night': 'n', 'calibrated': True}, platepar_path=platepar_path)
+    record = publisher.publish(piece(0, 0, 1024, ['dump_01:0:1']))
+    assert readDoneFlag(publisher.pieceDir(0))['calibrated'] == astrometry
+    assert record['calibrated'] == astrometry
+
+
+def test_chunk_of_two_pieces_merged_once(tmp_path):
+    """ The stars of a chunk which two pieces have (a short piece has the stars of the chunk it is in) are merged
+        once for the calibration of the file. """
+
+    from RMS.Formats import CALSTARS
+
+    config = cr.Config()
+    stars = np.array([[10.0, 20.0, 100.0, 50.0, 2.0, 10.0, 5.0, 0.0]])
+    names = ['FF_XX0001_20261207_010203_000_0000000.fits', 'FF_XX0001_20261207_010207_000_0000128.fits']
+
+    # Two pieces with the second chunk in both
+    dirs = []
+    for i, chunks in enumerate(([names[0], names[1]], [names[1]])):
+        d = str(tmp_path/'piece{:d}'.format(i))
+        os.makedirs(d)
+        CALSTARS.writeCALSTARS([[n, stars] for n in chunks], d, 'CALSTARS_XX0001.txt', 'XX0001', 720, 1280,
+                               chunk_frames=128)
+        dirs.append(d)
+
+    assert mpfi.mergePieceStars(dirs, str(tmp_path/'merged'), 'CALSTARS_merged.txt', config) == 2
+    merged = CALSTARS.readCALSTARS(str(tmp_path/'merged'), 'CALSTARS_merged.txt')[0]
+    assert sorted(entry[0] for entry in merged) == names

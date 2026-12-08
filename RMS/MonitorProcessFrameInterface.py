@@ -2076,9 +2076,13 @@ class LivePublisher(object):
         saveSummary(piece_dir, None, config=config, **summary)
 
         # The recalibration of the detections with the stars of the piece, and their ECSV files, as for a whole
-        #   file; the recalibrated platepars go to a temporary file, which is renamed last
+        #   file; the recalibrated platepars go to a temporary file, which is renamed last. The piece is calibrated if
+        #   its detections got the astrometry (it is not applied without the stars of a chunk)
+        calibrated = False
         if (self.platepar_path is not None) and ftp_name:
             recalibrateResults(piece_dir, config, proc_log=self.proc_log, keep_temp=True)
+            calibrated = all(all(line[0] == 1 for line in entry[11])
+                             for entry in FTPdetectinfo.readFTPdetectinfo(piece_dir, ftp_name))
 
         # The record of the piece, recorded in the state before the piece is complete (see complete)
         compute_s = summary.get('timing_s', {}).get('total', 0.0) + (time.time() - t0)
@@ -2088,7 +2092,7 @@ class LivePublisher(object):
             'detections': len(piece.detections), 'tracks': sorted(set(link['track'] for link in links)),
             'first_utc': _utcString(first_time), 'light_end_utc': _utcString(end_time),
             'real_s': round((piece.end_frame - piece.first_frame)/buffer.fps, 2),
-            'compute_s': round(compute_s, 2), 'save_s': round(time.time() - t0, 2),
+            'compute_s': round(compute_s, 2), 'save_s': round(time.time() - t0, 2), 'calibrated': calibrated,
         }
         self.state['pieces'].append(record)
         self.saveState()
@@ -2128,9 +2132,12 @@ class LivePublisher(object):
                                                                   input_file=os.path.abspath(self.file_path)))
 
         # The done flag of the piece, as of a whole file, which says which file and piece it is
-        writeDoneFlag(piece_dir, dict(self.done_info, live_piece={'file': self.unique_id, 'index': record['index'],
-                                                                  'first_frame': record['first_frame'],
-                                                                  'end_frame': record['end_frame']}))
+        #   and whether it is calibrated
+        calibrated = record.get('calibrated', self.done_info.get('calibrated'))
+        writeDoneFlag(piece_dir, dict(self.done_info, calibrated=calibrated,
+                                      live_piece={'file': self.unique_id, 'index': record['index'],
+                                                  'first_frame': record['first_frame'],
+                                                  'end_frame': record['end_frame']}))
         self.saveState()
 
 
@@ -2181,6 +2188,8 @@ def mergePieceStars(piece_dirs, out_dir, name, config):
             stars, chunk_frames, fps = CALSTARS.readCALSTARS(piece_dir, os.path.basename(path), return_fps=True)
             star_list += stars
 
+    # A chunk once (a short piece has the stars of the chunk it is in, which the piece before it has too)
+    star_list = list({entry[0]: entry for entry in reversed(star_list)}.values())
     os.makedirs(out_dir, exist_ok=True)
     CALSTARS.writeCALSTARS(sorted(star_list, key=lambda entry: entry[0]), out_dir, name, config.stationID,
                            config.height, config.width, chunk_frames=chunk_frames, fps=fps)
