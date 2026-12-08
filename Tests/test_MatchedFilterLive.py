@@ -303,3 +303,68 @@ def test_short_piece_has_the_stars_of_its_chunk(config, monkeypatch):
     pieces = runner.finish()
     assert [(p.first_frame, p.end_frame) for p in pieces] == [(1400, 1450)]
     assert [int(entry[0].split('_')[-1].split('.')[0]) for entry in pieces[0].star_list] == [1280]
+
+
+def test_aperture_correction_stars_at_their_frames_after_a_gap(config, monkeypatch):
+    """ After a gap in the recording the chunks of the stars are not where their time and the frame rate put them:
+        the aperture correction of a piece takes the stars of the chunks at their frames (as the input searched
+        with a gap, see chunkFirstFrames), so the stars after the gap are in the window of the piece. """
+
+    from RMS.Formats.FFfile import constructFFName, filenameToDatetime
+    from Tests.test_MatchedFilter import _GapHandle
+
+    class _GrowingGapHandle(_GapHandle):
+        """ A growing input with a gap in the recording after frame 600 (2000 frames missing). """
+
+        live = True
+        chunk_frames = 128
+
+        def __init__(self, objects, final_frames):
+            """ The input, none of its frames written yet. """
+
+            super(_GrowingGapHandle, self).__init__(objects, 600, 2000, total_frames=final_frames)
+            self.final_frames = final_frames
+            self.total_frames = final_frames
+            self.total_fr_chunks = final_frames//128
+
+        def availableFrames(self):
+            """ All frames are written. """
+            return self.total_frames
+
+    # One star in every chunk, named by the time of its first frame
+    def stars(img_handle, config, chunk_frames=128, chunk_range=(0, 0), **kwargs):
+        """ The stars of the chunks, named by their times. """
+        return [[constructFFName('XX0001', img_handle.currentFrameTime(frame_no=k*chunk_frames, dt_obj=True)),
+                 np.ones((1, 8))] for k in range(*chunk_range)]
+
+    monkeypatch.setattr(mfd, 'extractStarsFrameInterface', stars)
+
+    # The frames of the stars which the aperture correction of every piece is given
+    calls = []
+    correction = MatchedFilterDetector.apertureCorrection
+
+    def recorded(self, star_list, first_frames=None):
+        """ The aperture correction, with its arguments recorded. """
+        calls.append((self.frame_first, self.frame_end, first_frames))
+        return correction(self, star_list, first_frames=first_frames)
+
+    monkeypatch.setattr(MatchedFilterDetector, 'apertureCorrection', recorded)
+
+    # An object after the gap (frames 700 - 1500, moving with the time), processed live
+    config.ff_min_stars = 0
+    handle = _GrowingGapHandle([linearObject(5.0, -120, -70, 0.08, 0.05, 700, 1500)], 2048)
+    runner = LiveMatchedFilterRunner(handle, config, piece_frames=1024, track_prefix='T')
+    runner.addFrames(2048)
+    pieces = [p for p in [runner.publish()] if p is not None] + runner.finish()
+    assert any(p.detections for p in pieces)
+
+    # The stars at the frames of their chunks, also after the gap, where their time and the frame rate would put
+    #   them 2000 frames later, outside of the window of the piece
+    assert calls
+    for first, end, first_frames in calls:
+        assert first_frames == runner.star_firsts[:len(first_frames)]
+        after = [k*128 for k in range(len(runner.star_list)) if first <= k*128 < end and k*128 > 600]
+        assert all(f in first_frames for f in after)
+    begin = handle.beginning_datetime
+    t = (filenameToDatetime(runner.star_list[10][0]) - begin).total_seconds()
+    assert round(t*handle.fps) == 10*128 + 2000

@@ -7331,9 +7331,10 @@ class LiveMatchedFilterRunner(object):
             if gaps:
                 detections = removeInvalidDetections(splitAtGaps(detections, gaps), view)
 
-            # The intensities on the scale of the stars so far (see detectRange)
+            # The intensities on the scale of the stars so far (see detectRange), with the stars at the frames of
+            #   their chunks (after a gap in the recording not where their times and the frame rate put them)
             if self.star_list and detections:
-                factor, n_stars = view.apertureCorrection(self.star_list)
+                factor, n_stars = view.apertureCorrection(self.star_list, first_frames=self.star_firsts)
                 if (factor is not None) and (0.5 <= factor <= 2.0):
                     for d in detections:
                         d[2][:, 3] *= factor
