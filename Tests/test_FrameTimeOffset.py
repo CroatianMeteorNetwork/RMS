@@ -223,3 +223,20 @@ def test_fits_directory_corrected_once(tmp_path):
     assert (corrected.beginning_datetime - T0).total_seconds() == pytest.approx(OFFSET)
     for i, t in zip([0, 3], frameTimes(corrected, [0, 3])):
         assert (t - T0).total_seconds() == pytest.approx(0.1*i + OFFSET)
+
+
+def test_vid_end_not_corrected_again(tmp_path):
+
+    # Reading past the end of a vid file reads nothing: the time of the last frame read stays corrected once
+    path = str(tmp_path/'test.vid')
+    writeVid(path)
+    handle = InputTypeUWOVid(path, makeConfig(OFFSET), chunk_frames=16)
+    handle.setFrame(31)
+    handle.loadFrame()
+    last = (handle.vid.ts, handle.vid.tu)
+
+    # Reads after the last frame
+    handle.vid_file.seek(32*64*64*2)
+    for metadata_only in (False, True, False):
+        assert handle.readNextFrame(metadata_only=metadata_only) is None
+        assert (handle.vid.ts, handle.vid.tu) == last

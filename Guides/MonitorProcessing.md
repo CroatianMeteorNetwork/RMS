@@ -247,6 +247,9 @@ monitor_fov_kml: false
 monitor_flux: false
 monitor_observation_summary: false
 monitor_staging_dir:
+monitor_live: false
+monitor_live_piece_frames: 1024
+monitor_live_end_wait: 30
 monitor_status: true
 monitor_status_interval: 60
 ```
@@ -265,6 +268,9 @@ monitor_status_interval: 60
 | `monitor_save_ecsv` | Save every calibrated detection as an ECSV file; the night report collects them into the `ECSV` directory of the night. |
 | `monitor_shower_association`, `monitor_fov_kml`, `monitor_flux`, `monitor_observation_summary` | Additional night products: single station shower association, FOV KML files (25, 70 and 100 km), flux, and the observation summary. |
 | `monitor_staging_dir` | Local directory to which every input file is copied before it is processed. Only for input files on a relatively slow network share, see [Input files on a slow network](#input-files-on-a-slow-network). Empty (the default): the files are processed where they are. |
+| `monitor_live` | Process the `.vid` files which are still being recorded live, in pieces, see [Live processing of growing files](#live-processing-of-growing-files). Only with the matched filter replacing the normal detection. |
+| `monitor_live_piece_frames` | Frames of a piece of a file processed live (whole blocks of the matched filter; 1024 frames are 32 s at 32 fps). |
+| `monitor_live_end_wait` | Seconds without growth after which a file processed live has ended (also the last file of the night, without a newer file). A file which grows again later is continued with new pieces. |
 | `monitor_status` | Keep the live status of the monitor in `monitor_status.json` in the output directory, for external monitoring, see [Live status](#live-status-for-external-monitoring). |
 | `monitor_status_interval` | Seconds between the writes of the status (it is also written right after every processed file). |
 
@@ -462,8 +468,41 @@ all steps of the matched filter take the frames from memory:
   and a short last segment begins earlier.
 - 0 (the default) reads the file for every step. Only `.vid` files are read in segments.
 
+### Live processing of growing files
 
-## Disk space and cleanup
+A recorder writes a 10-minute `.vid` file for 10 minutes, and the monitor normally processes it only once it is
+complete, so its detections come 10 minutes after the light plus the processing. With `monitor_live` (and
+`mf_enable`, `mf_replace_detection`), a `.vid` file which is growing gets a worker right away, which follows the
+file as it is written (every frame is read once, from the recorder's file, without a local copy) and publishes the
+detections in pieces of `monitor_live_piece_frames` frames, each about a minute after the light of its last frame:
+
+- Every piece has its own results directory next to the one of the file,
+  `YYYY/YYYYMM/YYYYMMDD/<file>_f<first frame>`, with the results of a whole file: the CALSTARS and the
+  FTPdetectinfo named by the time of the beginning of the piece, `matched_filter_done.json`, the platepar, the
+  ECSV files and `platepars_all_recalibrated.json`, which is written last (renamed from a temporary file), then
+  `piece_done.json` (the times of the piece and its delay) and `done.flag`.
+- An object which crosses the end of a piece is published by the pieces in turn, with one track identity: the
+  `links` in `matched_filter_done.json` give the track of every detection (`<file>:<piece>:<n>`), whether it
+  continues from the previous piece and whether it continues in the next one. The night report joins the
+  pieces of a track into one detection (the night FTPdetectinfo and ECSV count objects, not pieces).
+- The results directory of the file has the state of the processing (`live_state.json`); at the end of the file
+  its `done.flag` and `live_summary.json`, but no CALSTARS or FTPdetectinfo (those are in the pieces), and with
+  the automatic calibration the calibration judged on the stars of the whole file (`calibration/`).
+- A file has ended when it hasn't grown for `monitor_live_end_wait` seconds, whether or not a newer file is next to
+  it. If it grows again later (e.g. the recording paused for longer), it is continued with new pieces.
+- A live worker counts as one of `--nproc` and is started before the files waiting to be processed. Only the
+  newest file of a camera has a live worker at a time (a new file gets one while the previous one ends). The
+  worker is stopped if no piece was published in `worker_timeout` seconds.
+- After a restart of the monitor (or a failure of the worker), the file is continued after its last published
+  piece: no piece is published twice. Files which are complete when they are found are processed whole, as
+  without `monitor_live`.
+- With `--force`, a file processed live is processed whole again like any other file, into its results directory.
+  Its piece directories, `live_state.json`, `live_summary.json` and `calibration/` are **removed** once the whole
+  results are complete (its `done.flag` is removed when it starts, so until then the pieces are its results), so
+  the night report never sees its detections twice.
+- The status (`monitor_status.json`, `processing.live`) has the delay from the light of the last frame of the
+  recent pieces to their publication and the processing time per time of the data.
+
 
 With `monitor_delete_old_data` (on by default), the monitor manages its output directory like RMS manages
 its data directory, at startup, after every report, every 12 hours, and when the disk is full. The cleanup

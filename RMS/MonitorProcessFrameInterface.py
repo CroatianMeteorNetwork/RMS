@@ -24,9 +24,11 @@ import copy
 import datetime
 import gc
 import glob
+import gzip
 import hashlib
 import json
 import os
+import pickle
 import re
 import shutil
 import sys
@@ -45,7 +47,7 @@ from RMS.Formats.FFfile import validFFName, constructFFName
 from RMS.Formats import FFpng
 from RMS.Formats.Platepar import Platepar
 from RMS.Routines import Image
-from RMS.MonitorNightReport import exitWithMonitor, lockOutputDir, lockOwner, \
+from RMS.MonitorNightReport import _writeJSON, DONE_FLAG_NAME, exitWithMonitor, lockOutputDir, lockOwner, \
     MONITOR_LOCK_FILE_NAME, nightDirPath, nightInfo, NightReporter, readDoneFlag, readStateFile, ReportLock, \
     selectPlatepar, stopProcess, writeDoneFlag
 from RMS.MonitorStatus import MonitorStatus, simulateQueues
@@ -829,9 +831,84 @@ def readPlatepar(platepar_path):
 
 
 
-def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, matched_filter=False):
+def copyAtomic(src_path, dst_path):
+    """ Copy a file so that a reader never sees it partly written: to a temporary file next to the destination,
+        which is then renamed.
+
+    Arguments:
+        src_path: [str] The file to copy.
+        dst_path: [str] The destination.
+    """
+
+    shutil.copy2(src_path, dst_path + '.tmp')
+    os.replace(dst_path + '.tmp', dst_path)
+
+
+# Hidden subdirectory of a results directory in which its detections are recalibrated (see recalibrateAtomic)
+RECALIBRATION_WORK_DIR = '.recalibration'
+
+
+def recalibrateAtomic(ftp_path, config, keep_temp=False, **kwargs):
+    """ Recalibrate the detections of an FTPdetectinfo (ApplyRecalibrate) in a subdirectory of its results
+        directory, with copies of the inputs, and put what it writes (the FTPdetectinfo, its backup, the ECSV
+        files) in place by renames, the recalibrated platepars last, so a reader of the results (e.g. of a
+        published piece recalibrated again) never sees a file partly written.
+
+    Arguments:
+        ftp_path: [str] Path of the FTPdetectinfo.
+        config: [Config] Configuration.
+
+    Keyword arguments:
+        keep_temp: [bool] Leave the recalibrated platepars in the temporary file (its name plus .tmp), which the
+            caller renames when the results are complete (see LivePublisher). False by default.
+        Other arguments of applyRecalibrate.
+    """
+
+    from RMS.Formats.FTPdetectinfo import validDefaultFTPdetectinfo
+
+    # The inputs of the recalibration in its subdirectory: the stars, the platepar and the detections (all of the
+    #   directory with load_all)
+    results_dir = os.path.dirname(os.path.abspath(ftp_path))
+    work_dir = os.path.join(results_dir, RECALIBRATION_WORK_DIR)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    os.makedirs(work_dir)
+    inputs = set()
+    for file_name in os.listdir(results_dir):
+        read_only = (file_name.startswith('CALSTARS') and file_name.endswith('.txt')) \
+            or (file_name == config.platepar_name)
+        detections = (file_name == os.path.basename(ftp_path)) \
+            or (kwargs.get('load_all') and validDefaultFTPdetectinfo(file_name))
+        if read_only:
+            inputs.add(file_name)
+        if read_only or detections:
+            shutil.copy2(os.path.join(results_dir, file_name), os.path.join(work_dir, file_name))
+
+    # The recalibration there, with the recalibrated platepars in a temporary file
+    name = config.platepars_recalibrated_name
+    recal_config = copy.copy(config)
+    recal_config.platepars_recalibrated_name = name + '.tmp'
+    try:
+        applyRecalibrate(os.path.join(work_dir, os.path.basename(ftp_path)), recal_config, **kwargs)
+
+        # What it wrote, renamed into the results directory (not the copies of the stars and the platepar), and
+        #   the recalibrated platepars last (left in their temporary file with keep_temp)
+        for file_name in sorted(os.listdir(work_dir)):
+            if (file_name not in inputs) and (file_name != name + '.tmp'):
+                os.replace(os.path.join(work_dir, file_name), os.path.join(results_dir, file_name))
+        if os.path.isfile(os.path.join(work_dir, name + '.tmp')):
+            os.replace(os.path.join(work_dir, name + '.tmp'),
+                       os.path.join(results_dir, (name + '.tmp') if keep_temp else name))
+
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, matched_filter=False,
+                       keep_temp=False):
     """ Recalibrate the detections in the FTPdetectinfo of the results of a file (ApplyRecalibrate), which adds
         their astrometry and photometry, and if asked the completed results of the separate matched-filter pass.
+        The platepar and the recalibrated platepars are written to temporary files which are renamed (see
+        recalibrateAtomic).
 
     Arguments:
         results_dir: [str] Results directory of the file.
@@ -844,6 +921,8 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
         matched_filter: [bool] Also recalibrate the results of the separate matched-filter pass (when a new
             platepar is installed; in the processing of the file the pass already used its platepar). A failure
             there is logged and doesn't affect the normal detections. False by default.
+        keep_temp: [bool] Leave the recalibrated platepars of the detections in their temporary file (see
+            recalibrateAtomic). False by default.
 
     Return:
         [bool] True if there was an FTPdetectinfo file to recalibrate.
@@ -852,7 +931,7 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
     proc_log = log if proc_log is None else proc_log
 
     if platepar_path is not None:
-        shutil.copy2(platepar_path, os.path.join(results_dir, config.platepar_name))
+        copyAtomic(platepar_path, os.path.join(results_dir, config.platepar_name))
 
     # The detections of the file (not the backups which earlier recalibrations left)
     from RMS.Formats.FTPdetectinfo import validDefaultFTPdetectinfo
@@ -864,8 +943,8 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
 
         # Run recalibration with load_all=True. The ECSV files of the detections are saved to the results directory
         #   and collected into the night directory by the night report
-        applyRecalibrate(
-            ftpdetect_files[0], config,
+        recalibrateAtomic(
+            ftpdetect_files[0], config, keep_temp=keep_temp,
             # The calibration variation plots are made for the whole night in the night report
             generate_plot=False,
             load_all=True,
@@ -913,9 +992,9 @@ def _recalibrateMatchedFilter(results_dir, config, platepar_path, proc_log):
 
         # As for the normal detections, the platepar is copied next to them first
         proc_log.info("Running ApplyRecalibrate on: {}".format(ftp_path))
-        shutil.copy2(platepar_path, os.path.join(mf_dir, config.platepar_name))
-        applyRecalibrate(ftp_path, config, generate_plot=False, generate_ufoorbit=False,
-                         ecsv_out=config.monitor_save_ecsv)
+        copyAtomic(platepar_path, os.path.join(mf_dir, config.platepar_name))
+        recalibrateAtomic(ftp_path, config, generate_plot=False, generate_ufoorbit=False,
+                          ecsv_out=config.monitor_save_ecsv)
 
 
 def backfillCalibration(output_dir, config, night_name, proc_log=None, replaced_mtimes=None,
@@ -1302,6 +1381,12 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
                 if os.path.isfile(os.path.join(results_dir, name)):
                     os.remove(os.path.join(results_dir, name))
 
+        # A file processed live before (processed whole again, e.g. with --force) is not done until its whole
+        #   results are: its pieces stay the results of the file until then (see removeLiveResults)
+        processed_live = os.path.isfile(os.path.join(results_dir, LIVE_STATE_NAME))
+        if processed_live and os.path.isfile(os.path.join(results_dir, DONE_FLAG_NAME)):
+            os.remove(os.path.join(results_dir, DONE_FLAG_NAME))
+
         # Initialize the logger for this process
         orig_data_dir = config.data_dir
         orig_log_dir = config.log_dir
@@ -1599,6 +1684,13 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
                              "processed again".format(file_name))
             sys.exit(CHANGED_EXIT_CODE)
 
+        # The results of a file processed live before are replaced by its whole results: its pieces and its state
+        #   are removed, so the night report and the other readers of the results don't see its detections twice
+        if processed_live:
+            removed = removeLiveResults(results_dir)
+            proc_log.info("Removed the {:d} pieces of the earlier live processing of {}".format(len(removed),
+                                                                                              file_name))
+
         # Create the done.flag file, with the info needed for the night report
         writeDoneFlag(results_dir, {
             'night': night_name,
@@ -1632,6 +1724,983 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
         # Delete the local copy (a worker which is killed leaves it behind, the monitor deletes it then)
         if processing_path != file_path:
             shutil.rmtree(os.path.dirname(processing_path), ignore_errors=True)
+
+
+### Live processing of the files which are still being recorded ###
+
+# State of a file processed live, in its results directory: the pieces published so far and what the processing
+#   resumes from (see processLiveFile)
+LIVE_STATE_NAME = 'live_state.json'
+
+# Summary of a file processed live, in its results directory once the file has ended
+LIVE_SUMMARY_NAME = 'live_summary.json'
+
+# Running state of the matched filter of a file processed live after its last published piece, in its results
+#   directory next to its state, with which a resumed processing continues as if it had not stopped (see
+#   LiveMatchedFilterRunner.runnerState)
+LIVE_RUNNER_NAME = 'live_runner.pkl.gz'
+
+# Record of a published piece, in its results directory, written after its results
+PIECE_DONE_NAME = 'piece_done.json'
+
+# Subdirectory of the results directory of a file processed live with the stars of the whole file, on which the
+#   calibration is judged at its end (see autoCalibrationStep). The results directory of the file itself has no
+#   CALSTARS and no FTPdetectinfo, those of the file are in the directories of its pieces, so the night report and
+#   other readers of the results never see them twice
+LIVE_CALIBRATION_DIR = 'calibration'
+
+# Name of the results directory of a piece: the ID of the file and the first frame of the piece. It is next to
+#   the results directory of the file (the same depth as the results of a whole file)
+PIECE_DIR_FORMAT = '{:s}_f{:06d}'
+
+# Seconds between the looks at the size of a live file while the frames are waited for
+LIVE_POLL_INTERVAL = 1.0
+
+# Seconds for which a live worker waits for the first frame of its file to be written
+LIVE_OPEN_TIMEOUT = 120.0
+
+# Number of the last pieces which the status of a live file is made from (see liveStatus)
+LIVE_STATUS_PIECES = 20
+
+
+def livePieceDirs(results_dir):
+    """ The results directories of the pieces of a file processed live: the directories next to the results
+        directory of the file named after it and the first frame of a piece (see PIECE_DIR_FORMAT) which are of the
+        file (their record or done flag says so), or which are not complete (no done flag, e.g. a piece which was
+        being published when the processing stopped).
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+
+    Return:
+        [list] Paths of the results directories of the pieces, sorted.
+    """
+
+    unique_id = os.path.basename(os.path.normpath(results_dir))
+    pattern = re.compile(re.escape(unique_id) + r'_f\d{6,}$')
+
+    pieces = []
+    for path in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.normpath(results_dir))),
+                                       glob.escape(unique_id) + '_f*')):
+        if (not pattern.match(os.path.basename(path))) or (not os.path.isdir(path)):
+            continue
+
+        # A complete piece of the file (an input with a name like a piece has results of its own, not of a piece)
+        if os.path.isfile(os.path.join(path, DONE_FLAG_NAME)):
+            if (readDoneFlag(path).get('live_piece') or {}).get('file') != unique_id:
+                continue
+
+        pieces.append(path)
+
+    return sorted(pieces)
+
+
+def removeLiveResults(results_dir):
+    """ Remove the results of the live processing of a file (see processLiveFile) when it is processed whole again
+        (e.g. with --force): the directories of its pieces, its state and summary, and the calibration judged on its
+        stars. The whole results which replace them are in its results directory.
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+
+    Return:
+        [list] Paths of the removed directories of the pieces.
+    """
+
+    pieces = livePieceDirs(results_dir)
+    for path in pieces:
+        shutil.rmtree(path, ignore_errors=True)
+
+    for name in (LIVE_STATE_NAME, LIVE_SUMMARY_NAME, LIVE_RUNNER_NAME):
+        if os.path.isfile(os.path.join(results_dir, name)):
+            os.remove(os.path.join(results_dir, name))
+    shutil.rmtree(os.path.join(results_dir, LIVE_CALIBRATION_DIR), ignore_errors=True)
+
+    return pieces
+
+
+def isPieceResults(file_names):
+    """ Whether a results directory with the given files is of a piece of a file processed live (it has the
+        record of the piece, written before its done flag, see LivePublisher), which is never an input file to
+        process. """
+
+    return PIECE_DONE_NAME in file_names
+
+
+def liveCapable(config, file_type):
+    """ Whether the files of the given type are processed live while they are recorded (see processLiveFile): with
+        monitor_live, only .vid files (which can be read while they are written, frame by frame), and only with the
+        matched filter replacing the normal detection (which publishes its detections in pieces). """
+
+    return bool(config.monitor_live and config.mf_enable and config.mf_replace_detection) \
+        and (file_type.lower() == 'vid')
+
+
+def readLiveState(results_dir):
+    """ The state of a file processed live (see LIVE_STATE_NAME), None if there is none. """
+
+    path = os.path.join(results_dir, LIVE_STATE_NAME)
+    if not os.path.isfile(path):
+        return None
+
+    return readStateFile(path, None)
+
+
+def writeRunnerState(results_dir, runner):
+    """ Write the running state of the matched filter of a file processed live (see LIVE_RUNNER_NAME), atomically.
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+        runner: [LiveMatchedFilterRunner] The matched filter of the file.
+    """
+
+    path = os.path.join(results_dir, LIVE_RUNNER_NAME)
+    with gzip.open(path + '.tmp', 'wb', compresslevel=1) as f:
+        pickle.dump(runner.runnerState(), f, protocol=4)
+    os.replace(path + '.tmp', path)
+
+
+def readRunnerState(results_dir, next_frame, proc_log=None):
+    """ Read the running state of the matched filter of a file processed live (see LIVE_RUNNER_NAME), if it is of
+        this version and of the last published piece.
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+        next_frame: [int] The frame where the next piece begins (from the state of the file).
+
+    Keyword arguments:
+        proc_log: [Logger] Logger, the module logger if None.
+
+    Return:
+        [dict] The running state, None if there is none which can be used (the processing resumes with a few blocks
+            of context then, and without the state of the frames before).
+    """
+
+    from RMS.MatchedFilterDetection import LIVE_STATE_VERSION
+
+    proc_log = log if proc_log is None else proc_log
+
+    # The state, if it can be read
+    path = os.path.join(results_dir, LIVE_RUNNER_NAME)
+    try:
+        with gzip.open(path, 'rb') as f:
+            state = pickle.load(f)
+    except Exception as e:
+        proc_log.warning("The running state {} can't be read ({}), resuming without it".format(path, repr(e)))
+        return None
+
+    # Only of this version, and of the last published piece
+    if (not isinstance(state, dict)) or (state.get('runner_version') != LIVE_STATE_VERSION) \
+            or (state.get('next_frame') != next_frame):
+        proc_log.warning("The running state {} is of another version or piece, resuming without it".format(path))
+        return None
+
+    return state
+
+
+def findLiveDir(output_dir, unique_id):
+    """ The results directory of a file processed live (with its state), found by its ID in the dated directories
+        of the output directory (see resultsDirPath), None if there is none. """
+
+    paths = sorted(glob.glob(os.path.join(glob.escape(output_dir), '*', '*', '*', glob.escape(unique_id),
+                                          LIVE_STATE_NAME)))
+
+    return os.path.dirname(paths[-1]) if paths else None
+
+
+def openLiveInput(file_path, config, chunk_frames, timeout=LIVE_OPEN_TIMEOUT):
+    """ Open a file which is still being written, once its first frames are written (see InputTypeUWOVid, live).
+
+    Arguments:
+        file_path: [str] Path of the file.
+        config: [Config] Configuration.
+        chunk_frames: [int] Frames of a chunk.
+
+    Keyword arguments:
+        timeout: [float] Longest wait for the first frames (s). LIVE_OPEN_TIMEOUT by default.
+
+    Return:
+        [FrameInterface] The opened file. Raises LiveFrameError if no frame was written in time.
+    """
+
+    from RMS.Formats.FrameInterface import LiveFrameError
+
+    # Try to open it until its first frames are written, or the time is up
+    t0 = time.time()
+    while True:
+        try:
+            return detectInputType(file_path, config, detection=True, chunk_frames=chunk_frames, live=True)
+        except LiveFrameError:
+            if time.time() - t0 >= timeout:
+                raise
+            time.sleep(LIVE_POLL_INTERVAL)
+
+
+class PieceHandle(object):
+    """ The input of a piece, for its results (see saveResultsFrameInterface): the frames and the times of the
+        input, with the files of the results named after the beginning of the piece.
+
+    Arguments:
+        img_handle: [FrameInterface] The input.
+        name_datetime: [datetime] Time of the first frame of the piece.
+    """
+
+    def __init__(self, img_handle, name_datetime):
+        """ Keep the input and the time of the piece (see PieceHandle). """
+
+        self.__dict__['img_handle'] = img_handle
+        self.__dict__['name_datetime'] = name_datetime
+
+
+    def __getattr__(self, name):
+        """ Everything else is that of the input. """
+
+        return getattr(self.__dict__['img_handle'], name)
+
+
+
+class LivePublisher(object):
+    def __init__(self, file_path, results_dir, output_dir, unique_id, config, config_path, runner, chunk_frames,
+                 done_info, platepar_path=None, image_saver=None, state=None, proc_log=None):
+        """ Publishes the pieces of a file processed live (see processLiveFile), each in its own results directory
+            next to the results directory of the file (see PIECE_DIR_FORMAT), with the same files as the results of
+            a whole file: the CALSTARS and the FTPdetectinfo named by the time of the beginning of the piece, the
+            summary of the matched filter with the links of the tracks over the pieces, the platepar and the
+            config, the recalibrated detections (and their ECSV files), and the recalibrated platepars, which are
+            written last (renamed from a temporary file, the readers of the results wait for them), then the record
+            of the piece and its done flag. The state of the file records every piece before it is complete, so a
+            piece is published once: after a restart the recorded pieces are completed, and the processing resumes
+            after them.
+
+        Arguments:
+            file_path: [str] The input file.
+            results_dir: [str] Results directory of the file.
+            output_dir: [str] Output directory of the monitor.
+            unique_id: [str] ID of the file.
+            config: [Config] Configuration.
+            config_path: [str] Path of the config file, copied into the results of every piece.
+            runner: [LiveMatchedFilterRunner] The matched filter of the file.
+            chunk_frames: [int] Frames of a chunk.
+            done_info: [dict] The done flag of the file (night, calibration...), which every piece gets.
+
+        Keyword arguments:
+            platepar_path: [str] Platepar the pieces are calibrated with, None without a platepar.
+            image_saver: [ChunkImageSaver] Saver of the image pairs of the chunks, to which the detections are
+                assigned. None by default.
+            state: [dict] The state of the file so far (see LIVE_STATE_NAME). None by default (a new file).
+            proc_log: [Logger] Logger, the module logger if None.
+        """
+
+        # The file, its results, the configuration and the matched filter, and what every piece gets
+        self.file_path = file_path
+        self.results_dir = results_dir
+        self.output_dir = output_dir
+        self.unique_id = unique_id
+        self.config = config
+        self.config_path = config_path
+        self.runner = runner
+        self.chunk_frames = chunk_frames
+        self.done_info = done_info
+        self.platepar_path = platepar_path
+        self.image_saver = image_saver
+        self.proc_log = log if proc_log is None else proc_log
+
+        # The state of the file, with the pieces published so far, and the piece of the last running state written
+        self.runner_saved = None
+        self.state = state if state is not None else {}
+        self.state.setdefault('input_file', os.path.abspath(file_path))
+        self.state.setdefault('unique_id', unique_id)
+        self.state.setdefault('pieces', [])
+
+
+    def pieceDir(self, first_frame):
+        """ The results directory of the piece which begins at the given frame. """
+
+        return os.path.join(os.path.dirname(self.results_dir), PIECE_DIR_FORMAT.format(self.unique_id,
+                                                                                        int(first_frame)))
+
+
+    def saveState(self):
+        """ Write the state of the file (atomically), with what the processing resumes from. """
+
+        self.state.update(self.runner.resumeState())
+        self.state['frames_read'] = int(self.runner.frames_end)
+        self.state['fps'] = self.runner.img_handle.fps
+        # The model of the timestamps (its counter, seconds, offset and period, see Vid.frameTimeModel)
+        model = getattr(self.runner.img_handle, 'vid_time_model', None)
+        self.state['time_model'] = [float(v) for v in model[:4]] if model is not None else None
+        self.state['updated_utc'] = RmsDateTime.utcnow().strftime('%Y-%m-%d %H:%M:%S.%f')
+
+        # The saved image pairs of the chunks, to which the detections of the next pieces are assigned
+        if self.image_saver is not None:
+            self.state['chunk_images'] = [list(entry) for entry in self.image_saver.chunk_images]
+
+        # The running state of the matched filter first (once per piece), then the state of the file which refers to
+        #   it (a running state of another piece is not used, see readRunnerState)
+        if self.runner_saved != self.runner.published:
+            writeRunnerState(self.results_dir, self.runner)
+            self.runner_saved = self.runner.published
+        _writeJSON(os.path.join(self.results_dir, LIVE_STATE_NAME), self.state)
+
+
+    def publish(self, piece):
+        """ Publish a piece of the file (see LivePublisher).
+
+        Arguments:
+            piece: [LivePiece] The piece.
+
+        Return:
+            [dict] The record of the piece in the state of the file.
+        """
+
+        from RMS.Formats import FTPdetectinfo
+        from RMS.MatchedFilterDetection import saveSummary
+
+        t0 = time.time()
+        config = self.config
+        buffer = self.runner.buffer
+
+        # A directory of the piece left by a processing which stopped before it recorded the piece is written again
+        #   (nothing of it was complete)
+        piece_dir = self.pieceDir(piece.first_frame)
+        if os.path.isdir(piece_dir):
+            shutil.rmtree(piece_dir)
+        os.makedirs(piece_dir)
+
+        # The platepar and the config, as in the results of a whole file
+        if self.platepar_path is not None:
+            shutil.copy2(self.platepar_path, os.path.join(piece_dir, config.platepar_name))
+        shutil.copy2(self.config_path, os.path.join(piece_dir, os.path.basename(self.config_path)))
+
+        # The times of the first and the last frame of the piece, and of the end of its last frame (UTC)
+        first_time = buffer.currentFrameTime(frame_no=piece.first_frame, dt_obj=True)
+        last_time = buffer.currentFrameTime(frame_no=piece.end_frame - 1, dt_obj=True)
+        end_time = last_time + datetime.timedelta(seconds=1.0/buffer.fps)
+
+        # The stars and the detections, named by the beginning of the piece, assigned to the saved image pairs of
+        #   the chunks
+        chunk_images = self.image_saver.chunk_images if (self.image_saver is not None) else None
+        meteor_names = []
+        _, calstars_name, ftp_name = saveResultsFrameInterface(piece.star_list, piece.detections,
+                                                               PieceHandle(buffer, first_time), config,
+                                                               chunk_frames=self.chunk_frames,
+                                                               output_dir=piece_dir, chunk_images=chunk_images,
+                                                               meteor_names=meteor_names)
+
+        # The links of the detections with the identities of their tracks over the pieces, with the names of the
+        #   detections in the FTPdetectinfo as it was written (FF name and number of every detection)
+        links = [dict(link, ff_name=ff_name, meteor_no=int(meteor_no))
+                 for link, (ff_name, meteor_no) in zip(piece.links, meteor_names)]
+
+        # The summary of the matched filter of the piece, as for a whole file: a searched piece has the number of
+        #   frames up to its end, and the end of its last frame
+        summary = dict(piece.summary)
+        summary.update({'input_file': os.path.abspath(self.file_path), 'live_file': self.unique_id,
+                        'links': links, 'detections': len(piece.detections), 'max_stars': summary.get('max_stars'),
+                        'piece_first_utc': _utcString(first_time), 'input_end_utc': _utcString(end_time),
+                        'ftpdetectinfo': ftp_name})
+        if summary.get('searched'):
+            summary['total_frames'] = int(piece.end_frame)
+        saveSummary(piece_dir, None, config=config, **summary)
+
+        # The recalibration of the detections with the stars of the piece, and their ECSV files, as for a whole
+        #   file; the recalibrated platepars go to a temporary file, which is renamed last. The piece is calibrated if
+        #   its detections got the astrometry (it is not applied without the stars of a chunk)
+        calibrated = False
+        if (self.platepar_path is not None) and ftp_name:
+            recalibrateResults(piece_dir, config, proc_log=self.proc_log, keep_temp=True)
+            calibrated = all(all(line[0] == 1 for line in entry[11])
+                             for entry in FTPdetectinfo.readFTPdetectinfo(piece_dir, ftp_name))
+
+        # The record of the piece, recorded in the state before the piece is complete (see complete)
+        compute_s = summary.get('timing_s', {}).get('total', 0.0) + (time.time() - t0)
+        record = {
+            'index': int(piece.index), 'dir': os.path.relpath(piece_dir, self.output_dir),
+            'first_frame': int(piece.first_frame), 'end_frame': int(piece.end_frame),
+            'detections': len(piece.detections), 'tracks': sorted(set(link['track'] for link in links)),
+            'first_utc': _utcString(first_time), 'light_end_utc': _utcString(end_time),
+            'real_s': round((piece.end_frame - piece.first_frame)/buffer.fps, 2),
+            'compute_s': round(compute_s, 2), 'save_s': round(time.time() - t0, 2), 'calibrated': calibrated,
+        }
+        self.state['pieces'].append(record)
+        self.saveState()
+
+        self.complete(record)
+        self.proc_log.info("Published piece {:d} (frames {:d}-{:d}): {:d} detections, {:.1f} s after the light of "
+                           "its last frame".format(piece.index, piece.first_frame, piece.end_frame,
+                                                   len(piece.detections), record['delay_s']))
+
+        return record
+
+
+    def complete(self, record):
+        """ Complete a recorded piece: the recalibrated platepars renamed from their temporary file (the readers of
+            the results wait for them), the record of the piece with the time it was published and the delay from
+            the light of its last frame, and its done flag. A piece which is complete already is left as it is.
+
+        Arguments:
+            record: [dict] The record of the piece in the state of the file (see publish), updated.
+        """
+
+        piece_dir = os.path.join(self.output_dir, record['dir'])
+        if os.path.isfile(os.path.join(piece_dir, DONE_FLAG_NAME)):
+            return
+
+        # The recalibrated platepars last, as the readers of the results wait for them
+        name = self.config.platepars_recalibrated_name
+        if os.path.isfile(os.path.join(piece_dir, name + '.tmp')):
+            os.replace(os.path.join(piece_dir, name + '.tmp'), os.path.join(piece_dir, name))
+
+        # When it was published, and how long after the light of its last frame
+        now = RmsDateTime.utcnow()
+        record['published_utc'] = _utcString(now)
+        light_end = _parseUTC(record['light_end_utc'])
+        record['delay_s'] = round((now - light_end).total_seconds(), 2) if light_end is not None else None
+        _writeJSON(os.path.join(piece_dir, PIECE_DONE_NAME), dict(record, unique_id=self.unique_id,
+                                                                  input_file=os.path.abspath(self.file_path)))
+
+        # The done flag of the piece, as of a whole file, which says which file and piece it is
+        #   and whether it is calibrated
+        calibrated = record.get('calibrated', self.done_info.get('calibrated'))
+        writeDoneFlag(piece_dir, dict(self.done_info, calibrated=calibrated,
+                                      live_piece={'file': self.unique_id, 'index': record['index'],
+                                                  'first_frame': record['first_frame'],
+                                                  'end_frame': record['end_frame']}))
+        self.saveState()
+
+
+    def pieceDirs(self):
+        """ The results directories of the recorded pieces of the file. """
+
+        return [os.path.join(self.output_dir, record['dir']) for record in self.state['pieces']]
+
+
+def _utcString(dt):
+    """ A time as UTC text (ISO format without the time zone), None if there is none. """
+
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+    return dt.strftime('%Y-%m-%dT%H:%M:%S.%f')
+
+
+def _parseUTC(text):
+    """ A time from UTC text (see _utcString), None if it can't be read. """
+
+    try:
+        return datetime.datetime.strptime(text, '%Y-%m-%dT%H:%M:%S.%f')
+    except (TypeError, ValueError):
+        return None
+
+
+def mergePieceStars(piece_dirs, out_dir, name, config):
+    """ Write the stars of all pieces of a file into one CALSTARS file (e.g. for the calibration of the whole file).
+
+    Arguments:
+        piece_dirs: [list] Results directories of the pieces.
+        out_dir: [str] Directory of the CALSTARS file.
+        name: [str] Name of the CALSTARS file.
+        config: [Config] Configuration.
+
+    Return:
+        [int] Number of chunks of stars.
+    """
+
+    from RMS.Formats import CALSTARS
+
+    star_list, chunk_frames, fps = [], None, None
+    for piece_dir in piece_dirs:
+        for path in sorted(glob.glob(os.path.join(piece_dir, 'CALSTARS_*.txt'))):
+            stars, chunk_frames, fps = CALSTARS.readCALSTARS(piece_dir, os.path.basename(path), return_fps=True)
+            star_list += stars
+
+    # A chunk once (a short piece has the stars of the chunk it is in, which the piece before it has too)
+    star_list = list({entry[0]: entry for entry in reversed(star_list)}.values())
+    os.makedirs(out_dir, exist_ok=True)
+    CALSTARS.writeCALSTARS(sorted(star_list, key=lambda entry: entry[0]), out_dir, name, config.stationID,
+                           config.height, config.width, chunk_frames=chunk_frames, fps=fps)
+
+    return len(star_list)
+
+
+def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_frames, flat_path=None, dark_path=None,
+                    unique_id=None, start_time=None, mask_path=None, input_dir=None):
+    """ Process a file which is still being recorded, live: the file is followed as it grows, and its detections
+        are published in pieces of monitor_live_piece_frames frames (see LiveMatchedFilterRunner), each as the
+        results of a whole file in its own directory (see LivePublisher), about a minute after the light of its
+        frames. The file has ended when it hasn't grown for monitor_live_end_wait seconds (also the last file of a
+        night, without a newer file next to it); then the last pieces are published, the calibration
+        is judged on the stars of the whole file (with the automatic calibration), and the results directory of the
+        file gets its done flag and a summary. The processing resumes after the last published piece when it is
+        started again (after a restart, or when the file grows again after its end), it never publishes a piece
+        twice.
+
+    Arguments:
+        file_path: [str] Path to the input file (.vid).
+        config_path: [str] Path to the config file.
+        platepar_path: [str] Path to the platepar file (it may not exist, see processFile).
+        output_dir: [str] Path to the output directory.
+        chunk_frames: [int] Number of frames per chunk for star extraction.
+
+    Keyword arguments:
+        flat_path, dark_path, unique_id, start_time, mask_path: As for processFile.
+        input_dir: [str] The input directory of the monitor (not used, the arguments are those of processFile).
+
+    Return:
+        [bool] True if the processing succeeded, False otherwise.
+    """
+
+    file_name = os.path.basename(file_path)
+    file_base = unique_id if unique_id else os.path.splitext(file_name)[0]
+
+    # The config, with the dark, the flat and the mask as for a whole file (see processFile)
+    config = cr.parse(config_path)
+    config.use_dark = dark_path is not None
+    if dark_path is not None:
+        config.dark_file = os.path.abspath(dark_path)
+    config.use_flat = flat_path is not None
+    if flat_path is not None:
+        config.flat_file = os.path.abspath(flat_path)
+    if mask_path is not None:
+        config.mask_file = os.path.abspath(mask_path)
+
+    proc_log = log
+
+    try:
+
+        from RMS.MatchedFilterDetection import LiveMatchedFilterRunner
+
+        # The file, once its first frames are written
+        img_handle = openLiveInput(file_path, config, chunk_frames)
+        beginning_datetime = img_handle.beginning_datetime
+
+        # Files which begin before the start time, or whose night is past its cutoff, are skipped (see processFile)
+        if (start_time is not None) and (beginning_datetime < start_time):
+            print("Skipping {}: begins at {} UTC, before the start time {} UTC".format(file_name,
+                                                                                     beginning_datetime, start_time))
+            sys.exit(SKIP_EXIT_CODE)
+
+        # The results directory of the file; a file of a night past its cutoff is skipped, unless it was processed live
+        #   before (it is continued)
+        results_dir = resultsDirPath(output_dir, beginning_datetime, file_base)
+        night_name, _, night_end = nightInfo(config, beginning_datetime)
+        if config.monitor_night_cutoff_hours > 0:
+            cutoff = night_end + datetime.timedelta(hours=config.monitor_night_cutoff_hours)
+            if (RmsDateTime.utcnow() > cutoff) and (not hasResults(results_dir)) \
+                    and (readLiveState(results_dir) is None):
+                print("Skipping {}: the processing of night {} was cut off at {} UTC".format(file_name, night_name,
+                                                                                            cutoff))
+                os.makedirs(results_dir, exist_ok=True)
+                writeDoneFlag(results_dir, {'night': night_name, 'skipped': True,
+                                            'input_file': os.path.abspath(file_path)})
+                sys.exit(SKIP_EXIT_CODE)
+        os.makedirs(results_dir, exist_ok=True)
+
+        # The log of this file
+        orig_data_dir, orig_log_dir = config.data_dir, config.log_dir
+        config.data_dir, config.log_dir = output_dir, 'logs'
+        LoggingManager().initLogging(config, 'monitor_{}_'.format(file_base))
+        proc_log = getLogger("logger")
+        config.data_dir, config.log_dir = orig_data_dir, orig_log_dir
+        proc_log.info("Processing the file live: {}".format(file_path))
+
+        # The platepar (see processFile), in the results directory of the file and of every piece
+        given_platepar_path = platepar_path
+        platepar_path = selectPlatepar(output_dir, config, platepar_path)
+        results_platepar_path = None
+        if platepar_path is not None:
+            results_platepar_path = os.path.join(results_dir, config.platepar_name)
+            shutil.copy2(platepar_path, results_platepar_path)
+        else:
+            proc_log.info("There is no platepar yet, the file is processed without the astrometry and the "
+                          "photometry")
+        platepar_mtime = plateparTime(results_platepar_path)
+
+        results_config_path = os.path.join(results_dir, os.path.basename(config_path))
+        if not os.path.exists(results_config_path):
+            shutil.copy2(config_path, results_config_path)
+
+        # The calibration images from the input directory, which have to match the frames (see processFile)
+        calibration_dir = os.path.dirname(os.path.abspath(file_path))
+        mask, dark, flat_struct = loadImageCalibration(calibration_dir, config, dtype=img_handle.ff.dtype,
+                                                       byteswap=img_handle.byteswap)
+        mask_path = findMaskPath(calibration_dir, config)
+        if config.use_dark and (dark is None):
+            raise IOError("The dark could not be loaded: {}".format(config.dark_file))
+        if config.use_flat and (flat_struct is None):
+            raise IOError("The flat could not be loaded: {}".format(config.flat_file))
+        flat_img = getattr(flat_struct, 'flat_img', None)
+        for name, img in [('dark', dark), ('flat', flat_img)]:
+            if not calibrationMatchesFrames(img, img_handle, config.detection_binning_factor):
+                raise ValueError("The {:s} is {:d}x{:d} px, but the frames are {:d}x{:d} px".format(name,
+                    img.shape[1], img.shape[0], img_handle.ncols*config.detection_binning_factor,
+                    img_handle.nrows*config.detection_binning_factor))
+
+        # The image pairs of the chunks in the night directory
+        night_dir = nightDirPath(output_dir, night_name, config)
+        os.makedirs(night_dir, exist_ok=True)
+        image_saver = None
+        if config.monitor_save_images:
+            image_saver = ChunkImageSaver(night_dir, config, file_name, dark=dark, flat_struct=flat_struct)
+
+        # The done flag of the file and of every piece (see processFile)
+        done_info = {'night': night_name, 'input_file': os.path.abspath(file_path), 'mask_path': mask_path,
+                     'dark_applied': dark is not None, 'flat_applied': flat_struct is not None,
+                     'calibrated': results_platepar_path is not None, 'platepar_mtime': platepar_mtime}
+
+        # The pieces published before (the processing stopped, or the file grew again after its end): the
+        #   recorded pieces are completed, and the processing resumes after them. The done flag of a file which
+        #   grows again is written again at its new end
+        state = readLiveState(results_dir)
+        start_frame = int(state.get('next_frame', 0)) if state else 0
+        resume = None
+        if state:
+            proc_log.info("Resuming after {:d} published pieces, at frame {:d}".format(len(state.get('pieces', [])),
+                                                                                      start_frame))
+            state['finished'] = False
+
+            # With the running state of the matched filter, as if it had not stopped, otherwise only the tracks
+            #   of the last piece (see LiveMatchedFilterRunner); the detections keep their image pairs
+            if start_frame > 0:
+                resume = readRunnerState(results_dir, start_frame, proc_log=proc_log) or state
+            if image_saver is not None:
+                image_saver.chunk_images = [tuple(entry) for entry in state.get('chunk_images', [])]
+
+        # The matched filter of the growing file, and the publisher of its pieces
+        runner = LiveMatchedFilterRunner(img_handle, config, mask=mask, dark=dark, flat_struct=flat_struct,
+                                         platepar=readPlatepar(results_platepar_path), reference_dir=output_dir,
+                                         input_name=os.path.abspath(file_path),
+                                         piece_frames=config.monitor_live_piece_frames, track_prefix=file_base,
+                                         chunk_callback=image_saver, start_frame=start_frame, resume=resume)
+        publisher = LivePublisher(file_path, results_dir, output_dir, file_base, config, config_path, runner,
+                                  chunk_frames, done_info, platepar_path=results_platepar_path,
+                                  image_saver=image_saver, state=state, proc_log=proc_log)
+        for record in publisher.state['pieces']:
+            publisher.complete(record)
+
+        # Follow the file: read the frames which are written, publish the pieces which can be published, until the
+        #   file has ended (it hasn't grown for monitor_live_end_wait s)
+        end_wait = config.monitor_live_end_wait
+        last_size, last_growth = os.path.getsize(file_path), time.time()
+        while True:
+            n_frames = img_handle.waitForFrames(runner.frames_end + runner.n_block, timeout=LIVE_POLL_INTERVAL)
+            runner.addFrames(n_frames)
+            while True:
+                piece = runner.publish()
+                if piece is None:
+                    break
+                publisher.publish(piece)
+
+            # The growth of the file, and whether it has ended (all its frames read so far)
+            size = os.path.getsize(file_path)
+            if size != last_size:
+                last_size, last_growth = size, time.time()
+            idle = time.time() - last_growth
+            if (runner.frames_end >= img_handle.availableFrames()) and (idle >= end_wait):
+                break
+
+        # The file has ended: the rest of its frames and the last pieces, each published (and recorded with the running
+        #   state after it) before the next one is made
+        proc_log.info("{} has not grown for {:.0f} s, it has ended".format(file_name, idle))
+
+        # The image pair of the frames after the last whole chunk is saved before the last pieces are published (the
+        #   frames of the file are known once the first of them is made), so their detections are assigned to it,
+        #   as for a whole file
+        trailing_saved = image_saver is None
+        for piece in runner.finishPieces():
+            if not trailing_saved:
+                image_saver.saveTrailing(runner.buffer)
+                trailing_saved = True
+            publisher.publish(piece)
+        if not trailing_saved:
+            image_saver.saveTrailing(runner.buffer)
+
+        # The calibration of the camera judged on the stars of the whole file (see autoCalibrationStep), in a
+        #   subdirectory of the results of the file; a new platepar recalibrates every piece
+        calibrated = results_platepar_path is not None
+        if config.monitor_auto_calibration:
+            judge_dir = os.path.join(results_dir, LIVE_CALIBRATION_DIR)
+            shutil.rmtree(judge_dir, ignore_errors=True)
+            mergePieceStars(publisher.pieceDirs(), judge_dir, 'CALSTARS_{:s}_{:s}.txt'.format(
+                config.stationID, beginning_datetime.strftime("%Y%m%d_%H%M%S_%f")), config)
+
+            # A new platepar recalibrates every piece of the file
+            def recalibratePieces(new_platepar_path):
+                """ Recalibrate every piece of the file with a new platepar, and mark it in its done flag. """
+
+                # The recalibrated platepars of every piece written again (atomically, see recalibrateResults)
+                for piece_dir in publisher.pieceDirs():
+                    recalibrateResults(piece_dir, config, platepar_path=new_platepar_path, proc_log=proc_log)
+                    info = readDoneFlag(piece_dir)
+                    info.update({'calibrated': True, 'platepar_mtime': plateparTime(new_platepar_path)})
+                    writeDoneFlag(piece_dir, info)
+
+            calibrated, platepar_path, platepar_mtime = autoCalibrationStep(
+                judge_dir, config, output_dir, given_platepar_path, platepar_path, platepar_mtime, calibrated,
+                night_name, mask, proc_log, recalibrate=recalibratePieces)
+
+            # The pieces have the judgement of the file (the calibration of a piece is judged with it, see
+            #   backfillCalibration)
+            from RMS.Astrometry.AutoCalibration import FILE_RESULT_NAME
+            judgement_path = os.path.join(judge_dir, FILE_RESULT_NAME)
+            if os.path.isfile(judgement_path):
+                for piece_dir in publisher.pieceDirs():
+                    copyAtomic(judgement_path, os.path.join(piece_dir, FILE_RESULT_NAME))
+
+        # The summary of the file and its state at its end
+        records = publisher.state['pieces']
+        delays = [r['delay_s'] for r in records if r.get('delay_s') is not None]
+        n_frames = int(runner.frames_end)
+        summary = {
+            'input_file': os.path.abspath(file_path), 'unique_id': file_base, 'frames': n_frames,
+            'pieces': len(records), 'piece_frames': runner.piece_frames,
+            'detections': sum(r['detections'] for r in records),
+            'tracks': len(set(t for r in records for t in r.get('tracks', []))),
+            'delay_s': _percentileSummary(delays),
+            'compute_s': round(sum(r.get('compute_s', 0.0) for r in records), 1),
+            'real_s': round(sum(r.get('real_s', 0.0) for r in records), 1),
+            'frames_read': int(runner.buffer.frames_read), 'frames_read_outside': int(runner.buffer.frames_outside),
+            'ended_utc': _utcString(RmsDateTime.utcnow()),
+        }
+        _writeJSON(os.path.join(results_dir, LIVE_SUMMARY_NAME), summary)
+
+        # The end of the frames which were processed (fixed when the file ended, see finishPieces), not the size of
+        #   the file now, which can have grown meanwhile: the frames written after it are continued (see LiveFiles)
+        publisher.state['finished'] = True
+        publisher.state['frames_done'] = n_frames
+        publisher.state['seqlen'] = int(img_handle.vid_seqlen)
+        publisher.state['size_bytes'] = n_frames*int(img_handle.vid_seqlen)
+        publisher.saveState()
+
+        # The done flag of the file, with its processed frames and their size, so a file which grows again is
+        #   continued
+        writeDoneFlag(results_dir, dict(done_info, calibrated=calibrated, platepar_mtime=platepar_mtime, live=True,
+                                        frames=n_frames, pieces=len(records),
+                                        length_min=round(n_frames/img_handle.fps/60.0, 3),
+                                        size_bytes=publisher.state['size_bytes']))
+
+        proc_log.info("Done processing live: {} -> {:d} pieces, {:d} detections".format(file_name, len(records),
+                                                                                        summary['detections']))
+        return True
+
+    except Exception as e:
+        proc_log.error(traceback.format_exc())
+        proc_log.error("Error processing {} live: {}".format(file_name, str(e)))
+        return False
+
+
+def _percentileSummary(values):
+    """ The median, the 90th percentile and the largest of the values, None without values. """
+
+    if not values:
+        return None
+
+    return {'median': round(float(np.median(values)), 2), 'p90': round(float(np.percentile(values, 90)), 2),
+            'max': round(float(np.max(values)), 2), 'count': len(values)}
+
+
+def liveStatus(results_dir):
+    """ The status of a file processed live, from its state (see LIVE_STATE_NAME): its pieces, and of its last
+        pieces the delay from the light of the last frame of a piece to its publication and the processing time per
+        time of the data.
+
+    Arguments:
+        results_dir: [str] Results directory of the file.
+
+    Return:
+        [dict] The status, None if there is no state.
+    """
+
+    state = readLiveState(results_dir) if results_dir else None
+    if state is None:
+        return None
+
+    records = state.get('pieces', [])
+    recent = records[-LIVE_STATUS_PIECES:]
+    delays = [r['delay_s'] for r in recent if r.get('delay_s') is not None]
+    compute = sum(r.get('compute_s', 0.0) for r in recent)
+    real = sum(r.get('real_s', 0.0) for r in recent)
+
+    return {
+        'file': state.get('unique_id'),
+        'pieces': len(records),
+        'frames_read': state.get('frames_read'),
+        'last_piece_utc': records[-1].get('published_utc') if records else None,
+        'last_delay_s': records[-1].get('delay_s') if records else None,
+        'delay_s_recent': _percentileSummary(delays),
+        'compute_to_real_recent': round(compute/real, 3) if real > 0 else None,
+    }
+
+
+class LiveFiles(object):
+    def __init__(self, output_dir, config, file_type):
+        """ The files of a camera which the monitor processes live (see processLiveFile): a growing file gets a
+            live worker right away, before the files waiting to be processed. A file whose live processing stopped
+            before its end (the monitor was stopped, or the worker failed) and a file which grew again after its
+            end are continued live, wherever they are written or not; the other files are processed whole.
+
+        Arguments:
+            output_dir: [str] Output directory of the camera.
+            config: [Config] Configuration of the camera.
+            file_type: [str] File type identifier.
+        """
+
+        self.output_dir = output_dir
+        self.enabled = liveCapable(config, file_type)
+
+        # The files whose live processing stopped before their end, {unique_id: results directory}, and the files
+        #   processed live to their end, {unique_id: the size (bytes) which the file exceeds once it grew by a whole
+        #   frame}
+        self.unfinished = {}
+        self.ended = {}
+
+
+    def note(self, results_dir, file_names):
+        """ Note a results directory found in the output directory (see the scan at the start of the monitor). """
+
+        if LIVE_STATE_NAME not in file_names:
+            return
+
+        self.update(os.path.basename(results_dir), results_dir)
+
+
+    def update(self, unique_id, results_dir):
+        """ Note the state of a file processed live, from its results directory.
+
+        Arguments:
+            unique_id: [str] ID of the file.
+            results_dir: [str] Its results directory, None if it has none yet.
+        """
+
+        state = readLiveState(results_dir) if results_dir else None
+        if state is None:
+            return
+
+        # A file which ended is continued once a whole frame is written after the frames processed (the size of a
+        #   state of an earlier version, without them)
+        if state.get('finished'):
+            if state.get('seqlen') and (state.get('frames_done') is not None):
+                self.ended[unique_id] = (int(state['frames_done']) + 1)*int(state['seqlen']) - 1
+            else:
+                self.ended[unique_id] = state.get('size_bytes')
+            self.unfinished.pop(unique_id, None)
+        else:
+            self.unfinished[unique_id] = results_dir
+            self.ended.pop(unique_id, None)
+
+
+    def continues(self, unique_id, file_path, fail=None):
+        """ Whether a file is continued live: its live processing stopped before its end, or it grew after its
+            end, unless it is given up (it failed too often, see givenUp).
+
+        Arguments:
+            unique_id: [str] ID of the file.
+            file_path: [str] Path of the file.
+
+        Keyword arguments:
+            fail: [dict] The record of the failures of the file (see loadFailedFiles). None by default (none).
+
+        Return:
+            [bool] True if it is continued live.
+        """
+
+        if (not self.enabled) or givenUp(fail):
+            return False
+
+        if unique_id in self.unfinished:
+            return True
+
+        if unique_id in self.ended:
+            size = inputSize(file_path, 'vid')
+            return (size is not None) and (self.ended[unique_id] is not None) and (size > self.ended[unique_id])
+
+        return False
+
+
+    def finished(self, unique_id):
+        """ A live worker of the file ended: its state, from its results directory. """
+
+        self.update(unique_id, findLiveDir(self.output_dir, unique_id))
+
+
+def liveBusy(file_path, live_paths):
+    """ Whether a live worker of the camera follows a file which is being recorded: only one file of a camera is
+        recorded at a time, so a new file gets a live worker only when the files of the running live workers are
+        older (they are ending, see processLiveFile).
+
+    Arguments:
+        file_path: [str] The file which would be processed live.
+        live_paths: [list] The files of the running live workers of the camera.
+
+    Return:
+        [bool] True if the file has to wait.
+    """
+
+    try:
+        mtime = os.path.getmtime(file_path)
+    except OSError:
+        return True
+
+    for path in live_paths:
+        try:
+            if os.path.getmtime(path) >= mtime:
+                return True
+        except OSError:
+            continue
+
+    return False
+
+
+def liveProgress(proc, output_dir, unique_id):
+    """ Note the progress of a live worker: the time (monotonic) when its file last published a piece (or wrote its
+        state), from which its time limit runs (see stopStuckWorker). Nothing for other workers.
+
+    Arguments:
+        proc: [multiprocessing.Process] The worker.
+        output_dir: [str] Output directory of its camera.
+        unique_id: [str] ID of its file.
+    """
+
+    if not getattr(proc, 'live', False):
+        return
+
+    # The results directory of the file, once its state is written
+    if getattr(proc, 'live_dir', None) is None:
+        proc.live_dir = findLiveDir(output_dir, unique_id)
+        if proc.live_dir is None:
+            return
+
+    try:
+        mtime = os.path.getmtime(os.path.join(proc.live_dir, LIVE_STATE_NAME))
+    except OSError:
+        return
+
+    if mtime != getattr(proc, 'state_mtime', None):
+        proc.state_mtime = mtime
+        proc.progress_time = time.monotonic()
+
+
+def liveWorkerStatus(workers):
+    """ The status of the files of a camera being processed live (see liveStatus).
+
+    Arguments:
+        workers: [dict] {unique_id: (file_path, process)} of the workers of the camera.
+
+    Return:
+        [list] The status of every live file whose state is known.
+    """
+
+    # The status of the files of the live workers, from their states
+    out = []
+    for uid, (_, proc) in sorted(workers.items()):
+        if getattr(proc, 'live', False):
+            status = liveStatus(getattr(proc, 'live_dir', None))
+            if status is not None:
+                out.append(status)
+
+    return out
 
 
 def inputVanished(file_path):
@@ -1675,6 +2744,27 @@ def processFileWorker(*args, **kwargs):
         1 - processing failed
     """
 
+    runWorker(processFile, args, kwargs)
+
+
+def processLiveFileWorker(*args, **kwargs):
+    """ Worker process target which runs processLiveFile, with the exit codes of processFileWorker (a file
+        processed live is never processed again because it changed). Takes the same arguments as processLiveFile.
+    """
+
+    runWorker(processLiveFile, args, kwargs)
+
+
+def runWorker(function, args, kwargs):
+    """ Run the processing of a file in a worker process, and end the process with the exit code of its result
+        (see processFileWorker).
+
+    Arguments:
+        function: [callable] The processing (processFile or processLiveFile), which returns True if it succeeded.
+        args: [tuple] Its positional arguments, the input file first.
+        kwargs: [dict] Its keyword arguments.
+    """
+
     # The monitor stops the worker with SIGTERM, which ends it right away, and the worker ends if the monitor is
     #   gone
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -1685,7 +2775,7 @@ def processFileWorker(*args, **kwargs):
     existed = (file_path is not None) and os.path.exists(file_path)
 
     try:
-        success = processFile(*args, **kwargs)
+        success = function(*args, **kwargs)
 
     except SystemExit as e:
 
@@ -1714,7 +2804,7 @@ def processFileWorker(*args, **kwargs):
 
 
 def autoCalibrationStep(results_dir, config, output_dir, given_platepar_path, platepar_path, platepar_mtime,
-                        calibrated, night_name, mask, proc_log):
+                        calibrated, night_name, mask, proc_log, recalibrate=None):
     """ The automatic calibration of a processed file (see RMS.Astrometry.AutoCalibration.autoCalibrateFile). If a
         platepar was installed meanwhile (by this or another worker, also a new version at the same path) and the
         file was processed without a platepar, its platepar fails, or the new one was fitted automatically, the file
@@ -1733,6 +2823,11 @@ def autoCalibrationStep(results_dir, config, output_dir, given_platepar_path, pl
         night_name: [str] Name of the night of the file.
         mask: [MaskStructure] Mask of the camera.
         proc_log: [Logger] Logger.
+
+    Keyword arguments:
+        recalibrate: [callable] Recalibrates the detections of the file with a new platepar, called with its path.
+            None by default (the results directory, see recalibrateResults; a file processed live has its
+            detections in the directories of its pieces).
 
     Return:
         (calibrated, platepar_path, platepar_mtime): [tuple] Whether the file is calibrated now, the platepar it
@@ -1760,8 +2855,11 @@ def autoCalibrationStep(results_dir, config, output_dir, given_platepar_path, pl
 
             # The detections of the file get the astrometry and the photometry of the new platepar
             proc_log.info("Recalibrating the file with the new platepar: {}".format(new_platepar_path))
-            recalibrateResults(results_dir, config, platepar_path=new_platepar_path, proc_log=proc_log,
-                               matched_filter=True)
+            if recalibrate is not None:
+                recalibrate(new_platepar_path)
+            else:
+                recalibrateResults(results_dir, config, platepar_path=new_platepar_path, proc_log=proc_log,
+                                   matched_filter=True)
             calibrated = True
             platepar_path = new_platepar_path
             platepar_mtime = new_platepar_mtime
@@ -1914,15 +3012,32 @@ def loadFailedFiles(output_dir, retry_failed=False):
     else:
         failed_files = readStateFile(os.path.join(output_dir, FAILED_FILES_NAME), failed_files)
 
-    given_up = set(uid for uid, fail in failed_files.items()
-                   if (fail.get('count', 0) >= MAX_FAILURES) or (fail.get('kills', 0) >= MAX_KILLS))
+    given_up = set(uid for uid, fail in failed_files.items() if givenUp(fail))
 
     return failed_files, given_up
+
+
+def givenUp(fail):
+    """ Whether a file whose failures are recorded is given up: it failed MAX_FAILURES times, or its worker was
+        killed MAX_KILLS times (see recordFailure).
+
+    Arguments:
+        fail: [dict] The record of the failures of the file (see loadFailedFiles), None if it has none.
+
+    Return:
+        [bool] True if the file is not processed again.
+    """
+
+    return (fail is not None) and ((fail.get('count', 0) >= MAX_FAILURES) or (fail.get('kills', 0) >= MAX_KILLS))
 
 
 def saveFailedFiles(output_dir, failed_files):
     """ Save the record of the failed files into the output directory (see loadFailedFiles). If it can't be
         written (e.g. the disk is full), the error is logged and the record is saved with the next change.
+
+    Arguments:
+        output_dir: [str] Output directory of the monitor.
+        failed_files: [dict] The record of the failed files.
     """
 
     failed_files_path = os.path.join(output_dir, FAILED_FILES_NAME)
@@ -2113,13 +3228,16 @@ def preloadStarCatalog(config_path, platepar_path=None):
         log.warning('The star catalog could not be loaded in advance:\n' + traceback.format_exc())
 
 
-def startWorker(file_path, args, kwargs):
-    """ Start a worker process which processes the given file (processFileWorker).
+def startWorker(file_path, args, kwargs, live=False):
+    """ Start a worker process which processes the given file (processFileWorker, or processLiveFileWorker).
 
     Arguments:
         file_path: [str] Path of the input file.
         args: [tuple] Positional arguments of processFile.
         kwargs: [dict] Keyword arguments of processFile.
+
+    Keyword arguments:
+        live: [bool] Process the file live (see processLiveFile). False by default.
 
     Return:
         [multiprocessing.Process] The started worker, with the time it was started (time.monotonic) in
@@ -2131,7 +3249,8 @@ def startWorker(file_path, args, kwargs):
     #   args[2] the platepar path)
     preloadStarCatalog(args[1], args[2])
 
-    proc = multiprocessing.Process(target=processFileWorker, args=args, kwargs=kwargs)
+    proc = multiprocessing.Process(target=(processLiveFileWorker if live else processFileWorker), args=args,
+                                   kwargs=kwargs)
 
     try:
         proc.start()
@@ -2141,6 +3260,7 @@ def startWorker(file_path, args, kwargs):
         return None
 
     proc.start_time = time.monotonic()
+    proc.live = live
 
     return proc
 
@@ -2155,8 +3275,9 @@ def killedFromOutside(proc):
 
 
 def stopStuckWorker(proc, unique_id, worker_timeout):
-    """ Stop a worker process which runs longer than the time limit, e.g. one stuck in the video decoder. The
-        stopped worker has a negative exit code, so its file is handled as failed and retried.
+    """ Stop a worker process which runs longer than the time limit, e.g. one stuck in the video decoder. A live
+        worker follows its file as long as it is recorded, so its limit runs from its last published piece (see
+        liveProgress). The stopped worker has a negative exit code, so its file is handled as failed and retried.
 
     Arguments:
         proc: [multiprocessing.Process] Worker process started by startWorker.
@@ -2164,12 +3285,16 @@ def stopStuckWorker(proc, unique_id, worker_timeout):
         worker_timeout: [float] Time limit in seconds, no limit if 0.
     """
 
-    if (worker_timeout <= 0) or (time.monotonic() - proc.start_time < worker_timeout) \
-            or (not proc.is_alive()):
+    since = getattr(proc, 'progress_time', proc.start_time)
+    if (worker_timeout <= 0) or (time.monotonic() - since < worker_timeout) or (not proc.is_alive()):
         return
 
-    log.error("Processing {} did not finish in {:.1f} min, stopping the worker...".format(unique_id,
-        worker_timeout/60))
+    if getattr(proc, 'live', False):
+        log.error("No piece of {} was published in {:.1f} min, stopping the live worker...".format(unique_id,
+            worker_timeout/60))
+    else:
+        log.error("Processing {} did not finish in {:.1f} min, stopping the worker...".format(unique_id,
+            worker_timeout/60))
 
     # A worker stopped by the monitor counts as a failure of its file, unlike one killed from outside
     proc.stopped_by_monitor = True
@@ -2194,9 +3319,12 @@ def recordFinished(status, unique_id, proc, file_path, file_type):
         file_type: [str] File type identifier.
     """
 
-    # The outcome from the exit code of the worker (see processFileWorker)
+    # The outcome from the exit code of the worker (see processFileWorker). A file processed live took as long as
+    #   it was recorded, which doesn't predict the processing of other files: its outcome is 'live'
     outcome = {0: 'ok', SKIP_EXIT_CODE: 'skipped', CHANGED_EXIT_CODE: 'changed',
                VANISHED_EXIT_CODE: 'skipped'}.get(proc.exitcode, 'failed')
+    if getattr(proc, 'live', False) and (outcome == 'ok'):
+        outcome = 'live'
 
     # Record it with how long it ran (on the monotonic clock) and its input
     status.fileFinished(unique_id, outcome, time.monotonic() - proc.start_time,
@@ -2231,9 +3359,9 @@ def statusState(workers, queued, settling, failed_files, space_guard, reporter, 
     in_progress = [(uid, file_path, now_wall - datetime.timedelta(seconds=now_mono - proc.start_time))
                    for uid, (file_path, proc) in sorted(workers.items())]
 
-    # The state, with the waiting files as (path, time of the last change)
+    # The state, with the waiting files as (path, time of the last change), and the files processed live
     return {'stopped': stopped, 'input_readable': input_readable, 'paused_for_space': space_guard.paused,
-            'workers_busy': workers_busy, 'in_progress': in_progress,
+            'workers_busy': workers_busy, 'in_progress': in_progress, 'live': liveWorkerStatus(workers),
             'queued': [(entry[0], entry[1]) for entry in queued], 'settling': [(path, trk['mtime']) for path, trk in settling.items()],
             'failed_files': failed_files, 'max_failures': MAX_FAILURES, 'max_kills': MAX_KILLS,
             'reporter': reporter}
@@ -2364,10 +3492,19 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
         if mask_path is not None:
             log.info("Using mask: {}".format(mask_path))
 
-        # Scan the output directory for previously completed results (done.flag)
+        # The files which are processed live while they are recorded
+        live = LiveFiles(output_dir, reporter.config, file_type)
+        if live.enabled:
+            log.info("The files which are being recorded are processed live, in pieces of {:d} frames".format(
+                reporter.config.monitor_live_piece_frames))
+
+        # Scan the output directory for previously completed results (done.flag), and for the files processed
+        #   live (the results of their pieces are not files). With --force, also the files processed live are
+        #   processed whole again (their pieces are replaced, see removeLiveResults)
         if not force:
             for root, dirs, files in walkInput(output_dir, output_dir, reporter.config):
-                if 'done.flag' in files:
+                live.note(root, files)
+                if ('done.flag' in files) and (not isPieceResults(files)):
                     # The parent dir name is the file base name
                     completed_base = os.path.basename(root)
                     processed_files.add(completed_base)
@@ -2388,9 +3525,14 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
             # Clean up finished workers
             finished = []
             for uid, proc in active_workers.items():
+                liveProgress(proc, output_dir, uid)
                 stopStuckWorker(proc, uid, worker_timeout)
                 if not proc.is_alive():
                     proc.join()
+
+                    # The state of a file processed live
+                    if proc.live:
+                        live.finished(uid)
 
                     # Delete the local copy of a worker which was killed
                     removeStagedFiles(reporter.config.monitor_staging_dir, pid=proc.pid)
@@ -2462,8 +3604,9 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
             stability_tracker = {path: trk for path, trk in stability_tracker.items()
                                  if path in candidate_paths}
 
-            # 2. Identify which paths are "Stable"
+            # 2. Identify which paths are "Stable", and the files which are processed live
             stable_files = []
+            live_files = []
             for file_path in candidate_paths:
                 file_rel_path = os.path.relpath(file_path, input_dir)
 
@@ -2473,14 +3616,21 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
 
                 unique_id = uniqueId(file_rel_path)
 
+                # Skip files that failed recently (wait fail_wait_time)
+                if (unique_id in failed_files) and (unique_id not in active_workers):
+                    if (time.time() - failed_files[unique_id]['last_fail_time']) < fail_wait_time:
+                        continue
+
+                # A file whose live processing stopped before its end, or which grew after its end, is continued
+                #   live
+                if (unique_id not in active_workers) and live.continues(unique_id, file_path,
+                                                                        failed_files.get(unique_id)):
+                    live_files.append((False, file_path, unique_id, file_rel_path))
+                    continue
+
                 # Skip already processed or currently processing files
                 if (unique_id in processed_files) or (unique_id in active_workers):
                     continue
-
-                # Skip files that failed recently (wait fail_wait_time)
-                if unique_id in failed_files:
-                    if (time.time() - failed_files[unique_id]['last_fail_time']) < fail_wait_time:
-                        continue
 
                 # Non-blocking stability check (skip the file if it disappeared or is momentarily locked)
                 input_state = inputState(file_path, file_type)
@@ -2502,6 +3652,10 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
                         if trk['mtime'] != curr_mtime or trk['size'] != curr_size:
                             stability_tracker[file_path] = {'mtime': curr_mtime, 'size': curr_size, 'since': time.time()}
                             stable = False
+
+                            # A growing file is processed live
+                            if live.enabled:
+                                live_files.append((True, file_path, unique_id, file_rel_path))
                         else:
                             if (time.time() - trk['since']) >= stable_wait_time:
                                 stable = True
@@ -2515,6 +3669,7 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
             # 3. SORT STABLE FILES BY AGE (Oldest First)
             # If a file has failed before, use its last fail time for sorting to put it at the end of the queue
             def getSortTime(file_info):
+                """ The time by which a waiting file is sorted: its last change, or its last failure. """
                 mtime = file_info[1]
                 uid = file_info[2]
                 if uid in failed_files:
@@ -2523,10 +3678,32 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
 
             stable_files.sort(key=getSortTime)
 
-            # 4. Start processes for the oldest stable files until nproc is full, unless the output disk is
-            #   full
+            # 4. Start the live workers of the files which are being recorded (see liveBusy) and continued, before
+            #   the files waiting to be processed, then processes for the oldest stable files until nproc is full,
+            #   unless the output disk is full
             new_files_queued = False
-            space_ok = space_guard.ok() if stable_files else True
+            space_ok = space_guard.ok() if (stable_files or live_files) else True
+            for growing, file_path, unique_id, file_rel_path in sorted(live_files, key=lambda entry: not entry[0]):
+                if (len(active_workers) >= nproc) or (not space_ok):
+                    break
+                if (unique_id in active_workers) or (growing and liveBusy(file_path, [
+                        worker_paths[uid] for uid, proc in active_workers.items() if proc.live])):
+                    continue
+
+                # The worker of the file, which follows it as it is written
+                stability_tracker.pop(file_path, None)
+                log.info("Processing file {} live...".format(file_rel_path))
+                proc = startWorker(file_path,
+                    (file_path, config_path, platepar_path, output_dir, chunk_frames),
+                    {'flat_path': flat_path, 'dark_path': dark_path, 'unique_id': unique_id,
+                     'start_time': start_time, 'mask_path': mask_path, 'input_dir': input_dir}, live=True)
+                if proc is None:
+                    break
+
+                active_workers[unique_id] = proc
+                worker_paths[unique_id] = file_path
+                new_files_queued = True
+
             for file_path, mtime, unique_id, file_rel_path in stable_files:
                 if (len(active_workers) >= nproc) or (not space_ok):
                     break
@@ -2899,17 +4076,27 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
         # Counter for how many processes each camera is currently running (used for load balancing)
         active_count_per_cam = {cam['id']: 0 for cam in cameras}
 
+        # The files of every camera which are processed live while they are recorded
+        live = {cam['id']: LiveFiles(cam['output_dir'], reporters[cam['id']].config, file_type) for cam in cameras}
+        for cam in cameras:
+            if live[cam['id']].enabled:
+                log.info("Camera {}: the files which are being recorded are processed live, in pieces of {:d} "
+                         "frames".format(cam['id'], reporters[cam['id']].config.monitor_live_piece_frames))
+
         # Pre-scan the output directories for files that have already been processed 
-        # (indicated by the presence of a 'done.flag'). We do this to avoid reprocessing old files.
+        # (indicated by the presence of a 'done.flag'). We do this to avoid reprocessing old files. The results
+        # of the pieces of the files processed live are not files. With --force, also the files processed live are
+        # processed whole again (their pieces are replaced, see removeLiveResults)
         if not force:
             for cam in cameras:
                 for root, dirs, files in walkInput(cam['output_dir'], cam['output_dir'],
                                                    reporters[cam['id']].config):
-                    if 'done.flag' in files:
+                    live[cam['id']].note(root, files)
+                    if ('done.flag' in files) and (not isPieceResults(files)):
                         # The parent directory name is typically the original base filename
                         completed_base = os.path.basename(root)
                         processed_files[cam['id']].add(completed_base)
-            
+
                 if processed_files[cam['id']]:
                     log.info("Camera {}: Found {:d} previously processed file(s).".format(
                         cam['id'], len(processed_files[cam['id']])))
@@ -2936,7 +4123,11 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
         def updateStatuses(stopped=False):
             """ Write the status of the cameras which are due (all of them when the monitor stops). The queue is
-                predicted for all cameras together, as they share the workers. """
+                predicted for all cameras together, as they share the workers.
+
+            Keyword arguments:
+                stopped: [bool] The monitor has stopped. False by default.
+            """
 
             if not (stopped or any(status.enabled and status.due() for status in statuses.values())):
                 return
@@ -2972,9 +4163,14 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
             finished = []
 
             for (cam_id, uid), proc in active_workers.items():
+                liveProgress(proc, cam_output_dirs[cam_id], uid)
                 stopStuckWorker(proc, uid, worker_timeout)
                 if not proc.is_alive():
                     proc.join()
+
+                    # The state of a file processed live
+                    if proc.live:
+                        live[cam_id].finished(uid)
 
                     # Delete the local copy of a worker which was killed
                     removeStagedFiles(reporters[cam_id].config.monitor_staging_dir, pid=proc.pid)
@@ -3036,8 +4232,10 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                                            done_after=joins_done_after):
                         reporters[cam['id']].resultsChanged()
 
-            # 2. Collect all new, stable files ready to be processed for each camera
+            # 2. Collect all new, stable files ready to be processed for each camera, and the files which are
+            #   processed live
             stable_per_cam = {}
+            live_per_cam = {}
             for cam in cameras:
 
                 cam_id = cam['id']
@@ -3075,6 +4273,7 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                                              if path in candidate_paths}
 
                 cam_stable = []
+                cam_live = []
                 for file_path in candidate_paths:
                     file_rel_path = os.path.relpath(file_path, cam['input_dir'])
                     
@@ -3084,16 +4283,24 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                     
                     # Generate a unique ID based on the path name.
                     unique_id = uniqueId(file_rel_path)
+                    active = (cam_id, unique_id) in active_workers
+
+                    # If the file recently failed, wait before retrying it
+                    if (unique_id in failed_files[cam_id]) and (not active):
+                        if (time.time() - failed_files[cam_id][unique_id]['last_fail_time']) < fail_wait_time:
+                            continue
+
+                    # A file whose live processing stopped before its end, or which grew after its end, is
+                    #   continued live
+                    if (not active) and live[cam_id].continues(unique_id, file_path,
+                                                               failed_files[cam_id].get(unique_id)):
+                        cam_live.append((False, file_path, unique_id, file_rel_path))
+                        continue
 
                     # Ignore files we've already processed or are currently working on
                     # Workers are tracked per camera, as cameras can have files of the same name
-                    if (unique_id in processed_files[cam_id]) or ((cam_id, unique_id) in active_workers):
+                    if (unique_id in processed_files[cam_id]) or active:
                         continue
-                    
-                    # If the file recently failed, wait before retrying it
-                    if unique_id in failed_files[cam_id]:
-                        if (time.time() - failed_files[cam_id][unique_id]['last_fail_time']) < fail_wait_time:
-                            continue
 
                     # Attempt to read path metadata for stability checking (the file might have been deleted or
                     #   locked, we'll try again next poll)
@@ -3128,6 +4335,10 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                                 cam_trk[file_path] = {'mtime': curr_mtime, 'size': curr_size, 'since': time.time()}
                                 stable = False
 
+                                # A growing file is processed live
+                                if live[cam_id].enabled:
+                                    cam_live.append((True, file_path, unique_id, file_rel_path))
+
                             else:
 
                                 # File hasn't changed; check if it has been unchanged for long enough
@@ -3143,6 +4354,7 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
                 # Sort stable files chronologically (oldest files are processed first)
                 def getSortTime(file_info):
+                    """ The time by which a waiting file is sorted (see the single camera monitor). """
                     mtime = file_info[1]
                     uid = file_info[2]
                     # Failed files use their last failure time to push them to the back of the queue
@@ -3152,13 +4364,45 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
                 cam_stable.sort(key=getSortTime)
                 waiting_per_cam[cam_id] = list(cam_stable)
-                if cam_stable and space_guards[cam_id].ok():
+                space_ok = space_guards[cam_id].ok() if (cam_stable or cam_live) else True
+                if cam_stable and space_ok:
                     stable_per_cam[cam_id] = cam_stable
+
+                # The growing files first
+                if cam_live and space_ok:
+                    live_per_cam[cam_id] = sorted(cam_live, key=lambda entry: not entry[0])
+
+            # 3a. The live workers of the files which are being recorded (see liveBusy) and continued, before the
+            #   files waiting to be processed
+            new_files_queued = False
+            for cam in cameras:
+                cam_id = cam['id']
+                for growing, file_path, unique_id, file_rel_path in live_per_cam.get(cam_id, []):
+                    if len(active_workers) >= nproc:
+                        break
+                    if ((cam_id, unique_id) in active_workers) or (growing and liveBusy(file_path, [
+                            worker_paths[key] for key, proc in active_workers.items()
+                            if proc.live and (key[0] == cam_id)])):
+                        continue
+
+                    # The worker of the file, which follows it as it is written
+                    stability_tracker[cam_id].pop(file_path, None)
+                    log.info("[{}] Processing file {} live...".format(cam_id, file_rel_path))
+                    proc = startWorker(file_path,
+                        (file_path, cam['config_path'], cam['platepar_path'], cam['output_dir'], chunk_frames),
+                        {'flat_path': cam['flat_path'], 'dark_path': cam['dark_path'], 'unique_id': unique_id,
+                         'start_time': cam['start_time'], 'mask_path': cam['mask_path'],
+                         'input_dir': cam['input_dir']}, live=True)
+                    if proc is None:
+                        break
+
+                    active_workers[(cam_id, unique_id)] = proc
+                    worker_paths[(cam_id, unique_id)] = file_path
+                    active_count_per_cam[cam_id] += 1
+                    new_files_queued = True
 
             # 3. Load Balancing Assignment
             # We assign available processing slots based on which camera has the fewest active workers
-            new_files_queued = False
-            
             while len(active_workers) < nproc and stable_per_cam:
                 
                 # Identify which cameras have stable files waiting to be processed

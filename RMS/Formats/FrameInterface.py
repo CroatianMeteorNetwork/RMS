@@ -7,6 +7,7 @@ import os
 import sys
 import copy
 import datetime
+import time
 from collections import OrderedDict
 
 
@@ -28,6 +29,10 @@ from RMS.Formats.FFfile import validFFName, filenameToDatetime
 from RMS.Formats.FFfile import getMiddleTimeFF, selectFFFrames
 from RMS.Formats.FRbin import read as readFR, validFRName
 from RMS.Formats.Vid import readFrame as readVidFrame
+from RMS.Formats.Vid import readFrames as readVidFrames
+from RMS.Formats.Vid import dropFromPageCache
+from RMS.Formats.Vid import HEADER_DTYPE as VID_HEADER_DTYPE
+from RMS.Formats.Vid import setHeader as setVidHeader
 from RMS.Formats.Vid import VidStruct
 from RMS.Formats.Vid import frameTimeModel as vidFrameTimeModel
 from RMS.Formats.Vid import repairFrameTime as repairVidFrameTime
@@ -116,6 +121,30 @@ UWO_MAGICK_ASGARD = 38037846
 # Most headers of UWO PNG frame dumps read besides the 64 sampled frames to build the model of their
 #   timestamps (see InputTypeImages.uwoTimeModel): each is a whole image read, so fewer than for vid files
 MAX_DENSE_PNG_HEADERS = 128
+
+# A .vid file which is still being written (live, see InputTypeUWOVid): a frame is read when its end is at least
+#   this many frames below the size of the file (the recorder writes a frame in several writes, and the size seen
+#   over a network file system can be ahead of the data)
+LIVE_MARGIN_FRAMES = 1
+
+# Reads of frames of a growing file whose header doesn't follow the frames before it (e.g. read while it was
+#   written): the frames are dropped from the page cache and read again, up to this many times, this long apart (s)
+LIVE_READ_TRIES = 5
+LIVE_RETRY_WAIT = 0.2
+
+# A timestamp further than this (s) from the model of the timestamps is not of a frame written whole (the seconds
+#   field off by a whole second or two, which is corrected, and lost frames are well within it), unless the newest
+#   frames are all off alike (a longer gap in the recording, see timeModelContradicted)
+LIVE_TIME_TOLERANCE = 10.0
+
+# Number of the last frames of a growing file which have to be off the model of the timestamps alike for a gap in the
+#   recording (see timeModelContradicted)
+LIVE_GAP_CHECK_FRAMES = 4
+
+
+class LiveFrameError(IOError):
+    """ A frame of a file which is still being written can't be read: it is not written yet, or its header doesn't
+        follow the frames before it after repeated reads. """
 
 
 def getCacheID(first_frame, size):
@@ -1306,22 +1335,331 @@ class InputTypeUWOVid(InputType):
         file_pos = self.vid_file.tell()
         frame = readVidFrame(self.vid, self.vid_file, metadata_only=metadata_only)
         header_read = (frame is not None) or (metadata_only and (self.vid_file.tell() > file_pos))
-
-        # A seconds field off by whole seconds is corrected from the frame counter (see Vid.frameTimeModel),
-        #   before frame_time_offset
-        if header_read:
-            if repairVidFrameTime(self.vid, self.vid_time_model) != 0:
-                if not self.vid_repaired_frames:
-                    log.info('Frames of {:s} with the seconds field of the timestamp off, corrected from the '
-                             'frame counter (the first at frame counter {:d})'.format(self.file_name, self.vid.seq))
-                self.vid_repaired_frames.add(self.vid.seq)
-
-        self.vid.ts, self.vid.tu = self.offsetUnixTime(self.vid.ts, self.vid.tu)
+        self.correctFrameTime(header_read)
 
         return frame
 
 
-    def __init__(self, file_path, config, detection=False, chunk_frames=128, flipud=False):
+    def correctFrameTime(self, frame_read=True):
+        """ Correct the timestamp of the frame in self.vid: a seconds field off by whole seconds from the frame
+            counter (see Vid.frameTimeModel), then frame_time_offset.
+
+        Keyword arguments:
+            frame_read: [bool] Whether a frame (or its header) was read. At the end of the file nothing was read
+                and self.vid still holds the previous frame, whose time is already corrected, so nothing is
+                changed. True by default.
+        """
+
+        # Nothing was read (the end of the file): the time of the previous frame is not corrected again
+        if not frame_read:
+            return
+
+        # A seconds field off by whole seconds is corrected from the frame counter, before frame_time_offset
+        if repairVidFrameTime(self.vid, self.vid_time_model) != 0:
+            if not self.vid_repaired_frames:
+                log.info('Frames of {:s} with the seconds field of the timestamp off, corrected from the '
+                         'frame counter (the first at frame counter {:d})'.format(self.file_name, self.vid.seq))
+            self.vid_repaired_frames.add(self.vid.seq)
+
+        self.vid.ts, self.vid.tu = self.offsetUnixTime(self.vid.ts, self.vid.tu)
+
+
+    def loadFrameBlock(self, first_frame, n_frames):
+        """ Load consecutive frames with one read of the file. The frames and their times are those of loadFrame
+            and currentFrameTime one frame at a time, but the one large read is much faster where every read waits
+            on a busy disk (e.g. the network file system of a recorder which is also writing or being read).
+
+        Arguments:
+            first_frame: [int] First frame to load.
+            n_frames: [int] Number of frames to load.
+
+        Return:
+            frames, times: [list of ndarray], [list of datetime] The frames and their times, fewer than n_frames
+                at the end of the file (or of the frames written so far, see readLiveFrames).
+        """
+
+        # The frames of a file which is still being written are only those written so far, checked
+        if self.live:
+            headers, raw_frames = self.readLiveFrames(first_frame, n_frames)
+        else:
+            self.vid_file.seek(first_frame*self.vidinfo.seqlen)
+            headers, raw_frames = readVidFrames(self.vid_file, self.vidinfo.seqlen, n_frames)
+
+        frames, times = [], []
+        for k in range(len(raw_frames)):
+
+            # The header and the time of the frame, as readNextFrame gives them
+            setVidHeader(self.vid, headers[k])
+            self.correctFrameTime()
+
+            # The frame as loadFrame gives it: binned, then flipped
+            frame = raw_frames[k]
+            if self.detection and (self.config.detection_binning_factor > 1):
+                frame = Image.binImage(frame, self.config.detection_binning_factor,
+                                       self.config.detection_binning_method)
+            if self.flipud:
+                frame = np.flipud(frame)
+
+            # The frame is the current one, and its time is kept for currentFrameTime
+            self.current_frame = first_frame + k
+            self.current_frame_time = unixTime2Date(self.vid.ts, self.vid.tu, dt_obj=True)
+            self.utime_frame_dict[self.current_frame] = (self.vid.ts, self.vid.tu)
+
+            frames.append(frame)
+            times.append(self.current_frame_time)
+
+        return frames, times
+
+
+    ### A file which is still being written (live) ###
+
+    def availableFrames(self):
+        """ The number of frames which can be read. Of a file which is still being written (live), the frames
+            whose end is at least live_margin_frames below the size of the file now (all whole frames once the
+            file is finished, see finishLive); total_frames follows them (it never goes down).
+
+        Return:
+            [int] Number of frames.
+        """
+
+        if not self.live:
+            return self.total_frames
+
+        # The size of the file now (the path is looked up again, so a network file system shows the new size)
+        whole = os.stat(self.vid_path).st_size//self.vid_seqlen
+        n = whole if self.live_finished else whole - self.live_margin_frames
+
+        # The frames and the chunks of the input grow with the file
+        if n > self.total_frames:
+            self.total_frames = n
+            self.total_fr_chunks = max(n//self.chunk_frames, 1)
+
+        return self.total_frames
+
+
+    def waitForFrames(self, end, timeout=None, poll=0.2):
+        """ Wait until the frames before the given end can be read (see availableFrames), the file is finished,
+            or the time is up.
+
+        Arguments:
+            end: [int] The frame after the last frame which is waited for.
+
+        Keyword arguments:
+            timeout: [float] Longest wait (s). None by default (until the frames are there or the file is
+                finished).
+            poll: [float] Time between the looks at the size of the file (s). 0.2 by default.
+
+        Return:
+            [int] The number of frames which can be read, fewer than end if the file was finished before or
+                the time was up.
+        """
+
+        # Look at the size of the file until the frames are there, the file is finished or the time is up
+        t0 = time.time()
+        while True:
+            n = self.availableFrames()
+            if (n >= end) or (not self.live) or self.live_finished:
+                return n
+            if (timeout is not None) and (time.time() - t0 >= timeout):
+                return n
+            time.sleep(poll)
+
+
+    def finishLive(self):
+        """ The file is finished (the recorder has stopped writing it): all its whole frames can be read, and the
+            model of the timestamps is built from all of them, as for a finished file. """
+
+        self.live_finished = True
+        self.availableFrames()
+        self.refreshTimeModel()
+
+
+    def refreshTimeModel(self):
+        """ Build the model of the timestamps from the frames written so far (see Vid.frameTimeModel), and the
+            frame rate from the times of the frames read so far. A model which can't be fitted (e.g. too few
+            frames yet) keeps the last one, unless the newest frames don't follow it (a gap in the recording, see
+            timeModelContradicted): then there is no model, as for a whole file with the gap, and the frames are
+            not checked against it.
+
+        Return:
+            [tuple] The model of the timestamps, None if there is none.
+        """
+
+        # The model of all frames so far; if it can't be fitted, the last one, unless the newest frames contradict it
+        n_frames = self.availableFrames()
+        model = vidFrameTimeModel(self.vid_file, n_frames=n_frames)
+        if model is not None:
+            self.vid_time_model = model
+        elif (self.vid_time_model is not None) and self.timeModelContradicted(n_frames):
+            log.warning('The timestamps of the newest frames of {:s} do not follow the frame counter as the '
+                        'frames before them (a gap in the recording): their times are not checked against a model, '
+                        'as for a whole file with a gap'.format(self.file_name))
+            self.vid_time_model = None
+
+        # The frame rate from the times of the frames read so far, in order
+        times = [ts + tu/1000000.0 for _, (ts, tu) in sorted(self.utime_frame_dict.items())]
+        fps = estimateFPS(times)
+        if fps is not None:
+            self.fps = fps
+
+        return self.vid_time_model
+
+
+    def timeModelContradicted(self, n_frames, n_check=LIVE_GAP_CHECK_FRAMES):
+        """ Whether the newest frames of a growing file don't follow the model of the timestamps, consistently: all
+            of the last frames are off the model by more than LIVE_TIME_TOLERANCE, by the same amount (within the
+            tolerance) and with consecutive counters, as after a gap in the recording. A frame read while it was
+            written is off alone, and is read again (see liveFrameProblem).
+
+        Arguments:
+            n_frames: [int] The frames which can be read.
+
+        Keyword arguments:
+            n_check: [int] Number of the last frames checked. LIVE_GAP_CHECK_FRAMES by default.
+
+        Return:
+            [bool] True if the newest frames contradict the model.
+        """
+
+        if (self.vid_time_model is None) or (n_frames < n_check):
+            return False
+
+        # The headers of the last frames
+        headers = []
+        for k in range(n_frames - n_check, n_frames):
+            data = os.pread(self.vid_file.fileno(), VID_HEADER_DTYPE.itemsize, k*self.vid_seqlen)
+            if len(data) < VID_HEADER_DTYPE.itemsize:
+                return False
+            headers.append(np.frombuffer(data, dtype=VID_HEADER_DTYPE)[0])
+
+        # Frames of this file, one after the other
+        seq = np.array([int(h['seq']) for h in headers])
+        if any(int(h['magic']) != self.vidinfo.magic for h in headers) or np.any(np.diff(seq) != 1):
+            return False
+
+        # All off the model by the same amount, beyond the tolerance
+        counter, seconds, offset, period = self.vid_time_model[:4]
+        off = np.array([int(h['ts']) + int(h['tu'])/1000000.0 for h in headers]) \
+            - (seconds + offset + period*(seq - counter))
+
+        return bool(np.all(np.abs(off) > LIVE_TIME_TOLERANCE) and (np.ptp(off) < LIVE_TIME_TOLERANCE))
+
+
+    def readLiveFrames(self, first_frame, n_frames):
+        """ Read frames of a file which is still being written, at most until the frames written so far. A frame
+            read while it was being written (or a stale page of a network file system) doesn't follow the frames
+            before it (see liveFrameProblem): its frames are dropped from the page cache and read again, up to
+            live_read_tries times.
+
+        Arguments:
+            first_frame: [int] First frame to read.
+            n_frames: [int] Number of frames to read.
+
+        Return:
+            headers, frames: [ndarray] As Vid.readFrames.
+        """
+
+        seqlen = self.vidinfo.seqlen
+
+        # Only the frames written so far, never frames from the beginning in place of those not written yet
+        available = self.availableFrames()
+        if (first_frame < 0) or (first_frame >= available):
+            raise LiveFrameError('Frame {:d} of {:s} is not written yet ({:d} frames so far)'.format(
+                int(first_frame), self.file_name, available))
+        n_frames = min(n_frames, available - first_frame)
+
+        # Read, and read again what doesn't follow the frames before it
+        for _ in range(self.live_read_tries):
+            self.vid_file.seek(first_frame*seqlen)
+            headers, raw_frames = readVidFrames(self.vid_file, seqlen, n_frames,
+                                                shape=(self.vidinfo.ht, self.vidinfo.wid))
+            problem = self.liveFrameProblem(first_frame, headers, n_frames)
+            if problem is None:
+                break
+
+            k, reason = problem
+            log.info('Frame {:d} of {:s}: {:s}, read again'.format(first_frame + k, self.file_name, reason))
+            dropFromPageCache(self.vid_file, first_frame + k, n_frames - k, seqlen)
+            time.sleep(LIVE_RETRY_WAIT)
+        else:
+            raise LiveFrameError('Frame {:d} of {:s}: {:s} in {:d} reads'.format(first_frame + k, self.file_name,
+                                                                                 reason, self.live_read_tries))
+
+        # The counters of the frames read, which the next frames have to follow
+        for k in range(len(headers)):
+            self.vid_counters[first_frame + k] = int(headers['seq'][k])
+
+        return headers, raw_frames
+
+
+    def liveFrameProblem(self, first_frame, headers, n_frames):
+        """ The first frame read from a growing file which is not a frame written whole: fewer frames than
+            asked, a header of another kind than the first frame of the file (magic, size and dimensions of the
+            frames), a frame counter which doesn't follow the frame before it, or a timestamp far from the model of
+            the timestamps.
+
+        Arguments:
+            first_frame: [int] First frame read.
+            headers: [ndarray] Their headers (Vid.HEADER_DTYPE).
+            n_frames: [int] Number of frames which were to be read.
+
+        Return:
+            [tuple] (index in the frames read, reason), None if all frames are whole.
+        """
+
+        # Fewer frames than asked: the read reached the end of the file
+        if len(headers) < n_frames:
+            return len(headers), 'only {:d} of {:d} frames read'.format(len(headers), n_frames)
+
+        # Every frame: a header of the kind of the first frame, its counter and its timestamp
+        model = self.vid_time_model
+        previous = self.vid_counters.get(first_frame - 1)
+        for k in range(n_frames):
+            header = headers[k]
+            if (int(header['magic']) != self.vidinfo.magic) or (int(header['seqlen']) != self.vidinfo.seqlen) \
+                    or (int(header['ht']) != self.vidinfo.ht) or (int(header['wid']) != self.vidinfo.wid):
+                return k, 'header not of a frame'
+
+            # The counter goes up by one from frame to frame
+            seq = int(header['seq'])
+            if (previous is not None) and (seq != previous + 1):
+                return k, 'frame counter {:d} after {:d}'.format(seq, previous)
+            previous = seq
+
+            # The timestamp is near the time of the counter in the model
+            if model is not None:
+                counter, seconds, offset, period = model[:4]
+                predicted = seconds + offset + period*(seq - counter)
+                if abs(int(header['ts']) + int(header['tu'])/1000000.0 - predicted) > LIVE_TIME_TOLERANCE:
+                    return k, 'timestamp far from the frame counter'
+
+        return None
+
+
+    def readLiveFrame(self, block, i):
+        """ One of the frames read from a growing file (see readLiveFrames) as readNextFrame gives it: with its
+            header in self.vid and its time corrected.
+
+        Arguments:
+            block: [tuple] (headers, frames) as readLiveFrames gives them.
+            i: [int] Index of the frame among them.
+
+        Return:
+            [ndarray] The frame, None past the frames read.
+        """
+
+        headers, frames = block
+        if i >= len(frames):
+            return None
+
+        setVidHeader(self.vid, headers[i])
+        self.correctFrameTime()
+
+        return frames[i]
+
+
+    def __init__(self, file_path, config, detection=False, chunk_frames=128, flipud=False, live=False,
+                 live_margin_frames=LIVE_MARGIN_FRAMES, live_read_tries=LIVE_READ_TRIES):
         """ Input file type handle for UWO .vid files.
         
         Arguments:
@@ -1332,9 +1670,23 @@ class InputTypeUWOVid(InputType):
             detection: [bool] Indicates that the input is used for detection. False by default. This will
                 control whether the binning is applied or not.
             chunk_frames: [int] Number of frames to be used for averaging and maxpixels. 128 by default.
+            live: [bool] The file is still being written: only the frames written so far are read (see
+                availableFrames), checked (see readLiveFrames), and frame numbers don't wrap around. At least one
+                frame has to be written. False by default.
+            live_margin_frames: [int] With live, a frame is read when its end is at least this many frames
+                below the size of the file. LIVE_MARGIN_FRAMES by default.
+            live_read_tries: [int] With live, most reads of frames which are not whole. LIVE_READ_TRIES by default.
 
         """
         self.input_type = 'vid'
+
+        # A file which is still being written (see availableFrames), and the frame counters of its frames read
+        #   so far, which the next frames have to follow
+        self.live = live
+        self.live_finished = False
+        self.live_margin_frames = int(live_margin_frames)
+        self.live_read_tries = max(int(live_read_tries), 1)
+        self.vid_counters = {}
 
         # Separate directory path and file name
         self.vid_path = file_path
@@ -1367,12 +1719,23 @@ class InputTypeUWOVid(InputType):
         self.vid = VidStruct()
         self.vid_file = open(self.vid_path, 'rb', buffering=65536)
 
+        # Of a file which is still being written, the frames written so far (from the size of a frame in the
+        #   header of the first one)
+        if self.live:
+            self.total_frames = 0
+            self.total_fr_chunks = 1
+            words = np.frombuffer(os.pread(self.vid_file.fileno(), 8, 0), dtype=np.uint32)
+            self.vid_seqlen = int(words[1]) if len(words) == 2 else 0
+            if (self.vid_seqlen == 0) or (self.availableFrames() < 1):
+                raise LiveFrameError('No frame of {:s} is written yet'.format(self.file_name))
+
         # The model of the timestamps from the frame counter, which corrects a seconds field off by whole
         #   seconds in the frames read (see readNextFrame), and the counters of the corrected frames. Without
-        #   a model a frame whose seconds field is off keeps a time off by whole seconds, so it is a warning
-        self.vid_time_model = vidFrameTimeModel(self.vid_file)
+        #   a model a frame whose seconds field is off keeps a time off by whole seconds, so it is a warning (of a
+        #   growing file it is built again with more frames, see refreshTimeModel)
+        self.vid_time_model = vidFrameTimeModel(self.vid_file, n_frames=(self.total_frames if self.live else None))
         self.vid_repaired_frames = set()
-        if self.vid_time_model is None:
+        if (self.vid_time_model is None) and (not self.live):
             log.warning('The timestamps of {:s} could not be checked against the frame counter, frames with '
                         'the seconds field off are not corrected'.format(self.file_name))
 
@@ -1388,8 +1751,12 @@ class InputTypeUWOVid(InputType):
         self.current_frame = 0
         self.current_fr_chunk_size = 0
 
-        # Get the total time number of video frames in the file
-        self.total_frames = os.path.getsize(self.vid_path)//self.vidinfo.seqlen
+        # Get the total time number of video frames in the file (of a growing file, those written so far, and the
+        #   counter of its first frame, which the next frames follow)
+        if self.live:
+            self.vid_counters[0] = self.vidinfo.seq
+        else:
+            self.total_frames = os.path.getsize(self.vid_path)//self.vidinfo.seqlen
 
         # Get the image size
         self.nrows = self.vidinfo.ht
@@ -1422,22 +1789,54 @@ class InputTypeUWOVid(InputType):
             print('Using FPS from config file: ', self.fps)
 
     def nextChunk(self):
-        """ Go to the next frame chunk. """
+        """ Go to the next frame chunk (of a growing file, without going around to the first one). """
 
         self.current_frame_chunk += 1
-        self.current_frame_chunk = self.current_frame_chunk%self.total_fr_chunks
+        if not self.live:
+            self.current_frame_chunk = self.current_frame_chunk%self.total_fr_chunks
 
         # Update the current frame
         self.current_frame = self.current_frame_chunk*self.chunk_frames
 
     def prevChunk(self):
-        """ Go to the previous frame chunk. """
+        """ Go to the previous frame chunk (of a growing file, not before the first one). """
 
         self.current_frame_chunk -= 1
-        self.current_frame_chunk = self.current_frame_chunk%self.total_fr_chunks
+        if self.live:
+            self.current_frame_chunk = max(self.current_frame_chunk, 0)
+        else:
+            self.current_frame_chunk = self.current_frame_chunk%self.total_fr_chunks
 
         # Update the current frame
         self.current_frame = self.current_frame_chunk*self.chunk_frames
+
+    def nextFrame(self):
+        """ Increment the current frame (of a growing file, an error past the frames written so far). """
+
+        self.setFrame(self.current_frame + 1)
+
+    def prevFrame(self):
+        """ Decrement the current frame (of a growing file, an error before the first frame). """
+
+        self.setFrame(self.current_frame - 1)
+
+    def setFrame(self, fr_num):
+        """ Set the current frame. Of a growing file, a frame which is not written yet is an error, never another
+            frame (frame numbers don't wrap around).
+
+        Arguments:
+            fr_num: [int] Frame number to set.
+        """
+
+        if not self.live:
+            self.current_frame = fr_num%self.total_frames
+            return
+
+        fr_num = int(fr_num)
+        if (fr_num < 0) or ((fr_num >= self.total_frames) and (fr_num >= self.availableFrames())):
+            raise LiveFrameError('Frame {:d} of {:s} is not written yet ({:d} frames so far)'.format(
+                fr_num, self.file_name, self.total_frames))
+        self.current_frame = fr_num
 
     def loadChunk(self, first_frame=None, read_nframes=None):
         """ Load the frame chunk file. 
@@ -1446,6 +1845,9 @@ class InputTypeUWOVid(InputType):
             first_frame: [int] First frame to read.
             read_nframes: [int] Number of frames to read. If not given (None), self.chunk_frames frames will be
                 read. If -1, all frames will be read in.
+
+        Return:
+            [FFMimickInterface] The images of the chunk.
         """
 
         # If all frames should be taken, set the frame to 0
@@ -1460,8 +1862,10 @@ class InputTypeUWOVid(InputType):
             if first_frame is None:
                 first_frame = self.current_frame_chunk*self.chunk_frames
 
-            # Make sure the first frame is within the limits
-            first_frame = first_frame%self.total_frames
+            # Make sure the first frame is within the limits (a frame of a growing file which is not written yet
+            #   is an error when it is read, see readLiveFrames)
+            if not self.live:
+                first_frame = first_frame%self.total_frames
 
         # Compute the number of frames to read
         frames_to_read = computeFramesToRead(read_nframes, self.total_frames, self.chunk_frames, first_frame)
@@ -1486,17 +1890,22 @@ class InputTypeUWOVid(InputType):
 
         self.frame_chunk_unix_times = []
 
-        # Load the chunk of frames
+        # The frames of a growing file are read at once and checked (see readLiveFrames), then taken one by one
+        live_block = self.readLiveFrames(first_frame, frames_to_read) if self.live else None
+
+        # Load the chunk of frames, counting the frames which were read
+        n_read = 0
         for i in range(frames_to_read):
 
             try:
-                frame = self.readNextFrame()
+                frame = self.readLiveFrame(live_block, i) if self.live else self.readNextFrame()
             except:
                 frame = None
 
             # If the end of the vid file was reached, stop the loop
             if frame is None:
                 break
+            n_read += 1
 
             frame = frame.astype(np.uint16)
 
@@ -1525,7 +1934,8 @@ class InputTypeUWOVid(InputType):
             if unix_time_lst not in self.utime_frame_dict:
                 self.utime_frame_dict[first_frame + i] = unix_time_lst
 
-        self.current_fr_chunk_size = i + 1
+        # The size of the chunk is the number of frames read (fewer if a frame could not be read)
+        self.current_fr_chunk_size = n_read
 
         # Finish making the fake FF file
         ff_struct_fake.finish()
@@ -1584,7 +1994,19 @@ class InputTypeUWOVid(InputType):
             return unixTime2Date(mean_ts, mean_tu, dt_obj=dt_obj)
 
     def loadFrame(self, avepixel=False):
-        """ Load the current frame. """
+        """ Load the current frame.
+
+        Keyword arguments:
+            avepixel: [bool] Not used for .vid files. False by default.
+
+        Return:
+            [ndarray] The frame.
+        """
+
+        # A frame of a growing file is read checked (see readLiveFrames), as a block of one frame
+        if self.live:
+            frames, _ = self.loadFrameBlock(self.current_frame, 1)
+            return frames[0]
 
         # Set the vid file pointer to the right byte
         self.vid_file.seek(self.current_frame*self.vidinfo.seqlen)
@@ -1621,7 +2043,15 @@ class InputTypeUWOVid(InputType):
         return self.vid.seq
 
     def currentFrameTime(self, frame_no=None, dt_obj=False):
-        """ Return the time of the frame. """
+        """ Return the time of the frame.
+
+        Keyword arguments:
+            frame_no: [int] The frame. None by default (the current frame).
+            dt_obj: [bool] Return a datetime. False by default (a tuple).
+
+        Return:
+            [datetime or tuple] The time of the frame.
+        """
 
         if frame_no is None:
 
@@ -1638,6 +2068,13 @@ class InputTypeUWOVid(InputType):
             if frame_no in self.utime_frame_dict:
                 dt = unixTime2Date(*self.utime_frame_dict[frame_no], dt_obj=True)
 
+
+            # A frame of a growing file is read checked, as a block of one frame, keeping the current frame
+            elif self.live:
+                current = (self.current_frame, getattr(self, 'current_frame_time', None))
+                self.loadFrameBlock(frame_no, 1)
+                self.current_frame, self.current_frame_time = current
+                dt = unixTime2Date(*self.utime_frame_dict[frame_no], dt_obj=True)
 
             else:
 
@@ -3019,7 +3456,7 @@ class InputTypeDFN(InputType):
 
 
 def detectInputType(input_path, config, beginning_time=None, fps=None, skip_ff_dir=False, detection=False,
-    use_fr_files=False, preload_video=False, flipud=False, chunk_frames=None):
+    use_fr_files=False, preload_video=False, flipud=False, chunk_frames=None, live=False):
     """ Given the folder of a file, detect the input format.
 
     Arguments:
@@ -3041,7 +3478,10 @@ def detectInputType(input_path, config, beginning_time=None, fps=None, skip_ff_d
         flipud: [bool] Flip the image vertically. False by default.
         chunk_frames: [int] Number of frames to read in a chunk. None by default, in which case the defaults
             will be used specified for each input type.
+        live: [bool] The file is still being written (only .vid files, see InputTypeUWOVid). False by default.
 
+    Return:
+        [FrameInterface] The frame interface of the input.
     """
     
 
@@ -3056,7 +3496,7 @@ def detectInputType(input_path, config, beginning_time=None, fps=None, skip_ff_d
         # Detect input type if a path to a file is given
         img_handle = detectInputTypeFile(input_path, config, beginning_time=beginning_time, fps=fps,
             detection=detection, preload_video=preload_video, flipud=flipud,
-            chunk_frames=chunk_frames)
+            chunk_frames=chunk_frames, live=live)
 
     return img_handle
 
@@ -3150,7 +3590,7 @@ def checkIfVideoFile(file_name):
 
 
 def detectInputTypeFile(input_file, config, beginning_time=None, fps=None, detection=False, 
-                        preload_video=False, flipud=False, chunk_frames=None):
+                        preload_video=False, flipud=False, chunk_frames=None, live=False):
     """ Given a file, detect the input format.
 
     Arguments:
@@ -3168,8 +3608,15 @@ def detectInputTypeFile(input_file, config, beginning_time=None, fps=None, detec
         flipud: [bool] Flip the image vertically. False by default.
         chunk_frames: [int] Number of frames to read in a chunk. None by default, in which case the defaults
             will be used specified for each input type.
+        live: [bool] The file is still being written (only .vid files, see InputTypeUWOVid). False by default.
 
+    Return:
+        [FrameInterface] The frame interface of the file.
     """
+
+    # Only .vid files can be read while they are being written
+    if live and (not input_file.endswith('.vid')):
+        raise ValueError('Only .vid files can be read while they are being written: {:s}'.format(input_file))
 
     # If the given path is a file, look for a single FF file, video files, or vid files
     dir_path, file_name = os.path.split(input_file)
@@ -3201,7 +3648,7 @@ def detectInputTypeFile(input_file, config, beginning_time=None, fps=None, detec
 
         # Init the image handle for UWO-type .vid files
         img_handle = InputTypeUWOVid(input_file, config, detection=detection, flipud=flipud, 
-                                     chunk_frames=chunk_frames)
+                                     chunk_frames=chunk_frames, live=live)
 
     elif config.width == 4912 or config.width == 7360:
         img_handle = InputTypeDFN(input_file, config, beginning_time=beginning_time, fps=fps)

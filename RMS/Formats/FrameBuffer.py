@@ -19,6 +19,10 @@ from RMS.Routines.DynamicFTPCompressionCy import FFMimickInterface
 #   the frames which loadFrame returns): .vid files and frame blocks
 SEGMENT_INPUT_TYPES = ('vid', 'fblk')
 
+# Frames read at once by an input which can (64 frames of 512x512 px are 32 MB): every read of a file on a busy
+#   disk waits in its queue, so a few large reads take a fraction of the time of many small ones
+READ_BLOCK_FRAMES = 64
+
 
 def segmentFrames(img_handle, config, memory_gb):
     """ The number of frames of a segment which fit in the given memory, in whole blocks of the matched filter
@@ -214,27 +218,54 @@ class SegmentBuffer(object):
             self.times = []
             read_from = first
 
-        # The other frames are read from the input, in order, with their times. The memory is allocated for the
-        #   longest segment with the first frame, when the size and the type of the frames are known
-        for i in range(read_from, end):
+        # The other frames are read from the input, in order, with their times. An input which reads many frames
+        #   at once (see InputTypeUWOVid.loadFrameBlock) is read in blocks, the rest of the frames (or all of
+        #   them) one at a time
+        i = read_from
+        load_block = getattr(self.img_handle, 'loadFrameBlock', None)
+        while (load_block is not None) and (i < end):
+            frames, times = load_block(i, min(READ_BLOCK_FRAMES, end - i))
+            for frame, frame_time in zip(frames, times):
+                self.store(n_keep + i - read_from, frame, frame_time)
+                i += 1
+            if len(frames) == 0:
+                break
+        for i in range(i, end):
             self.img_handle.setFrame(i)
             frame = self.img_handle.loadFrame()
-            if self.frames is None:
-                self.frames = np.empty((self.capacity,) + frame.shape, dtype=frame.dtype)
-            self.frames[n_keep + i - read_from] = frame
-            self.times.append(self.img_handle.currentFrameTime(frame_no=i, dt_obj=True))
+            self.store(n_keep + i - read_from, frame, self.img_handle.currentFrameTime(frame_no=i, dt_obj=True))
         self.frames_read += end - read_from
 
         # The range of the input which is in memory now
         self.first, self.end = first, end
 
 
+    def store(self, index, frame, frame_time):
+        """ Keep a frame read from the input at the given place in memory, with its time. The memory is allocated
+            for the longest segment with the first frame, when the size and the type of the frames are known.
+
+        Arguments:
+            index: [int] Place of the frame in memory.
+            frame: [ndarray] The frame.
+            frame_time: [datetime] Its time.
+        """
+
+        if self.frames is None:
+            self.frames = np.empty((self.capacity,) + frame.shape, dtype=frame.dtype)
+        self.frames[index] = frame
+        self.times.append(frame_time)
+
+
     ### The frame interface for the frames of the segment ###
 
     def setFrame(self, fr_num):
-        """ Set the current frame (as in the whole input). """
+        """ Set the current frame (as in the whole input). The frame numbers of an input which is still being
+            written don't wrap around: a frame which is not written yet is an error when it is read. """
 
-        self.current_frame = fr_num%self.img_handle.total_frames
+        if getattr(self.img_handle, 'live', False):
+            self.current_frame = int(fr_num)
+        else:
+            self.current_frame = fr_num%self.img_handle.total_frames
 
 
     def loadFrame(self, avepixel=False):
@@ -274,9 +305,12 @@ class SegmentBuffer(object):
 
 
     def nextChunk(self):
-        """ Go to the next chunk of frames (as in the whole input). """
+        """ Go to the next chunk of frames (as in the whole input, without wrapping around in an input which is
+            still being written). """
 
-        self.current_frame_chunk = (self.current_frame_chunk + 1)%self.img_handle.total_fr_chunks
+        self.current_frame_chunk += 1
+        if not getattr(self.img_handle, 'live', False):
+            self.current_frame_chunk %= self.img_handle.total_fr_chunks
         self.current_frame = self.current_frame_chunk*self.img_handle.chunk_frames
 
 

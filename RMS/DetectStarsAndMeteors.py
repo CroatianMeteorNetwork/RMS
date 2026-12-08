@@ -134,7 +134,7 @@ def chunkForFrame(chunk_images, frame):
 
 
 def saveResultsFrameInterface(star_list, meteor_list, img_handle, config, chunk_frames=128, output_suffix='',
-                              output_dir=None, write_empty=True, chunk_images=None):
+                              output_dir=None, write_empty=True, chunk_images=None, meteor_names=None):
     """ Save detection results to CALSTARS and FTPdetectinfo files.
     
     Arguments:
@@ -149,6 +149,8 @@ def saveResultsFrameInterface(star_list, meteor_list, img_handle, config, chunk_
         chunk_images: [list] List of (first_frame, nframes, ff_name) of chunks saved as FF image pairs. If
             given, every meteor is assigned to the chunk which contains its first pick, and its frames are
             given relative to the beginning of the chunk. None by default.
+        meteor_names: [list] If given, the (FF name, meteor number) of every meteor in the FTPdetectinfo is
+            appended to it, in the order of meteor_list. None by default.
 
     Return:
         [output_dir, calstars_name, ftpdetectinfo_name]: The output directory and file names
@@ -236,6 +238,8 @@ def saveResultsFrameInterface(star_list, meteor_list, img_handle, config, chunk_
 
             meteor_counts[ff_file_name] = meteor_counts.get(ff_file_name, 0) + 1
             meteor_No = meteor_counts[ff_file_name]
+            if meteor_names is not None:
+                meteor_names.append((ff_file_name, meteor_No))
 
             # Append to the results list
             if meteor_fps is not None:
