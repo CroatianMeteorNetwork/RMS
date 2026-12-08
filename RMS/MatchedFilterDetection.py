@@ -7065,8 +7065,11 @@ class LiveMatchedFilterRunner(object):
         #   MatchedFilterOptions). When the processing resumes in the middle of the input, the blocks before the
         #   first one read are not searched (their places in the lists of the blocks are kept, so a block has its
         #   index in the whole input)
+        #   An input which ends before a whole block is one shorter block, searched at its end (as an input searched
+        #   whole, see search), if it holds a run of the longest length
         if self.detector is None:
-            if self.frames_end - first_frame < n_block:
+            n_read = self.frames_end - first_frame
+            if (n_read < n_block) and ((not self.finished) or (n_read < max(config.mf_run_frames))):
                 return
             det = MatchedFilterDetector(self.buffer, config, mask=self.mf_mask, dark=self.mf_dark,
                                         flat_struct=self.mf_flat, frame_range=(first_frame, self.frames_end))

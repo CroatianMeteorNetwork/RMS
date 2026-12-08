@@ -258,3 +258,19 @@ def test_resume_with_running_state_as_uninterrupted(config, noStars):
         for da, db in zip(a.detections, b.detections):
             assert np.array_equal(da[2][:, 0], db[2][:, 0])
             assert np.max(np.abs(da[2][:, 1:3] - db[2][:, 1:3])) < 0.02
+
+
+def test_input_shorter_than_a_block(config, noStars):
+    """ An input which ends before a whole block of the search (192 frames) is searched at its end as one shorter
+        block, as the whole input searched at once, and its object is published. """
+
+    obj = linearObject(5.0, 20, 30, 0.2, 0.1, 10, 180)
+    runner, pieces = runLive(_GrowingHandle([obj], 192), config, step=64)
+
+    # One piece with the object, as the input searched at once
+    whole = _SynthHandle([obj], total_frames=192)
+    offline = mfd.outputRows(MatchedFilterDetector(whole, config).run(), config.mf_per_frame_rows)
+    assert len(offline) == 1
+    assert [(p.first_frame, p.end_frame) for p in pieces] == [(0, 192)]
+    assert len(pieces[0].detections) == 1
+    assert np.median(truthError(pieces[0].detections[0][2], obj)) < 1.0
