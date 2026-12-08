@@ -674,6 +674,16 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
                 log.info("Requested window {:s}: {:d} frames (dry run, nothing packed), {:s} to {:s}".format(
                     window_str, len(frames), frames[0][1], frames[-1][1]))
 
+            # Frames already packed for another window (windows overlapping in the schedule, or a window moved after
+            #   its first version had begun): the same first and last frame mean the same frames, as all frames
+            #   saved between them are taken, so the file is not packed and sent again
+            elif any((v is not w) and (v.get("file") == archiveName(station, frames[0][0], frames[-1][0]))
+                    for v in windows.values()):
+                w["status"] = "duplicate"
+                w["file_of"] = archiveName(station, frames[0][0], frames[-1][0])
+                log.info("Requested window {:s}: its {:d} frames are already in {:s}, not sent again".format(
+                    window_str, len(frames), w["file_of"]))
+
             # Pack the frames, and put the file up for upload in the upload mode
             else:
 

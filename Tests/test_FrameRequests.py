@@ -581,6 +581,38 @@ def test_modes_and_no_frames(tmp_path):
     assert sorted(w["status"] for w in state.data["windows"].values()) == ["handed_over", "no_frames"]
 
 
+def test_same_frames_not_sent_twice(tmp_path):
+    """ Two windows with the same first and last saved frame (overlapping windows, or a frame gap around the edges)
+        give one file: the second window is marked as a duplicate, and the first file is neither overwritten nor
+        sent again. """
+
+    frames_dir = str(tmp_path/"FramesFiles")
+    outbox = str(tmp_path/"outbox")
+
+    # Frames every 5 s from 04:10:00 to 04:12:00, so 04:09:58-04:12:02 and 04:09:59-04:12:04 hold the same frames
+    t0 = unix("2026-12-08 04:10:00")
+    writeFrames(frames_dir, t0, t0 + 120)
+    writeFrames(frames_dir, t0 + 300, t0 + 310)
+    spans = [(t0 - 2, t0 + 122), (t0 - 1, t0 + 124)]
+
+    state = fr.State(str(tmp_path/"state.json"))
+    fr.updateWindows(state, schedule(spans), t0 - 60)
+
+    taken = []
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", t0 + 400,
+        upload=lambda p: taken.append(p) or True)
+
+    windows = sorted(state.data["windows"].values(), key=lambda w: w["start"])
+    assert [w["status"] for w in windows] == ["handed_over", "duplicate"]
+    assert windows[1]["file_of"] == windows[0]["file"] and len(taken) == 1
+    assert os.listdir(outbox) == [windows[0]["file"]]
+
+    # The manifest is that of the first window
+    with tarfile.open(os.path.join(outbox, windows[0]["file"])) as tar:
+        manifest = json.load(tar.extractfile("manifest.json"))
+    assert manifest["window_start_utc"] == fr.unixToStamp(spans[0][0]) and manifest["n_frames"] == 25
+
+
 def test_daily_limit(tmp_path, caplog):
     """ At most MAX_FRAMES_PER_DAY frames are sent in any LIMIT_PERIOD_S: a window which would go over the limit is
         skipped whole and logged, and the frames count again once the period has passed. """
