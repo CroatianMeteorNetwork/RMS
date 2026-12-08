@@ -204,3 +204,54 @@ def test_frames_read_once_and_only_when_written(config, noStars, step):
 
     # Nothing is published before its frames and the frames after it are searched
     assert runner.publish() is None
+
+
+def test_resume_with_running_state_as_uninterrupted(config, noStars):
+    """ A processing resumed after a published piece with the running state of the runner (see runnerState, kept
+        through pickle as by the monitor) publishes the next pieces as the processing which didn't stop: the same
+        tracks with the same identities and rows. """
+
+    import pickle
+
+    # Objects across the cuts after the first and the second piece, and one in the third piece
+    objects = [linearObject(4.0, 20, 30, 0.08, 0.05, 600, 2300), linearObject(4.0, 90, 100, -0.1, 0.0, 1900, 2600),
+               linearObject(4.0, 30, 100, 0.05, -0.08, 2200, 2900)]
+    _, whole = runLive(_GrowingHandle(objects, 3072), config)
+
+    # The same input processed until the first piece is published, its state saved, then resumed
+    handle = _GrowingHandle(objects, 3072)
+    config.ff_min_stars = 0
+    runner = LiveMatchedFilterRunner(handle, config, piece_frames=1024, track_prefix='T')
+    first = []
+    for n in range(128, 3072 + 128, 128):
+        handle.write(n)
+        runner.addFrames(n)
+        piece = runner.publish()
+        if piece is not None:
+            first.append(piece)
+            break
+    state = pickle.loads(pickle.dumps(runner.runnerState()))
+    assert state['next_frame'] == 1024
+
+    resumed_handle = _GrowingHandle(objects, 3072)
+    resumed = LiveMatchedFilterRunner(resumed_handle, config, piece_frames=1024, track_prefix='T', start_frame=1024,
+                                      resume=state)
+    assert (resumed.first_block == 0) and (resumed.origin == 0) and (resumed.resume_searched == state['searched'])
+    pieces = []
+    for n in range(128, 3072 + 128, 128):
+        resumed_handle.write(n)
+        resumed.addFrames(n)
+        while True:
+            piece = resumed.publish()
+            if piece is None:
+                break
+            pieces.append(piece)
+    pieces += resumed.finish()
+
+    # The pieces after the first one: the same tracks, identities and rows
+    assert [p.first_frame for p in pieces] == [p.first_frame for p in whole[1:]]
+    for a, b in zip(pieces, whole[1:]):
+        assert [link['track'] for link in a.links] == [link['track'] for link in b.links]
+        for da, db in zip(a.detections, b.detections):
+            assert np.array_equal(da[2][:, 0], db[2][:, 0])
+            assert np.max(np.abs(da[2][:, 1:3] - db[2][:, 1:3])) < 0.02

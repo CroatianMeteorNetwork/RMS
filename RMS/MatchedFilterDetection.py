@@ -6655,8 +6655,18 @@ LIVE_BACK_BLOCKS = 8
 LIVE_MEASURE_MARGIN_BLOCKS = 2
 
 # Blocks before the first piece which are read and searched again when the processing of an input resumes in the
-#   middle of it (see LiveMatchedFilterRunner): the tracks of the last published piece are matched there
+#   middle of it (see LiveMatchedFilterRunner) without its running state (see runnerState): the tracks of the last
+#   published piece are matched there. With its running state, the whole window of the piece is read and searched
+#   again (LIVE_BACK_BLOCKS and the block before it, whose background the first block of the window is smoothed
+#   with)
 LIVE_RESUME_BLOCKS = 2
+
+# Version of the running state of the live runner (see runnerState): a state of another version is not used
+LIVE_STATE_VERSION = 1
+
+# After a resume with the running state, the motion of the stars of the state is kept until this many blocks are
+#   searched again (it is measured over many blocks, see starDrift)
+LIVE_DRIFT_BLOCKS = 4*SLOW_REF_BLOCKS
 
 # The sky quality of an input processed live is made again when a block which is searched (with the chunk after
 #   it) or a piece which is published ends more than this many blocks after the chunks it was made from (see
@@ -6750,11 +6760,13 @@ class LiveMatchedFilterRunner(object):
             input_frames: [int] Usual number of frames of an input, which the persistent pixels refer to (see
                 removePersistent). None by default (LIVE_INPUT_SECONDS of frames).
             start_frame: [int] First frame of the first piece (the processing resumes there, after the pieces
-                published before, see resumeState; the first piece ends where a piece would end, see pieceEnd). The
-                LIVE_RESUME_BLOCKS blocks before it are read and searched again, nothing before them. 0 by default
-                (from the beginning of the input).
-            resume: [dict] The state of the pieces published before start_frame (see resumeState), with which the
-                tracks which continue are matched. None by default.
+                published before; the first piece ends where a piece would end, see pieceEnd). The blocks of the
+                window of the piece are read and searched again (with the running state), or the LIVE_RESUME_BLOCKS
+                blocks before it, nothing before them. 0 by default (from the beginning of the input).
+            resume: [dict] The state of the pieces published before start_frame: the running state of the runner
+                at the end of the last piece (see runnerState), with which it continues as if it had not stopped,
+                or only the tracks with which the tracks which continue are matched (see resumeState). None by
+                default.
         """
 
         # The input, its configuration and calibration, and where the sky quality is kept
@@ -6797,9 +6809,14 @@ class LiveMatchedFilterRunner(object):
             else int(round(LIVE_INPUT_SECONDS*(img_handle.fps or config.fps)))
 
         # The first block which is read: the first one, or the blocks of context before the first piece when the
-        #   processing resumes in the middle of the input
+        #   processing resumes in the middle of the input (all blocks of the window of the first piece with the
+        #   running state, otherwise a few). The frames are counted from the beginning of the input (origin) when the
+        #   running state of the frames before is known
         start_frame = int(start_frame)
-        self.first_block = max(start_frame//self.n_block - LIVE_RESUME_BLOCKS, 0) if start_frame else 0
+        full = bool(resume) and (resume.get('runner_version') == LIVE_STATE_VERSION)
+        context = (LIVE_BACK_BLOCKS + 1) if full else LIVE_RESUME_BLOCKS
+        self.first_block = max(start_frame//self.n_block - context, 0) if start_frame else 0
+        self.origin = 0 if (full or (not start_frame)) else self.first_block*self.n_block
 
         # The frames read so far, the stars of their whole chunks, and the sky quality from them (made again when it
         #   is needed, from the chunks done so far, see updateSky), with the end of its chunks
@@ -6834,9 +6851,22 @@ class LiveMatchedFilterRunner(object):
         self.last_window = []
         if resume:
             self.n_pieces = int(resume['n_pieces'])
-            self.open_tracks = [(track, np.array(rows, dtype=np.float64).reshape(-1, 3))
+            self.open_tracks = [(track, np.array(rows, dtype=np.float64).reshape(len(rows), -1))
                                 for track, rows in resume['open_tracks']]
-            self.last_window = [np.array(rows, dtype=np.float64).reshape(-1, 3) for rows in resume['last_window']]
+            self.last_window = [np.array(rows, dtype=np.float64).reshape(len(rows), -1)
+                                for rows in resume['last_window']]
+
+        # The running state of the frames before (see runnerState): the stars so far, the star catalog of the sky
+        #   quality, and the state of the detector, which the blocks searched before the state don't change again
+        #   (see searchBlocks)
+        self.resume_detector = None
+        self.resume_searched = self.first_block
+        if full:
+            self.star_list, self.star_firsts = list(resume['star_list']), list(resume['star_firsts'])
+            self.done_chunks = int(resume['done_chunks'])
+            self.sky_calibration = resume.get('sky_calibration') or {}
+            self.resume_detector = resume.get('detector')
+            self.resume_searched = max(int(resume['searched']), self.first_block)
 
         # The input ends where its last frames are a shorter block or join the last block (see searchBlocks)
         self.tail_done = False
@@ -6853,6 +6883,36 @@ class LiveMatchedFilterRunner(object):
         """ The first frame which the next piece needs: of the first block measured with it. """
 
         return max(self.first_block, self.published//self.n_block - LIVE_BACK_BLOCKS)*self.n_block
+
+
+    def runnerState(self):
+        """ The running state of the runner after the last published piece, with which a resumed processing of the
+            input continues as if it had not stopped (see resume): what resumeState gives, the stars so far, the
+            star catalog of the sky quality, the options and the PSF of the detector, the motion of the stars and
+            the persistence counts. The blocks of the window of the next piece are read and searched again.
+
+        Return:
+            [dict] The state (with numpy arrays and objects, for pickle), with 'runner_version'.
+        """
+
+        det = self.detector
+        state = {
+            'runner_version': LIVE_STATE_VERSION, 'next_frame': int(self.published), 'n_pieces': int(self.n_pieces),
+            'open_tracks': [[track, np.asarray(cent)] for track, cent in self.open_tracks],
+            'last_window': [np.asarray(cent) for cent in self.last_window],
+            'star_list': self.star_list, 'star_firsts': self.star_firsts, 'done_chunks': int(self.done_chunks),
+            'sky_calibration': self.sky_calibration, 'searched': int(self.searched), 'detector': None,
+        }
+
+        # The state of the detector, which the search of the next blocks continues
+        if det is not None:
+            state['detector'] = {
+                'opts': det.opts, 'psf_sigma': det.psf_sigma, 'psf_measured': det.psf_measured,
+                'drift': det._drift, 'persistence_counts': det.persistence_counts,
+                'persistence_runs': det.persistence_runs, 'persistence_frames': det.persistence_frames,
+            }
+
+        return state
 
 
     def resumeState(self):
@@ -6978,7 +7038,9 @@ class LiveMatchedFilterRunner(object):
         t1 = time()
         self.sky_map = skyQuality(self.buffer, self.config, self.star_list, self.platepar,
                                   reference_dir=self.reference_dir, input_name=self.input_name,
-                                  frame_range=(self.first_block*self.n_block, self.frames_end), update=False,
+                                  frame_range=(self.origin, max(self.frames_end,
+                                                                self.done_chunks*self.img_handle.chunk_frames)),
+                                  update=False,
                                   calibration=self.sky_calibration)
         self.sky_chunks = self.done_chunks
         self.sky_end = self.done_chunks*self.img_handle.chunk_frames
@@ -7008,11 +7070,28 @@ class LiveMatchedFilterRunner(object):
                 return
             det = MatchedFilterDetector(self.buffer, config, mask=self.mf_mask, dark=self.mf_dark,
                                         flat_struct=self.mf_flat, frame_range=(first_frame, self.frames_end))
+
+            # The options of the detector of the input before it was resumed (from the frame rate of its first
+            #   frames)
+            saved = self.resume_detector
+            if saved is not None:
+                det.opts = saved['opts']
             det.prepareSearch()
             det.block_starts, det.block_ends = [], []
             det.persistence_counts, det.persistence_runs = {}, {}
             det.persistence_frames = 0
             det.first_block = self.first_block
+
+            # The PSF, the motion of the stars and the persistence counts of the input before it was resumed
+            if saved is not None:
+                det.psf_sigma, det.psf_measured = saved['psf_sigma'], saved['psf_measured']
+                if det.psf_measured:
+                    for _, tier_bin, st in det.stackers:
+                        st.setSmoothing(det.searchSigma()/tier_bin)
+                det._drift = saved['drift']
+                det.persistence_counts = {key: counts.copy() for key, counts in saved['persistence_counts'].items()}
+                det.persistence_runs = dict(saved['persistence_runs'])
+                det.persistence_frames = saved['persistence_frames']
             self.detector = det
         det = self.detector
         det.total_frames = self.frames_end
@@ -7051,7 +7130,9 @@ class LiveMatchedFilterRunner(object):
 
         # The motion of the stars from the medians of all blocks so far (see starDrift), with which the new
         #   backgrounds are smoothed
-        if new:
+        #   (after a resume with the running state, the motion of the state until enough blocks are searched again)
+        drift_from = self.first_block + (LIVE_DRIFT_BLOCKS if (self.resume_detector is not None) else 0)
+        if new and (n >= drift_from):
             det._drift = det.starDrift(step=max(1, min(SLOW_REF_BLOCKS, n - self.first_block - 1)))
 
         # The block before the last one was smoothed with the background of the last block before it got the
@@ -7077,14 +7158,22 @@ class LiveMatchedFilterRunner(object):
             # The clouded regions of the block (and of the chunk after it) from a recent sky quality
             self.updateSky(end=det.block_ends[k] + self.img_handle.chunk_frames)
 
-            # The search of the block, with its hits and faint hits kept
+            # The search of the block, with its hits and faint hits kept. A block searched before a resume is in the
+            #   persistence counts of the running state already: its runs are counted apart, and not kept
+            counted = k >= self.resume_searched
+            if not counted:
+                counts, runs = det.persistence_counts, det.persistence_runs
+                det.persistence_counts, det.persistence_runs = {}, {}
             t1 = time()
             self.block_hits[k] = det.searchBlockAt(k)
             self.timing['search'] += time() - t1
+            if counted:
+                det.persistence_frames = det.block_ends[k] - self.origin
+            else:
+                det.persistence_counts, det.persistence_runs = counts, runs
             self.block_faint[k] = det.faint_parts
             det.faint_parts = []
             self.searched += 1
-            det.persistence_frames = det.block_ends[k] - first_frame
 
 
     def searchedEnd(self):
@@ -7401,7 +7490,7 @@ class LiveMatchedFilterRunner(object):
         #   read, when the processing resumed in the middle of it)
         if (self.detector is not None) and self.star_list:
             skyQuality(self.buffer, self.config, self.star_list, self.platepar, reference_dir=self.reference_dir,
-                       input_name=self.input_name, frame_range=(self.first_block*self.n_block, total))
+                       input_name=self.input_name, frame_range=(self.origin, total))
 
         return pieces
 

@@ -152,6 +152,8 @@ def test_chunk_size_after_failed_read(tmp_path, monkeypatch, fail_at):
 
     def failing(metadata_only=False):
         """ The read of a frame, which fails after fail_at frames. """
+
+        # Counted, and nothing read after fail_at frames
         calls.append(1)
         if len(calls) > fail_at:
             return None
