@@ -9,7 +9,6 @@ for files; the night report joins the pieces of a track into one detection.
 import json
 import os
 import re
-import shutil
 import time
 
 import numpy as np
@@ -301,29 +300,27 @@ def pieceDirs(output_dir):
 
 
 def test_process_live_file(tmp_path):
-    """ A synthetic recording processed live: it is published in pieces while it is written, ends when a newer
-        file appears, and when it grows again after its end it is continued with new pieces, none published twice.
-        The frames have no stars, so nothing is detected. """
+    """ A synthetic recording processed live: it is published in pieces while it is written, ends when it hasn't
+        grown for monitor_live_end_wait (the last file, no newer file next to it), and when it grows again after
+        its end it is continued with new pieces, none published twice. The frames have no stars, so nothing is
+        detected. """
 
-    config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
+    config_path = liveConfig(tmp_path, end_wait=3.0, piece_frames=512)
     input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
     input_dir.mkdir()
     path = str(input_dir/'dump_00000001_01F.vid')
     frames = recording(2200)
 
-    # The recording is written while it is processed, then the next file appears
+    # The recording is written while it is processed, and stops (no file follows it)
     writeFrames(path, frames[:40], mode='wb')
     writer = SlowWriter(path, frames[40:1400], delay=0.001)
     writer.start()
-
-    def newer():
-        writer.join()
-        time.sleep(0.5)
-        writeFrames(str(input_dir/'dump_00000002_01F.vid'), frames[:2], mode='wb')
-
-    import threading
-    threading.Thread(target=newer, daemon=True).start()
     assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    writer.join()
+
+    # It ended soon after the last write: the wait without growth and the last pieces (well below ten times the
+    #   wait)
+    assert time.time() - os.path.getmtime(path) < 20
 
     # Whole pieces of 512 frames, the last one to the end of the file, with the done flag of the file at its end
     pieces = pieceDirs(output_dir)

@@ -270,7 +270,7 @@ monitor_status_interval: 60
 | `monitor_staging_dir` | Local directory to which every input file is copied before it is processed. Only for input files on a relatively slow network share, see [Input files on a slow network](#input-files-on-a-slow-network). Empty (the default): the files are processed where they are. |
 | `monitor_live` | Process the `.vid` files which are still being recorded live, in pieces, see [Live processing of growing files](#live-processing-of-growing-files). Only with the matched filter replacing the normal detection. |
 | `monitor_live_piece_frames` | Frames of a piece of a file processed live (whole blocks of the matched filter; 1024 frames are 32 s at 32 fps). |
-| `monitor_live_end_wait` | Seconds without growth after which a file processed live has ended, once a newer file is next to it (ten times as long without one, e.g. for the last file of the night). |
+| `monitor_live_end_wait` | Seconds without growth after which a file processed live has ended (also the last file of the night, without a newer file). A file which grows again later is continued with new pieces. |
 | `monitor_status` | Keep the live status of the monitor in `monitor_status.json` in the output directory, for external monitoring, see [Live status](#live-status-for-external-monitoring). |
 | `monitor_status_interval` | Seconds between the writes of the status (it is also written right after every processed file). |
 
@@ -488,8 +488,8 @@ detections in pieces of `monitor_live_piece_frames` frames, each about a minute 
 - The results directory of the file has the state of the processing (`live_state.json`); at the end of the file
   its `done.flag` and `live_summary.json`, but no CALSTARS or FTPdetectinfo (those are in the pieces), and with
   the automatic calibration the calibration judged on the stars of the whole file (`calibration/`).
-- A file has ended when it hasn't grown for `monitor_live_end_wait` seconds and a newer file is next to it, or for
-  ten times as long without one. If it grows again later, it is continued with new pieces.
+- A file has ended when it hasn't grown for `monitor_live_end_wait` seconds, whether or not a newer file is next to
+  it. If it grows again later (e.g. the recording paused for longer), it is continued with new pieces.
 - A live worker counts as one of `--nproc` and is started before the files waiting to be processed. Only the
   newest file of a camera has a live worker at a time (a new file gets one while the previous one ends). The
   worker is stopped if no piece was published in `worker_timeout` seconds.

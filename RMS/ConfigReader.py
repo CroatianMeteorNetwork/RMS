@@ -980,8 +980,7 @@ class Config:
         # Live processing of the files which are still being recorded (.vid): a growing file is followed by a
         #   worker from the start, and its detections are published in pieces of monitor_live_piece_frames frames
         #   (see MonitorProcessFrameInterface.processLiveFile). A file ends when it hasn't grown for
-        #   monitor_live_end_wait seconds and a newer file exists (or for LIVE_ALONE_FACTOR times as long
-        #   without one)
+        #   monitor_live_end_wait seconds (a file which grows again later is continued)
         self.monitor_live = False
         self.monitor_live_piece_frames = 1024
         self.monitor_live_end_wait = 30.0

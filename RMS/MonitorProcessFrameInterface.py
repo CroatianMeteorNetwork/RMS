@@ -1656,10 +1656,6 @@ LIVE_CALIBRATION_DIR = 'calibration'
 #   the results directory of the file (the same depth as the results of a whole file)
 PIECE_DIR_FORMAT = '{:s}_f{:06d}'
 
-# A live file which has a newer file next to it has ended after monitor_live_end_wait s without growth, without a
-#   newer file (e.g. the last file of the night) after this many times as long
-LIVE_ALONE_FACTOR = 10
-
 # Seconds between the looks at the size of a live file while the frames are waited for
 LIVE_POLL_INTERVAL = 1.0
 
@@ -1705,26 +1701,6 @@ def findLiveDir(output_dir, unique_id):
                                           LIVE_STATE_NAME)))
 
     return os.path.dirname(paths[-1]) if paths else None
-
-
-def newerInput(file_path):
-    """ Whether a newer input file of the same type (the next file of the recording) is next to the given file:
-        changed after it. """
-
-    try:
-        mtime = os.path.getmtime(file_path)
-        ext = os.path.splitext(file_path)[1].lower()
-        for entry in os.scandir(os.path.dirname(os.path.abspath(file_path))):
-            if isHidden(entry.name) or (entry.path == os.path.abspath(file_path)) \
-                    or (os.path.splitext(entry.name)[1].lower() != ext):
-                continue
-            if entry.stat().st_mtime > mtime:
-                return True
-
-    except OSError:
-        return False
-
-    return False
 
 
 def openLiveInput(file_path, config, chunk_frames, timeout=LIVE_OPEN_TIMEOUT):
@@ -2031,8 +2007,8 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
     """ Process a file which is still being recorded, live: the file is followed as it grows, and its detections
         are published in pieces of monitor_live_piece_frames frames (see LiveMatchedFilterRunner), each as the
         results of a whole file in its own directory (see LivePublisher), about a minute after the light of its
-        frames. The file has ended when it hasn't grown for monitor_live_end_wait seconds and a newer file is next
-        to it (or LIVE_ALONE_FACTOR times as long without one); then the last pieces are published, the calibration
+        frames. The file has ended when it hasn't grown for monitor_live_end_wait seconds (also the last file of a
+        night, without a newer file next to it); then the last pieces are published, the calibration
         is judged on the stars of the whole file (with the automatic calibration), and the results directory of the
         file gets its done flag and a summary. The processing resumes after the last published piece when it is
         started again (after a restart, or when the file grows again after its end), it never publishes a piece
@@ -2173,7 +2149,7 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
             publisher.complete(record)
 
         # Follow the file: read the frames which are written, publish the pieces which can be published, until the
-        #   file has ended (it doesn't grow, see LIVE_ALONE_FACTOR)
+        #   file has ended (it hasn't grown for monitor_live_end_wait s)
         end_wait = config.monitor_live_end_wait
         last_size, last_growth = os.path.getsize(file_path), time.time()
         while True:
@@ -2190,8 +2166,7 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
             if size != last_size:
                 last_size, last_growth = size, time.time()
             idle = time.time() - last_growth
-            if (runner.frames_end >= img_handle.availableFrames()) \
-                    and ((idle >= LIVE_ALONE_FACTOR*end_wait) or ((idle >= end_wait) and newerInput(file_path))):
+            if (runner.frames_end >= img_handle.availableFrames()) and (idle >= end_wait):
                 break
 
         # The file has ended: the rest of its frames and the last pieces
