@@ -521,3 +521,40 @@ def test_runner_state_fallback(tmp_path):
     assert mpfi.readRunnerState(results_dir, 1024) is None
     write({'runner_version': LIVE_STATE_VERSION, 'next_frame': 1024})
     assert mpfi.readRunnerState(results_dir, 1024)['next_frame'] == 1024
+
+
+def test_last_pieces_recorded_one_at_a_time(tmp_path, monkeypatch):
+    """ The pieces published at the end of a file are recorded one at a time, each with the state after it: a
+        processing which stops while it publishes them resumes with the pieces not published, none lost. """
+
+    config_path = liveConfig(tmp_path, end_wait=1.0, piece_frames=512)
+    input_dir, output_dir = tmp_path/'in', str(tmp_path/'out')
+    input_dir.mkdir()
+    path = str(input_dir/'dump_00000001_01F.vid')
+    writeFrames(path, recording(1400), mode='wb')
+
+    # The publication of the last piece fails once (the pieces from frame 512 are published at the end of the
+    #   file, as the blocks after them are not written)
+    publish = mpfi.LivePublisher.publish
+    failed = []
+
+    def failing(self, piece):
+        """ The publication of a piece, which fails once for the last one. """
+        if (piece.first_frame == 1024) and (not failed):
+            failed.append(1)
+            raise RuntimeError('stopped')
+        return publish(self, piece)
+
+    monkeypatch.setattr(mpfi.LivePublisher, 'publish', failing)
+    assert not mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+
+    # The state is that after the last published piece
+    results_dir = mpfi.findLiveDir(output_dir, 'dump_00000001_01F')
+    with open(os.path.join(results_dir, mpfi.LIVE_STATE_NAME)) as f:
+        state = json.load(f)
+    assert [p['first_frame'] for p in state['pieces']] == [0, 512]
+    assert state['next_frame'] == 1024
+
+    # Resumed, the last piece is published
+    assert mpfi.processLiveFile(path, config_path, None, output_dir, 128, unique_id='dump_00000001_01F')
+    assert sorted(pieceDirs(output_dir)) == [0, 512, 1024]

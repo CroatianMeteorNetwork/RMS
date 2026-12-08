@@ -2364,9 +2364,10 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
             if (runner.frames_end >= img_handle.availableFrames()) and (idle >= end_wait):
                 break
 
-        # The file has ended: the rest of its frames and the last pieces
+        # The file has ended: the rest of its frames and the last pieces, each published (and recorded with the running
+        #   state after it) before the next one is made
         proc_log.info("{} has not grown for {:.0f} s, it has ended".format(file_name, idle))
-        for piece in runner.finish():
+        for piece in runner.finishPieces():
             publisher.publish(piece)
         if image_saver is not None:
             image_saver.saveTrailing(runner.buffer)

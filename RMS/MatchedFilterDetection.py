@@ -7453,12 +7453,24 @@ class LiveMatchedFilterRunner(object):
 
 
     def finish(self):
-        """ The input is finished: read and search the rest of it (see finishLive, searchBlocks), publish the pieces
-            left, and update the clear-sky reference and the log of the conditions with the stars of the whole input
-            (see skyQuality).
+        """ The input is finished: publish the pieces left (see finishPieces).
 
         Return:
             [list] The pieces published (LivePiece).
+        """
+
+        return list(self.finishPieces())
+
+
+    def finishPieces(self):
+        """ The input is finished: read and search the rest of it (see finishLive, searchBlocks), publish the pieces
+            left one at a time, and at the end update the clear-sky reference and the log of the conditions with the
+            stars of the whole input (see skyQuality). A piece is given when it is published, before the next one
+            is made: the state of the runner (see runnerState) is then that after the piece, so the caller can
+            keep it with the piece, and a processing which stops before the next pieces resumes with them.
+
+        Return:
+            [generator] The pieces (LivePiece), in order.
         """
 
         # All frames of the input written whole (see finishLive)
@@ -7473,17 +7485,17 @@ class LiveMatchedFilterRunner(object):
 
         # The frames not read yet, a piece at a time as they are published, and with the last of them all blocks
         #   searched (see readStep), then the pieces left
-        pieces = []
         while True:
-            n_pieces = len(pieces)
+            published = 0
             while True:
                 piece = self.publish()
                 if piece is None:
                     break
-                pieces.append(piece)
+                published += 1
+                yield piece
             if self.frames_end < total:
                 self.addFrames(total)
-            elif len(pieces) == n_pieces:
+            elif published == 0:
                 break
 
         # The sky reference and the log of the conditions, once with the stars of the whole input (of the frames
@@ -7491,8 +7503,6 @@ class LiveMatchedFilterRunner(object):
         if (self.detector is not None) and self.star_list:
             skyQuality(self.buffer, self.config, self.star_list, self.platepar, reference_dir=self.reference_dir,
                        input_name=self.input_name, frame_range=(self.origin, total))
-
-        return pieces
 
 
 
