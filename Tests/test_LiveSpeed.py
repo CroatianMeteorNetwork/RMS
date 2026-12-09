@@ -4,8 +4,8 @@ a background thread (LiveReadahead, which the reads take from memory, with frame
 as usual, only frames written whole, a jump when the reads go elsewhere, and the reads of the file itself after an
 error of the thread), and the stars of the chunks of the frames in memory extracted by worker processes
 (ChunkStarsPool, with the stars, their order, the names of the chunks and the calls of the chunk callback those of
-the extraction of one chunk after the other, and workers which end with the pool and when the process which
-started them is gone).
+the extraction of one chunk after the other, a chunk extracted by the caller when a worker dies, and workers which
+end with the pool and when the process which started them is gone).
 """
 
 import multiprocessing
@@ -271,13 +271,15 @@ def test_star_pool_as_one_chunk_after_the_other(starVid):
     (serial, serial_calls, serial_position, _), (pooled, pooled_calls, pooled_position, after) = results
 
     # The same stars of the same chunks, in order, under the same names (from the callback, or from the time of
-    #   the chunk), without the chunk which is too bright
+    #   the chunk), without the chunk which is too bright (scipy's least squares fit doesn't repeat every fit to
+    #   the last bit, also in one process, so the stars are compared to 1e-6)
     assert len(serial) == 5
     assert [entry[0] for entry in pooled] == [entry[0] for entry in serial]
     assert serial[3][0].startswith('FF_XX0001_') and ('chunk' not in serial[3][0])
     assert all(len(entry[1]) > 10 for entry in serial)
     for a, b in zip(serial, pooled):
-        assert np.array_equal(np.array(a[1], dtype=np.float64), np.array(b[1], dtype=np.float64))
+        assert np.allclose(np.array(a[1], dtype=np.float64), np.array(b[1], dtype=np.float64), rtol=1e-6,
+                           atol=1e-6)
 
     # The callback is called for every chunk, in order, with the same images and times
     assert [c[:2] for c in pooled_calls] == [c[:2] for c in serial_calls] == [(32*k, 32) for k in range(6)]
@@ -302,6 +304,43 @@ def test_star_pool_workers_end_with_the_pool(starVid):
     pool.close()
     assert pool.pool is None
     assert all(waitFor(lambda: gone(pid), timeout=5) for pid in pids)
+
+
+_WORK = es._chunkStarsWork
+
+
+def _workOrDie(index, n):
+    """ The work of a worker of the star extraction, which dies at the chunk at frame 32 of the frames in memory. """
+
+    if index == 32:
+        os._exit(1)
+
+    return _WORK(index, n)
+
+
+def test_star_pool_worker_dies(starVid, monkeypatch):
+    path, config = starVid
+    monkeypatch.setattr(es, 'CHUNK_STARS_TIMEOUT', 3.0)
+    handle = InputTypeUWOVid(path, config, detection=True, chunk_frames=32)
+
+    # The stars one chunk after the other
+    buffer = SegmentBuffer(handle, 200)
+    buffer.load(0, 192)
+    serial = extractStarsImgHandle(buffer, config=config, chunk_range=(0, 6))
+
+    # A worker dies at the second chunk: the chunk is extracted by the process which waits for it, with the same
+    #   stars (to 1e-6, see test_star_pool_as_one_chunk_after_the_other), and the pool is marked as failed
+    monkeypatch.setattr(es, '_chunkStarsWork', _workOrDie)
+    buffer = SegmentBuffer(handle, 200, shared=True)
+    buffer.load(0, 192)
+    pool = ChunkStarsPool(buffer, config, 2)
+    pooled = pool.submit(0, 6).result()
+    assert pool.failed
+    pool.close()
+    assert [entry[0] for entry in pooled] == [entry[0] for entry in serial]
+    for a, b in zip(serial, pooled):
+        assert np.allclose(np.array(a[1], dtype=np.float64), np.array(b[1], dtype=np.float64), rtol=1e-6,
+                           atol=1e-6)
 
 
 def _startPoolAndDie(path, config, queue):

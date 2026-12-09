@@ -7091,6 +7091,15 @@ class LiveMatchedFilterRunner(object):
         self.pending_stars = []
         self.timing['stars'] += time() - t1
 
+        # Workers which failed to give the stars of a chunk (it was extracted here) are not used any more, the
+        #   stars are extracted in the runner from now on
+        if (self.star_pool is not None) and self.star_pool.failed:
+            log.warning('The workers of the star extraction are stopped, the stars are extracted one chunk after '
+                        'the other')
+            self.star_pool.close()
+            self.star_pool = None
+            self.star_workers = 0
+
 
     def close(self):
         """ Stop the readahead of the frames and the workers of the star extraction (the frames in memory are kept,

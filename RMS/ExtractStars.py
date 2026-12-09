@@ -712,6 +712,10 @@ _CHUNK_STARS_STATE = None
 # Seconds between the checks of a worker of the star extraction that the process which started it is there
 CHUNK_STARS_PARENT_CHECK = 2.0
 
+# Longest wait for the stars of a chunk from a worker (s, a chunk takes about a second): a worker which died (e.g.
+#   killed when the memory ran out) never gives them, the chunk is then made by the process which waits for it
+CHUNK_STARS_TIMEOUT = 120.0
+
 
 def _chunkStarsInit(state):
     """ Start a worker of the star extraction of the chunks in memory (see ChunkStarsPool): keep its state, let
@@ -811,10 +815,22 @@ class PendingChunkStars(object):
             if isinstance(job, tuple):
                 ff, status = job
             else:
-                maxpixel, avepixel, stdpixel, maxframe, nframes, dtype, status = job.get()
-                ff = FFMimickInterface(maxpixel.shape[0], maxpixel.shape[1], dtype, res_size=1)
-                ff.maxpixel, ff.avepixel, ff.stdpixel, ff.maxframe = maxpixel, avepixel, stdpixel, maxframe
-                ff.nframes, ff.dtype, ff.successful = nframes, dtype, True
+                try:
+                    maxpixel, avepixel, stdpixel, maxframe, nframes, dtype, status = job.get(
+                        timeout=CHUNK_STARS_TIMEOUT)
+                    ff = FFMimickInterface(maxpixel.shape[0], maxpixel.shape[1], dtype, res_size=1)
+                    ff.maxpixel, ff.avepixel, ff.stdpixel, ff.maxframe = maxpixel, avepixel, stdpixel, maxframe
+                    ff.nframes, ff.dtype, ff.successful = nframes, dtype, True
+
+                # A worker which doesn't give the stars (it died): the chunk is made here, from the frames which
+                #   are still in memory, and the pool is not used any more (see failed)
+                except multiprocessing.TimeoutError:
+                    log.warning('The stars of chunk {:d} did not come from the workers of the star extraction in '
+                                '{:.0f} s, the chunk is extracted here'.format(chunk_no, CHUNK_STARS_TIMEOUT))
+                    pool.failed = True
+                    ff = buffer.loadChunk(first_frame=first_frame, read_nframes=n)
+                    status = chunkStars(ff.avepixel, config, settings, dark=pool.dark,
+                                        flat_struct=pool.flat_struct, mask=pool.mask)
 
             # The chunk is the current one, as when it is loaded (see SegmentBuffer.loadChunk)
             buffer.current_frame_chunk = chunk_no
@@ -874,7 +890,9 @@ class ChunkStarsPool(object):
         self.settings, self.mask, self.dark, self.flat_struct = chunkSettings(buffer, config, settings, mask=mask,
                                                                               dark=dark, flat_struct=flat_struct)
 
-        # The workers, forked with the state they work with
+        # The workers, forked with the state they work with, and whether one of them failed to give the stars of a
+        #   chunk (see PendingChunkStars.result)
+        self.failed = False
         state = {'buffer': buffer, 'config': config, 'settings': self.settings, 'mask': self.mask,
                  'dark': self.dark, 'flat_struct': self.flat_struct, 'parent_pid': os.getpid()}
         self.pool = multiprocessing.get_context('fork').Pool(int(workers), initializer=_chunkStarsInit,
