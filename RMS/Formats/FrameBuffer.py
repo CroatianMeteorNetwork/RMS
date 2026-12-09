@@ -9,6 +9,7 @@ again. The frame numbers are those of the whole input.
 from __future__ import print_function, division, absolute_import
 
 import datetime
+import mmap
 
 import numpy as np
 
@@ -153,18 +154,52 @@ def segmentRanges(total_frames, segment_frames, overlap, unit, minimum=0):
     return ranges
 
 
+def chunkImages(frames, img_handle):
+    """ The maximum, average and the other images of a chunk of frames, as the input makes them (see
+        InputTypeUWOVid.loadChunk): the type of the images is set from the first frame.
+
+    Arguments:
+        frames: [iterable] The frames of the chunk, in order (each is added before the next one is taken).
+        img_handle: [FrameInterface] The input of the frames, for the type of the images and the configuration.
+
+    Return:
+        [FFMimickInterface] The images of the chunk.
+    """
+
+    ff = None
+    for i, frame in enumerate(frames):
+        if ff is None:
+            ff = FFMimickInterface(frame.shape[0], frame.shape[1], img_handle.getTargetDtype(),
+                                   res_size=img_handle.config.background_reservoir_size,
+                                   median_threads=img_handle.config.median_threads)
+        ff.addFrame(frame.astype(np.uint16))
+        if i == 0:
+            ff.dtype = img_handle.getTargetDtype(frame)
+
+    # The finished images
+    ff.finish()
+
+    return ff
+
+
 class SegmentBuffer(object):
-    def __init__(self, img_handle, capacity):
+    def __init__(self, img_handle, capacity, shared=False):
         """ Frames of a segment of an input in memory, in place of the frame interface of the input for them.
             Frames outside the segment are read from the input.
 
         Arguments:
             img_handle: [FrameInterface] Frame interface of the input (detection=True).
             capacity: [int] Largest number of frames of a segment.
+
+        Keyword arguments:
+            shared: [bool] Keep the frames in memory shared with the processes forked after the first frames are
+                read (e.g. the workers of the star extraction, see ExtractStars.ChunkStarsPool), which see the
+                frames as they are changed. False by default.
         """
 
         self.img_handle = img_handle
         self.capacity = capacity
+        self.shared = shared
 
         # The frames in memory (allocated with the first segment, when their type is known), their times, and
         #   the range of the input they are
@@ -251,7 +286,14 @@ class SegmentBuffer(object):
         """
 
         if self.frames is None:
-            self.frames = np.empty((self.capacity,) + frame.shape, dtype=frame.dtype)
+
+            # Memory shared with the processes forked from now on (an anonymous shared mapping), or private
+            shape = (self.capacity,) + frame.shape
+            if self.shared:
+                self.shared_memory = mmap.mmap(-1, int(np.prod(shape))*frame.dtype.itemsize)
+                self.frames = np.frombuffer(self.shared_memory, dtype=frame.dtype).reshape(shape)
+            else:
+                self.frames = np.empty(shape, dtype=frame.dtype)
         self.frames[index] = frame
         self.times.append(frame_time)
 
@@ -333,26 +375,49 @@ class SegmentBuffer(object):
         n = chunk_frames if (read_nframes is None) else read_nframes
         n = max(min(n, self.img_handle.total_frames - first_frame), 0)
 
-        # The images of the chunk are made from its frames as the input makes them: the type of the images is
-        #   set from the first frame, and the time of every frame is kept (as UNIX time)
-        ff = None
+        # The frames of the chunk, one at a time, with the time of every frame kept (as UNIX time)
         self.frame_chunk_unix_times = []
-        for i in range(n):
-            self.setFrame(first_frame + i)
-            frame = self.loadFrame()
-            if ff is None:
-                ff = FFMimickInterface(frame.shape[0], frame.shape[1], self.img_handle.getTargetDtype(),
-                                       res_size=self.img_handle.config.background_reservoir_size,
-                                       median_threads=self.img_handle.config.median_threads)
-            ff.addFrame(frame.astype(np.uint16))
-            if i == 0:
-                ff.dtype = self.img_handle.getTargetDtype(frame)
-            t = self.current_frame_time
-            self.frame_chunk_unix_times.append((t - datetime.datetime(1970, 1, 1, tzinfo=t.tzinfo)).total_seconds())
 
-        # The finished images are the current chunk
-        ff.finish()
+        def chunkFrames():
+            for i in range(n):
+                self.setFrame(first_frame + i)
+                frame = self.loadFrame()
+                t = self.current_frame_time
+                self.frame_chunk_unix_times.append((t - datetime.datetime(1970, 1, 1,
+                                                                          tzinfo=t.tzinfo)).total_seconds())
+                yield frame
+
+        # The images of the chunk are made from its frames as the input makes them, and are the current chunk
+        ff = chunkImages(chunkFrames(), self.img_handle)
         self.current_fr_chunk_size = n
         self.ff = ff
 
         return ff
+
+
+    def chunkLoaded(self, first_frame, n, ff=None):
+        """ Make a chunk of the segment the current one, as loadChunk leaves it: its last frame is the current
+            frame, with the times of its frames (as UNIX time) and its size (e.g. for a chunk whose images were
+            made elsewhere, see ExtractStars.ChunkStarsPool).
+
+        Arguments:
+            first_frame: [int] First frame of the chunk.
+            n: [int] Number of frames of the chunk.
+
+        Keyword arguments:
+            ff: [FFMimickInterface] The images of the chunk, which are the current chunk. None by default (not
+                changed).
+        """
+
+        self.frame_chunk_unix_times = []
+        for i in range(n):
+            self.setFrame(first_frame + i)
+            if self.first <= self.current_frame < self.end:
+                self.current_frame_time = self.times[self.current_frame - self.first]
+            else:
+                self.current_frame_time = self.img_handle.currentFrameTime(frame_no=self.current_frame, dt_obj=True)
+            t = self.current_frame_time
+            self.frame_chunk_unix_times.append((t - datetime.datetime(1970, 1, 1, tzinfo=t.tzinfo)).total_seconds())
+        self.current_fr_chunk_size = n
+        if ff is not None:
+            self.ff = ff

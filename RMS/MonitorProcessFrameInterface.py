@@ -2493,7 +2493,7 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
 
     finally:
 
-        # The readahead of the frames stops with the processing
+        # The readahead of the frames and the workers of the star extraction stop with the processing
         if runner is not None:
             runner.close()
 
