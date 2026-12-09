@@ -6678,6 +6678,10 @@ LIVE_SKY_LAG_BLOCKS = 1
 #   removePersistent), which an input still being written doesn't have yet
 LIVE_INPUT_SECONDS = 600.0
 
+# The frames of an input which is still being written are read ahead of the runner, in the background (see
+#   InputTypeUWOVid.startReadahead): a piece and this many blocks more (0 for no readahead)
+LIVE_READAHEAD_BLOCKS = 1
+
 
 def copyBackground(bg):
     """ A copy of a block background whose median and noise can be changed in place (see maskObjects) without
@@ -6879,6 +6883,11 @@ class LiveMatchedFilterRunner(object):
         # Processing time of the steps since the last piece (s)
         self.timing = collections.defaultdict(float)
 
+        # The frames of a piece (and a few blocks) are read ahead of the reads, from the first frame read on
+        if (LIVE_READAHEAD_BLOCKS > 0) and hasattr(img_handle, 'startReadahead'):
+            img_handle.startReadahead(self.piece_frames + LIVE_READAHEAD_BLOCKS*self.n_block,
+                                      first_frame=self.frames_end)
+
 
     def windowFirst(self):
         """ The first frame which the next piece needs: of the first block measured with it. """
@@ -7015,6 +7024,14 @@ class LiveMatchedFilterRunner(object):
         # The first sky quality, for the search of the first blocks
         if self.sky_chunks is None:
             self.updateSky()
+
+
+    def close(self):
+        """ Stop the readahead of the frames (the frames in memory are kept). Called at the end of the input (see
+            finishPieces), and by the caller when it stops early. """
+
+        if hasattr(self.img_handle, 'stopReadahead'):
+            self.img_handle.stopReadahead()
 
 
     def updateSky(self, end=None):
@@ -7513,6 +7530,9 @@ class LiveMatchedFilterRunner(object):
         if (self.detector is not None) and self.star_list:
             skyQuality(self.buffer, self.config, self.star_list, self.platepar, reference_dir=self.reference_dir,
                        input_name=self.input_name, frame_range=(self.origin, total))
+
+        # The readahead is not needed any more
+        self.close()
 
 
 

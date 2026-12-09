@@ -7,7 +7,9 @@ import os
 import sys
 import copy
 import datetime
+import threading
 import time
+import weakref
 from collections import OrderedDict
 
 
@@ -30,6 +32,9 @@ from RMS.Formats.FFfile import getMiddleTimeFF, selectFFFrames
 from RMS.Formats.FRbin import read as readFR, validFRName
 from RMS.Formats.Vid import readFrame as readVidFrame
 from RMS.Formats.Vid import readFrames as readVidFrames
+from RMS.Formats.Vid import readFramesInto as readVidFramesInto
+from RMS.Formats.Vid import readPart as readVidPart
+from RMS.Formats.Vid import splitFrames as splitVidFrames
 from RMS.Formats.Vid import dropFromPageCache
 from RMS.Formats.Vid import HEADER_DTYPE as VID_HEADER_DTYPE
 from RMS.Formats.Vid import setHeader as setVidHeader
@@ -145,6 +150,194 @@ LIVE_GAP_CHECK_FRAMES = 4
 class LiveFrameError(IOError):
     """ A frame of a file which is still being written can't be read: it is not written yet, or its header doesn't
         follow the frames before it after repeated reads. """
+
+
+# The readahead of a growing file (see LiveReadahead): frames read at once (16 frames of 512x512 px are 8 MB), and the
+#   time between its looks at the size of the file once it has read all frames written so far, or while it holds as
+#   many frames as it can (s)
+LIVE_READAHEAD_FRAMES = 16
+LIVE_READAHEAD_POLL = 0.25
+
+
+class LiveReadahead(object):
+    def __init__(self, path, seqlen, capacity, first_frame=0, margin_frames=LIVE_MARGIN_FRAMES, finished=False,
+                 read_frames=LIVE_READAHEAD_FRAMES, poll=LIVE_READAHEAD_POLL):
+        """ Reads the frames of a .vid file which is still being written ahead of its reader, in a background
+            thread, into memory, so the reader takes them from there (see take) instead of waiting for the file
+            (e.g. on the network file system of the recorder, where reading the frames of a piece takes seconds,
+            which the thread spreads over the time the frames are written). The frames are read whole only (as the
+            reader reads them, see InputTypeUWOVid.availableFrames), as they are written, at most capacity frames
+            ahead of the last frame taken. They are not left in the page cache for the reader: a network file system
+            drops the cached pages of a file which another machine changes when it sees the change.
+            The thread opens the file itself, never writes to it, closes it when it stops (see stop, also when the
+            reader is gone), and stops at the first error (logged once): the reader then reads all frames itself.
+
+        Arguments:
+            path: [str] Path to the .vid file.
+            seqlen: [int] Size of one frame in bytes.
+            capacity: [int] Most frames held.
+
+        Keyword arguments:
+            first_frame: [int] The first frame to read. 0 by default.
+            margin_frames: [int] A frame is read when its end is at least this many frames below the size of the
+                file (until the file is finished, see finish). LIVE_MARGIN_FRAMES by default.
+            finished: [bool] The file is finished already (all its whole frames are read). False by default.
+            read_frames: [int] Frames read at once. LIVE_READAHEAD_FRAMES by default.
+            poll: [float] Time between the looks at the size of the file (s). LIVE_READAHEAD_POLL by default.
+        """
+
+        # The file, its frames, and how far ahead they are read
+        self.path = path
+        self.seqlen = int(seqlen)
+        self.capacity = max(int(capacity), 1)
+        self.margin_frames = int(margin_frames)
+        self.finished = bool(finished)
+        self.read_frames = max(int(read_frames), 1)
+        self.poll = poll
+
+        # The frames held, in a ring (frame f in row f % capacity), from start to end, and the generation of the
+        #   range, which changes when the reader jumps to other frames (a read of the thread for the range before
+        #   is then dropped)
+        self.ring = np.empty((self.capacity, self.seqlen//2), dtype=np.uint16)
+        self.start = self.end = int(first_frame)
+        self.generation = 0
+
+        # The frames read by the thread and taken by the reader, and the error which stopped the thread
+        self.frames_read = 0
+        self.frames_taken = 0
+        self.error = None
+
+        # The thread, which stops when it is told to (or at its first error)
+        self.stopped = False
+        self.cond = threading.Condition()
+        self.thread = threading.Thread(target=self.run, name='vid-readahead', daemon=True)
+        self.thread.start()
+
+
+    def writtenFrames(self):
+        """ The frames written whole so far: those whose end is at least margin_frames below the size of the file
+            (all whole frames once it is finished), as the reader counts them (see InputTypeUWOVid.availableFrames).
+        """
+
+        whole = os.stat(self.path).st_size//self.seqlen
+
+        return whole if self.finished else whole - self.margin_frames
+
+
+    def run(self):
+        """ The thread: read the next frames into the ring as they are written, while there is room for them. """
+
+        fd = None
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+            while True:
+
+                # The next frame to read and the room for frames, in this generation of the range
+                with self.cond:
+                    if self.stopped:
+                        break
+                    generation, frame = self.generation, self.end
+                    room = self.start + self.capacity - self.end
+
+                # As many frames as are written and fit, up to the end of the ring (the rest wraps to its beginning
+                #   in the next read); none: wait for the file to grow or the reader to take frames
+                n = min(self.read_frames, room, self.writtenFrames() - frame, self.capacity - frame%self.capacity)
+                if n <= 0:
+                    with self.cond:
+                        if (not self.stopped) and (generation == self.generation):
+                            self.cond.wait(self.poll)
+                    continue
+
+                # The frames are read straight into their rows, which the reader doesn't take from until they are
+                #   in the range, and are kept if the range didn't jump meanwhile
+                slot = frame%self.capacity
+                n_read = readVidPart(fd, memoryview(self.ring[slot:slot + n]).cast('B'), frame*self.seqlen)
+                n_read //= self.seqlen
+                with self.cond:
+                    if (generation == self.generation) and (frame == self.end):
+                        self.end += n_read
+                        self.frames_read += n_read
+
+                # Fewer frames than the size promised (e.g. the file was cut): wait before reading again
+                if n_read < n:
+                    time.sleep(self.poll)
+
+        except Exception as e:
+            self.error = repr(e)
+            log.warning('The readahead of {:s} stopped, its frames are read directly: {:s}'.format(
+                os.path.basename(self.path), self.error))
+
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+            # The frames are not needed any more
+            with self.cond:
+                self.stopped = True
+                self.ring = None
+                self.start = self.end
+
+
+    def take(self, first_frame, out):
+        """ Copy the frames held from first_frame on into out, as many as there are (consecutive). The frames before
+            the end of out are not held any more, the thread reads on after them; a read elsewhere (before the frames
+            held or after them) makes the thread jump there.
+
+        Arguments:
+            first_frame: [int] The first frame to take.
+            out: [ndarray] Where the frames go, one frame of seqlen bytes per row (uint16).
+
+        Return:
+            [int] The number of frames copied into the first rows of out (0 if the first frame is not held).
+        """
+
+        first_frame = int(first_frame)
+        with self.cond:
+            n = 0
+            if (self.ring is not None) and (self.start <= first_frame < self.end):
+
+                # The frames, in at most two parts (the ring wraps around)
+                n = min(len(out), self.end - first_frame)
+                i = 0
+                while i < n:
+                    slot = (first_frame + i)%self.capacity
+                    m = min(n - i, self.capacity - slot)
+                    out[i:i + m] = self.ring[slot:slot + m]
+                    i += m
+                self.frames_taken += n
+
+            # The frames after the read are held from now on: those held are kept, otherwise the thread jumps to
+            #   them (a read of frames before the range doesn't change it)
+            end = first_frame + len(out)
+            if self.start <= end <= self.end:
+                self.start = end
+            elif end > self.end:
+                self.start = self.end = end
+                self.generation += 1
+            self.cond.notify_all()
+
+        return n
+
+
+    def finish(self):
+        """ The file is finished: all its whole frames are read. """
+
+        self.finished = True
+
+
+    def stop(self, timeout=None):
+        """ Stop the thread (it closes the file and drops the frames held).
+
+        Keyword arguments:
+            timeout: [float] Longest wait for the thread to stop (s), e.g. while a read of a network file system
+                hangs. None by default (it is not waited for).
+        """
+
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
+        if timeout is not None:
+            self.thread.join(timeout)
 
 
 def getCacheID(first_frame, size):
@@ -1469,9 +1662,41 @@ class InputTypeUWOVid(InputType):
         """ The file is finished (the recorder has stopped writing it): all its whole frames can be read, and the
             model of the timestamps is built from all of them, as for a finished file. """
 
+        # All whole frames are read, also by the readahead
         self.live_finished = True
+        if self.readahead is not None:
+            self.readahead.finish()
         self.availableFrames()
         self.refreshTimeModel()
+
+
+    def startReadahead(self, capacity, first_frame=0):
+        """ Read the frames of a file which is still being written ahead of the reads, in the background (see
+            LiveReadahead): the reads of the frames from first_frame on take them from memory. Only for a growing
+            file (live), once.
+
+        Arguments:
+            capacity: [int] Most frames read ahead.
+
+        Keyword arguments:
+            first_frame: [int] The first frame which will be read. 0 by default.
+        """
+
+        if (not self.live) or (self.readahead is not None) or (capacity <= 0):
+            return
+
+        # The thread stops with the reader, also when the reader is dropped without stopReadahead
+        self.readahead = LiveReadahead(self.vid_path, self.vid_seqlen, capacity, first_frame=first_frame,
+                                       margin_frames=self.live_margin_frames, finished=self.live_finished)
+        weakref.finalize(self, self.readahead.stop)
+
+
+    def stopReadahead(self):
+        """ Stop reading the frames ahead (see startReadahead), the next reads read the file. """
+
+        if self.readahead is not None:
+            self.readahead.stop()
+            self.readahead = None
 
 
     def refreshTimeModel(self):
@@ -1569,10 +1794,8 @@ class InputTypeUWOVid(InputType):
         n_frames = min(n_frames, available - first_frame)
 
         # Read, and read again what doesn't follow the frames before it
-        for _ in range(self.live_read_tries):
-            self.vid_file.seek(first_frame*seqlen)
-            headers, raw_frames = readVidFrames(self.vid_file, seqlen, n_frames,
-                                                shape=(self.vidinfo.ht, self.vidinfo.wid))
+        for attempt in range(self.live_read_tries):
+            headers, raw_frames = self.readLiveBlock(first_frame, n_frames, readahead=(attempt == 0))
             problem = self.liveFrameProblem(first_frame, headers, n_frames)
             if problem is None:
                 break
@@ -1590,6 +1813,35 @@ class InputTypeUWOVid(InputType):
             self.vid_counters[first_frame + k] = int(headers['seq'][k])
 
         return headers, raw_frames
+
+
+    def readLiveBlock(self, first_frame, n_frames, readahead=True):
+        """ Read consecutive frames of a growing file as they are in it: those read ahead (see startReadahead),
+            the rest from the file (see Vid.readFrames).
+
+        Arguments:
+            first_frame: [int] First frame to read.
+            n_frames: [int] Number of frames to read.
+
+        Keyword arguments:
+            readahead: [bool] Take the frames read ahead (otherwise all are read from the file, e.g. again after a
+                frame which was not whole). True by default.
+
+        Return:
+            headers, frames: [ndarray] As Vid.readFrames, fewer frames at the end of the file.
+        """
+
+        seqlen = self.vidinfo.seqlen
+
+        # The frames read ahead, then the others from the file, in one array as one read of the file gives them
+        raw = np.empty((n_frames, seqlen//2), dtype=np.uint16)
+        n = 0
+        if readahead and (self.readahead is not None):
+            n = self.readahead.take(first_frame, raw)
+        self.vid_file.seek((first_frame + n)*seqlen)
+        n += readVidFramesInto(self.vid_file, seqlen, raw[n:])
+
+        return splitVidFrames(raw[:n], shape=(self.vidinfo.ht, self.vidinfo.wid))
 
 
     def liveFrameProblem(self, first_frame, headers, n_frames):
@@ -1687,6 +1939,9 @@ class InputTypeUWOVid(InputType):
         self.live_margin_frames = int(live_margin_frames)
         self.live_read_tries = max(int(live_read_tries), 1)
         self.vid_counters = {}
+
+        # The frames read ahead of the reads of a growing file, in the background (see startReadahead)
+        self.readahead = None
 
         # Separate directory path and file name
         self.vid_path = file_path
