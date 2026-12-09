@@ -699,6 +699,27 @@ def test_daily_limit(tmp_path, caplog):
     fr.processWindows(state, STATION, frames_dir, old_outbox, "upload", handled + fr.LIMIT_PERIOD_S + 60)
     assert [int(w["start"]) for w in state.data["windows"].values()] == [int(late[2][0])]
 
+    # A file handed over only on a retry a day after it was packed counts from the retry, and waits while the
+    #   limit is full
+    state = fr.State(str(tmp_path/"retry"/"state.json"))
+    retry_outbox = str(tmp_path/"retry"/"outbox")
+    fr.updateWindows(state, schedule([spans[0], spans[1]]), t0 - 60)
+    fr.processWindows(state, STATION, frames_dir, retry_outbox, "upload", spans[1][1] + 60, upload=lambda p: False)
+    assert sorted(w["status"] for w in state.data["windows"].values()) == ["upload_failed", "upload_failed"]
+    retried = late[2][1] + 60
+    assert retried - (spans[1][1] + 60) > fr.LIMIT_PERIOD_S
+    fr.updateWindows(state, schedule([late[2]]), late[2][0] - 60)
+    fr.processWindows(state, STATION, frames_dir, retry_outbox, "upload", retried, upload=lambda p: True)
+    windows = sorted(state.data["windows"].values(), key=lambda w: w["start"])
+    assert [w["status"] for w in windows] == ["handed_over", "handed_over", "over_limit"]
+    assert windows[0]["handled_at"] == retried and windows[1]["handled_at"] == retried
+
+    # While the limit is full a failed hand-over waits
+    windows[0]["n_frames"] = 900
+    windows[1]["status"] = "upload_failed"
+    fr.processWindows(state, STATION, frames_dir, retry_outbox, "upload", retried + 60, upload=lambda p: True)
+    assert windows[1]["status"] == "upload_failed"
+
     # The dry run counts the same way
     state = fr.State(str(tmp_path/"dry"/"state.json"))
     fr.updateWindows(state, schedule(spans[:3]), t0 - 60)

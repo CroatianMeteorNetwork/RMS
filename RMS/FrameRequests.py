@@ -643,6 +643,12 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
     handled = 0
     windows = state.data["windows"]
 
+    # Frames counted towards the limit: those of the other windows handled in the last LIMIT_PERIOD_S (by when they
+    #   were handled, not when the windows were, so that catching up after a restart cannot go over)
+    def sentBefore(w):
+        return sum(v.get("n_frames", 0) for v in windows.values() if (v is not w)
+            and (v.get("status") in LIMIT_STATUSES) and (v.get("handled_at", v["end"]) > now - LIMIT_PERIOD_S))
+
     for key in sorted(windows, key=lambda k: windows[k].get("start", 0)):
 
         w = windows[key]
@@ -650,12 +656,15 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
 
         try:
 
-            # A packed file which could not be handed over to the upload is tried again
+            # A packed file which could not be handed over to the upload is tried again, within the limit (its
+            #   frames count from when it is handed over)
             if (w.get("status") == "upload_failed") and (mode == "upload") and (upload is not None):
 
                 path = os.path.join(outbox, w.get("file", ""))
-                if os.path.isfile(path) and upload(path):
+                if (sentBefore(w) + w.get("n_frames", 0) <= MAX_FRAMES_PER_DAY) and os.path.isfile(path) \
+                        and upload(path):
                     w["status"] = "handed_over"
+                    w["handled_at"] = now
                     log.info("Requested window {:s}: {:s} put up for upload".format(window_str, path))
                     handled += 1
 
@@ -677,10 +686,7 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
             if (not flush) and (not complete) and (not later) and (now < w["end"] + settle_s):
                 continue
 
-            # Frames counted towards the limit: those of the windows handled in the last LIMIT_PERIOD_S (by when
-            #   they were handled, not when the windows were, so that catching up after a restart cannot go over)
-            sent = sum(v.get("n_frames", 0) for v in windows.values() if (v.get("status") in LIMIT_STATUSES)
-                and (v.get("handled_at", v["end"]) > now - LIMIT_PERIOD_S))
+            sent = sentBefore(w)
 
             # A window without frames (capture off, disk problem) is marked and not uploaded
             if not frames:
