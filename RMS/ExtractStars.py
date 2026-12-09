@@ -23,6 +23,7 @@ import sys
 import os
 import argparse
 import multiprocessing
+import multiprocessing.connection
 import signal
 import threading
 
@@ -712,15 +713,19 @@ _CHUNK_STARS_STATE = None
 # Seconds between the checks of a worker of the star extraction that the process which started it is there
 CHUNK_STARS_PARENT_CHECK = 2.0
 
-# Longest wait for the stars of a chunk from a worker (s, a chunk takes about a second): a worker which died (e.g.
-#   killed when the memory ran out) never gives them, the chunk is then made by the process which waits for it
+# Longest wait for the stars of the chunks of a collection from the workers (s, a chunk takes about a second): a
+#   worker which hangs never gives them, the chunks are then made by the process which waits for them (a worker
+#   which dies is seen right away)
 CHUNK_STARS_TIMEOUT = 120.0
+
+# Seconds between the looks of the reader of the results of the workers at whether the pool is closed
+CHUNK_STARS_POLL = 0.5
 
 
 def _chunkStarsInit(state):
     """ Start a worker of the star extraction of the chunks in memory (see ChunkStarsPool): keep its state, let
-        SIGTERM end it right away (the pool is stopped with it) and SIGINT to its parent, and end it when the
-        process which started it is gone (e.g. killed), so it is never left behind.
+        SIGTERM end it right away and SIGINT to its parent, and end it when the process which started it is gone
+        (e.g. killed), so it is never left behind.
 
     Arguments:
         state: [dict] The frames in memory and the settings of the extraction, inherited (not copied) as the
@@ -775,6 +780,38 @@ def _chunkStarsWork(index, n):
     return ff.maxpixel, ff.avepixel, ff.stdpixel, ff.maxframe, ff.nframes, ff.dtype, status
 
 
+def _chunkStarsLoop(tasks, results, state):
+    """ A worker of the star extraction (see ChunkStarsPool): the chunks come on its own pipe, one after the other,
+        and their stars go back on its own pipe, until the pipe closes. Nothing is shared with the other workers,
+        so a worker which dies leaves nothing behind which blocks them or the pool.
+
+    Arguments:
+        tasks: [Connection] The chunks, (task number, place of the first frame in memory, number of frames).
+        results: [Connection] The results, (task number, success, the result of _chunkStarsWork or the error).
+        state: [dict] The state of the worker (see _chunkStarsInit).
+    """
+
+    _chunkStarsInit(state)
+
+    while True:
+
+        # The next chunk, none once the pipe closes
+        try:
+            task = tasks.recv()
+        except (EOFError, OSError):
+            break
+        if task is None:
+            break
+
+        # Its stars, or the error, back to the pool
+        task_id, index, n = task
+        try:
+            out = (task_id, True, _chunkStarsWork(index, n))
+        except Exception as e:
+            out = (task_id, False, repr(e))
+        results.send(out)
+
+
 class PendingChunkStars(object):
     def __init__(self, pool, first_chunk, end_chunk, jobs, chunk_callback):
         """ The stars of chunks which a ChunkStarsPool extracts (see ChunkStarsPool.submit), collected in order
@@ -783,8 +820,8 @@ class PendingChunkStars(object):
         Arguments:
             pool: [ChunkStarsPool] The pool.
             first_chunk, end_chunk: [int] The chunks.
-            jobs: [list] For every chunk, (first frame, number of frames, the result of the worker or (images,
-                stars) made in this process).
+            jobs: [list] For every chunk, (first frame, number of frames, the number of its task in the pool or
+                (images, stars) made in this process).
             chunk_callback: [callable] Called for every chunk with its images (see extractStarsImgHandle).
         """
 
@@ -797,7 +834,9 @@ class PendingChunkStars(object):
     def result(self):
         """ The stars of the chunks, as extractStarsImgHandle gives them: every chunk is made the current one of the
             segment in memory (as it is when the chunks are extracted one after the other), given to the callback
-            with its images, and named; the current frame and chunk of the segment are kept.
+            with its images, and named; the current frame and chunk of the segment are kept. If the workers fail
+            (one died, gave an error, or the stars didn't come within CHUNK_STARS_TIMEOUT), the chunks which they
+            didn't give are made here, from the frames which are still in memory, and the pool is marked failed.
 
         Return:
             [list] The stars of the chunks in the CALSTARS format (see extractStarsImgHandle).
@@ -807,30 +846,31 @@ class PendingChunkStars(object):
         buffer, config, settings = pool.buffer, pool.config, pool.settings
         position = (buffer.current_frame, buffer.current_frame_chunk)
 
+        # One deadline for all chunks of the collection
+        deadline = time.time() + CHUNK_STARS_TIMEOUT
+
         star_list = []
         for chunk_no, (first_frame, n, job) in zip(range(self.first_chunk, self.end_chunk), self.jobs):
 
-            # The images and the stars of the chunk, made here (a chunk not all in memory) or by a worker (its
+            # The images and the stars of the chunk made here (a chunk not all in memory), or from a worker (its
             #   images in an FF structure as they are made here)
+            ff = None
             if isinstance(job, tuple):
                 ff, status = job
             else:
-                try:
-                    maxpixel, avepixel, stdpixel, maxframe, nframes, dtype, status = job.get(
-                        timeout=CHUNK_STARS_TIMEOUT)
+                result = pool.wait(job, deadline)
+                if result is not None:
+                    maxpixel, avepixel, stdpixel, maxframe, nframes, dtype, status = result
                     ff = FFMimickInterface(maxpixel.shape[0], maxpixel.shape[1], dtype, res_size=1)
                     ff.maxpixel, ff.avepixel, ff.stdpixel, ff.maxframe = maxpixel, avepixel, stdpixel, maxframe
                     ff.nframes, ff.dtype, ff.successful = nframes, dtype, True
 
-                # A worker which doesn't give the stars (it died): the chunk is made here, from the frames which
-                #   are still in memory, and the pool is not used any more (see failed)
-                except multiprocessing.TimeoutError:
-                    log.warning('The stars of chunk {:d} did not come from the workers of the star extraction in '
-                                '{:.0f} s, the chunk is extracted here'.format(chunk_no, CHUNK_STARS_TIMEOUT))
-                    pool.failed = True
-                    ff = buffer.loadChunk(first_frame=first_frame, read_nframes=n)
-                    status = chunkStars(ff.avepixel, config, settings, dark=pool.dark,
-                                        flat_struct=pool.flat_struct, mask=pool.mask)
+            # A chunk which the workers didn't give (they failed): made here at once, from the frames which are
+            #   still in memory
+            if ff is None:
+                ff = buffer.loadChunk(first_frame=first_frame, read_nframes=n)
+                status = chunkStars(ff.avepixel, config, settings, dark=pool.dark, flat_struct=pool.flat_struct,
+                                    mask=pool.mask)
 
             # The chunk is the current one, as when it is loaded (see SegmentBuffer.loadChunk)
             buffer.current_frame_chunk = chunk_no
@@ -861,9 +901,15 @@ class ChunkStarsPool(object):
             come back. The chunks are extracted while the caller goes on (see submit), and their stars are
             collected in order (see PendingChunkStars.result), before the frames in memory change.
 
+            Every worker has its own pipes for its chunks and their results, and a thread of the pool reads the
+            results as they come. Nothing is shared by the workers (no queue, no lock), so a worker which dies
+            (e.g. killed when the memory runs out), at work or idle, leaves nothing which blocks the others or the
+            pool: the pool sees it right away (failed), the caller makes the chunks which it didn't give, and the
+            pool is stopped by killing its workers (see close), which can't hang.
+
             The workers are forked (the frames in memory and the calibration are inherited, so the pool needs the
-            fork start method, see available), they end with the pool (see close) and when the process which
-            started them is gone.
+            fork start method, see available), they end with the pool and when the process which started them is
+            gone.
 
         Arguments:
             buffer: [SegmentBuffer] The frames in memory, shared, with its first frames read.
@@ -890,13 +936,37 @@ class ChunkStarsPool(object):
         self.settings, self.mask, self.dark, self.flat_struct = chunkSettings(buffer, config, settings, mask=mask,
                                                                               dark=dark, flat_struct=flat_struct)
 
-        # The workers, forked with the state they work with, and whether one of them failed to give the stars of a
-        #   chunk (see PendingChunkStars.result)
+        # The results of the tasks by task number, whether the workers failed (see fail), and whether the pool is
+        #   closed
+        self.cond = threading.Condition()
+        self.results = {}
+        self.next_task = 0
         self.failed = False
+        self.closed = False
+
+        # The workers, forked with the state they work with, each with its pipe of chunks and its pipe of results
+        #   (the ends of the worker are closed here once it is forked, so the next workers don't inherit them)
+        ctx = multiprocessing.get_context('fork')
         state = {'buffer': buffer, 'config': config, 'settings': self.settings, 'mask': self.mask,
                  'dark': self.dark, 'flat_struct': self.flat_struct, 'parent_pid': os.getpid()}
-        self.pool = multiprocessing.get_context('fork').Pool(int(workers), initializer=_chunkStarsInit,
-                                                              initargs=(state,))
+        self.workers = []
+        try:
+            for _ in range(int(workers)):
+                task_reader, task_writer = ctx.Pipe(duplex=False)
+                result_reader, result_writer = ctx.Pipe(duplex=False)
+                proc = ctx.Process(target=_chunkStarsLoop, args=(task_reader, result_writer, state), daemon=True)
+                proc.start()
+                task_reader.close()
+                result_writer.close()
+                self.workers.append({'process': proc, 'tasks': task_writer, 'results': result_reader,
+                                     'busy': 0})
+        except Exception:
+            self.close()
+            raise
+
+        # The thread which reads the results of the workers as they come
+        self.reader = threading.Thread(target=self.readResults, name='chunk-stars-results', daemon=True)
+        self.reader.start()
 
 
     @staticmethod
@@ -908,10 +978,94 @@ class ChunkStarsPool(object):
             and (not multiprocessing.current_process().daemon)
 
 
+    def fail(self, reason):
+        """ The workers failed (logged once, not when the pool is being closed): the chunks which they didn't give
+            are made by the caller (see PendingChunkStars.result), and the pool is not given chunks any more.
+
+        Arguments:
+            reason: [str] Why.
+        """
+
+        with self.cond:
+            if (not self.failed) and (not self.closed):
+                log.warning('The workers of the star extraction failed ({:s}), the stars of their chunks are '
+                            'extracted one chunk after the other'.format(reason))
+            self.failed = True
+            self.cond.notify_all()
+
+
+    def readResults(self):
+        """ The thread of the pool: read the results of the workers as they come (so a worker never waits to give
+            a result), and see a worker which is gone (the pool has failed then). Ends when the pool is closed or
+            has failed. """
+
+        connections = {w['results']: w for w in self.workers}
+        sentinels = {w['process'].sentinel: w for w in self.workers}
+
+        while not (self.closed or self.failed):
+
+            # The results which came, and the workers which are gone
+            try:
+                ready = multiprocessing.connection.wait(list(connections) + list(sentinels),
+                                                        timeout=CHUNK_STARS_POLL)
+            except (OSError, ValueError):
+                break
+            if self.closed:
+                break
+
+            # The results first (a worker which gave its result and then died), then the workers which are gone
+            for obj in sorted(ready, key=lambda r: r not in connections):
+                if obj in connections:
+                    try:
+                        task_id, success, payload = obj.recv()
+                    except Exception as e:
+                        self.fail('a result could not be read: {:s}'.format(repr(e)))
+                        return
+                    with self.cond:
+                        self.results[task_id] = (success, payload)
+                        connections[obj]['busy'] -= 1
+                        self.cond.notify_all()
+                else:
+                    self.fail('worker {:d} is gone'.format(sentinels[obj]['process'].pid))
+                    return
+
+
+    def wait(self, task_id, deadline):
+        """ The result of a task, waited for until the deadline (the pool fails then).
+
+        Arguments:
+            task_id: [int] The number of the task.
+            deadline: [float] The latest time to wait until (as time.time()).
+
+        Return:
+            [tuple] The result of _chunkStarsWork, None if the workers failed to give it.
+        """
+
+        with self.cond:
+            while (task_id not in self.results) and (not self.failed):
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                self.cond.wait(min(left, CHUNK_STARS_POLL))
+            success, payload = self.results.pop(task_id, (None, None))
+
+        # A result which didn't come in time, or an error of the worker
+        if success is None:
+            if not self.failed:
+                self.fail('the stars did not come in {:.0f} s'.format(CHUNK_STARS_TIMEOUT))
+            return None
+        if not success:
+            self.fail('an error in a worker: {:s}'.format(payload))
+            return None
+
+        return payload
+
+
     def submit(self, first_chunk, end_chunk, chunk_callback=None):
-        """ Start the extraction of the stars of the chunks of the segment in memory. A chunk whose frames are not
-            all in memory is extracted here. The current frame and chunk of the segment are left after the chunks,
-            as extractStarsImgHandle leaves them.
+        """ Start the extraction of the stars of the chunks of the segment in memory, each chunk by the least busy
+            worker. A chunk whose frames are not all in memory, and every chunk once the workers failed, is
+            extracted here. The current frame and chunk of the segment are left after the chunks, as
+            extractStarsImgHandle leaves them.
 
         Arguments:
             first_chunk, end_chunk: [int] The chunks (the first one and the one after the last one).
@@ -941,10 +1095,22 @@ class ChunkStarsPool(object):
             first_frame = chunk_no*chunk_frames
             n = max(min(chunk_frames, buffer.total_frames - first_frame), 0)
 
-            # A chunk in memory goes to a worker, another one is made here
-            if (n > 0) and (buffer.first <= first_frame) and (first_frame + n <= buffer.end):
-                job = self.pool.apply_async(_chunkStarsWork, (first_frame - buffer.first, n))
-            else:
+            # A chunk in memory goes to the least busy worker (if it can't be sent, the pool has failed)
+            job = None
+            if (n > 0) and (buffer.first <= first_frame) and (first_frame + n <= buffer.end) and (not self.failed):
+                with self.cond:
+                    worker = min(self.workers, key=lambda w: w['busy'])
+                    task_id = self.next_task
+                    self.next_task += 1
+                    worker['busy'] += 1
+                try:
+                    worker['tasks'].send((task_id, first_frame - buffer.first, n))
+                    job = task_id
+                except (OSError, ValueError) as e:
+                    self.fail('a chunk could not be sent: {:s}'.format(repr(e)))
+
+            # Another chunk is made here
+            if job is None:
                 ff = buffer.loadChunk()
                 job = (ff, chunkStars(ff.avepixel, self.config, self.settings, dark=self.dark,
                                       flat_struct=self.flat_struct, mask=self.mask))
@@ -957,12 +1123,35 @@ class ChunkStarsPool(object):
 
 
     def close(self):
-        """ Stop the workers (the stars which are not collected are dropped). """
+        """ Stop the workers: they are killed (they hold nothing which anything waits for), and reaped; the stars
+            which are not collected are dropped. It never waits for a worker. """
 
-        if self.pool is not None:
-            self.pool.terminate()
-            self.pool.join()
-            self.pool = None
+        if self.closed:
+            return
+
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+        # The workers, killed and reaped
+        for w in self.workers:
+            try:
+                w['process'].kill()
+            except Exception:
+                continue
+        for w in self.workers:
+            w['process'].join(5)
+
+        # The thread of the results (it ends at its next look), and the pipes
+        reader = getattr(self, 'reader', None)
+        if reader is not None:
+            reader.join(5)
+        for w in self.workers:
+            for conn in (w['tasks'], w['results']):
+                try:
+                    conn.close()
+                except Exception:
+                    continue
 
 
 

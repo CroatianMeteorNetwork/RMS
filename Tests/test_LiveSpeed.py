@@ -1,16 +1,18 @@
 """
 Tests of the two speed-ups of the processing of a growing .vid file (live): the frames read ahead of the reader in
 a background thread (LiveReadahead, which the reads take from memory, with frames and times those of the file read
-as usual, only frames written whole, a jump when the reads go elsewhere, and the reads of the file itself after an
-error of the thread), and the stars of the chunks of the frames in memory extracted by worker processes
+as usual, only frames written whole, a jump when the reads go elsewhere, the reads of the file itself after an
+error of the thread, and memory which forked processes don't get), and the stars of the chunks of the frames in memory extracted by worker processes
 (ChunkStarsPool, with the stars, their order, the names of the chunks and the calls of the chunk callback those of
-the extraction of one chunk after the other, a chunk extracted by the caller when a worker dies, and workers which
+the extraction of one chunk after the other, the chunks extracted by the caller at once when a worker dies at work or
+idle or gives an error, and after one wait when a worker hangs, a pool which always closes at once, and workers which
 end with the pool and when the process which started them is gone).
 """
 
 import multiprocessing
 import os
 import signal
+import threading
 import time
 
 import numpy as np
@@ -159,6 +161,39 @@ def test_readahead_error_reads_directly(tmp_path, monkeypatch):
     assert handle.readahead.frames_taken == 0
 
 
+def _mapped(address, queue):
+    """ Whether an address is mapped in this process (from /proc/self/maps), given to the queue. """
+
+    mapped = False
+    with open('/proc/self/maps') as f:
+        for line in f:
+            lo, hi = [int(x, 16) for x in line.split()[0].split('-')]
+            mapped = mapped or (lo <= address < hi)
+    queue.put(mapped)
+
+
+@pytest.mark.skipif(not os.path.exists('/proc/self/maps'), reason='needs /proc')
+def test_readahead_memory_not_forked(tmp_path):
+    path = str(tmp_path/'test.vid')
+    writeFrames(path, recording(100), mode='wb')
+    handle = openLive(path)
+    handle.startReadahead(50)
+    assert waitFor(lambda: handle.readahead.end > 0)
+
+    # The frames read ahead are in memory which a forked process (e.g. a worker of the star extraction) doesn't
+    #   get, so it never keeps a copy of the pages which the thread writes again
+    address = handle.readahead.ring.ctypes.data
+    ctx = multiprocessing.get_context('fork')
+    queue = ctx.Queue()
+    _mapped(address, queue)
+    assert queue.get(timeout=10)
+    proc = ctx.Process(target=_mapped, args=(address, queue))
+    proc.start()
+    assert not queue.get(timeout=30)
+    proc.join(10)
+    handle.stopReadahead()
+
+
 def test_readahead_only_live(tmp_path):
     path = str(tmp_path/'test.vid')
     writeFrames(path, recording(40), mode='wb')
@@ -292,18 +327,91 @@ def test_star_pool_as_one_chunk_after_the_other(starVid):
     assert after == pooled_position
 
 
+def workerPids(pool):
+    """ The PIDs of the workers of a pool. """
+
+    return [w['process'].pid for w in pool.workers]
+
+
+def within(function, timeout):
+    """ Run a function in a thread, and fail if it doesn't end within the time (s), so a test never hangs.
+
+    Return:
+        The value of the function (its error is raised again).
+    """
+
+    out = {}
+
+    def run():
+        try:
+            out['value'] = function()
+        except BaseException as e:
+            out['error'] = e
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    assert not thread.is_alive(), 'did not end within {:.0f} s'.format(timeout)
+    if 'error' in out:
+        raise out['error']
+
+    return out.get('value')
+
+
+def closeWithin(pool, timeout):
+    """ Close a pool from a thread, and whether it closed within the time. """
+
+    thread = threading.Thread(target=pool.close, daemon=True)
+    thread.start()
+    thread.join(timeout)
+
+    return not thread.is_alive()
+
+
 def test_star_pool_workers_end_with_the_pool(starVid):
     path, config = starVid
     handle = InputTypeUWOVid(path, config, detection=True, chunk_frames=32)
     buffer = SegmentBuffer(handle, 200, shared=True)
     buffer.load(0, 192)
     pool = ChunkStarsPool(buffer, config, 2)
-    pids = [p.pid for p in pool.pool._pool]
+    pids = workerPids(pool)
     pool.submit(0, 2).result()
 
-    pool.close()
-    assert pool.pool is None
+    assert closeWithin(pool, 10)
+    assert not pool.failed
     assert all(waitFor(lambda: gone(pid), timeout=5) for pid in pids)
+
+
+@pytest.fixture
+def starsOneByOne(starVid):
+    """ The stars of the 6 chunks of the star .vid file, one chunk after the other, with the file and its
+        configuration. """
+
+    path, config = starVid
+    handle = InputTypeUWOVid(path, config, detection=True, chunk_frames=32)
+    buffer = SegmentBuffer(handle, 200)
+    buffer.load(0, 192)
+
+    return path, config, extractStarsImgHandle(buffer, config=config, chunk_range=(0, 6))
+
+
+def assertSameStars(serial, pooled):
+    """ The same chunks with the same stars (to 1e-6, see test_star_pool_as_one_chunk_after_the_other). """
+
+    assert [entry[0] for entry in pooled] == [entry[0] for entry in serial]
+    for a, b in zip(serial, pooled):
+        assert np.allclose(np.array(a[1], dtype=np.float64), np.array(b[1], dtype=np.float64), rtol=1e-6,
+                           atol=1e-6)
+
+
+def sharedPool(path, config):
+    """ A pool of 2 workers of the frames of the star .vid file in memory. """
+
+    handle = InputTypeUWOVid(path, config, detection=True, chunk_frames=32)
+    buffer = SegmentBuffer(handle, 200, shared=True)
+    buffer.load(0, 192)
+
+    return ChunkStarsPool(buffer, config, 2)
 
 
 _WORK = es._chunkStarsWork
@@ -318,29 +426,79 @@ def _workOrDie(index, n):
     return _WORK(index, n)
 
 
-def test_star_pool_worker_dies(starVid, monkeypatch):
-    path, config = starVid
-    monkeypatch.setattr(es, 'CHUNK_STARS_TIMEOUT', 3.0)
-    handle = InputTypeUWOVid(path, config, detection=True, chunk_frames=32)
+def _workOrHang(index, n):
+    """ The work of a worker of the star extraction, which hangs at the chunk at frame 32 of the frames in memory. """
 
-    # The stars one chunk after the other
-    buffer = SegmentBuffer(handle, 200)
-    buffer.load(0, 192)
-    serial = extractStarsImgHandle(buffer, config=config, chunk_range=(0, 6))
+    if index == 32:
+        time.sleep(3600)
 
-    # A worker dies at the second chunk: the chunk is extracted by the process which waits for it, with the same
-    #   stars (to 1e-6, see test_star_pool_as_one_chunk_after_the_other), and the pool is marked as failed
-    monkeypatch.setattr(es, '_chunkStarsWork', _workOrDie)
-    buffer = SegmentBuffer(handle, 200, shared=True)
-    buffer.load(0, 192)
-    pool = ChunkStarsPool(buffer, config, 2)
-    pooled = pool.submit(0, 6).result()
+    return _WORK(index, n)
+
+
+def _workOrFail(index, n):
+    """ The work of a worker of the star extraction, which gives an error at the chunk at frame 32. """
+
+    if index == 32:
+        raise MemoryError('test')
+
+    return _WORK(index, n)
+
+
+@pytest.mark.parametrize('work', [_workOrDie, _workOrFail])
+def test_star_pool_worker_dies_at_work(starsOneByOne, monkeypatch, work):
+    path, config, serial = starsOneByOne
+    monkeypatch.setattr(es, 'CHUNK_STARS_TIMEOUT', 600.0)
+
+    # A worker dies (or gives an error) at the second chunk: the pool sees it at once (no wait for the timeout),
+    #   the chunks which the workers didn't give are extracted by the process which waits for them, with the same
+    #   stars, the pool is marked failed and closes at once
+    monkeypatch.setattr(es, '_chunkStarsWork', work)
+    pool = sharedPool(path, config)
+    pooled = within(lambda: pool.submit(0, 6).result(), 60)
     assert pool.failed
-    pool.close()
-    assert [entry[0] for entry in pooled] == [entry[0] for entry in serial]
-    for a, b in zip(serial, pooled):
-        assert np.allclose(np.array(a[1], dtype=np.float64), np.array(b[1], dtype=np.float64), rtol=1e-6,
-                           atol=1e-6)
+    assert closeWithin(pool, 10)
+    assertSameStars(serial, pooled)
+
+
+def test_star_pool_idle_workers_killed(starsOneByOne, monkeypatch):
+    path, config, serial = starsOneByOne
+    monkeypatch.setattr(es, 'CHUNK_STARS_TIMEOUT', 600.0)
+
+    # The workers are killed while they wait for chunks (e.g. by the system when the memory runs out): the pool
+    #   sees it, the chunks are extracted by the caller at once, with the same stars, and the pool closes at once
+    pool = sharedPool(path, config)
+    within(lambda: pool.submit(0, 1).result(), 60)
+    for pid in workerPids(pool):
+        os.kill(pid, signal.SIGKILL)
+    assert waitFor(lambda: pool.failed, timeout=10)
+    pooled = within(lambda: pool.submit(0, 6).result(), 60)
+    assert closeWithin(pool, 10)
+    assertSameStars(serial, pooled)
+
+    # One idle worker killed, the other alive: the same
+    pool = sharedPool(path, config)
+    within(lambda: pool.submit(0, 1).result(), 60)
+    os.kill(workerPids(pool)[0], signal.SIGKILL)
+    assert waitFor(lambda: pool.failed, timeout=10)
+    pooled = within(lambda: pool.submit(0, 6).result(), 60)
+    assert closeWithin(pool, 10)
+    assertSameStars(serial, pooled)
+
+
+def test_star_pool_worker_hangs(starsOneByOne, monkeypatch):
+    path, config, serial = starsOneByOne
+    monkeypatch.setattr(es, 'CHUNK_STARS_TIMEOUT', 3.0)
+
+    # A worker hangs at the second chunk: after one wait for all chunks the rest are extracted by the caller, with
+    #   the same stars, and the pool (with the hanging worker) closes at once
+    monkeypatch.setattr(es, '_chunkStarsWork', _workOrHang)
+    pool = sharedPool(path, config)
+    pids = workerPids(pool)
+    pooled = within(lambda: pool.submit(0, 6).result(), 3.0 + 30)
+    assert pool.failed
+    assert closeWithin(pool, 10)
+    assert all(waitFor(lambda: gone(pid), timeout=5) for pid in pids)
+    assertSameStars(serial, pooled)
 
 
 def _startPoolAndDie(path, config, queue):
@@ -350,7 +508,7 @@ def _startPoolAndDie(path, config, queue):
     buffer = SegmentBuffer(handle, 200, shared=True)
     buffer.load(0, 64)
     pool = ChunkStarsPool(buffer, config, 2)
-    queue.put([p.pid for p in pool.pool._pool])
+    queue.put(workerPids(pool))
     time.sleep(0.5)
     os.kill(os.getpid(), signal.SIGKILL)
 

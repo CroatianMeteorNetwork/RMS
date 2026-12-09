@@ -7,6 +7,7 @@ import os
 import sys
 import copy
 import datetime
+import mmap
 import threading
 import time
 import weakref
@@ -158,6 +159,35 @@ class LiveFrameError(IOError):
 LIVE_READAHEAD_FRAMES = 16
 LIVE_READAHEAD_POLL = 0.25
 
+# Most memory of the frames read ahead (bytes, 576 MB are a piece and a block of 512x512 px frames), whatever the size
+#   of the frames
+LIVE_READAHEAD_MAX_BYTES = 640*1024**2
+
+
+def privateMemory(n_bytes):
+    """ Memory of this process which the processes forked from it don't get (madvise MADV_DONTFORK where the system
+        has it, otherwise as any memory).
+
+    Arguments:
+        n_bytes: [int] Size of the memory.
+
+    Return:
+        [mmap.mmap] The memory (anonymous, private), a bytearray where there are no such mappings.
+    """
+
+    # Systems without private anonymous mappings (e.g. Windows) get memory as usual
+    if not (hasattr(mmap, 'MAP_PRIVATE') and hasattr(mmap, 'MAP_ANONYMOUS')):
+        return bytearray(n_bytes)
+
+    memory = mmap.mmap(-1, n_bytes, flags=(mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS))
+    if hasattr(mmap, 'MADV_DONTFORK'):
+        try:
+            memory.madvise(mmap.MADV_DONTFORK)
+        except OSError:
+            log.debug('The memory of the readahead could not be kept from forked processes')
+
+    return memory
+
 
 class LiveReadahead(object):
     def __init__(self, path, seqlen, capacity, first_frame=0, margin_frames=LIVE_MARGIN_FRAMES, finished=False,
@@ -186,10 +216,10 @@ class LiveReadahead(object):
             poll: [float] Time between the looks at the size of the file (s). LIVE_READAHEAD_POLL by default.
         """
 
-        # The file, its frames, and how far ahead they are read
+        # The file, its frames, and how far ahead they are read (at most LIVE_READAHEAD_MAX_BYTES of frames)
         self.path = path
         self.seqlen = int(seqlen)
-        self.capacity = max(int(capacity), 1)
+        self.capacity = max(min(int(capacity), LIVE_READAHEAD_MAX_BYTES//self.seqlen), 1)
         self.margin_frames = int(margin_frames)
         self.finished = bool(finished)
         self.read_frames = max(int(read_frames), 1)
@@ -197,8 +227,11 @@ class LiveReadahead(object):
 
         # The frames held, in a ring (frame f in row f % capacity), from start to end, and the generation of the
         #   range, which changes when the reader jumps to other frames (a read of the thread for the range before
-        #   is then dropped)
-        self.ring = np.empty((self.capacity, self.seqlen//2), dtype=np.uint16)
+        #   is then dropped). The ring is in memory which processes forked from this one don't get (e.g. the
+        #   workers of the star extraction): otherwise each would keep a copy of every page which the thread
+        #   writes again after the fork
+        self.memory = privateMemory(self.capacity*(self.seqlen//2)*2)
+        self.ring = np.frombuffer(self.memory, dtype=np.uint16).reshape(self.capacity, self.seqlen//2)
         self.start = self.end = int(first_frame)
         self.generation = 0
 
@@ -275,6 +308,7 @@ class LiveReadahead(object):
             with self.cond:
                 self.stopped = True
                 self.ring = None
+                self.memory = None
                 self.start = self.end
 
 
