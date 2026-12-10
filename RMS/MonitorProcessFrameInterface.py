@@ -2267,6 +2267,7 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
         config.mask_file = os.path.abspath(mask_path)
 
     proc_log = log
+    runner = None
 
     try:
 
@@ -2489,6 +2490,12 @@ def processLiveFile(file_path, config_path, platepar_path, output_dir, chunk_fra
         proc_log.error(traceback.format_exc())
         proc_log.error("Error processing {} live: {}".format(file_name, str(e)))
         return False
+
+    finally:
+
+        # The readahead of the frames and the workers of the star extraction stop with the processing
+        if runner is not None:
+            runner.close()
 
 
 def _percentileSummary(values):

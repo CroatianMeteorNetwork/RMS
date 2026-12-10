@@ -68,6 +68,7 @@ import RMS.ConfigReader as cr
 from RMS.Astrometry.ApplyRecalibrate import applyRecalibrate
 from RMS.DetectionTools import binImageCalibration, loadImageCalibration
 from RMS.DetectStarsAndMeteors import saveResultsFrameInterface
+from RMS.ExtractStars import ChunkStarsPool
 from RMS.ExtractStarsFrameInterface import extractStarsFrameInterface
 from RMS.Formats import FTPdetectinfo
 from RMS.Formats.FFfile import filenameToDatetime, validFFName
@@ -6678,6 +6679,16 @@ LIVE_SKY_LAG_BLOCKS = 1
 #   removePersistent), which an input still being written doesn't have yet
 LIVE_INPUT_SECONDS = 600.0
 
+# The frames of an input which is still being written are read ahead of the runner, in the background (see
+#   InputTypeUWOVid.startReadahead): a piece and this many blocks more (0 for no readahead)
+LIVE_READAHEAD_BLOCKS = 1
+
+# The stars of the chunks of an input processed live are extracted by this many worker processes while the blocks
+#   are searched (see ExtractStars.ChunkStarsPool), at most one per LIVE_STAR_CORES CPU cores (fewer than two: one
+#   chunk after the other in the runner)
+LIVE_STAR_WORKERS = 4
+LIVE_STAR_CORES = 4
+
 
 def copyBackground(bg):
     """ A copy of a block background whose median and noise can be changed in place (see maskObjects) without
@@ -6799,7 +6810,14 @@ class LiveMatchedFilterRunner(object):
         #   it which are searched before it is published (and the two blocks whose backgrounds that takes), and a
         #   piece read at once
         capacity = (LIVE_BACK_BLOCKS + 2*piece_blocks + LIVE_LOOKAHEAD_BLOCKS + 3)*self.n_block
-        self.buffer = SegmentBuffer(img_handle, capacity)
+
+        # The workers which extract the stars of the chunks (see starPool), which share the frames in memory
+        self.star_workers = min(LIVE_STAR_WORKERS, (os.cpu_count() or 1)//LIVE_STAR_CORES)
+        if not ChunkStarsPool.available():
+            self.star_workers = 0
+        self.star_pool = None
+        self.pending_stars = []
+        self.buffer = SegmentBuffer(img_handle, capacity, shared=(self.star_workers > 1))
 
         # The identities of the tracks (see publish), and the number of frames of an input for the persistent
         #   pixels
@@ -6879,6 +6897,11 @@ class LiveMatchedFilterRunner(object):
         # Processing time of the steps since the last piece (s)
         self.timing = collections.defaultdict(float)
 
+        # The frames of a piece (and a few blocks) are read ahead of the reads, from the first frame read on
+        if (LIVE_READAHEAD_BLOCKS > 0) and hasattr(img_handle, 'startReadahead'):
+            img_handle.startReadahead(self.piece_frames + LIVE_READAHEAD_BLOCKS*self.n_block,
+                                      first_frame=self.frames_end)
+
 
     def windowFirst(self):
         """ The first frame which the next piece needs: of the first block measured with it. """
@@ -6896,6 +6919,8 @@ class LiveMatchedFilterRunner(object):
             [dict] The state (with numpy arrays and objects, for pickle), with 'runner_version'.
         """
 
+        # The stars of all chunks extracted so far are in the state
+        self.collectStars()
         det = self.detector
         state = {
             'runner_version': LIVE_STATE_VERSION, 'next_frame': int(self.published), 'n_pieces': int(self.n_pieces),
@@ -6968,6 +6993,10 @@ class LiveMatchedFilterRunner(object):
 
         img_handle = self.img_handle
 
+        # The stars of the chunks extracted so far, before the frames in memory and the frame rate change (the
+        #   chunks are named and given to the callback as when they were read)
+        self.collectStars()
+
         # The model of the timestamps and the frame rate from the frames written so far (see refreshTimeModel)
         if hasattr(img_handle, 'refreshTimeModel'):
             img_handle.refreshTimeModel()
@@ -7000,21 +7029,90 @@ class LiveMatchedFilterRunner(object):
         chunk_frames = img_handle.chunk_frames
 
         t1 = time()
-        # The stars of the whole chunks read since the last time, with the first frames of the chunks
+        # The stars of the whole chunks read since the last time, with the first frames of the chunks: extracted
+        #   by the workers while the blocks are searched (collected when they are needed, see collectStars), or
+        #   here
         end_chunk = img_handle.total_fr_chunks if self.finished else end//chunk_frames
         if end_chunk > self.done_chunks:
-            new_stars = extractStarsFrameInterface(self.buffer, config, chunk_frames=chunk_frames,
-                flat_struct=self.flat_struct, dark=self.dark, mask=self.mask, save_calstars=False,
-                chunk_callback=self.chunk_callback, chunk_range=(self.done_chunks, end_chunk))
-            self.star_firsts += chunkFirstFrames(new_stars, self.buffer,
-                                                 frame_range=(self.done_chunks*chunk_frames, end_chunk*chunk_frames))
-            self.star_list += new_stars
+            frame_range = (self.done_chunks*chunk_frames, end_chunk*chunk_frames)
+            pool = self.starPool()
+            if pool is not None:
+                pending = pool.submit(self.done_chunks, end_chunk, chunk_callback=self.chunk_callback)
+                self.pending_stars.append((pending, frame_range))
+            else:
+                new_stars = extractStarsFrameInterface(self.buffer, config, chunk_frames=chunk_frames,
+                    flat_struct=self.flat_struct, dark=self.dark, mask=self.mask, save_calstars=False,
+                    chunk_callback=self.chunk_callback, chunk_range=(self.done_chunks, end_chunk))
+                self.star_firsts += chunkFirstFrames(new_stars, self.buffer, frame_range=frame_range)
+                self.star_list += new_stars
             self.done_chunks = end_chunk
             self.timing['stars'] += time() - t1
 
         # The first sky quality, for the search of the first blocks
         if self.sky_chunks is None:
             self.updateSky()
+
+
+    def starPool(self):
+        """ The workers which extract the stars of the chunks (see ExtractStars.ChunkStarsPool), started once the
+            first frames are in memory (which they share). None if the stars are extracted in the runner (fewer
+            than two workers, or the workers could not be started).
+
+        Return:
+            [ChunkStarsPool] The workers, or None.
+        """
+
+        if (self.star_pool is None) and (self.star_workers > 1) and (self.buffer.frames is not None):
+            try:
+                self.star_pool = ChunkStarsPool(self.buffer, self.config, self.star_workers,
+                                                flat_struct=self.flat_struct, dark=self.dark, mask=self.mask)
+            except Exception as e:
+                log.warning('The workers of the star extraction could not be started, the stars are extracted '
+                            'one chunk after the other: {:s}'.format(repr(e)))
+                self.star_workers = 0
+
+        return self.star_pool
+
+
+    def collectStars(self):
+        """ Collect the stars of the chunks which the workers extracted (see updateStars), in order, with the first
+            frames of the chunks. They are collected before the frames in memory or the frame rate change (see
+            readStep, finishPieces), so the chunks are named and given to the callback as when they were read, and
+            whenever the stars so far are used. """
+
+        if not self.pending_stars:
+            return
+
+        t1 = time()
+        for pending, frame_range in self.pending_stars:
+            new_stars = pending.result()
+            self.star_firsts += chunkFirstFrames(new_stars, self.buffer, frame_range=frame_range)
+            self.star_list += new_stars
+        self.pending_stars = []
+        self.timing['stars'] += time() - t1
+
+        # Workers which failed to give the stars of a chunk (it was extracted here) are not used any more, the
+        #   stars are extracted in the runner from now on
+        if (self.star_pool is not None) and self.star_pool.failed:
+            log.warning('The workers of the star extraction are stopped, the stars are extracted one chunk after '
+                        'the other')
+            self.star_pool.close()
+            self.star_pool = None
+            self.star_workers = 0
+
+
+    def close(self):
+        """ Stop the readahead of the frames and the workers of the star extraction (the frames in memory are kept,
+            the stars are extracted in the runner from now on). Called at the end of the input (see finishPieces),
+            and by the caller when it stops early. """
+
+        if self.star_pool is not None:
+            self.star_pool.close()
+            self.star_pool = None
+        self.pending_stars = []
+        self.star_workers = 0
+        if hasattr(self.img_handle, 'stopReadahead'):
+            self.img_handle.stopReadahead()
 
 
     def updateSky(self, end=None):
@@ -7028,10 +7126,13 @@ class LiveMatchedFilterRunner(object):
                 there are new chunks).
         """
 
-        # Not needed (recent enough for the frames), or nothing new to make it from
+        # Not needed (recent enough for the frames)
         if (end is not None) and (self.sky_map is not None) \
                 and (end <= self.sky_end + LIVE_SKY_LAG_BLOCKS*self.n_block):
             return
+
+        # The stars of all chunks extracted so far (see collectStars), nothing new to make it from
+        self.collectStars()
         if (not self.star_list) or (self.sky_chunks == self.done_chunks):
             return
 
@@ -7277,6 +7378,9 @@ class LiveMatchedFilterRunner(object):
         if not self.ready():
             return None
 
+        # The stars so far (see collectStars)
+        self.collectStars()
+
         t0 = time()
         config, n_block = self.config, self.n_block
         det = self.detector
@@ -7483,7 +7587,9 @@ class LiveMatchedFilterRunner(object):
             [generator] The pieces (LivePiece), in order.
         """
 
-        # All frames of the input written whole (see finishLive)
+        # All frames of the input written whole (see finishLive), after the stars of the chunks extracted so far
+        #   are collected (as they were read, before the frame rate changes)
+        self.collectStars()
         if hasattr(self.img_handle, 'finishLive'):
             self.img_handle.finishLive()
         self.closing = True
@@ -7510,9 +7616,13 @@ class LiveMatchedFilterRunner(object):
 
         # The sky reference and the log of the conditions, once with the stars of the whole input (of the frames
         #   read, when the processing resumed in the middle of it)
+        self.collectStars()
         if (self.detector is not None) and self.star_list:
             skyQuality(self.buffer, self.config, self.star_list, self.platepar, reference_dir=self.reference_dir,
                        input_name=self.input_name, frame_range=(self.origin, total))
+
+        # The readahead and the workers are not needed any more
+        self.close()
 
 
 

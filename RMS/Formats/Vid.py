@@ -206,9 +206,36 @@ def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL, shape=None):
             file. The file is left after them.
     """
 
-    # The frames are read straight into the array, in parts of whole frames read at once
+    # The frames are read straight into the array, then split into their headers and images
     raw = np.empty((n_frames, seqlen//2), dtype=np.uint16)
+    n_read = readFramesInto(fid, seqlen, raw, parallel=parallel)
+
+    return splitFrames(raw[:n_read], shape=shape)
+
+
+def readFramesInto(fid, seqlen, raw, parallel=READ_PARALLEL):
+    """ Read consecutive whole frames from the current position of the file into an array, with a few large
+        reads at once (see readFrames).
+
+    Arguments:
+        fid: [file handle] File handle to the vid file, open in the 'rb' mode.
+        seqlen: [int] Size of one frame in bytes.
+        raw: [ndarray] Where the frames go, uint16, one frame of seqlen bytes per row (C-contiguous).
+
+    Keyword arguments:
+        parallel: [int] Most reads in flight together. READ_PARALLEL by default.
+
+    Return:
+        [int] The number of whole frames read, fewer than the rows of raw at the end of the file. The file is left
+            after them.
+    """
+
+    n_frames = len(raw)
     start = fid.tell()
+    if n_frames == 0:
+        return 0
+
+    # The frames are read in parts of whole frames, read at once
     bounds = np.linspace(0, n_frames, min(parallel, n_frames) + 1).astype(np.int64)
     parts = [(memoryview(raw[a:b]).cast('B'), start + int(a)*seqlen) for a, b in zip(bounds[:-1], bounds[1:])
              if b > a]
@@ -223,9 +250,27 @@ def readFrames(fid, seqlen, n_frames, parallel=READ_PARALLEL, shape=None):
             break
     n_read = n_bytes//seqlen
     fid.seek(start + n_read*seqlen)
+
+    return n_read
+
+
+def splitFrames(raw, shape=None):
+    """ The headers and the images of whole frames read from a vid file (see readFramesInto).
+
+    Arguments:
+        raw: [ndarray] The frames, uint16, one frame per row. The rows are changed (see below).
+
+    Keyword arguments:
+        shape: [tuple] (ht, wid) of the frames. None by default (from the header of the first frame).
+
+    Return:
+        headers, frames: [ndarray] As readFrames: the headers (HEADER_DTYPE), and the frames (ht x wid each, views
+            of raw) with the first row set to 0 as by readFrame.
+    """
+
+    n_read = len(raw)
     if n_read == 0:
         return np.zeros(0, dtype=HEADER_DTYPE), np.zeros((0, 0, 0), dtype=np.uint16)
-    raw = raw[:n_read]
 
     # The headers are at the beginning of every frame (copied, as the first rows are cleared below)
     headers = raw.view(np.uint8)[:, :HEADER_DTYPE.itemsize].copy().view(HEADER_DTYPE).ravel()

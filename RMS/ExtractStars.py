@@ -22,6 +22,10 @@ import time
 import sys
 import os
 import argparse
+import multiprocessing
+import multiprocessing.connection
+import signal
+import threading
 
 import cv2
 import matplotlib.pyplot as plt
@@ -47,6 +51,8 @@ from RMS.Misc import setMultiprocessingStartMethod
 import pyximport
 pyximport.install(setup_args={'include_dirs':[np.get_include()]})
 #import RMS.Routines.MorphCy as morph
+from RMS.Routines.DynamicFTPCompressionCy import FFMimickInterface
+from RMS.Formats.FrameBuffer import chunkImages
 
 
 # Get the logger from the main module
@@ -487,25 +493,17 @@ def extractStarsImgHandle(img_handle,
         roundness_threshold = config.roundness_threshold
         max_feature_ratio = config.max_feature_ratio
 
+    # The settings of the extraction of every chunk, and the calibration as the chunks are binned
+    settings = {
+        'max_global_intensity': max_global_intensity, 'border': border, 'neighborhood_size': neighborhood_size,
+        'intensity_threshold': intensity_threshold, 'segment_radius': segment_radius,
+        'roundness_threshold': roundness_threshold, 'max_feature_ratio': max_feature_ratio, 'debug': debug,
+    }
+    settings, mask, dark, flat_struct = chunkSettings(img_handle, config, settings, mask=mask, dark=dark,
+                                                      flat_struct=flat_struct)
+
 
     star_list = []
-
-
-    # Frame interface inputs are binned for detection, so bin copies of the calibration images to match them
-    #   (the originals are also used by the meteor detection, which bins them itself)
-    bin_factor = 1
-    if (img_handle.input_type != 'ff') and (config.detection_binning_factor > 1):
-        bin_factor = config.detection_binning_factor
-        mask, dark, flat_struct = binImageCalibration(config, copy.deepcopy(mask), dark,
-                                                      copy.deepcopy(flat_struct))
-
-    # The integrated intensity of stars on averaged binned images is reduced by the number of binned pixels,
-    #   the pixel levels of summed binned images are increased by it
-    intens_factor = bin_factor**2 if config.detection_binning_method == 'avg' else 1
-    level_factor = bin_factor**2 if config.detection_binning_method == 'sum' else 1
-
-    # Summed binned images have more bits than the data (e.g. 4 more for 4x4), which sets the saturation level
-    bit_depth = config.bit_depth + int(round(np.log2(level_factor)))
 
     # The chunks to go through, all of them by default
     first_chunk, end_chunk = chunk_range if (chunk_range is not None) else (0, img_handle.total_fr_chunks)
@@ -532,90 +530,11 @@ def extractStarsImgHandle(img_handle,
         if chunk_callback is not None:
             chunk_name = chunk_callback(img_handle, ff_tmp)
 
-        # Extract the image to work on. Copy it, as masking modifies the image in place and the chunk may be
-        # cached by the image handle
-        avepixel = np.copy(ff_tmp.avepixel)
-
-
-        # Apply the dark frame
-        if dark is not None:
-            avepixel = Image.applyDark(avepixel, dark)
-
-        # Apply the flat
-        if flat_struct is not None:
-            avepixel = Image.applyFlat(avepixel, flat_struct)
-
-        # Mask the FF file
-        if mask is not None:
-            avepixel = MaskImage.applyMask(avepixel, mask, ff_flag=False)
-
-
-        # Calculate image mean and stddev
-        img_median = np.median(avepixel)
-
-        # The limit of the median brightness, scaled to the bit depth and to summed binned pixels
-        max_median = max_global_intensity*(2**(config.bit_depth - 8))*level_factor
-
-        if debug:
-            log.debug(f"[extractStarsImgHandle] Image median brightness: {img_median:.2f} (max allowed: "
-                      f"{max_median})")
-
-        # Check if the image is too bright and skip the image
-        if img_median > max_median:
-            print("    Image too bright, skipping chunk.")
-            continue
-
-        # Get the image data from the average pixel image
-        img = avepixel.astype(np.float32)
-
-        # Extract stars from the average pixel image
-        status = extractStars(
-            img, img_median=img_median,
-            mask=mask, gamma=config.gamma,
-            max_star_candidates=config.max_stars, border=border,
-            neighborhood_size=neighborhood_size, intensity_threshold=intensity_threshold, 
-            segment_radius=segment_radius, roundness_threshold=roundness_threshold, 
-            max_feature_ratio=max_feature_ratio, bit_depth=bit_depth, debug=debug
-        )
-
-        # If the star extraction failed, return an empty list
-        if status is False:
-            continue
-        
-        # Unpack the star data
-        x_arr, y_arr, amplitude, intensity, fwhm, background, snr, saturated_count = status
-
-
-        # Use the name given by the callback, otherwise construct an FF name from the chunk time
-        if chunk_name is not None:
-            ff_name = chunk_name
-        else:
-            ff_name = FFfile.constructFFName(config.stationID, chunkStartTime(img_handle))
-
-        # One line per chunk. The stars are not printed, as the continuous processing of video files would
-        #   write tens of thousands of lines per file into the system log
-        print("{:s}: {:d} stars in {} frames".format(ff_name, len(x_arr), getattr(img_handle, 'chunk_frames',
-                                                                                   'N/A')))
-
-
-        # Rescale the stars extracted on binned images to the full image size, as the meteor centroids.
-        #   Pixel centres are at integer coordinates, so the binned pixel i covers the full size pixels
-        #   bin_factor*i to bin_factor*i + bin_factor - 1 and its centre is offset by (bin_factor - 1)/2
-        bin_offset = (bin_factor - 1)/2.0
-        y_arr = np.array(y_arr)*bin_factor + bin_offset
-        x_arr = np.array(x_arr)*bin_factor + bin_offset
-        fwhm = np.array(fwhm)*bin_factor
-        intensity = np.array(intensity)*intens_factor
-
-        # The peak and background levels of the full size pixels
-        amplitude = np.array(amplitude)/level_factor
-        background = np.array(background)/level_factor
-
-        # CALSTARS format: Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7)
-        # Note: intensity=IntensSum (integrated), amplitude=Ampltd (peak)
-        star_list.append(
-            [ff_name, list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))]
-             )
+        # The stars of the chunk, kept in the CALSTARS format
+        status = chunkStars(ff_tmp.avepixel, config, settings, dark=dark, flat_struct=flat_struct, mask=mask)
+        entry = chunkStarEntry(img_handle, config, settings, status, chunk_name)
+        if entry is not None:
+            star_list.append(entry)
 
 
     # Go back to the first chunk (the chunk counter wraps around)
@@ -623,6 +542,616 @@ def extractStarsImgHandle(img_handle,
 
     return star_list
 
+
+def chunkSettings(img_handle, config, settings, mask=None, dark=None, flat_struct=None):
+    """ The settings of the star extraction of the chunks of an input with the scales of its images, and the
+        calibration as its chunks are binned.
+
+    Arguments:
+        img_handle: [FrameInterface instance] Image data handle.
+        config: [Config] Configuration object.
+        settings: [dict] The settings of the extraction (see extractStarsImgHandle).
+
+    Keyword arguments:
+        mask, dark, flat_struct: Calibration, at the full image size. None by default.
+
+    Return:
+        settings, mask, dark, flat_struct: The settings with the scales ('bin_factor', 'intens_factor',
+            'level_factor', 'bit_depth'), and the calibration as the chunks are binned.
+    """
+
+    settings = dict(settings)
+
+    # Frame interface inputs are binned for detection, so bin copies of the calibration images to match them
+    #   (the originals are also used by the meteor detection, which bins them itself)
+    bin_factor = 1
+    if (img_handle.input_type != 'ff') and (config.detection_binning_factor > 1):
+        bin_factor = config.detection_binning_factor
+        mask, dark, flat_struct = binImageCalibration(config, copy.deepcopy(mask), dark,
+                                                      copy.deepcopy(flat_struct))
+
+    # The integrated intensity of stars on averaged binned images is reduced by the number of binned pixels,
+    #   the pixel levels of summed binned images are increased by it
+    intens_factor = bin_factor**2 if config.detection_binning_method == 'avg' else 1
+    level_factor = bin_factor**2 if config.detection_binning_method == 'sum' else 1
+
+    # Summed binned images have more bits than the data (e.g. 4 more for 4x4), which sets the saturation level
+    bit_depth = config.bit_depth + int(round(np.log2(level_factor)))
+
+    settings.update({'bin_factor': bin_factor, 'intens_factor': intens_factor, 'level_factor': level_factor,
+                     'bit_depth': bit_depth})
+
+    return settings, mask, dark, flat_struct
+
+
+def chunkStars(avepixel, config, settings, dark=None, flat_struct=None, mask=None):
+    """ Extract the stars of a chunk from its average image, with the dark, the flat and the mask applied.
+
+    Arguments:
+        avepixel: [ndarray] The average image of the chunk (not changed).
+        config: [Config] Configuration object.
+        settings: [dict] The settings of the extraction (see chunkSettings).
+
+    Keyword arguments:
+        dark, flat_struct, mask: Calibration, as the chunk is binned. None by default.
+
+    Return:
+        The stars as extractStars returns them, False if the extraction failed, None if the image is too bright.
+    """
+
+    # Extract the image to work on. Copy it, as masking modifies the image in place and the chunk may be
+    # cached by the image handle
+    avepixel = np.copy(avepixel)
+
+
+    # Apply the dark frame
+    if dark is not None:
+        avepixel = Image.applyDark(avepixel, dark)
+
+    # Apply the flat
+    if flat_struct is not None:
+        avepixel = Image.applyFlat(avepixel, flat_struct)
+
+    # Mask the FF file
+    if mask is not None:
+        avepixel = MaskImage.applyMask(avepixel, mask, ff_flag=False)
+
+
+    # Calculate image mean and stddev
+    img_median = np.median(avepixel)
+
+    # The limit of the median brightness, scaled to the bit depth and to summed binned pixels
+    max_median = settings['max_global_intensity']*(2**(config.bit_depth - 8))*settings['level_factor']
+
+    if settings['debug']:
+        log.debug(f"[extractStarsImgHandle] Image median brightness: {img_median:.2f} (max allowed: "
+                  f"{max_median})")
+
+    # Check if the image is too bright and skip the image
+    if img_median > max_median:
+        return None
+
+    # Get the image data from the average pixel image
+    img = avepixel.astype(np.float32)
+
+    # Extract stars from the average pixel image
+    return extractStars(
+        img, img_median=img_median,
+        mask=mask, gamma=config.gamma,
+        max_star_candidates=config.max_stars, border=settings['border'],
+        neighborhood_size=settings['neighborhood_size'], intensity_threshold=settings['intensity_threshold'],
+        segment_radius=settings['segment_radius'], roundness_threshold=settings['roundness_threshold'],
+        max_feature_ratio=settings['max_feature_ratio'], bit_depth=settings['bit_depth'], debug=settings['debug']
+    )
+
+
+def chunkStarEntry(img_handle, config, settings, status, chunk_name=None):
+    """ The stars of a chunk in the CALSTARS format, at the full image size, under the name of the chunk.
+
+    Arguments:
+        img_handle: [FrameInterface instance] Image data handle, at the chunk (for its time).
+        config: [Config] Configuration object.
+        settings: [dict] The settings of the extraction (see chunkSettings).
+        status: The stars as chunkStars returns them.
+
+    Keyword arguments:
+        chunk_name: [str] Name of the chunk, e.g. given by the chunk callback. None by default (an FF name from
+            the time of the chunk).
+
+    Return:
+        [list] [ff_name, [(Y, X, IntensSum, Ampltd, FWHM, BgLvl, SNR, NSatPx), ...]], None if the image is too
+            bright or the extraction failed.
+    """
+
+    # A chunk too bright, or the extraction failed
+    if status is None:
+        print("    Image too bright, skipping chunk.")
+        return None
+    if status is False:
+        return None
+
+    # Unpack the star data
+    x_arr, y_arr, amplitude, intensity, fwhm, background, snr, saturated_count = status
+
+
+    # Use the name given by the callback, otherwise construct an FF name from the chunk time
+    if chunk_name is not None:
+        ff_name = chunk_name
+    else:
+        ff_name = FFfile.constructFFName(config.stationID, chunkStartTime(img_handle))
+
+    # One line per chunk. The stars are not printed, as the continuous processing of video files would
+    #   write tens of thousands of lines per file into the system log
+    print("{:s}: {:d} stars in {} frames".format(ff_name, len(x_arr), getattr(img_handle, 'chunk_frames',
+                                                                               'N/A')))
+
+
+    # Rescale the stars extracted on binned images to the full image size, as the meteor centroids.
+    #   Pixel centres are at integer coordinates, so the binned pixel i covers the full size pixels
+    #   bin_factor*i to bin_factor*i + bin_factor - 1 and its centre is offset by (bin_factor - 1)/2
+    bin_factor = settings['bin_factor']
+    bin_offset = (bin_factor - 1)/2.0
+    y_arr = np.array(y_arr)*bin_factor + bin_offset
+    x_arr = np.array(x_arr)*bin_factor + bin_offset
+    fwhm = np.array(fwhm)*bin_factor
+    intensity = np.array(intensity)*settings['intens_factor']
+
+    # The peak and background levels of the full size pixels
+    amplitude = np.array(amplitude)/settings['level_factor']
+    background = np.array(background)/settings['level_factor']
+
+    # CALSTARS format: Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7)
+    # Note: intensity=IntensSum (integrated), amplitude=Ampltd (peak)
+    return [ff_name, list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))]
+
+
+
+
+# The state of a worker of the star extraction of the chunks in memory (see ChunkStarsPool), set when it starts
+_CHUNK_STARS_STATE = None
+
+# Seconds between the checks of a worker of the star extraction that the process which started it is there
+CHUNK_STARS_PARENT_CHECK = 2.0
+
+# Longest wait for the stars of the chunks of a collection from the workers (s, a chunk takes about a second): a
+#   worker which hangs never gives them, the chunks are then made by the process which waits for them (a worker
+#   which dies is seen right away)
+CHUNK_STARS_TIMEOUT = 120.0
+
+# Seconds between the looks of the reader of the results of the workers at whether the pool is closed
+CHUNK_STARS_POLL = 0.5
+
+
+def _chunkStarsInit(state):
+    """ Start a worker of the star extraction of the chunks in memory (see ChunkStarsPool): keep its state, let
+        SIGTERM end it right away and SIGINT to its parent, and end it when the process which started it is gone
+        (e.g. killed), so it is never left behind.
+
+    Arguments:
+        state: [dict] The frames in memory and the settings of the extraction, inherited (not copied) as the
+            worker is forked.
+    """
+
+    global _CHUNK_STARS_STATE
+    _CHUNK_STARS_STATE = state
+
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    # The worker ends when its parent is gone (it is not its parent any more)
+    parent_pid = state['parent_pid']
+
+    def _watch():
+        while True:
+            time.sleep(CHUNK_STARS_PARENT_CHECK)
+            try:
+                os.kill(parent_pid, 0)
+                alive = os.getppid() == parent_pid
+            except OSError:
+                alive = False
+
+            if not alive:
+                os._exit(1)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def _chunkStarsWork(index, n):
+    """ The images and the stars of a chunk of frames in memory, in a worker of the star extraction (see
+        ChunkStarsPool).
+
+    Arguments:
+        index: [int] Place of the first frame of the chunk in memory.
+        n: [int] Number of frames of the chunk.
+
+    Return:
+        [tuple] The images of the chunk (maxpixel, avepixel, stdpixel, maxframe), its number of frames, the type of
+            its images, and its stars as chunkStars returns them.
+    """
+
+    state = _CHUNK_STARS_STATE
+    buffer = state['buffer']
+
+    # The images of the chunk as the segment in memory makes them, and the stars on its average image
+    ff = chunkImages(buffer.frames[index:index + n], buffer)
+    status = chunkStars(ff.avepixel, state['config'], state['settings'], dark=state['dark'],
+                        flat_struct=state['flat_struct'], mask=state['mask'])
+
+    return ff.maxpixel, ff.avepixel, ff.stdpixel, ff.maxframe, ff.nframes, ff.dtype, status
+
+
+def _chunkStarsLoop(tasks, results, state):
+    """ A worker of the star extraction (see ChunkStarsPool): the chunks come on its own pipe, one after the other,
+        and their stars go back on its own pipe, until the pipe closes. Nothing is shared with the other workers,
+        so a worker which dies leaves nothing behind which blocks them or the pool.
+
+    Arguments:
+        tasks: [Connection] The chunks, (task number, place of the first frame in memory, number of frames).
+        results: [Connection] The results, (task number, success, the result of _chunkStarsWork or the error).
+        state: [dict] The state of the worker (see _chunkStarsInit).
+    """
+
+    _chunkStarsInit(state)
+
+    while True:
+
+        # The next chunk, none once the pipe closes
+        try:
+            task = tasks.recv()
+        except (EOFError, OSError):
+            break
+        if task is None:
+            break
+
+        # Its stars, or the error, back to the pool
+        task_id, index, n = task
+        try:
+            out = (task_id, True, _chunkStarsWork(index, n))
+        except Exception as e:
+            out = (task_id, False, repr(e))
+        results.send(out)
+
+
+class PendingChunkStars(object):
+    def __init__(self, pool, first_chunk, end_chunk, jobs, chunk_callback):
+        """ The stars of chunks which a ChunkStarsPool extracts (see ChunkStarsPool.submit), collected in order
+            (see result).
+
+        Arguments:
+            pool: [ChunkStarsPool] The pool.
+            first_chunk, end_chunk: [int] The chunks.
+            jobs: [list] For every chunk, (first frame, number of frames, the number of its task in the pool or
+                (images, stars) made in this process).
+            chunk_callback: [callable] Called for every chunk with its images (see extractStarsImgHandle).
+        """
+
+        self.pool = pool
+        self.first_chunk, self.end_chunk = first_chunk, end_chunk
+        self.jobs = jobs
+        self.chunk_callback = chunk_callback
+
+
+    def result(self):
+        """ The stars of the chunks, as extractStarsImgHandle gives them: every chunk is made the current one of the
+            segment in memory (as it is when the chunks are extracted one after the other), given to the callback
+            with its images, and named; the current frame and chunk of the segment are kept. If the workers fail
+            (one died, gave an error, or the stars didn't come within CHUNK_STARS_TIMEOUT), the chunks which they
+            didn't give are made here, from the frames which are still in memory, and the pool is marked failed.
+
+        Return:
+            [list] The stars of the chunks in the CALSTARS format (see extractStarsImgHandle).
+        """
+
+        pool = self.pool
+        buffer, config, settings = pool.buffer, pool.config, pool.settings
+        position = (buffer.current_frame, buffer.current_frame_chunk)
+
+        # One deadline for all chunks of the collection
+        deadline = time.time() + CHUNK_STARS_TIMEOUT
+
+        star_list = []
+        for chunk_no, (first_frame, n, job) in zip(range(self.first_chunk, self.end_chunk), self.jobs):
+
+            # The images and the stars of the chunk made here (a chunk not all in memory), or from a worker (its
+            #   images in an FF structure as they are made here)
+            ff = None
+            if isinstance(job, tuple):
+                ff, status = job
+            else:
+                result = pool.wait(job, deadline)
+                if result is not None:
+                    maxpixel, avepixel, stdpixel, maxframe, nframes, dtype, status = result
+                    ff = FFMimickInterface(maxpixel.shape[0], maxpixel.shape[1], dtype, res_size=1)
+                    ff.maxpixel, ff.avepixel, ff.stdpixel, ff.maxframe = maxpixel, avepixel, stdpixel, maxframe
+                    ff.nframes, ff.dtype, ff.successful = nframes, dtype, True
+
+            # A chunk which the workers didn't give (they failed): made here at once, from the frames which are
+            #   still in memory
+            if ff is None:
+                ff = buffer.loadChunk(first_frame=first_frame, read_nframes=n)
+                status = chunkStars(ff.avepixel, config, settings, dark=pool.dark, flat_struct=pool.flat_struct,
+                                    mask=pool.mask)
+
+            # The chunk is the current one, as when it is loaded (see SegmentBuffer.loadChunk)
+            buffer.current_frame_chunk = chunk_no
+            buffer.chunkLoaded(first_frame, n, ff)
+
+            # The callback with the uncalibrated chunk, and the stars under the name of the chunk
+            chunk_name = None
+            if self.chunk_callback is not None:
+                chunk_name = self.chunk_callback(buffer, ff)
+            entry = chunkStarEntry(buffer, config, settings, status, chunk_name)
+            if entry is not None:
+                star_list.append(entry)
+
+        # The current frame and chunk of the segment as they were
+        buffer.current_frame, buffer.current_frame_chunk = position
+        self.jobs = []
+
+        return star_list
+
+
+
+class ChunkStarsPool(object):
+    def __init__(self, buffer, config, workers, flat_struct=None, dark=None, mask=None, debug=False):
+        """ A pool of processes which extract the stars of the chunks of a segment of an input in memory (see
+            SegmentBuffer, with shared=True), as extractStarsImgHandle does one chunk after the other, with the
+            same results: a worker makes the images of a chunk from its frames in memory (shared with it, not
+            copied) and extracts the stars from its average image, and only the images of the chunk and its stars
+            come back. The chunks are extracted while the caller goes on (see submit), and their stars are
+            collected in order (see PendingChunkStars.result), before the frames in memory change.
+
+            Every worker has its own pipes for its chunks and their results, and a thread of the pool reads the
+            results as they come. Nothing is shared by the workers (no queue, no lock), so a worker which dies
+            (e.g. killed when the memory runs out), at work or idle, leaves nothing which blocks the others or the
+            pool: the pool sees it right away (failed), the caller makes the chunks which it didn't give, and the
+            pool is stopped by killing its workers (see close), which can't hang.
+
+            The workers are forked (the frames in memory and the calibration are inherited, so the pool needs the
+            fork start method, see available), they end with the pool and when the process which started them is
+            gone.
+
+        Arguments:
+            buffer: [SegmentBuffer] The frames in memory, shared, with its first frames read.
+            config: [Config] Configuration object.
+            workers: [int] Number of worker processes.
+
+        Keyword arguments:
+            flat_struct, dark, mask: Calibration, at the full image size (see extractStarsImgHandle). None by
+                default.
+            debug: [bool] Log the steps of the extraction. False by default.
+        """
+
+        self.buffer = buffer
+        self.config = config
+
+        # The settings of the extraction of every chunk and the calibration as the chunks are binned, as
+        #   extractStarsImgHandle makes them
+        settings = {
+            'max_global_intensity': config.max_global_intensity, 'border': config.border,
+            'neighborhood_size': config.neighborhood_size, 'intensity_threshold': config.intensity_threshold,
+            'segment_radius': config.segment_radius, 'roundness_threshold': config.roundness_threshold,
+            'max_feature_ratio': config.max_feature_ratio, 'debug': debug,
+        }
+        self.settings, self.mask, self.dark, self.flat_struct = chunkSettings(buffer, config, settings, mask=mask,
+                                                                              dark=dark, flat_struct=flat_struct)
+
+        # The results of the tasks by task number, whether the workers failed (see fail), and whether the pool is
+        #   closed
+        self.cond = threading.Condition()
+        self.results = {}
+        self.next_task = 0
+        self.failed = False
+        self.closed = False
+
+        # The workers, forked with the state they work with, each with its pipe of chunks and its pipe of results
+        #   (the ends of the worker are closed here once it is forked, so the next workers don't inherit them)
+        ctx = multiprocessing.get_context('fork')
+        state = {'buffer': buffer, 'config': config, 'settings': self.settings, 'mask': self.mask,
+                 'dark': self.dark, 'flat_struct': self.flat_struct, 'parent_pid': os.getpid()}
+        self.workers = []
+        try:
+            for _ in range(int(workers)):
+                task_reader, task_writer = ctx.Pipe(duplex=False)
+                result_reader, result_writer = ctx.Pipe(duplex=False)
+                proc = ctx.Process(target=_chunkStarsLoop, args=(task_reader, result_writer, state), daemon=True)
+                proc.start()
+                task_reader.close()
+                result_writer.close()
+                self.workers.append({'process': proc, 'tasks': task_writer, 'results': result_reader,
+                                     'busy': 0})
+        except Exception:
+            self.close()
+            raise
+
+        # The thread which reads the results of the workers as they come
+        self.reader = threading.Thread(target=self.readResults, name='chunk-stars-results', daemon=True)
+        self.reader.start()
+
+
+    @staticmethod
+    def available():
+        """ Whether the workers can be forked: the start method of the processes of RMS is fork (see
+            RMS.Misc.setMultiprocessingStartMethod), and this process can start processes (it is not a daemon). """
+
+        return (multiprocessing.get_start_method(allow_none=True) == 'fork') \
+            and (not multiprocessing.current_process().daemon)
+
+
+    def fail(self, reason):
+        """ The workers failed (logged once, not when the pool is being closed): the chunks which they didn't give
+            are made by the caller (see PendingChunkStars.result), and the pool is not given chunks any more.
+
+        Arguments:
+            reason: [str] Why.
+        """
+
+        with self.cond:
+            if (not self.failed) and (not self.closed):
+                log.warning('The workers of the star extraction failed ({:s}), the stars of their chunks are '
+                            'extracted one chunk after the other'.format(reason))
+            self.failed = True
+            self.cond.notify_all()
+
+
+    def readResults(self):
+        """ The thread of the pool: read the results of the workers as they come (so a worker never waits to give
+            a result), and see a worker which is gone (the pool has failed then). Ends when the pool is closed or
+            has failed. """
+
+        connections = {w['results']: w for w in self.workers}
+        sentinels = {w['process'].sentinel: w for w in self.workers}
+
+        while not (self.closed or self.failed):
+
+            # The results which came, and the workers which are gone
+            try:
+                ready = multiprocessing.connection.wait(list(connections) + list(sentinels),
+                                                        timeout=CHUNK_STARS_POLL)
+            except (OSError, ValueError):
+                break
+            if self.closed:
+                break
+
+            # The results first (a worker which gave its result and then died), then the workers which are gone
+            for obj in sorted(ready, key=lambda r: r not in connections):
+                if obj in connections:
+                    try:
+                        task_id, success, payload = obj.recv()
+                    except Exception as e:
+                        self.fail('a result could not be read: {:s}'.format(repr(e)))
+                        return
+                    with self.cond:
+                        self.results[task_id] = (success, payload)
+                        connections[obj]['busy'] -= 1
+                        self.cond.notify_all()
+                else:
+                    self.fail('worker {:d} is gone'.format(sentinels[obj]['process'].pid))
+                    return
+
+
+    def wait(self, task_id, deadline):
+        """ The result of a task, waited for until the deadline (the pool fails then).
+
+        Arguments:
+            task_id: [int] The number of the task.
+            deadline: [float] The latest time to wait until (as time.time()).
+
+        Return:
+            [tuple] The result of _chunkStarsWork, None if the workers failed to give it.
+        """
+
+        with self.cond:
+            while (task_id not in self.results) and (not self.failed):
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                self.cond.wait(min(left, CHUNK_STARS_POLL))
+            success, payload = self.results.pop(task_id, (None, None))
+
+        # A result which didn't come in time, or an error of the worker
+        if success is None:
+            if not self.failed:
+                self.fail('the stars did not come in {:.0f} s'.format(CHUNK_STARS_TIMEOUT))
+            return None
+        if not success:
+            self.fail('an error in a worker: {:s}'.format(payload))
+            return None
+
+        return payload
+
+
+    def submit(self, first_chunk, end_chunk, chunk_callback=None):
+        """ Start the extraction of the stars of the chunks of the segment in memory, each chunk by the least busy
+            worker. A chunk whose frames are not all in memory, and every chunk once the workers failed, is
+            extracted here. The current frame and chunk of the segment are left after the chunks, as
+            extractStarsImgHandle leaves them.
+
+        Arguments:
+            first_chunk, end_chunk: [int] The chunks (the first one and the one after the last one).
+
+        Keyword arguments:
+            chunk_callback: [callable] Called for every chunk with its images when the stars are collected (see
+                extractStarsImgHandle). None by default.
+
+        Return:
+            [PendingChunkStars] The stars of the chunks, to be collected before the frames in memory change.
+        """
+
+        buffer = self.buffer
+        chunk_frames = buffer.chunk_frames
+
+        # Start from the first chunk, as extractStarsImgHandle does
+        buffer.setFrame(first_chunk*chunk_frames)
+        buffer.current_frame_chunk = first_chunk
+
+        jobs = []
+        for chunk_no in range(first_chunk, end_chunk):
+            if chunk_no > first_chunk:
+                buffer.nextChunk()
+            print("Processing chunk {:d}/{:d}".format(chunk_no + 1, buffer.total_fr_chunks))
+
+            # The frames of the chunk, at most until the end of the input (see SegmentBuffer.loadChunk)
+            first_frame = chunk_no*chunk_frames
+            n = max(min(chunk_frames, buffer.total_frames - first_frame), 0)
+
+            # A chunk in memory goes to the least busy worker (if it can't be sent, the pool has failed)
+            job = None
+            if (n > 0) and (buffer.first <= first_frame) and (first_frame + n <= buffer.end) and (not self.failed):
+                with self.cond:
+                    worker = min(self.workers, key=lambda w: w['busy'])
+                    task_id = self.next_task
+                    self.next_task += 1
+                    worker['busy'] += 1
+                try:
+                    worker['tasks'].send((task_id, first_frame - buffer.first, n))
+                    job = task_id
+                except (OSError, ValueError) as e:
+                    self.fail('a chunk could not be sent: {:s}'.format(repr(e)))
+
+            # Another chunk is made here
+            if job is None:
+                ff = buffer.loadChunk()
+                job = (ff, chunkStars(ff.avepixel, self.config, self.settings, dark=self.dark,
+                                      flat_struct=self.flat_struct, mask=self.mask))
+            jobs.append((first_frame, n, job))
+
+        # The chunk after the last one, as extractStarsImgHandle leaves the segment
+        buffer.nextChunk()
+
+        return PendingChunkStars(self, first_chunk, end_chunk, jobs, chunk_callback)
+
+
+    def close(self):
+        """ Stop the workers: they are killed (they hold nothing which anything waits for), and reaped; the stars
+            which are not collected are dropped. It never waits for a worker. """
+
+        if self.closed:
+            return
+
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+        # The workers, killed and reaped
+        for w in self.workers:
+            try:
+                w['process'].kill()
+            except Exception:
+                continue
+        for w in self.workers:
+            w['process'].join(5)
+
+        # The thread of the results (it ends at its next look), and the pipes
+        reader = getattr(self, 'reader', None)
+        if reader is not None:
+            reader.join(5)
+        for w in self.workers:
+            for conn in (w['tasks'], w['results']):
+                try:
+                    conn.close()
+                except Exception:
+                    continue
 
 
 

@@ -60,8 +60,10 @@ class _GrowingHandle(_SynthHandle):
 
 @pytest.fixture
 def noStars(monkeypatch):
-    """ No star extraction (the synthetic frames are searched without the stars). """
+    """ No star extraction (the synthetic frames are searched without the stars), in the runner (not by the
+        workers of the star extraction). """
 
+    monkeypatch.setattr(mfd, 'LIVE_STAR_WORKERS', 0)
     monkeypatch.setattr(mfd, 'extractStarsFrameInterface', lambda *args, **kwargs: [])
     monkeypatch.setattr(mfd, 'chunkFirstFrames', lambda *args, **kwargs: [])
 
@@ -291,6 +293,7 @@ def test_short_piece_has_the_stars_of_its_chunk(config, monkeypatch):
         """ The first frames of the chunks, from their names. """
         return [int(entry[0].split('_')[-1].split('.')[0]) for entry in star_list]
 
+    monkeypatch.setattr(mfd, 'LIVE_STAR_WORKERS', 0)
     monkeypatch.setattr(mfd, 'extractStarsFrameInterface', stars)
     monkeypatch.setattr(mfd, 'chunkFirstFrames', firsts)
 
@@ -339,6 +342,7 @@ def test_aperture_correction_stars_at_their_frames_after_a_gap(config, monkeypat
         return [[constructFFName('XX0001', img_handle.currentFrameTime(frame_no=k*chunk_frames, dt_obj=True)),
                  np.ones((1, 8))] for k in range(*chunk_range)]
 
+    monkeypatch.setattr(mfd, 'LIVE_STAR_WORKERS', 0)
     monkeypatch.setattr(mfd, 'extractStarsFrameInterface', stars)
 
     # The frames of the stars which the aperture correction of every piece is given
