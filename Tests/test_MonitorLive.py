@@ -833,7 +833,7 @@ class _FakeWorker(object):
         return self.exitcode is None
 
     def join(self, timeout=None):
-        pass
+        return None
 
     def terminate(self):
         if self.exitcode is None:
