@@ -1329,6 +1329,18 @@ def test_simulate_queues_continues_the_turn():
     assert mst.simulateQueues(1, cameras, last_idx=1) == {'A': 10.0, 'B': 20.0}
 
 
+def test_simulate_queues_with_more_running_than_nproc():
+    """ With more running files than nproc (the live workers of the files being recorded start also when nproc is
+        full), a waiting file starts only once enough of them are done.
+    """
+
+    # Three running files with nproc 2: the waiting file starts when two of them are done, at 20 min
+    cameras = [('A', [10.0, 20.0, 30.0], [5.0])]
+    assert mst.simulateQueues(2, cameras) == {'A': 30.0}
+    cameras = [('A', [10.0, 20.0, 30.0], [15.0])]
+    assert mst.simulateQueues(2, cameras) == {'A': 35.0}
+
+
 def test_camera_without_the_status_shares_the_workers(tmp_path, monkeypatch):
     """ A camera without the status writes no status, but its files still take workers in the prediction of the
         other cameras.

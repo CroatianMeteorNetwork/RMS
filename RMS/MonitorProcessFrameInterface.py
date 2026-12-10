@@ -1762,6 +1762,11 @@ LIVE_OPEN_TIMEOUT = 120.0
 # Number of the last pieces which the status of a live file is made from (see liveStatus)
 LIVE_STATUS_PIECES = 20
 
+# Most live workers of a camera for which a file being recorded gets its live worker without a free worker (nproc,
+#   see liveStartsNow): the worker of the file being recorded and the one still finishing the file before it (its
+#   last pieces and the calibration at its end)
+LIVE_WORKERS_PER_CAMERA = 2
+
 
 def livePieceDirs(results_dir):
     """ The results directories of the pieces of a file processed live: the directories next to the results
@@ -2660,6 +2665,31 @@ def liveBusy(file_path, live_paths):
     return False
 
 
+def liveStartsNow(growing, n_live, n_active, nproc):
+    """ Whether a file which is processed live gets its worker now. A file being recorded gets its live worker
+        right away, also when all nproc workers are busy (e.g. with the worker still finishing the file before it,
+        whose calibration at the end can take minutes), so its first pieces are published about a minute after
+        their light whatever nproc is. Only up to LIVE_WORKERS_PER_CAMERA live workers of the camera, so files
+        which only look like they are being recorded (e.g. copied into the input directory) can't start workers
+        without a limit; beyond it, and for the files which are continued, a worker has to be free as for the
+        files processed whole. The live workers count as busy workers for the files processed whole.
+
+    Arguments:
+        growing: [bool] The file is being recorded (it grew since the last look).
+        n_live: [int] Number of the running live workers of the camera.
+        n_active: [int] Number of all running workers (of all cameras).
+        nproc: [int] Number of the workers for the files which are processed whole.
+
+    Return:
+        [bool] True if the worker starts now.
+    """
+
+    if growing and (n_live < LIVE_WORKERS_PER_CAMERA):
+        return True
+
+    return n_active < nproc
+
+
 def liveProgress(proc, output_dir, unique_id):
     """ Note the progress of a live worker: the time (monotonic) when its file last published a piece (or wrote its
         state), from which its time limit runs (see stopStuckWorker). Nothing for other workers.
@@ -3524,6 +3554,10 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
         stable_wait_time = 5
         stable_max_age = 30
 
+        # The files being recorded which wait for a free worker as the camera has LIVE_WORKERS_PER_CAMERA live
+        #   workers already, logged once
+        live_waiting = set()
+
         # Flag to avoid repeating the "waiting for data" message
         waiting_for_data = False
 
@@ -3687,15 +3721,25 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
 
             # 4. Start the live workers of the files which are being recorded (see liveBusy) and continued, before
             #   the files waiting to be processed, then processes for the oldest stable files until nproc is full,
-            #   unless the output disk is full
+            #   unless the output disk is full. A file being recorded gets its live worker also when nproc is full
+            #   (see liveStartsNow)
             new_files_queued = False
             space_ok = space_guard.ok() if (stable_files or live_files) else True
             for growing, file_path, unique_id, file_rel_path in sorted(live_files, key=lambda entry: not entry[0]):
-                if (len(active_workers) >= nproc) or (not space_ok):
+                if not space_ok:
                     break
-                if (unique_id in active_workers) or (growing and liveBusy(file_path, [
-                        worker_paths[uid] for uid, proc in active_workers.items() if proc.live])):
+                live_paths = [worker_paths[uid] for uid, proc in active_workers.items() if proc.live]
+                if (unique_id in active_workers) or (growing and liveBusy(file_path, live_paths)):
                     continue
+
+                # Without a free worker, the file waits (noted once if it is being recorded)
+                if not liveStartsNow(growing, len(live_paths), len(active_workers), nproc):
+                    if growing and (unique_id not in live_waiting):
+                        log.warning("{:d} live workers are running, {} waits for a free worker...".format(
+                            len(live_paths), file_rel_path))
+                        live_waiting.add(unique_id)
+                    continue
+                live_waiting.discard(unique_id)
 
                 # The worker of the file, which follows it as it is written
                 stability_tracker.pop(file_path, None)
@@ -4073,7 +4117,11 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                 processed_files[cam['id']] |= given_up
 
         stability_tracker = {cam['id']: {} for cam in cameras}
-    
+
+        # The files being recorded which wait for a free worker as their camera has LIVE_WORKERS_PER_CAMERA live
+        #   workers already, logged once, (cam_id, unique_id)
+        live_waiting = set()
+
         # Files are considered "stable" (i.e., finished writing to disk) if their size/mtime hasn't 
         # changed for `stable_wait_time` seconds, or if they are older than `stable_max_age` seconds.
         stable_wait_time = 5
@@ -4380,17 +4428,25 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                     live_per_cam[cam_id] = sorted(cam_live, key=lambda entry: not entry[0])
 
             # 3a. The live workers of the files which are being recorded (see liveBusy) and continued, before the
-            #   files waiting to be processed
+            #   files waiting to be processed. A file being recorded gets its live worker also when nproc is full
+            #   (see liveStartsNow)
             new_files_queued = False
             for cam in cameras:
                 cam_id = cam['id']
                 for growing, file_path, unique_id, file_rel_path in live_per_cam.get(cam_id, []):
-                    if len(active_workers) >= nproc:
-                        break
-                    if ((cam_id, unique_id) in active_workers) or (growing and liveBusy(file_path, [
-                            worker_paths[key] for key, proc in active_workers.items()
-                            if proc.live and (key[0] == cam_id)])):
+                    live_paths = [worker_paths[key] for key, proc in active_workers.items()
+                                  if proc.live and (key[0] == cam_id)]
+                    if ((cam_id, unique_id) in active_workers) or (growing and liveBusy(file_path, live_paths)):
                         continue
+
+                    # Without a free worker, the file waits (noted once if it is being recorded)
+                    if not liveStartsNow(growing, len(live_paths), len(active_workers), nproc):
+                        if growing and ((cam_id, unique_id) not in live_waiting):
+                            log.warning("[{}] {:d} live workers are running, {} waits for a free worker...".format(
+                                cam_id, len(live_paths), file_rel_path))
+                            live_waiting.add((cam_id, unique_id))
+                        continue
+                    live_waiting.discard((cam_id, unique_id))
 
                     # The worker of the file, which follows it as it is written
                     stability_tracker[cam_id].pop(file_path, None)
