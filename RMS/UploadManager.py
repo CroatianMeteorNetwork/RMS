@@ -909,10 +909,11 @@ class UploadManager(multiprocessing.Process):
         #   fallback queue file so stale _metadata/_imgdata entries in FILES_TO_UPLOAD.inf are never
         #   picked up and uploaded.
         base_queue_path = os.path.join(self.config.data_dir, self.config.upload_queue_file)
+        self.urgent_fallback_queue_file_path = base_queue_path + '.urgent_fallback'
         if getattr(self.config, 'upload_enabled', True):
             self.upload_queue_file_path = base_queue_path
         else:
-            self.upload_queue_file_path = base_queue_path + '.urgent_fallback'
+            self.upload_queue_file_path = self.urgent_fallback_queue_file_path
         self.urgent_queue_file_path = base_queue_path + '.urgent'
 
         # Lock-free flag: stop() escalates to terminate(), which must not be able to
@@ -1142,8 +1143,45 @@ class UploadManager(multiprocessing.Process):
             return self._snapshotUrgentLocked()
 
 
+    def _migrateUrgentFallbackQueue(self):
+        """ When regular uploads are enabled, migrate any pending frame-request files left in
+            .urgent_fallback (from when upload_enabled was False) into the active queue file.
+        """
+
+        fallback_path = getattr(self, 'urgent_fallback_queue_file_path', None)
+        if (not fallback_path) or (fallback_path == self.upload_queue_file_path) or (not os.path.exists(fallback_path)):
+            return
+
+        filenames = []
+        try:
+            with open(fallback_path) as f:
+                for line in f:
+                    file_name = line.replace('\n', '').replace('\r', '')
+                    if not file_name:
+                        continue
+                    if not os.path.isfile(file_name):
+                        log.warning("Local fallback urgent file not found: {:s}".format(file_name))
+                        continue
+                    filenames.append(file_name)
+        except OSError as e:
+            log.warning("Could not read urgent fallback upload queue file: {}".format(e))
+            return
+
+        if filenames:
+            self._enqueueNormal(filenames, wake=False)
+
+        try:
+            os.remove(fallback_path)
+        except OSError:
+            pass
+
+
     def loadUrgentQueue(self):
-        """ Load any leftover urgent files saved before a restart into the urgent queue. """
+        """ Load any leftover urgent files saved before a restart into the urgent queue, and migrate any
+            .urgent_fallback entries if regular uploads were re-enabled.
+        """
+
+        self._migrateUrgentFallbackQueue()
 
         if not os.path.exists(self.urgent_queue_file_path):
             return
@@ -1422,6 +1460,7 @@ class UploadManager(multiprocessing.Process):
         # Check if the queue file exists, if not, create it
         if not os.path.exists(self.upload_queue_file_path):
             self.saveQueue(overwrite=True)
+            self._migrateUrgentFallbackQueue()
             return None
 
 
@@ -1458,6 +1497,9 @@ class UploadManager(multiprocessing.Process):
             with self.file_queue_lock:
                 for fn in to_enqueue:
                     self.file_queue.put(fn)
+
+        # Recover any pending frame-request fallback files if upload_enabled was turned back on
+        self._migrateUrgentFallbackQueue()
 
 
 

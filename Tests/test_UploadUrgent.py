@@ -316,7 +316,23 @@ def test_upload_disabled_isolates_fallback_queue_from_regular_archives(tmp_path,
         # Failed urgent tar falls back to its own queue file, leaving FILES_TO_UPLOAD.inf untouched
         assert m.getFileList() == [tar1]
         assert m.upload_queue_file_path != regular_queue_file
+        fallback_file = m.upload_queue_file_path
+        assert os.path.isfile(fallback_file)
         with open(regular_queue_file) as f:
             assert [line.strip() for line in f if line.strip()] == [stale_meta, stale_img]
     finally:
         m._shutdownManager()
+
+    # If the operator later enables regular uploads and restarts, pending .urgent_fallback entries
+    #   are migrated into the active queue and .urgent_fallback is removed
+    cfg_on = makeConfig(tmp_path)
+    cfg_on.upload_enabled = True
+    m2 = um.UploadManager(cfg_on)
+    try:
+        m2.loadQueue()
+        assert m2.getFileList() == [stale_meta, stale_img, tar1]
+        assert not os.path.exists(fallback_file)
+        with open(regular_queue_file) as f:
+            assert [line.strip() for line in f if line.strip()] == [stale_meta, stale_img, tar1]
+    finally:
+        m2._shutdownManager()
