@@ -771,6 +771,22 @@ def test_upload_through_upload_manager(tmp_path):
         == ["US0001_20261208-041000_to_20261208-041200_frame_request.tar"]
     assert os.path.isfile(manager.files[0])
 
+    # When UploadManager provides addUrgentFiles, FrameRequests uses it instead of addFiles
+    class UrgentManager(object):
+        def __init__(self):
+            self.urgent, self.normal = [], []
+
+        def addUrgentFiles(self, files):
+            self.urgent.extend(files)
+
+        def addFiles(self, files):
+            self.normal.extend(files)
+
+    umgr = UrgentManager()
+    assert fr.uploadFunction(umgr)(manager.files[0]) is True
+    assert umgr.urgent == [manager.files[0]]
+    assert umgr.normal == []
+
 
 
 ### The frame cleanup guard ###

@@ -6,6 +6,7 @@ import logging
 import os
 import ctypes
 import multiprocessing
+import random
 import time
 from queue import Empty
 from multiprocessing import Manager
@@ -43,6 +44,23 @@ UPLOAD_RESUME_CHECK_SIZE = 64*1024
 
 # Partial uploads not written to in this many days are removed from the remote directory
 PARTIAL_UPLOAD_MAX_AGE_DAYS = 7
+
+# Urgent upload safeguards (used for time-critical frame requests):
+# Random startup delay before opening an urgent SFTP connection, so many stations finishing the same window
+#   do not hit sshd at the exact same second
+URGENT_JITTER_S = 20.0
+
+# Exponential cool-off after a failed urgent upload (5 min -> 10 -> 20 -> 40 -> 60 min + jitter). While in
+#   cool-off, urgent files fall back to the normal queue without opening new SSH connections; resets on any
+#   successful upload
+URGENT_COOLDOWN_S = 300.0
+URGENT_MAX_COOLDOWN_S = 3600.0
+URGENT_COOLDOWN_JITTER_S = 60.0
+
+# Longer cool-off when SSH authentication is rejected (e.g. bad/unauthorized key), so a misconfigured station
+#   does not pummel sshd or trip fail2ban
+URGENT_AUTH_COOLDOWN_S = 3600.0
+URGENT_AUTH_MAX_COOLDOWN_S = 7200.0
 
 # Fingerprints of local files, keyed by the path, size and modification time of the file
 _FINGERPRINT_CACHE = {}
@@ -151,7 +169,8 @@ def getSSHClient(hostname,
                  banner_timeout=300,
                  auth_timeout=300,
                  keepalive_interval=30,
-                 hard_timeout=600):
+                 hard_timeout=600,
+                 error_info=None):
     """
     Establishes an SSH connection and returns an SSH client.
     Handles key-based authentication first, then falls back to the SSH agent.
@@ -160,12 +179,16 @@ def getSSHClient(hostname,
     The hard_timeout parameter provides a backstop timeout that wraps the entire
     connection attempt, in case paramiko's internal timeouts don't trigger properly
     (e.g., due to network edge cases or half-open connections).
+
+    If error_info (a dict) is passed and SSH authentication is rejected, error_info['auth_failed']
+    is set to True.
     """
     log.debug("Paramiko version: {}".format(paramiko.__version__))
     log.debug("Establishing SSH connection to: {}:{}...".format(hostname, port))
 
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    key_auth_failed = False
 
     def doConnectWithKey():
         """Inner function to attempt SSH connection with key file."""
@@ -197,13 +220,14 @@ def getSSHClient(hostname,
             return None
 
         if exception is not None:
-            # Handle specific exceptions
-            if isinstance(exception, paramiko.SSHException):
+            # Handle specific exceptions (check AuthenticationException before its parent SSHException)
+            if isinstance(exception, paramiko.AuthenticationException):
+                key_auth_failed = True
+                log.warning("Server rejected our key - it may not be authorized")
+            elif isinstance(exception, paramiko.SSHException):
                 log.warning("SSH error with provided key: {}".format(str(exception)))
             elif isinstance(exception, ValueError):
                 log.warning("Key validation error.")
-            elif isinstance(exception, paramiko.AuthenticationException):
-                log.warning("Server rejected our key - it may not be authorized")
             elif isinstance(exception, IOError):
                 log.warning("IO error with key file: {}".format(str(exception)))
             else:
@@ -259,8 +283,12 @@ def getSSHClient(hostname,
     if exception is not None:
         if isinstance(exception, paramiko.AuthenticationException):
             log.warning("Agent authentication failed. No valid authorized keys found.")
+            if error_info is not None:
+                error_info['auth_failed'] = True
         else:
             log.warning("SSH connection failed during agent fallback: {}".format(str(exception)))
+            if key_auth_failed and (error_info is not None):
+                error_info['auth_failed'] = True
         return None
 
     log.debug("SSHClient connected via agent fallback.")
@@ -589,7 +617,8 @@ def uploadSFTP(hostname, username, dir_local, dir_remote, file_list, port=22,
                banner_timeout=300,
                auth_timeout=300,
                keepalive_interval=30,
-               resume_offsets=None):
+               resume_offsets=None,
+               error_info=None):
     """ Upload the given list of files using SFTP with progress reporting.
         The upload only supports uploading files from one local directory to one remote directory.
         The files are uploaded only if they do not already exist on the server, or if they are of
@@ -637,8 +666,7 @@ def uploadSFTP(hostname, username, dir_local, dir_remote, file_list, port=22,
 
     try:
         # Connect with timeouts
-        ssh, sftp = getSSHAndSFTP(
-            hostname,
+        ssh_kwargs = dict(
             port=port,
             username=username,
             key_filename=rsa_private_key,
@@ -647,6 +675,14 @@ def uploadSFTP(hostname, username, dir_local, dir_remote, file_list, port=22,
             auth_timeout=auth_timeout,
             keepalive_interval=keepalive_interval
         )
+        if error_info is not None:
+            ssh_kwargs['error_info'] = error_info
+
+        ssh, sftp = getSSHAndSFTP(hostname, **ssh_kwargs)
+
+        if ssh is None or sftp is None:
+            log.error("Unable to establish SSH/SFTP connection to {}:{}".format(hostname, port))
+            return False
 
         # Optionally ensure remote directory exists
         if allow_dir_creation:
@@ -861,12 +897,20 @@ class UploadManager(multiprocessing.Process):
         self.file_queue      = self._mgr.Queue()
         self.file_queue_lock = self._mgr.Lock()
 
+        # Separate queue for time-critical uploads (e.g. frame requests) that bypass upload_delay
+        self.urgent_queue      = self._mgr.Queue()
+        self.urgent_queue_lock = self._mgr.Lock()
+
         # Construct the path to the queue backup file
         self.upload_queue_file_path = os.path.join(self.config.data_dir, self.config.upload_queue_file)
+        self.urgent_queue_file_path = self.upload_queue_file_path + '.urgent'
 
         # Lock-free flag: stop() escalates to terminate(), which must not be able to
         # orphan an Event lock (see AtomicFlag)
         self.exit = AtomicFlag()
+
+        # Lock-free flag polled in run() so urgent uploads are picked up within ~1 s
+        self.urgent_pending = AtomicFlag()
 
         # Same hazard class as `exit`: this is a set/poll bool written by the
         # child (which stop() can terminate() and the OOM killer can SIGKILL)
@@ -898,6 +942,12 @@ class UploadManager(multiprocessing.Process):
         # Time when the next upload should be run (used for delaying the upload)
         self.next_runtime = multiprocessing.Value('d', 0.0, lock=False)
         self.next_runtime_lock = BoundedLock('upload next_runtime')
+
+        # Cool-off state for urgent uploads (and SSH auth rejections): while time.time() < urgent_cooldown_until,
+        #   urgent uploads fall back to the normal queue instead of opening new SSH connections
+        self.urgent_cooldown_until = multiprocessing.Value('d', 0.0, lock=False)
+        self.urgent_backoff_s = multiprocessing.Value('d', 0.0, lock=False)
+        self.urgent_cooldown_lock = BoundedLock('upload urgent_cooldown')
 
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
@@ -990,9 +1040,14 @@ class UploadManager(multiprocessing.Process):
 
 
 
-    def addFiles(self, file_list):
-        """ Adds a list of files to be uploaded to the queue. """
-        
+    def _enqueueNormal(self, file_list, wake=True):
+        """ Add files to the regular upload queue without duplicating existing entries.
+
+        Keyword arguments:
+            wake: [bool] If True (default), reset last_runtime so run() uploads on the next tick. Pass False
+                when falling back from a failed/cooling-off urgent upload so we do not immediately retry.
+        """
+
         # Load the existing items in the queue (can't be under lock, as it would block the queue)
         existing_items = set(self.getFileList())
 
@@ -1011,9 +1066,300 @@ class UploadManager(multiprocessing.Process):
 
             self.saveQueue(overwrite=False)
 
-            # Make sure the data gets uploaded right away
-            with self.last_runtime_lock:
-                self.last_runtime.value = 0.0
+            if wake:
+                # Make sure the data gets uploaded right away
+                with self.last_runtime_lock:
+                    self.last_runtime.value = 0.0
+
+
+    def addFiles(self, file_list):
+        """ Adds a list of files to be uploaded to the queue. """
+
+        self._enqueueNormal(file_list, wake=True)
+
+
+    def _snapshotUrgentLocked(self):
+        """ Return a list snapshot of urgent_queue while caller holds urgent_queue_lock. """
+
+        items = []
+        while True:
+            try:
+                items.append(self.urgent_queue.get_nowait())
+            except Empty:
+                break
+            except Exception as e:
+                log.error("Unexpected error while draining urgent_queue: {}".format(e), exc_info=True)
+                break
+
+        for item in items:
+            self.urgent_queue.put(item)
+
+        return items
+
+
+    def _writeUrgentQueueFile(self, items):
+        """ Persist the urgent queue list to disk, removing the file when empty. """
+
+        mkdirP(self.config.data_dir)
+        if not items:
+            try:
+                if os.path.exists(self.urgent_queue_file_path):
+                    os.remove(self.urgent_queue_file_path)
+            except OSError:
+                pass
+            return
+
+        tmp_path = self.urgent_queue_file_path + '.tmp'
+        with open(tmp_path, 'w') as f:
+            for file_name in items:
+                if file_name is not None:
+                    f.write(file_name + '\n')
+        os.replace(tmp_path, self.urgent_queue_file_path)
+
+
+    def getUrgentFileList(self):
+        """ Safely get a snapshot of all items in the urgent queue, preserving order. """
+
+        with self.urgent_queue_lock:
+            return self._snapshotUrgentLocked()
+
+
+    def loadUrgentQueue(self):
+        """ Load any leftover urgent files saved before a restart into the urgent queue. """
+
+        if not os.path.exists(self.urgent_queue_file_path):
+            return
+
+        filenames = []
+        try:
+            with open(self.urgent_queue_file_path) as f:
+                for line in f:
+                    file_name = line.replace('\n', '').replace('\r', '')
+                    if not file_name:
+                        continue
+                    if not os.path.isfile(file_name):
+                        log.warning("Local urgent file not found: {:s}".format(file_name))
+                        continue
+                    filenames.append(file_name)
+        except OSError as e:
+            log.warning("Could not read urgent upload queue file: {}".format(e))
+            return
+
+        if filenames:
+            self.addUrgentFiles(filenames)
+
+
+    def addUrgentFiles(self, file_list):
+        """ Queue time-critical files (e.g. frame requests) for immediate upload without touching
+            last_runtime or next_runtime (so normal night archives keep their upload_delay).
+        """
+
+        if not file_list:
+            return
+
+        normal_items = set(self.getFileList())
+
+        with self.urgent_queue_lock:
+            existing = set(self._snapshotUrgentLocked()) | normal_items
+            new_files = []
+            for f in file_list:
+                if f not in existing:
+                    self.urgent_queue.put(f)
+                    existing.add(f)
+                    new_files.append(f)
+
+            if new_files:
+                self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                self.urgent_pending.set()
+
+
+    def _urgentCooldownRemaining(self):
+        """ Seconds remaining in the urgent upload cool-off, or 0.0 if not cooling off. """
+
+        lock = getattr(self, 'urgent_cooldown_lock', None)
+        until = getattr(self, 'urgent_cooldown_until', None)
+        if lock is None or until is None:
+            return 0.0
+
+        with lock:
+            return max(0.0, until.value - time.time())
+
+
+    def _recordUrgentFailure(self, auth_failed=False):
+        """ Enter or extend the cool-off after a failed upload, returning the cool-off duration (s). """
+
+        lock = getattr(self, 'urgent_cooldown_lock', None)
+        until = getattr(self, 'urgent_cooldown_until', None)
+        backoff = getattr(self, 'urgent_backoff_s', None)
+        if lock is None or until is None or backoff is None:
+            return 0.0
+
+        with lock:
+            prev = backoff.value
+            if auth_failed:
+                if prev < URGENT_AUTH_COOLDOWN_S:
+                    base = URGENT_AUTH_COOLDOWN_S
+                else:
+                    base = min(prev*2, URGENT_AUTH_MAX_COOLDOWN_S)
+            else:
+                if prev <= 0:
+                    base = URGENT_COOLDOWN_S
+                else:
+                    base = min(prev*2, URGENT_MAX_COOLDOWN_S)
+
+            jitter = random.uniform(0.0, URGENT_COOLDOWN_JITTER_S)
+            wait = base + jitter
+            backoff.value = base
+            until.value = time.time() + wait
+            cooldown_until = until.value
+
+        reason = "SSH authentication rejected" if auth_failed else "upload failed"
+        log.warning("Urgent uploads cooling off for {:.1f} min ({:s})".format(wait/60.0, reason))
+
+        # On SSH auth rejection, also hold back the normal queue so it does not hammer sshd with the same key
+        if auth_failed:
+            next_lock = getattr(self, 'next_runtime_lock', None)
+            next_val = getattr(self, 'next_runtime', None)
+            if next_lock is not None and next_val is not None:
+                with next_lock:
+                    if next_val.value < cooldown_until:
+                        next_val.value = cooldown_until
+
+        return wait
+
+
+    def _resetUrgentCooldown(self):
+        """ Clear any active urgent upload cool-off after a successful upload. """
+
+        lock = getattr(self, 'urgent_cooldown_lock', None)
+        until = getattr(self, 'urgent_cooldown_until', None)
+        backoff = getattr(self, 'urgent_backoff_s', None)
+        if lock is None or until is None or backoff is None:
+            return
+
+        with lock:
+            until.value = 0.0
+            backoff.value = 0.0
+
+
+    def uploadUrgentData(self, jitter_s=URGENT_JITTER_S):
+        """ Upload currently queued urgent files immediately (with startup jitter and cool-off).
+
+        Each batch gets one SFTP attempt per local directory. If the upload fails or a cool-off is active,
+        the files are moved to the normal queue (without waking an immediate retry) so they go out on the
+        next regular upload run and survive restarts.
+        """
+
+        if self.upload_in_progress.is_set():
+            return
+
+        self.upload_in_progress.set()
+
+        try:
+            # Drain all currently queued urgent files in one step (keep .urgent on disk until each
+            #   batch is uploaded or handed off to the normal queue, so a crash mid-upload never drops it)
+            with self.urgent_queue_lock:
+                files = []
+                while True:
+                    try:
+                        files.append(self.urgent_queue.get_nowait())
+                    except Empty:
+                        break
+
+            if not files:
+                with self.urgent_queue_lock:
+                    self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                return
+
+            # Filter out files that no longer exist on disk
+            existing_files = []
+            for file_name in files:
+                if os.path.isfile(file_name):
+                    existing_files.append(file_name)
+                else:
+                    log.warning("Local urgent file not found: {:s}".format(file_name))
+
+            if not existing_files:
+                with self.urgent_queue_lock:
+                    self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                return
+
+            # While cooling off, fall back to the normal queue without opening a new SSH connection
+            remaining = self._urgentCooldownRemaining()
+            if remaining > 0:
+                log.info("Urgent uploads cooling off ({:.1f} min left); moving {:d} file(s) to normal queue".format(
+                    remaining/60.0, len(existing_files)))
+                self._enqueueNormal(existing_files, wake=False)
+                with self.urgent_queue_lock:
+                    self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                return
+
+            # Small random spread so stations finishing the same window do not connect simultaneously
+            if jitter_s and jitter_s > 0:
+                delay = random.uniform(0.0, jitter_s)
+                end_wait = time.time() + delay
+                while (not self.exit.is_set()) and (time.time() < end_wait):
+                    time.sleep(min(0.5, max(0.0, end_wait - time.time())))
+
+                if self.exit.is_set():
+                    self._enqueueNormal(existing_files, wake=False)
+                    with self.urgent_queue_lock:
+                        self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                    return
+
+            # Group by local directory so multiple files from the same outbox go in one SFTP session
+            batches = {}
+            batch_order = []
+            for file_name in existing_files:
+                data_path, f_name = os.path.split(file_name)
+                if data_path not in batches:
+                    batches[data_path] = []
+                    batch_order.append(data_path)
+                batches[data_path].append((file_name, f_name))
+
+            for idx, data_path in enumerate(batch_order):
+                batch_items = batches[data_path]
+                f_names = [f_name for _, f_name in batch_items]
+                error_info = {}
+
+                upload_status = uploadSFTP(
+                    self.config.hostname,
+                    self.config.stationID.lower(),
+                    data_path,
+                    self.config.remote_dir,
+                    f_names,
+                    rsa_private_key=self.config.rsa_private_key,
+                    port=self.config.host_port,
+                    error_info=error_info
+                )
+
+                if upload_status:
+                    log.info("Urgent upload successful ({:d} file(s))!".format(len(f_names)))
+                    self._resetUrgentCooldown()
+                    in_flight = [fn for dp in batch_order[idx + 1:] for fn, _ in batches[dp]]
+                    with self.urgent_queue_lock:
+                        self._writeUrgentQueueFile(in_flight + self._snapshotUrgentLocked())
+                else:
+                    auth_failed = bool(error_info.get('auth_failed'))
+                    self._recordUrgentFailure(auth_failed=auth_failed)
+
+                    # Move this failed batch and any remaining batches to the normal queue (no second connect)
+                    failed_files = [fn for dp in batch_order[idx:] for fn, _ in batches[dp]]
+                    log.warning("Urgent upload failed; moving {:d} file(s) to normal queue".format(len(failed_files)))
+                    self._enqueueNormal(failed_files, wake=False)
+                    with self.urgent_queue_lock:
+                        self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                    break
+
+        finally:
+            self.upload_in_progress.clear()
+
+            # Clear urgent_pending atomically only if no new urgent files arrived while we were uploading
+            with self.urgent_queue_lock:
+                if not self._snapshotUrgentLocked():
+                    self.urgent_pending.clear()
+                else:
+                    self.urgent_pending.set()
 
 
     def getFileList(self):
@@ -1183,15 +1529,28 @@ class UploadManager(multiprocessing.Process):
 
                 # Upload the file via SFTP (use the lowercase version of the station ID as the username)
                 resume_offsets = {}
+                error_info = {}
                 upload_status = uploadSFTP(self.config.hostname, self.config.stationID.lower(), data_path, \
                     self.config.remote_dir, [f_name], rsa_private_key=self.config.rsa_private_key,
-                    port=self.config.host_port, resume_offsets=resume_offsets)
+                    port=self.config.host_port, resume_offsets=resume_offsets, error_info=error_info)
 
                 # If the upload was successful, rewrite the holding file, which will remove the uploaded file
                 if upload_status:
                     log.info('Upload successful!')
                     self.saveQueue(overwrite=True)
                     tries = 0
+                    if hasattr(self, '_resetUrgentCooldown'):
+                        self._resetUrgentCooldown()
+
+                # If SSH authentication was rejected, stop rapid retries immediately and enter a long cool-off
+                elif error_info.get('auth_failed'):
+                    with self.file_queue_lock:
+                        self.file_queue.put(file_name)
+
+                    log.warning("SSH authentication failed; stopping retries and entering cool-off.")
+                    if hasattr(self, '_recordUrgentFailure'):
+                        self._recordUrgentFailure(auth_failed=True)
+                    break
 
                 # If the upload failed, put the file back on the list and wait a bit
                 else:
@@ -1266,13 +1625,20 @@ class UploadManager(multiprocessing.Process):
         exitIfParentGone(self.parent_pid, 'UploadManager')
         startParentWatch(self.parent_pid, 'UploadManager', self.exit, death_signal=death_signal)
 
-        # Load the file queue from disk
+        # Load the file queue from disk (and any leftover urgent files from a previous run)
         self.loadQueue()
+        self.loadUrgentQueue()
 
         with self.last_runtime_lock:
             self.last_runtime.value = 0.0
 
         while not self.exit.is_set():
+
+            # Handle urgent uploads first (bypasses 15-min cadence and upload_delay; respects cool-off)
+            if self.urgent_pending.is_set():
+                self.uploadUrgentData()
+                if self.exit.is_set():
+                    break
 
             # The waits below sleep after the lock is released: sleeping while holding it kept the lock taken
             #   nearly all the time, so addFiles() and delayNextUpload() in the parent timed out on it and

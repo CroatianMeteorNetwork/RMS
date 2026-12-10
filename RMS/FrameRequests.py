@@ -75,7 +75,7 @@ HTTP_TIMEOUT_S = 30
 MAX_SCHEDULE_BYTES = 1024*1024
 
 # The windows are checked this often while the worker runs
-CHECK_INTERVAL_S = 60
+CHECK_INTERVAL_S = 10
 
 # A window is collected once a frame later than its end is on the disk (RMS writes its frames in blocks), or at the
 #   latest SETTLE_MAX_S after its end; windows are forgotten FORGET_S after their end
@@ -779,7 +779,10 @@ def uploadFunction(upload_manager):
             return False
 
         try:
-            upload_manager.addFiles([path])
+            if hasattr(upload_manager, "addUrgentFiles"):
+                upload_manager.addUrgentFiles([path])
+            else:
+                upload_manager.addFiles([path])
             return True
 
         except Exception as e:
