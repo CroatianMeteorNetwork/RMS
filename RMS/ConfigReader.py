@@ -463,6 +463,15 @@ class Config:
         # 1 - Normal, 2 - Skip uploading FFs, 3 - Skip FFs and FRs
         self.upload_mode = 1
 
+        # Frame requests: send the single frames saved during the time windows requested for the camera soon
+        #   after each window ends (see RMS/FrameRequests.py). On by default (false opts out), needs save_frames
+        self.frame_requests = True
+
+        # What is done with the frames of an ended window: 'dry_run' (only log), 'outbox' (pack them into
+        #   data_dir/FrameRequests/outbox), 'upload' (pack them and put them up for the normal upload; only
+        #   logged if the station does not upload)
+        self.frame_requests_mode = "upload"
+
         self.event_monitor_enabled = True
         self.event_monitor_db_name = "event_monitor.db"
         self.event_monitor_webpage = "https://globalmeteornetwork.org/events/event_watchlist.txt"
@@ -1452,6 +1461,21 @@ def parseUpload(config, parser):
     # SSH port
     if parser.has_option(section, "upload_mode"):
         config.upload_mode = parser.getint(section, "upload_mode")
+
+    # Frame requests on/off
+    if parser.has_option(section, "frame_requests"):
+        config.frame_requests = parser.getboolean(section, "frame_requests")
+
+    # What is done with the frames of the requested windows (an empty value keeps the default)
+    if hasNonEmptyOption(parser, section, "frame_requests_mode"):
+        mode = parser.get(section, "frame_requests_mode").strip().lower()
+
+        if mode in ("dry_run", "outbox", "upload"):
+            config.frame_requests_mode = mode
+
+        else:
+            log.warning("Unknown frame_requests_mode '{:s}', using '{:s}'!".format(mode,
+                config.frame_requests_mode))
 
     # Event monitor enabled
     if parser.has_option(section, "event_monitor_enabled"):

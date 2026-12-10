@@ -431,6 +431,7 @@ class CaptureHarness(object):
         self.config.continuous_capture = True
         self.config.mask_download_permissive = False
         self.config.save_frames = True
+        self.config.frame_requests = False
         self.config.save_frame_times = False
         self.config.raw_video_save = False
         self.config.timelapse_generate_from_frames = True
@@ -495,7 +496,7 @@ class CaptureHarness(object):
             name = os.path.basename(night_data_dir)
             return night_data_dir, name + '_detected.tar.bz2', None, None, None
 
-        def fakeProcessFramesFiles(config, cutoff_utc=None):
+        def fakeProcessFramesFiles(config, cutoff_utc=None, keep_from_utc=None):
             harness.timelapse_cutoffs.append(cutoff_utc)
             harness.events.append('timelapse')
             return ['timelapse_{:d}.tar'.format(len(harness.timelapse_cutoffs))]

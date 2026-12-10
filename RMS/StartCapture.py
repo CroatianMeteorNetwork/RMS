@@ -202,6 +202,8 @@ from RMS.QueuedPool import QueuedPool
 from RMS.Reprocess import getPlatepar, processNight, processFramesFiles, nightProcessingState, \
     readProcessingStatus, updateProcessingStatus, NIGHT_PROCESSED, NIGHT_LEGACY_PROCESSED
 from RMS.RunExternalScript import runExternalScript
+from RMS.FrameRequests import startFrameRequests, stopFrameRequests, finishFrameRequests, \
+    captureStoppedFrameRequests, flushEndedWindows, keepFramesFrom, frameRequestsActive
 from RMS.UploadManager import UploadManager
 from RMS.EventMonitor import EventMonitor
 from RMS.DownloadMask import downloadNewMask
@@ -310,7 +312,8 @@ def takeSessionCut(session_cut, session_cut_time):
 
 
 def processAndUploadTimelapses(config, upload_manager, cutoff_utc=None):
-    """ Make timelapses from the saved frames, archive them and put them up for upload.
+    """ Make timelapses from the saved frames, archive them and put them up for upload. The frames of the ended
+        requested windows are packed first, as making the timelapses can delete the frames.
 
     Arguments:
         config: [Config] Configuration object.
@@ -324,12 +327,21 @@ def processAndUploadTimelapses(config, upload_manager, cutoff_utc=None):
         archive_paths: [list[str] | None] Archives put up for upload, None if nothing was made.
     """
 
+    # Pack the frames of the ended requested windows before the frame cleanup can delete them. At the end of the
+    #   night all their frames are on the disk; at a session split the capture goes on, so only the windows whose
+    #   frames are all on the disk are packed (does nothing if the frame requests are off, never raises)
+    flushEndedWindows(config, upload_manager, force=(cutoff_utc is None))
+
     if not config.timelapse_generate_from_frames:
         return None
 
     try:
         log.info("Processing frame files...")
-        archive_paths = processFramesFiles(config, cutoff_utc=cutoff_utc)          # may return None
+
+        # The frames of the requested windows not packed yet are kept for the next cleanup
+        keep_from_utc = keepFramesFrom(config)
+
+        archive_paths = processFramesFiles(config, cutoff_utc=cutoff_utc, keep_from_utc=keep_from_utc)  # may be None
         log.info("Processing frame files done.")
 
     except Exception:
@@ -1112,6 +1124,10 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
     # Value of the session split counter when the last split was handled (polar day/night, continuous mode)
     session_cut_handled = session_cut.value if session_cut is not None else None
 
+    # Worker of the frame requests, runs while the night is captured and until the windows of the night
+    #   are handled (None if off)
+    frame_worker = None
+
     # Loop to handle both continuous and standard capture modes
     while True:
 
@@ -1241,6 +1257,12 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                     (sharedArray, startTime, sharedArray2, start_time2), duration, nodetect=nodetect,
                     detect_end=detect_end, resume_capture=resume_capture, video_file=video_file)
 
+            # Ask for the requested windows and send their frames while the night is captured (live capture only,
+            #   nothing is started if the feature is off). A worker still running from before a polar night split
+            #   goes on, a worker finishing the last night is replaced
+            if (video_file is None) and (not frameRequestsActive(frame_worker)):
+                frame_worker = startFrameRequests(config, upload_manager)
+
             # Capture until Ctrl+C is pressed / camera switches modes. A night started at a polar night split is
             #   a night even if the day began while the split night was processed, it then ends at once
             if night_started:
@@ -1323,6 +1345,13 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 else:
                     break
 
+            # The night capture is over: no more schedule requests. The worker stays on to pack the windows of the
+            #   night as soon as their frames are on the disk, and then stops by itself. What is left is packed
+            #   before the frame cleanup (processAndUploadTimelapses). At a polar night split the capture goes on
+            #   into the next night, and so does the worker, unless the capture stops
+            if (session_cut_utc is None) or STOP_CAPTURE or config.reboot_after_processing:
+                finishFrameRequests(frame_worker)
+
             # Polar night split: the next night is started right away, so the capture goes on while the split
             #   night is processed, which can take a long time. Its directory is made and the disk space freed
             #   while this night's compression still runs, so the next compressor starts right after this one
@@ -1397,6 +1426,10 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
             log.debug('Stopping capture...')
             dropped_frames = bc.stopCapture()
             log.debug('Capture stopped')
+
+            # The capture process has written its last frames before it ended, so the requested windows begun by now
+            #   are packed at once with the frames there are
+            captureStoppedFrameRequests(frame_worker)
 
             log.info('Total number of late or dropped frames: ' + str(dropped_frames))
             log.info(f"Starting an observation summary in {night_data_dir}")
@@ -1474,6 +1507,9 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 except KeyboardInterrupt:
 
                     log.info('Ctrl + C pressed, exiting...')
+
+                    # Stop the frame requests
+                    stopFrameRequests(frame_worker)
 
                     if upload_manager is not None:
 
@@ -1613,6 +1649,10 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
         # If capture is terminated manually, or the disk is full, exit program
         if STOP_CAPTURE or (disk_full):
+
+            # Stop the frame requests
+            stopFrameRequests(frame_worker)
+            frame_worker = None
 
             # The night started at a polar night split is not captured any further
             stopStartedNight(next_night)

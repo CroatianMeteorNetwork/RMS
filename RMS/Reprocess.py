@@ -923,7 +923,7 @@ def cleanupTempArtifacts(config):
                     log.warning("Failed to remove %s: %s", tmpFile, exc)
 
 
-def processFramesFiles(config, cutoff_utc=None):
+def processFramesFiles(config, cutoff_utc=None, keep_from_utc=None):
     """Convert saved frame files into timelapse videos and archive them.
 
     Arguments:
@@ -933,6 +933,8 @@ def processFramesFiles(config, cutoff_utc=None):
         cutoff_utc: [datetime] Naive UTC time, only frames before it are used. None by default, in which
             case the cutoff is the last night-to-day switch (end of the night just captured). Given when
             the capture session is split during polar day or night.
+        keep_from_utc: [datetime] Naive UTC time, the frames from it on are kept for the next run (frames of
+            requested windows which are not packed yet, see RMS.FrameRequests). None by default.
 
     Return:
         archive_paths: [list[str] | None] Paths to the .tar archives produced,
@@ -964,6 +966,11 @@ def processFramesFiles(config, cutoff_utc=None):
                 cutoff_utc = last_night_frame_ts + timedelta(seconds=1)
             else:
                 cutoff_utc = sunrise_utc
+
+        # Keep the frames which are still needed, they are used the next time
+        if (keep_from_utc is not None) and (keep_from_utc < cutoff_utc):
+            log.info("Keeping the frames from %s for the frame requests", keep_from_utc)
+            cutoff_utc = keep_from_utc
 
         log.info("Using frames captured before %s", cutoff_utc)
 
