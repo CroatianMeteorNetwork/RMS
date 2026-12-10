@@ -247,8 +247,8 @@ def frameTimesPaths(video_path):
     return paths
 
 
-def _buildName(station, t0, t1, suffix):
-    """Return the timelapse base filename derived from start/end timestamps.
+def buildFrameName(station, t0, t1, suffix):
+    """Return the timelapse/frame-archive base filename derived from start/end timestamps.
 
     Arguments:
         station: [str] Station identifier.
@@ -269,7 +269,10 @@ def _buildName(station, t0, t1, suffix):
     )
 
 
-def _timestampFromName(fname):
+_buildName = buildFrameName
+
+
+def timestampFromFrameName(fname):
     """Extract the UTC timestamp embedded in the filename.
 
     Arguments:
@@ -283,6 +286,9 @@ def _timestampFromName(fname):
         raise ValueError("Bad filename: {}".format(fname))
     stamp = "{}{}{}".format(m.group("date"), m.group("time"), m.group("msec"))
     return datetime.strptime(stamp, "%Y%m%d%H%M%S%f")  # no tzinfo
+
+
+_timestampFromName = timestampFromFrameName
 
 
 def _modeFromName(fname):

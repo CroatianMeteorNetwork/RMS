@@ -45,7 +45,7 @@ from RMS.Routines.GstreamerCapture import GstVideoFile, getStructureValue
 from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict
 from RMS.RawFrameSave import RawFrameSaver
 from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, runWithTimeout, AtomicFlag, \
-    setParentDeathSignal, exitIfParentGone, startParentWatch
+    setParentDeathSignal, exitIfParentGone, startParentWatch, RAW_FRAME_BLOCK, FRAME_DIR_FORMAT
 from RMS.Formats import FTfile, FTStruct
 from RMS.Logger import LoggingManager, getLogger, gstDebugLogger, getLoggingQueue, initChildProcess
 from RMS.CaptureModeSwitcher import switchCameraMode
@@ -200,7 +200,7 @@ class BufferedCapture(Process):
         if self.config.save_frames:
 
             # Frame saving block size - these many raw frames are written to buffer before saving to disk
-            self.num_raw_frames = 10
+            self.num_raw_frames = RAW_FRAME_BLOCK
 
             self.start_raw_time1 = Value('d', 0.0, lock=False)
             self.start_raw_time2 = Value('d', 0.0, lock=False)
@@ -956,7 +956,7 @@ class BufferedCapture(Process):
             self.last_segment_savetime = time.time()
 
         segment_filename = segment_time.strftime("{}_%Y%m%d_%H%M%S_%f_video.mkv".format(self.config.stationID))
-        segment_subpath = os.path.join(self.config.data_dir, self.config.video_dir, segment_time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H"))
+        segment_subpath = os.path.join(self.config.data_dir, self.config.video_dir, segment_time.strftime(FRAME_DIR_FORMAT))
 
         # Create full path for the segment
         mkdirP(segment_subpath)
@@ -2486,7 +2486,7 @@ class BufferedCapture(Process):
 
                 base_time = UTCFromTimestamp.utcfromtimestamp(first_frame_timestamp)
                 ft_filename = base_time.strftime("FT_{}_%Y%m%d_%H%M%S.bin".format(self.config.stationID))
-                ft_subpath = os.path.join(self.config.data_dir, self.config.times_dir, base_time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H"))
+                ft_subpath = os.path.join(self.config.data_dir, self.config.times_dir, base_time.strftime(FRAME_DIR_FORMAT))
 
                 mkdirP(ft_subpath)
                 FTfile.write(ft, ft_subpath, ft_filename)

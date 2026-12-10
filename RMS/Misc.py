@@ -48,6 +48,12 @@ if sys.version_info[0] < 3:
 # Get the logger from the main module
 log = getLogger("rmslogger")
 
+# Number of raw frames buffered before BufferedCapture hands a block to RawFrameSaver
+RAW_FRAME_BLOCK = 10
+
+# Hourly subdirectory layout used for saved frames, video segments, and frame-time files
+FRAME_DIR_FORMAT = "%Y/%Y%m%d-%j/%Y%m%d-%j_%H"
+
 
 def frameBufferShape(config):
     """ Return the shape of the shared frame buffer used for FF compression: (256, H, W).

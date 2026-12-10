@@ -28,6 +28,7 @@ import pytest
 import RMS.ConfigReader as cr
 import RMS.FrameRequests as fr
 import RMS.StartCapture as sc
+from RMS.Misc import UTCFromTimestamp
 
 import Tests.test_PolarCapture as polar
 from Tests.test_PolarCapture import CaptureHarness
@@ -223,17 +224,16 @@ def test_names_and_times():
     assert fr.archiveName("us0001", t0, t1) == "US0001_20261208-041002_to_20261208-041158_frame_request.tar"
 
     # The same rule as the names of the frame timelapses
-    from Utils.GenerateTimelapse import _buildName
-    assert fr.archiveName(STATION, t0, t1) == _buildName(STATION, fr.unixToDatetime(t0), fr.unixToDatetime(t1),
-        "frame_request.tar")
+    from Utils.GenerateTimelapse import buildFrameName
+    assert fr.archiveName(STATION, t0, t1) == buildFrameName(STATION, UTCFromTimestamp.utcfromtimestamp(t0),
+        UTCFromTimestamp.utcfromtimestamp(t1), "frame_request.tar")
 
-    # Frame times from the RMS frame names
+    # Frame times from the RMS frame names (shared IMAGE_PATTERN is case-insensitive)
     assert fr.frameTime("US0001_20261208_041002_340_n.jpg") == pytest.approx(t0)
     assert fr.frameTime("US0001_20261208_041002_340_d.png") == pytest.approx(t0)
+    assert fr.frameTime("US0001_20261208_041002_340_N.JPG") == pytest.approx(t0)
     assert fr.frameTime("US0001_20261208_041002_340_n.jpg", station="CA0001") is None
     assert fr.frameTime("filelist.txt") is None
-
-    assert fr.isoToUnix("2026-12-08T04:10:00Z") == unix("2026-12-08 04:10:00")
 
 
 def test_retry_after_forms():
@@ -638,7 +638,8 @@ def test_same_frames_not_sent_twice(tmp_path):
     # The manifest is that of the first window
     with tarfile.open(os.path.join(outbox, windows[0]["file"])) as tar:
         manifest = json.load(tar.extractfile("manifest.json"))
-    assert manifest["window_start_utc"] == fr.unixToStamp(spans[0][0]) and manifest["n_frames"] == 25
+    assert manifest["window_start_utc"] == time.strftime("%Y%m%d_%H%M%S", time.gmtime(spans[0][0])) \
+        and manifest["n_frames"] == 25
 
 
 def test_daily_limit(tmp_path, caplog):
@@ -1190,10 +1191,10 @@ def test_split_keeps_frames_of_open_window(tmp_path, monkeypatch, frames_env):
         return sorted(fr.frameTime(n) for _, _, files in os.walk(frames_dir) for n in files if n.endswith(".jpg"))
 
     # The split: the ended window is packed, the frames before the open window are made into a timelapse
-    sc.processAndUploadTimelapses(config, None, cutoff_utc=fr.unixToDatetime(S))
+    sc.processAndUploadTimelapses(config, None, cutoff_utc=UTCFromTimestamp.utcfromtimestamp(S))
     assert os.listdir(outbox) == [fr.archiveName(STATION, S - 1800, S - 1680)]
     assert framesLeft() == [S - 60 + 10*i for i in range(7)]
-    assert blocks and blocks[-1][-1] < fr.unixToDatetime(S - 60)
+    assert blocks and blocks[-1][-1] < UTCFromTimestamp.utcfromtimestamp(S - 60)
 
     # The capture goes on into the next session: the window is packed with all its frames once it has ended
     writeFrames(frames_dir, S + 10, S + 300, step=10)
@@ -1205,7 +1206,7 @@ def test_split_keeps_frames_of_open_window(tmp_path, monkeypatch, frames_env):
 
     # The next split: nothing is kept any more, the frames are cleaned normally
     assert fr.keepFramesFrom(config) is None
-    sc.processAndUploadTimelapses(config, None, cutoff_utc=fr.unixToDatetime(S + 300))
+    sc.processAndUploadTimelapses(config, None, cutoff_utc=UTCFromTimestamp.utcfromtimestamp(S + 300))
     assert framesLeft() == [S + 300]
 
 
@@ -1219,12 +1220,12 @@ def test_keep_frames_guard(tmp_path):
         now - 3600)
     state.save()
 
-    assert fr.keepFramesFrom(config, now=now) == fr.unixToDatetime(now - 600)
+    assert fr.keepFramesFrom(config, now=now) == UTCFromTimestamp.utcfromtimestamp(now - 600)
 
     # The first one handled: the frames from the open one are kept
     state.data["windows"]["{:d}_{:d}".format(int(now - 600), int(now - 500))]["status"] = "packed"
     state.save()
-    assert fr.keepFramesFrom(config, now=now) == fr.unixToDatetime(now - 100)
+    assert fr.keepFramesFrom(config, now=now) == UTCFromTimestamp.utcfromtimestamp(now - 100)
 
     config.frame_requests = False
     assert fr.keepFramesFrom(config, now=now) is None
@@ -1326,7 +1327,7 @@ def test_finishing_begun_window_at_capture_stop(tmp_path, monkeypatch):
     with tarfile.open(path) as tar:
         manifest = json.load(tar.extractfile("manifest.json"))
     assert manifest["n_frames"] == 13
-    assert manifest["window_end_utc"] == fr.unixToStamp(T + 300)
+    assert manifest["window_end_utc"] == time.strftime("%Y%m%d_%H%M%S", time.gmtime(T + 300))
     assert worker.stop_event.is_set()
 
 

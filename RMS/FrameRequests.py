@@ -19,22 +19,22 @@ from __future__ import print_function, division, absolute_import
 
 import os
 import io
-import re
 import json
 import gzip
 import time
 import random
 import tarfile
 import atexit
-import calendar
-import datetime
 import threading
 import email.utils
 
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
+from RMS.Astrometry.Conversions import datetime2UnixTime, timeStringToDatetime
 from RMS.Logger import getLogger
+from RMS.Misc import FRAME_DIR_FORMAT, RAW_FRAME_BLOCK, UTCFromTimestamp, mkdirP
+from Utils.GenerateTimelapse import IMAGE_PATTERN, buildFrameName, timestampFromFrameName
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
@@ -80,10 +80,6 @@ CHECK_INTERVAL_S = 60
 # A window is collected once a frame later than its end is on the disk (RMS writes its frames in blocks), or at the
 #   latest SETTLE_MAX_S after its end; windows are forgotten FORGET_S after their end
 SETTLE_MAX_S = 900
-
-# The capture hands the saved frames over in blocks of this many (num_raw_frames in RMS/BufferedCapture.py), so with a
-#   long frame_save_aligned_interval the frames of a window can reach the disk later than SETTLE_MAX_S after its end
-RAW_FRAME_BLOCK = 10
 FORGET_S = 2*86400
 
 # A window whose frames could not be packed this many times is given up
@@ -101,12 +97,8 @@ LIMIT_STATUSES = ("packed", "handed_over", "upload_failed", "dry_run")
 STOP_TIMEOUT_S = 5
 LOCK_TIMEOUT_S = 120
 
-# Name of the tar file of a window: the station and the times of its first and last frame, as the frame timelapses
-#   are named (FNAME_TEMPLATE in Utils/GenerateTimelapse.py), with a suffix no other RMS file has
-ARCHIVE_NAME_TEMPLATE = "{station}_{start:%Y%m%d-%H%M%S}_to_{end:%Y%m%d-%H%M%S}_frame_request.tar"
-
-# Single frames saved by RMS: <STATION>_YYYYMMDD_HHMMSS_mmm[_n|_d].jpg|png
-FRAME_RE = re.compile(r"^([A-Za-z0-9]+)_(\d{8})_(\d{6})_(\d{3})(?:_[nd])?\.(jpg|png)$")
+# Suffix of the tar file of a window (built with Utils.GenerateTimelapse.buildFrameName)
+ARCHIVE_SUFFIX = "frame_request.tar"
 
 # The state file is read and written by the worker thread and by the flush at the end of the night
 _STATE_LOCK = threading.Lock()
@@ -119,49 +111,9 @@ _ATEXIT_REGISTERED = False
 
 
 
-def isoToUnix(text):
-    """ Unix time of an ISO UTC time.
-
-    Arguments:
-        text: [str] Time as 'YYYY-MM-DDTHH:MM:SSZ'.
-
-    Return:
-        [float] Unix time.
-    """
-
-    return float(calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")))
-
-
-def unixToStamp(t):
-    """ Time stamp of a unix time (UTC), as used in the RMS file names.
-
-    Arguments:
-        t: [float] Unix time.
-
-    Return:
-        [str] 'YYYYMMDD_HHMMSS'.
-    """
-
-    return time.strftime("%Y%m%d_%H%M%S", time.gmtime(t))
-
-
-def unixToDatetime(t):
-    """ Naive UTC datetime of a unix time.
-
-    Arguments:
-        t: [float] Unix time.
-
-    Return:
-        [datetime] Naive UTC datetime.
-    """
-
-    return datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=t)
-
-
 def archiveName(station, first_frame_time, last_frame_time):
-    """ Name of the tar file of a window, made as the names of the frame timelapses (FNAME_TEMPLATE in
-        Utils/GenerateTimelapse.py, not imported here as that module loads OpenCV): the station code and the times
-        of the first and the last frame in the file, to the second.
+    """ Name of the tar file of a window, built with Utils.GenerateTimelapse.buildFrameName from the station code
+        and the times of the first and the last frame in the file, to the second.
 
     Arguments:
         station: [str] Station code.
@@ -172,8 +124,8 @@ def archiveName(station, first_frame_time, last_frame_time):
         [str] '<STATION>_YYYYMMDD-HHMMSS_to_YYYYMMDD-HHMMSS_frame_request.tar'.
     """
 
-    return ARCHIVE_NAME_TEMPLATE.format(station=str(station).upper(), start=unixToDatetime(first_frame_time),
-        end=unixToDatetime(last_frame_time))
+    return buildFrameName(str(station).upper(), UTCFromTimestamp.utcfromtimestamp(first_frame_time),
+        UTCFromTimestamp.utcfromtimestamp(last_frame_time), ARCHIVE_SUFFIX)
 
 
 def scheduleURL(base_url, station):
@@ -379,8 +331,8 @@ class State(object):
         """ Write the state to the disk atomically. """
 
         dir_path = os.path.dirname(self.path)
-        if dir_path and (not os.path.isdir(dir_path)):
-            os.makedirs(dir_path)
+        if dir_path:
+            mkdirP(dir_path)
 
         tmp_path = self.path + ".tmp"
         with open(tmp_path, "w") as f:
@@ -416,7 +368,11 @@ def updateWindows(state, schedule, now):
     for w in schedule_windows:
 
         try:
-            t0, t1 = isoToUnix(w["start_utc"]), isoToUnix(w["end_utc"])
+            start_utc, end_utc = w["start_utc"], w["end_utc"]
+            if (not isinstance(start_utc, str)) or (not isinstance(end_utc, str)):
+                continue
+            t0 = datetime2UnixTime(timeStringToDatetime(start_utc))
+            t1 = datetime2UnixTime(timeStringToDatetime(end_utc))
         except (KeyError, TypeError, ValueError):
             continue
 
@@ -452,19 +408,17 @@ def frameTime(name, station=None):
         [float] Unix time, or None if the file is not a single frame (of the station).
     """
 
-    m = FRAME_RE.match(name)
+    m = IMAGE_PATTERN.match(name)
     if m is None:
         return None
 
-    if (station is not None) and (m.group(1).upper() != str(station).upper()):
+    if (station is not None) and (m.group("station").upper() != str(station).upper()):
         return None
 
     try:
-        t = calendar.timegm(time.strptime(m.group(2) + m.group(3), "%Y%m%d%H%M%S"))
+        return datetime2UnixTime(timestampFromFrameName(name))
     except ValueError:
         return None
-
-    return t + int(m.group(4))/1000.0
 
 
 def hourDirs(frames_dir, t0, t1):
@@ -482,7 +436,7 @@ def hourDirs(frames_dir, t0, t1):
     dirs = []
     t = int(t0//3600)*3600
     while t <= t1:
-        dirs.append(os.path.join(frames_dir, time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H", time.gmtime(t))))
+        dirs.append(os.path.join(frames_dir, time.strftime(FRAME_DIR_FORMAT, time.gmtime(t))))
         t += 3600
 
     return dirs
@@ -545,16 +499,15 @@ def packWindow(station, window, frames, outbox, schedule_generated):
         [str] Path to the tar file.
     """
 
-    if not os.path.isdir(outbox):
-        os.makedirs(outbox)
+    mkdirP(outbox)
 
     # The name is given by the first and the last frame, the window is in the manifest
     path = os.path.join(outbox, archiveName(station, frames[0][0], frames[-1][0]))
 
     manifest = {
         "station": str(station).upper(),
-        "window_start_utc": unixToStamp(window["start"]),
-        "window_end_utc": unixToStamp(window["end"]),
+        "window_start_utc": time.strftime("%Y%m%d_%H%M%S", time.gmtime(window["start"])),
+        "window_end_utc": time.strftime("%Y%m%d_%H%M%S", time.gmtime(window["end"])),
         "n_frames": len(frames),
         "frames": [os.path.basename(p) for _, p in frames],
         "schedule_generated": schedule_generated,
@@ -652,7 +605,9 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
     for key in sorted(windows, key=lambda k: windows[k].get("start", 0)):
 
         w = windows[key]
-        window_str = "{:s}-{:s}".format(unixToStamp(w["start"]), unixToStamp(w["end"]))
+        window_str = "{:s}-{:s}".format(
+            time.strftime("%Y%m%d_%H%M%S", time.gmtime(w["start"])),
+            time.strftime("%Y%m%d_%H%M%S", time.gmtime(w["end"])))
 
         try:
 
@@ -970,7 +925,7 @@ def keepFramesFrom(config, now=None):
         if not starts:
             return None
 
-        keep_from = unixToDatetime(min(starts))
+        keep_from = UTCFromTimestamp.utcfromtimestamp(min(starts))
         log.info("Frame requests: the frames from {:s} are kept for a window not handled yet".format(
             str(keep_from)))
 
@@ -1240,8 +1195,7 @@ def startFrameRequests(config, upload_manager=None):
         # The state directory
         base_dir = requestsDir(config)
         outbox = os.path.join(base_dir, OUTBOX_DIR)
-        if not os.path.isdir(outbox):
-            os.makedirs(outbox)
+        mkdirP(outbox)
 
         # No partial files left by an interrupted run (not while a replaced worker still packs)
         if _STATE_LOCK.acquire(timeout=STOP_TIMEOUT_S):

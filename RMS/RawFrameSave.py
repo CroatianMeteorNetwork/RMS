@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
-from RMS.Misc import mkdirP, setParentDeathSignal, AtomicFlag, stableDoubleRead
+from RMS.Misc import mkdirP, setParentDeathSignal, AtomicFlag, stableDoubleRead, FRAME_DIR_FORMAT
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
@@ -148,7 +148,7 @@ class RawFrameSaver(multiprocessing.Process):
 
             # Generate names for the file and path
             date_string = time.strftime("%Y%m%d_%H%M%S", time.gmtime(timestamp))
-            timed_dir_string = time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H", time.gmtime(timestamp))
+            timed_dir_string = time.strftime(FRAME_DIR_FORMAT, time.gmtime(timestamp))
 
             # Calculate milliseconds
             millis = int((timestamp - floor(timestamp))*1000)
