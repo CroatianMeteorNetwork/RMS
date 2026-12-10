@@ -63,6 +63,12 @@ Things to know about the input:
   7 GB. `.vid` files and FITS directories are read as needed; a 10-minute 512x512 16-bit `.vid` file needs
   about 2 GB. Keep video files short (a few minutes at most) and set `--nproc` to the free RAM divided by
   the peak of one worker. A worker killed by the system for lack of memory counts as a failure of the file.
+  With `monitor_live`, the files being recorded get their live workers on top of `--nproc` (up to 2 per camera,
+  see [Live processing of growing files](#live-processing-of-growing-files)), so `--nproc` mainly limits the
+  files processed whole (the backlog). In the worst case (a backlog on all `--nproc` workers while every camera
+  rolls over to a new file) the free RAM has to be at least (`--nproc` + 2 x cameras) x the peak of one worker.
+  Measured in a replay on 9 Dec 2026, a live worker of a 512x512 `.vid` camera peaked at 4.4-5.7 GB RSS
+  (overcounted: the pages shared with the monitor after the fork are counted in every worker).
 - **Video decoding.** For video files the decoder is set by `media_backend` and `gst_decoder` in the config.
   `nvh264dec` uses the GPU; if it can't be used, the monitor falls back to the software decoder
   automatically.
@@ -398,7 +404,7 @@ a camera which moved. `.night_reports.json` records the numbers for every night 
   your files take longer than that (very long recordings, slow machine), raise it.
 - A worker killed from outside the monitor, usually by the system when the memory runs out, doesn't count as a
   failure: the file is retried, and given up only after it was killed 5 times. Repeated "was killed" warnings
-  mean that `--nproc` is too high for the RAM.
+  mean that `--nproc` is too high for the RAM (with `monitor_live`, plus up to 2 live workers per camera).
 - A dark or flat whose size doesn't match the frames fails the file ("The dark is ... px, but the frames are
   ... px"), as it would otherwise silently not be applied.
 - `--force` also forgets the failed files.
@@ -490,9 +496,16 @@ detections in pieces of `monitor_live_piece_frames` frames, each about a minute 
   the automatic calibration the calibration judged on the stars of the whole file (`calibration/`).
 - A file has ended when it hasn't grown for `monitor_live_end_wait` seconds, whether or not a newer file is next to
   it. If it grows again later (e.g. the recording paused for longer), it is continued with new pieces.
-- A live worker counts as one of `--nproc` and is started before the files waiting to be processed. Only the
-  newest file of a camera has a live worker at a time (a new file gets one while the previous one ends). The
-  worker is stopped if no piece was published in `worker_timeout` seconds.
+- A file being recorded gets its live worker right away, also when all `--nproc` workers are busy, so its first
+  pieces don't wait for other files (e.g. for the worker of the previous file, which publishes its last pieces and
+  runs the calibration of the file at its end, minutes when the automatic calibration refits). This holds for up
+  to 2 live workers of a camera (the file being recorded and the one which ends before it); beyond them, and for a
+  file continued live which isn't growing (e.g. one whose recording ended before a restart), a worker has to be
+  free as for the other files. A continued file which grows (e.g. the file being recorded when the monitor was
+  restarted) counts as a file being recorded. The live workers count as busy workers for the files processed
+  whole, which start only while fewer than `--nproc` workers run, after the live workers. Only the newest file of
+  a camera has a live worker following the recording (a new file gets one while the previous one ends). The worker
+  is stopped if no piece was published in `worker_timeout` seconds.
 - After a restart of the monitor (or a failure of the worker), the file is continued after its last published
   piece: no piece is published twice. Files which are complete when they are found are processed whole, as
   without `monitor_live`.
@@ -637,7 +650,7 @@ An example (shortened; the processing statistics and the calibration of the nigh
 | | `written_utc`, `interval_s` | When it was written, and the interval of the writes. |
 | `monitor` | `state` | `running`, `paused_disk_full` or `stopped`. |
 | | `pid`, `host`, `started_utc`, `code_version` | The monitor process, its start and the git commit of the code. |
-| | `nproc`, `workers_busy`, `workers_this_camera` | Worker processes: all, busy, and busy with this camera. |
+| | `nproc`, `workers_busy`, `workers_this_camera` | Worker processes: all, busy, and busy with this camera. With `monitor_live`, `workers_busy` can exceed `nproc`, as the files being recorded get their live workers on top of it (up to 2 per camera). |
 | `recording` | `state` | `recording` (the newest input was written in the last 5 minutes), `not_recording` (at night, nothing written for 5 minutes), `daytime`, or `unknown` (the input can't be read). |
 | | `newest_file`, `newest_file_written_utc`, `newest_file_size_gb`, `minutes_since_last_write`, `files_tonight` | The newest input and the inputs written tonight, found as the monitor finds them for every input type (a FITS directory counts as one input, written when frames are added; its size is not given). |
 | `processing` | `progress` | The files of the night: `done_tonight`, `in_progress`, `queued`, `being_written`, and `percent_done` (done of done, in progress and queued), and `other_nights_open`, the files of other nights which are waiting, running or being written (e.g. a backlog). The files which are not processed yet are put in a night by the time they were last written, which is the end of their recording when they are written live. |

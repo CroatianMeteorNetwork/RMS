@@ -228,10 +228,12 @@ def simulateQueues(nproc, cameras, last_idx=None):
         last_idx = len(order) - 1
     while any(pending.values()):
 
-        # The next free worker: now if one is free, otherwise when the first running file is done
-        if len(active) >= nproc:
-            t = min(end for end, _ in active)
+        # The next free worker: now if one is free, otherwise when enough running files are done (more than nproc
+        #   files can run, as the files being recorded get their live workers also when nproc is full)
         active = [(end, c) for end, c in active if end > t]
+        while len(active) >= nproc:
+            t = min(end for end, _ in active)
+            active = [(end, c) for end, c in active if end > t]
 
         # The camera which gets it, as in the monitor: the fewest running files, then the next one in turn
         candidates = [i for i, cam_id in enumerate(order) if pending[cam_id]]
