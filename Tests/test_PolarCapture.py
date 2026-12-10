@@ -437,6 +437,7 @@ class CaptureHarness(object):
         self.config.timelapse_generate_from_frames = True
         self.config.live_maxpixel_enable = False
         self.config.reboot_after_processing = False
+        self.config.upload_enabled = True
         self.config.upload_delay = 0
         self.config.postprocess_delay = 0
         self.config.config_file_name = os.path.join(str(tmp_path), 'nonexistent.config')

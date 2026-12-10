@@ -119,7 +119,7 @@ A station which saves single frames (`save_frames: true`) can be asked by the GM
 The options are in the `[Upload]` section of the `.config`:
 
 - `frame_requests` - on (`true`) by default; `false` opts the station out.
-- `frame_requests_mode` - what is done with the frames of an ended window: `dry_run` (only log the windows and their frames), `outbox` (pack them into `data_dir/FrameRequests/outbox/`, no upload) or `upload` (pack them and upload them with the other files to the station's normal directory on the server, the default). Without an upload (`upload_enabled: false`) the windows are only logged, as in `dry_run`.
+- `frame_requests_mode` - what is done with the frames of an ended window: `dry_run` (only log the windows and their frames), `outbox` (pack them into `data_dir/FrameRequests/outbox/`, no upload) or `upload` (pack them and upload them immediately to the station's normal directory on the server, the default). Frame requests can upload even when `upload_enabled: false` without enabling uploads of nightly `_metadata`/`_imgdata` archives or timelapses (uploads are still disabled for the default `XX0001` station code).
 
 To try it on one camera without sending anything, set `frame_requests_mode: dry_run` in its `.config` and restart the capture; the log then shows the schedule requests (`Frame requests: ...`) and, after each window, the number of frames found. Then switch to `outbox` to check the tar files in `data_dir/FrameRequests/outbox/`, and to `upload` to send them.
 
