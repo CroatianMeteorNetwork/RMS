@@ -897,13 +897,23 @@ class UploadManager(multiprocessing.Process):
         self.file_queue      = self._mgr.Queue()
         self.file_queue_lock = self._mgr.Lock()
 
-        # Separate queue for time-critical uploads (e.g. frame requests) that bypass upload_delay
+        # Separate queue for time-critical uploads (e.g. frame requests) that bypass upload_delay.
+        #   urgent_in_flight tracks items currently drained by uploadUrgentData() so concurrent
+        #   addUrgentFiles() writes never drop in-flight files from the crash-recovery file.
         self.urgent_queue      = self._mgr.Queue()
         self.urgent_queue_lock = self._mgr.Lock()
+        self.urgent_in_flight  = self._mgr.list()
 
-        # Construct the path to the queue backup file
-        self.upload_queue_file_path = os.path.join(self.config.data_dir, self.config.upload_queue_file)
-        self.urgent_queue_file_path = self.upload_queue_file_path + '.urgent'
+        # Construct the path to the queue backup file. When normal archive uploads are disabled
+        #   (upload_enabled: false, UploadManager running only for frame requests), isolate the
+        #   fallback queue file so stale _metadata/_imgdata entries in FILES_TO_UPLOAD.inf are never
+        #   picked up and uploaded.
+        base_queue_path = os.path.join(self.config.data_dir, self.config.upload_queue_file)
+        if getattr(self.config, 'upload_enabled', True):
+            self.upload_queue_file_path = base_queue_path
+        else:
+            self.upload_queue_file_path = base_queue_path + '.urgent_fallback'
+        self.urgent_queue_file_path = base_queue_path + '.urgent'
 
         # Lock-free flag: stop() escalates to terminate(), which must not be able to
         # orphan an Event lock (see AtomicFlag)
@@ -1097,8 +1107,17 @@ class UploadManager(multiprocessing.Process):
         return items
 
 
-    def _writeUrgentQueueFile(self, items):
-        """ Persist the urgent queue list to disk, removing the file when empty. """
+    def _writeUrgentQueueFileLocked(self):
+        """ Persist all in-flight and queued urgent files to disk while caller holds urgent_queue_lock,
+            removing the file when empty.
+        """
+
+        items = []
+        seen = set()
+        for f in list(self.urgent_in_flight) + self._snapshotUrgentLocked():
+            if f is not None and f not in seen:
+                seen.add(f)
+                items.append(f)
 
         mkdirP(self.config.data_dir)
         if not items:
@@ -1112,8 +1131,7 @@ class UploadManager(multiprocessing.Process):
         tmp_path = self.urgent_queue_file_path + '.tmp'
         with open(tmp_path, 'w') as f:
             for file_name in items:
-                if file_name is not None:
-                    f.write(file_name + '\n')
+                f.write(file_name + '\n')
         os.replace(tmp_path, self.urgent_queue_file_path)
 
 
@@ -1160,7 +1178,7 @@ class UploadManager(multiprocessing.Process):
         normal_items = set(self.getFileList())
 
         with self.urgent_queue_lock:
-            existing = set(self._snapshotUrgentLocked()) | normal_items
+            existing = set(self._snapshotUrgentLocked()) | set(self.urgent_in_flight) | normal_items
             new_files = []
             for f in file_list:
                 if f not in existing:
@@ -1169,7 +1187,7 @@ class UploadManager(multiprocessing.Process):
                     new_files.append(f)
 
             if new_files:
-                self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                self._writeUrgentQueueFileLocked()
                 self.urgent_pending.set()
 
 
@@ -1256,8 +1274,9 @@ class UploadManager(multiprocessing.Process):
         self.upload_in_progress.set()
 
         try:
-            # Drain all currently queued urgent files in one step (keep .urgent on disk until each
-            #   batch is uploaded or handed off to the normal queue, so a crash mid-upload never drops it)
+            # Drain all currently queued urgent files into urgent_in_flight while holding urgent_queue_lock,
+            #   so concurrent addUrgentFiles() calls always preserve in-flight entries on disk until each
+            #   batch succeeds or is persisted to the fallback queue
             with self.urgent_queue_lock:
                 files = []
                 while True:
@@ -1265,10 +1284,10 @@ class UploadManager(multiprocessing.Process):
                         files.append(self.urgent_queue.get_nowait())
                     except Empty:
                         break
+                self.urgent_in_flight[:] = files
+                self._writeUrgentQueueFileLocked()
 
             if not files:
-                with self.urgent_queue_lock:
-                    self._writeUrgentQueueFile(self._snapshotUrgentLocked())
                 return
 
             # Filter out files that no longer exist on disk
@@ -1281,8 +1300,14 @@ class UploadManager(multiprocessing.Process):
 
             if not existing_files:
                 with self.urgent_queue_lock:
-                    self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                    self.urgent_in_flight[:] = []
+                    self._writeUrgentQueueFileLocked()
                 return
+
+            if len(existing_files) != len(files):
+                with self.urgent_queue_lock:
+                    self.urgent_in_flight[:] = existing_files
+                    self._writeUrgentQueueFileLocked()
 
             # While cooling off, fall back to the normal queue without opening a new SSH connection
             remaining = self._urgentCooldownRemaining()
@@ -1291,7 +1316,8 @@ class UploadManager(multiprocessing.Process):
                     remaining/60.0, len(existing_files)))
                 self._enqueueNormal(existing_files, wake=False)
                 with self.urgent_queue_lock:
-                    self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                    self.urgent_in_flight[:] = []
+                    self._writeUrgentQueueFileLocked()
                 return
 
             # Small random spread so stations finishing the same window do not connect simultaneously
@@ -1304,7 +1330,8 @@ class UploadManager(multiprocessing.Process):
                 if self.exit.is_set():
                     self._enqueueNormal(existing_files, wake=False)
                     with self.urgent_queue_lock:
-                        self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                        self.urgent_in_flight[:] = []
+                        self._writeUrgentQueueFileLocked()
                     return
 
             # Group by local directory so multiple files from the same outbox go in one SFTP session
@@ -1338,7 +1365,8 @@ class UploadManager(multiprocessing.Process):
                     self._resetUrgentCooldown()
                     in_flight = [fn for dp in batch_order[idx + 1:] for fn, _ in batches[dp]]
                     with self.urgent_queue_lock:
-                        self._writeUrgentQueueFile(in_flight + self._snapshotUrgentLocked())
+                        self.urgent_in_flight[:] = in_flight
+                        self._writeUrgentQueueFileLocked()
                 else:
                     auth_failed = bool(error_info.get('auth_failed'))
                     self._recordUrgentFailure(auth_failed=auth_failed)
@@ -1348,7 +1376,8 @@ class UploadManager(multiprocessing.Process):
                     log.warning("Urgent upload failed; moving {:d} file(s) to normal queue".format(len(failed_files)))
                     self._enqueueNormal(failed_files, wake=False)
                     with self.urgent_queue_lock:
-                        self._writeUrgentQueueFile(self._snapshotUrgentLocked())
+                        self.urgent_in_flight[:] = []
+                        self._writeUrgentQueueFileLocked()
                     break
 
         finally:

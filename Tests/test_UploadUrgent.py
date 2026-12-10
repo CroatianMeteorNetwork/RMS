@@ -253,3 +253,70 @@ def test_urgent_exit_during_jitter_falls_back_to_normal_queue(tmp_path, manager,
     assert calls == []
     assert tar1 in manager.getFileList()
     assert not os.path.exists(manager.urgent_queue_file_path)
+
+
+def test_concurrent_add_urgent_preserves_in_flight_on_disk(tmp_path, manager, monkeypatch):
+    """ Queueing a new urgent file while another batch is uploading keeps in-flight files in .urgent. """
+
+    tar1 = makeFile(str(tmp_path / "outbox" / "w1.tar"))
+    tar2 = makeFile(str(tmp_path / "outbox" / "w2.tar"))
+    persisted_mid_upload = []
+
+    def fakeUploadSFTP(hostname, username, dir_local, dir_remote, file_list, error_info=None, **kwargs):
+        if file_list == ["w1.tar"]:
+            # Simulate parent queueing tar2 while tar1 is mid-SFTP
+            manager.addUrgentFiles([tar2])
+            with open(manager.urgent_queue_file_path) as f:
+                persisted_mid_upload.extend(line.strip() for line in f if line.strip())
+        return True
+
+    monkeypatch.setattr(um, "uploadSFTP", fakeUploadSFTP)
+
+    manager.addUrgentFiles([tar1])
+    manager.uploadUrgentData(jitter_s=0)
+
+    # Both the in-flight tar1 and newly queued tar2 must have been persisted together
+    assert persisted_mid_upload == [tar1, tar2]
+    # After tar1 succeeded, tar2 remains queued and pending on disk
+    assert manager.urgent_pending.is_set()
+    assert manager.getUrgentFileList() == [tar2]
+    with open(manager.urgent_queue_file_path) as f:
+        assert [line.strip() for line in f if line.strip()] == [tar2]
+
+    # Second pass uploads tar2 and clears everything
+    manager.uploadUrgentData(jitter_s=0)
+    assert not manager.urgent_pending.is_set()
+    assert not os.path.exists(manager.urgent_queue_file_path)
+
+
+def test_upload_disabled_isolates_fallback_queue_from_regular_archives(tmp_path, monkeypatch):
+    """ When upload_enabled is False, UploadManager never loads or uploads stale FILES_TO_UPLOAD.inf entries. """
+
+    stale_meta = makeFile(str(tmp_path / "ArchivedFiles" / "CA0001_metadata.tar.bz2"))
+    stale_img = makeFile(str(tmp_path / "ArchivedFiles" / "CA0001_imgdata.tar.bz2"))
+    tar1 = makeFile(str(tmp_path / "FrameRequests" / "outbox" / "w1.tar"))
+
+    regular_queue_file = str(tmp_path / "FILES_TO_UPLOAD.inf")
+    with open(regular_queue_file, "w") as f:
+        f.write(stale_meta + "\n" + stale_img + "\n")
+
+    cfg = makeConfig(tmp_path)
+    cfg.upload_enabled = False
+    m = um.UploadManager(cfg)
+    try:
+        m.loadQueue()
+        assert m.getFileList() == []
+
+        monkeypatch.setattr(um, "uploadSFTP", lambda *a, **k: False)
+        monkeypatch.setattr(um.random, "uniform", lambda a, b: 0.0)
+
+        m.addUrgentFiles([tar1])
+        m.uploadUrgentData(jitter_s=0)
+
+        # Failed urgent tar falls back to its own queue file, leaving FILES_TO_UPLOAD.inf untouched
+        assert m.getFileList() == [tar1]
+        assert m.upload_queue_file_path != regular_queue_file
+        with open(regular_queue_file) as f:
+            assert [line.strip() for line in f if line.strip()] == [stale_meta, stale_img]
+    finally:
+        m._shutdownManager()

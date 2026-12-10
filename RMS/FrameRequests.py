@@ -741,6 +741,27 @@ def requestsDir(config):
     return os.path.join(os.path.abspath(os.path.expanduser(config.data_dir)), REQUESTS_DIR)
 
 
+def frameRequestsUploadEnabled(config):
+    """ Whether frame requests are configured to upload (independent of upload_enabled for regular archives).
+        Never uploads for the unconfigured default station XX0001.
+
+    Arguments:
+        config: [Config] Configuration.
+
+    Return:
+        [bool] True if UploadManager should be started for frame requests.
+    """
+
+    mode = str(getattr(config, "frame_requests_mode", DEFAULT_MODE)).strip().lower()
+    if mode not in MODES:
+        mode = DEFAULT_MODE
+
+    return (bool(getattr(config, "frame_requests", False))
+        and bool(getattr(config, "save_frames", False))
+        and (mode == "upload")
+        and (str(getattr(config, "stationID", "")).upper() != "XX0001"))
+
+
 def effectiveMode(config, upload_manager):
     """ What is done with the frames: the configured mode, only logging if the upload is not possible.
 
@@ -756,8 +777,8 @@ def effectiveMode(config, upload_manager):
     if mode not in MODES:
         mode = DEFAULT_MODE
 
-    # Without an upload the windows are only logged (nothing would ever take the files from the outbox)
-    if (mode == "upload") and ((upload_manager is None) or (not getattr(config, "upload_enabled", True))):
+    # Without an upload manager (or for the default XX0001 station code), windows are only logged
+    if (mode == "upload") and ((upload_manager is None) or (str(getattr(config, "stationID", "")).upper() == "XX0001")):
         mode = "dry_run"
 
     return mode

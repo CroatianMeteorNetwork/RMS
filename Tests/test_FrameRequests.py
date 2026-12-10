@@ -729,15 +729,27 @@ def test_daily_limit(tmp_path, caplog):
 
 
 def test_effective_mode(tmp_path):
-    """ Upload falls back to only logging without an upload manager or with the upload disabled. """
+    """ Upload works even with upload_enabled=False (for frame requests alone), but falls back to dry_run
+        without an upload manager or for the unconfigured default station XX0001. """
 
     manager = object()
     assert fr.effectiveMode(makeConfig(tmp_path), manager) == "upload"
     assert fr.effectiveMode(makeConfig(tmp_path), None) == "dry_run"
-    assert fr.effectiveMode(makeConfig(tmp_path, upload_enabled=False), manager) == "dry_run"
+    assert fr.effectiveMode(makeConfig(tmp_path, upload_enabled=False), manager) == "upload"
+    assert fr.effectiveMode(makeConfig(tmp_path, stationID="XX0001"), manager) == "dry_run"
     assert fr.effectiveMode(makeConfig(tmp_path, frame_requests_mode="outbox"), None) == "outbox"
     assert fr.effectiveMode(makeConfig(tmp_path, frame_requests_mode="dry_run"), manager) == "dry_run"
     assert fr.effectiveMode(makeConfig(tmp_path, frame_requests_mode="bogus"), manager) == "upload"
+
+    # frameRequestsUploadEnabled decides whether StartCapture starts UploadManager when upload_enabled=False
+    assert fr.frameRequestsUploadEnabled(makeConfig(tmp_path, upload_enabled=False)) is True
+    assert fr.frameRequestsUploadEnabled(makeConfig(tmp_path, upload_enabled=False, stationID="XX0001")) is False
+    assert fr.frameRequestsUploadEnabled(makeConfig(tmp_path, upload_enabled=False, frame_requests=False)) is False
+    assert fr.frameRequestsUploadEnabled(makeConfig(tmp_path, upload_enabled=False, save_frames=False)) is False
+    assert fr.frameRequestsUploadEnabled(makeConfig(tmp_path, upload_enabled=False,
+        frame_requests_mode="outbox")) is False
+    assert fr.frameRequestsUploadEnabled(makeConfig(tmp_path, upload_enabled=False,
+        frame_requests_mode="dry_run")) is False
 
 
 def test_upload_through_upload_manager(tmp_path):
@@ -830,6 +842,34 @@ def test_flush_before_frame_cleanup(tmp_path, monkeypatch):
 
     manager = Manager()
     assert sc.processAndUploadTimelapses(config, manager) == ["timelapse.tar"]
+    assert manager.files == ["timelapse.tar"]
+
+    # When upload_enabled=False, processAndUploadTimelapses still flushes and uploads frame-request tars
+    #   via addUrgentFiles, but does NOT enqueue the timelapse archive via addFiles
+    config_no_up = makeConfig(tmp_path / "no_up", upload_enabled=False, timelapse_generate_from_frames=True,
+        frame_requests_mode="upload")
+    frames_dir2 = os.path.join(str(tmp_path / "no_up"), "FramesFiles")
+    writeFrames(frames_dir2, t0, t1)
+    state2 = fr.State(os.path.join(fr.requestsDir(config_no_up), fr.STATE_FILE))
+    fr.updateWindows(state2, schedule([(t0, t1)]), t0 - 60)
+    state2.save()
+
+    monkeypatch.setattr(sc, "processFramesFiles", lambda cfg, cutoff_utc=None, keep_from_utc=None: ["timelapse2.tar"])
+
+    class SplitManager(object):
+        def __init__(self):
+            self.urgent, self.normal = [], []
+
+        def addUrgentFiles(self, files):
+            self.urgent.extend(files)
+
+        def addFiles(self, files):
+            self.normal.extend(files)
+
+    sm = SplitManager()
+    assert sc.processAndUploadTimelapses(config_no_up, sm) == ["timelapse2.tar"]
+    assert [os.path.basename(p) for p in sm.urgent] == [fr.archiveName(STATION, t0, t1)]
+    assert sm.normal == []
 
     assert seen["outbox"] == [fr.archiveName(STATION, t0, t1)]
     assert manager.files == ["timelapse.tar"]

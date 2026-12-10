@@ -203,7 +203,8 @@ from RMS.Reprocess import getPlatepar, processNight, processFramesFiles, nightPr
     readProcessingStatus, updateProcessingStatus, NIGHT_PROCESSED, NIGHT_LEGACY_PROCESSED
 from RMS.RunExternalScript import runExternalScript
 from RMS.FrameRequests import startFrameRequests, stopFrameRequests, finishFrameRequests, \
-    captureStoppedFrameRequests, flushEndedWindows, keepFramesFrom, frameRequestsActive
+    captureStoppedFrameRequests, flushEndedWindows, keepFramesFrom, frameRequestsActive, \
+    frameRequestsUploadEnabled
 from RMS.UploadManager import UploadManager
 from RMS.EventMonitor import EventMonitor
 from RMS.DownloadMask import downloadNewMask
@@ -349,7 +350,7 @@ def processAndUploadTimelapses(config, upload_manager, cutoff_utc=None):
         archive_paths = None
 
     # -- enqueue & upload -----------------------------------------
-    if archive_paths and upload_manager:
+    if archive_paths and upload_manager and getattr(config, 'upload_enabled', True):
         try:
             log.info("Adding file to upload list: %s", archive_paths)
             upload_manager.addFiles(archive_paths)
@@ -1586,7 +1587,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 files_to_add_list = [f for f in files_to_add_list_unfiltered if f is not None]
 
                 # Put the archive up for upload
-                if upload_manager is not None:
+                if (upload_manager is not None) and getattr(config, 'upload_enabled', True):
                     log.info(f"Adding files to upload list: {files_to_add_list}")
                     upload_manager.addFiles(files_to_add_list)
                     if files_to_add_list:
@@ -1855,7 +1856,7 @@ def processIncompleteCaptures(config, upload_manager):
                 updateProcessingStatus(config, captured_dir_path, **{REPROCESSED_FOR_MISSING_ARCHIVE: True})
 
             # Upload the archive, if upload is enabled
-            if upload_manager is not None:
+            if (upload_manager is not None) and getattr(config, 'upload_enabled', True):
                 files_to_add_list_unfiltered = [archive_name, metadata_archive_name, imgdata_archive_name]
                 files_to_add_list = [f for f in files_to_add_list_unfiltered if f is not None]
                 upload_manager.addFiles(files_to_add_list)
@@ -2177,10 +2178,13 @@ if __name__ == "__main__":
 
 
         upload_manager = None
-        if config.upload_enabled:
+        if config.upload_enabled or frameRequestsUploadEnabled(config):
 
-            # Init the upload manager
-            log.info('Starting the upload manager...')
+            # Init the upload manager (for regular uploads, or for frame-request uploads alone)
+            if config.upload_enabled:
+                log.info('Starting the upload manager...')
+            else:
+                log.info('Starting the upload manager for frame requests...')
             upload_manager = UploadManager(config)
             upload_manager.start()
 
@@ -2223,10 +2227,13 @@ if __name__ == "__main__":
         sys.exit()
 
     upload_manager = None
-    if config.upload_enabled:
+    if config.upload_enabled or frameRequestsUploadEnabled(config):
 
-        # Init the upload manager
-        log.info('Starting the upload manager...')
+        # Init the upload manager (for regular uploads, or for frame-request uploads alone)
+        if config.upload_enabled:
+            log.info('Starting the upload manager...')
+        else:
+            log.info('Starting the upload manager for frame requests...')
         upload_manager = UploadManager(config)
         upload_manager.start()
 
