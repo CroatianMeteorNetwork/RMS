@@ -940,9 +940,11 @@ def test_recorded_files_start_live_without_free_workers(tmp_path, monkeypatch, m
     if multicam:
         ini_path = tmp_path/'multicam.ini'
         ini_path.write_text('[Global]\nnproc = 1\nfile_type = vid\npoll_interval = {}\n\n'.format(_POLL)
-                            + '\n'.join('[{:s}]\ninput_dir = {:s}\noutput_dir = {:s}\nconfig = {:s}\nplatepar = {:s}\n'.format(
-                                cam_id, str(dirs[cam_id][0]), str(dirs[cam_id][1]), config_path, TEMPLATE_PLATEPAR)
-                                        for cam_id in cam_ids))
+                            + '\n'.join('[{:s}]\ninput_dir = {:s}\noutput_dir = {:s}\nconfig = {:s}\n'
+                                         'platepar = {:s}\n'.format(cam_id, str(dirs[cam_id][0]),
+                                                                     str(dirs[cam_id][1]), config_path,
+                                                                     TEMPLATE_PLATEPAR)
+                                         for cam_id in cam_ids))
         mpfi.monitorMultipleCameras(str(ini_path), report_mode='none')
     else:
         mpfi.monitorDirectory(str(dirs['CAMA'][0]), 'vid', config_path, TEMPLATE_PLATEPAR, str(dirs['CAMA'][1]),
@@ -966,3 +968,92 @@ def test_recorded_files_start_live_without_free_workers(tmp_path, monkeypatch, m
 
     # The files processed whole wait while the live workers run, then one at a time
     assert [i for i, _, _ in whole_starts] == [0, 7]
+
+
+@pytest.mark.parametrize('multicam', [False, True])
+def test_recorded_files_continued_live_without_free_workers(tmp_path, monkeypatch, multicam):
+    """ After a restart of the monitor, the file which every camera is recording is continued live as soon as it is
+        seen to grow, also when the files whose recording ended before the restart (continued too) took all nproc
+        workers; each file gets one worker. """
+
+    config_path = liveConfig(tmp_path)
+    cam_ids = ['CAMA', 'CAMB'] if multicam else ['CAMA']
+    dirs = {}
+    now = time.time()
+    for cam_id in cam_ids:
+        dirs[cam_id] = (tmp_path/cam_id/'in', tmp_path/cam_id/'out')
+        for path in dirs[cam_id]:
+            path.mkdir(parents=True)
+
+        # Two files whose live processing stopped with the monitor: the first one was recorded to its end, the
+        #   second one is being recorded
+        for i, age in ((1, 10.0), (2, 5.0)):
+            path = str(dirs[cam_id][0]/'dump_1000000{:d}_rec.vid'.format(i))
+            with open(path, 'wb') as f:
+                f.write(bytes(1000))
+            os.utime(path, (now - age, now - age))
+            results_dir = dirs[cam_id][1]/'2026'/'202612'/'20261207'/'dump_1000000{:d}_rec'.format(i)
+            results_dir.mkdir(parents=True)
+            with open(str(results_dir/mpfi.LIVE_STATE_NAME), 'w') as f:
+                json.dump({'finished': False, 'pieces': []}, f)
+
+    def record(cam_id):
+        """ Write to the file which the camera is recording. """
+        path = str(dirs[cam_id][0]/'dump_10000002_rec.vid')
+        with open(path, 'ab') as f:
+            f.write(bytes(1000))
+        os.utime(path, None)
+
+    # The files of an input directory in the order of their names, so the file recorded to its end is looked at
+    #   first and takes the only worker
+    real_listdir = os.listdir
+    input_dirs = [str(in_dir) for in_dir, _ in dirs.values()]
+    monkeypatch.setattr(mpfi.os, 'listdir', lambda path='.': sorted(real_listdir(path))
+                        if str(path) in input_dirs else real_listdir(path))
+
+    # Every started worker: (look, camera, file, live)
+    started = []
+    look = [0]
+    out_cams = {str(out): cam_id for cam_id, (_, out) in dirs.items()}
+
+    def startWorker(file_path, args, kwargs, live=False):
+        """ A worker which runs until the monitor stops. """
+        started.append((look[0], out_cams[str(args[3])], kwargs['unique_id'], live))
+        return _FakeWorker(live)
+
+    monkeypatch.setattr(mpfi, 'startWorker', startWorker)
+
+    # The cameras record between the looks of the monitor
+    steps = [lambda: [record(c) for c in cam_ids]]*2
+    real_sleep = time.sleep
+
+    def _sleep(seconds):
+        """ The looks of the monitor run the steps, then the monitor stops. """
+        if seconds != _POLL:
+            real_sleep(min(seconds, 0.01))
+            return
+        if look[0] >= len(steps):
+            raise KeyboardInterrupt
+        steps[look[0]]()
+        look[0] += 1
+
+    monkeypatch.setattr(mpfi.time, 'sleep', _sleep)
+
+    if multicam:
+        ini_path = tmp_path/'multicam.ini'
+        ini_path.write_text('[Global]\nnproc = 1\nfile_type = vid\npoll_interval = {}\n\n'.format(_POLL)
+                            + '\n'.join('[{:s}]\ninput_dir = {:s}\noutput_dir = {:s}\nconfig = {:s}\n'
+                                         'platepar = {:s}\n'.format(cam_id, str(dirs[cam_id][0]),
+                                                                     str(dirs[cam_id][1]), config_path,
+                                                                     TEMPLATE_PLATEPAR)
+                                         for cam_id in cam_ids))
+        mpfi.monitorMultipleCameras(str(ini_path), report_mode='none')
+    else:
+        mpfi.monitorDirectory(str(dirs['CAMA'][0]), 'vid', config_path, TEMPLATE_PLATEPAR, str(dirs['CAMA'][1]),
+                              nproc=1, poll_interval=_POLL, report_mode='none')
+
+    # The file recorded to its end of the first camera takes the only worker at the first look, the files being
+    #   recorded start live at the next look (when they are seen to grow), the other files wait
+    assert all(live for _, _, _, live in started)
+    assert sorted((i, c, u) for i, c, u, _ in started) == sorted(
+        [(0, 'CAMA', 'dump_10000001_rec')] + [(1, c, 'dump_10000002_rec') for c in cam_ids])

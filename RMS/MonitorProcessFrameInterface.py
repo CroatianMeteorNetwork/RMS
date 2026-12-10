@@ -2671,11 +2671,13 @@ def liveStartsNow(growing, n_live, n_active, nproc):
         whose calibration at the end can take minutes), so its first pieces are published about a minute after
         their light whatever nproc is. Only up to LIVE_WORKERS_PER_CAMERA live workers of the camera, so files
         which only look like they are being recorded (e.g. copied into the input directory) can't start workers
-        without a limit; beyond it, and for the files which are continued, a worker has to be free as for the
-        files processed whole. The live workers count as busy workers for the files processed whole.
+        without a limit; beyond it, and for the files which are continued and not being recorded (e.g. one whose
+        recording ended before a restart), a worker has to be free as for the files processed whole. The live
+        workers count as busy workers for the files processed whole.
 
     Arguments:
-        growing: [bool] The file is being recorded (it grew since the last look).
+        growing: [bool] The file is being recorded (it grew since the last look, also a file which is continued,
+            see continuedGrowing).
         n_live: [int] Number of the running live workers of the camera.
         n_active: [int] Number of all running workers (of all cameras).
         nproc: [int] Number of the workers for the files which are processed whole.
@@ -2688,6 +2690,29 @@ def liveStartsNow(growing, n_live, n_active, nproc):
         return True
 
     return n_active < nproc
+
+
+def continuedGrowing(file_path, file_type, last_states, states):
+    """ Whether a file which is continued live is being recorded: it grew since the last look (e.g. the file being
+        recorded when the monitor was restarted, or a file whose recording paused for longer than
+        monitor_live_end_wait). Its state is noted for the next look.
+
+    Arguments:
+        file_path: [str] Path of the file.
+        file_type: [str] File type identifier.
+        last_states: [dict] {path: (mtime, size)} of the continued files of the camera at the last look.
+        states: [dict] The same for this look, to which the file is added.
+
+    Return:
+        [bool] True if it grew since the last look.
+    """
+
+    state = inputState(file_path, file_type)
+    if state is None:
+        return False
+    states[file_path] = state
+
+    return (file_path in last_states) and (last_states[file_path] != state)
 
 
 def liveProgress(proc, output_dir, unique_id):
@@ -3123,8 +3148,9 @@ def recordFailure(output_dir, failed_files, unique_id, exitcode, fail_wait_time,
 
     if killed:
         message = "{}The worker processing {} was killed (signal {:d}), most likely by the system because " \
-            "the memory ran out. Check that --nproc workers fit into the RAM."
-        message = message.format(log_prefix, unique_id, -exitcode)
+            "the memory ran out. Check that --nproc workers, plus up to {:d} live workers per camera with " \
+            "monitor_live, fit into the RAM."
+        message = message.format(log_prefix, unique_id, -exitcode, LIVE_WORKERS_PER_CAMERA)
         if fail['kills'] >= MAX_KILLS:
             log.error(message + " Killed {:d} times, giving up. It is not processed again unless the monitor "
                       "is started with --retry_failed.".format(fail['kills']))
@@ -3555,8 +3581,10 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
         stable_max_age = 30
 
         # The files being recorded which wait for a free worker as the camera has LIVE_WORKERS_PER_CAMERA live
-        #   workers already, logged once
+        #   workers already, logged once, and the states of the continued files at the last look, which tell
+        #   whether they are being recorded (see continuedGrowing)
         live_waiting = set()
+        live_states = {}
 
         # Flag to avoid repeating the "waiting for data" message
         waiting_for_data = False
@@ -3648,6 +3676,8 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
             # 2. Identify which paths are "Stable", and the files which are processed live
             stable_files = []
             live_files = []
+            last_live_states, live_states = live_states, {}
+            seen_ids = set()
             for file_path in candidate_paths:
                 file_rel_path = os.path.relpath(file_path, input_dir)
 
@@ -3656,6 +3686,7 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
                     continue
 
                 unique_id = uniqueId(file_rel_path)
+                seen_ids.add(unique_id)
 
                 # Skip files that failed recently (wait fail_wait_time)
                 if (unique_id in failed_files) and (unique_id not in active_workers):
@@ -3663,10 +3694,11 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
                         continue
 
                 # A file whose live processing stopped before its end, or which grew after its end, is continued
-                #   live
+                #   live, as a file being recorded if it is growing (e.g. after a restart of the monitor)
                 if (unique_id not in active_workers) and live.continues(unique_id, file_path,
                                                                         failed_files.get(unique_id)):
-                    live_files.append((False, file_path, unique_id, file_rel_path))
+                    growing = continuedGrowing(file_path, file_type, last_live_states, live_states)
+                    live_files.append((growing, file_path, unique_id, file_rel_path))
                     continue
 
                 # Skip already processed or currently processing files
@@ -3719,6 +3751,9 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
 
             stable_files.sort(key=getSortTime)
 
+            # The files which disappeared don't wait any more
+            live_waiting.intersection_update(seen_ids)
+
             # 4. Start the live workers of the files which are being recorded (see liveBusy) and continued, before
             #   the files waiting to be processed, then processes for the oldest stable files until nproc is full,
             #   unless the output disk is full. A file being recorded gets its live worker also when nproc is full
@@ -3766,6 +3801,7 @@ def monitorDirectory(input_dir, file_type, config_path, platepar_path, output_di
 
                 if file_path in stability_tracker:
                     del stability_tracker[file_path]
+                live_waiting.discard(unique_id)
 
                 log.info("Putting file {} on the processing queue...".format(file_rel_path))
 
@@ -4119,8 +4155,10 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
         stability_tracker = {cam['id']: {} for cam in cameras}
 
         # The files being recorded which wait for a free worker as their camera has LIVE_WORKERS_PER_CAMERA live
-        #   workers already, logged once, (cam_id, unique_id)
+        #   workers already, logged once, (cam_id, unique_id), and the states of the continued files of every
+        #   camera at the last look, which tell whether they are being recorded (see continuedGrowing)
         live_waiting = set()
+        live_states = {cam['id']: {} for cam in cameras}
 
         # Files are considered "stable" (i.e., finished writing to disk) if their size/mtime hasn't 
         # changed for `stable_wait_time` seconds, or if they are older than `stable_max_age` seconds.
@@ -4321,6 +4359,7 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                     # Its files can't be found now, so none waits or is being written
                     waiting_per_cam[cam_id] = []
                     stability_tracker[cam_id] = {}
+                    live_states[cam_id] = {}
                     continue
 
                 # Forget the files which disappeared while waiting for them to be written
@@ -4329,6 +4368,8 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
 
                 cam_stable = []
                 cam_live = []
+                last_live_states, live_states[cam_id] = live_states[cam_id], {}
+                seen_ids = set()
                 for file_path in candidate_paths:
                     file_rel_path = os.path.relpath(file_path, cam['input_dir'])
                     
@@ -4338,6 +4379,7 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                     
                     # Generate a unique ID based on the path name.
                     unique_id = uniqueId(file_rel_path)
+                    seen_ids.add(unique_id)
                     active = (cam_id, unique_id) in active_workers
 
                     # If the file recently failed, wait before retrying it
@@ -4346,10 +4388,12 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                             continue
 
                     # A file whose live processing stopped before its end, or which grew after its end, is
-                    #   continued live
+                    #   continued live, as a file being recorded if it is growing (e.g. after a restart of the
+                    #   monitor)
                     if (not active) and live[cam_id].continues(unique_id, file_path,
                                                                failed_files[cam_id].get(unique_id)):
-                        cam_live.append((False, file_path, unique_id, file_rel_path))
+                        growing = continuedGrowing(file_path, file_type, last_live_states, live_states[cam_id])
+                        cam_live.append((growing, file_path, unique_id, file_rel_path))
                         continue
 
                     # Ignore files we've already processed or are currently working on
@@ -4418,6 +4462,9 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                     return mtime
 
                 cam_stable.sort(key=getSortTime)
+
+                # The files which disappeared don't wait any more
+                live_waiting -= set(key for key in live_waiting if (key[0] == cam_id) and (key[1] not in seen_ids))
                 waiting_per_cam[cam_id] = list(cam_stable)
                 space_ok = space_guards[cam_id].ok() if (cam_stable or cam_live) else True
                 if cam_stable and space_ok:
@@ -4503,6 +4550,7 @@ def monitorMultipleCameras(multicam_ini_path, start_time=None, report_mode=None,
                 # Stop tracking stability for this file since it's about to be processed
                 if file_path in stability_tracker[cam_id]:
                     del stability_tracker[cam_id][file_path]
+                live_waiting.discard((cam_id, unique_id))
 
                 log.info("[{}] Putting file {} on queue (active processes for this cam: {})...".format(
                     cam_id, file_rel_path, active_count_per_cam[cam_id]))
