@@ -1294,14 +1294,15 @@ cdef (double, double) raDec2AltAzLST(double ra, double dec, double lst, double l
     # Constrain the hour angle to [-pi, pi] range
     ha = (ha + pi)%(2*pi) - pi
 
-    # Calculate the azimuth
-    azim = pi + atan2(sin(ha), cos(ha)*sin(lat) - tan(dec)*cos(lat))
+    # Calculate the azimuth (retain cos(dec) so poles and |dec| > pi/2 keep the right quadrant)
+    azim = (pi + atan2(sin(ha)*cos(dec), cos(ha)*sin(lat)*cos(dec) - sin(dec)*cos(lat)))%(2*pi)
 
-    # Calculate the sine of elevation
+    # Calculate the sine of elevation and clamp to [-1, +1] (avoid wrapping +1 to -1 at zenith)
     sin_elev = sin(lat)*sin(dec) + cos(lat)*cos(dec)*cos(ha)
-
-    # Wrap the sine of elevation in the [-1, +1] range
-    sin_elev = (sin_elev + 1)%2 - 1
+    if sin_elev > 1.0:
+        sin_elev = 1.0
+    elif sin_elev < -1.0:
+        sin_elev = -1.0
 
     elev = asin(sin_elev)
 
@@ -1505,16 +1506,22 @@ cdef (double, double) altAz2RADecLST(double azim, double elev, double lst, doubl
 
     """
 
-    cdef double ha, ra, dec
+    cdef double ha, ra, sin_dec, dec
 
-    # Calculate hour angle
-    ha = atan2(-sin(azim), tan(elev)*cos(lat) - cos(azim)*sin(lat))
+    # Calculate hour angle (retain cos(elev) so zenith and elev > pi/2 keep the right quadrant)
+    ha = atan2(-sin(azim)*cos(elev), sin(elev)*cos(lat) - cos(elev)*cos(azim)*sin(lat))
     
     # Calculate right ascension
     ra = (lst - ha + 2*pi)%(2*pi)
 
-    # Calculate declination
-    dec = asin(sin(lat)*sin(elev) + cos(lat)*cos(elev)*cos(azim))
+    # Calculate declination (clamp to [-1, +1] against floating-point rounding near the poles)
+    sin_dec = sin(lat)*sin(elev) + cos(lat)*cos(elev)*cos(azim)
+    if sin_dec > 1.0:
+        sin_dec = 1.0
+    elif sin_dec < -1.0:
+        sin_dec = -1.0
+
+    dec = asin(sin_dec)
 
     return (ra, dec)
 
