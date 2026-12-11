@@ -2434,6 +2434,19 @@ class ASTRA:
         raw_std = getattr(self, 'raw_stdpixel', None)
         is_ff_input = (getattr(self.img_obj, 'input_type', None) == 'ff')
 
+        # Local sky scatter around the meteor in a wider neighbourhood (+/- 20 px outside photometry pixels
+        #   and stars) on the background-subtracted frame, used both to scale footprintSkyNoise to spatially
+        #   varying noise and as the white-noise fallback
+        pad_loc = 20
+        ly0, ly1 = max(0, ymin - pad_loc), min(H, ymax + pad_loc)
+        lx0, lx1 = max(0, xmin - pad_loc), min(W, xmax + pad_loc)
+        local_valid = valid_mask[ly0:ly1, lx0:lx1].copy()
+        local_valid[ymin - ly0:ymax - ly0, xmin - lx0:xmax - lx0] &= (~cropped_mask_photom_excluded)
+        diff_bg_vals = corrected_frame[ly0:ly1, lx0:lx1][local_valid]
+        diff_bg_std = robustStd(diff_bg_vals)
+        local_bg_std = diff_bg_std if (diff_bg_vals.size >= 10) and np.isfinite(diff_bg_std) \
+            and (diff_bg_std > 0) else None
+
         noise_bg = np.nan
         if is_ff_input and (raw_ave is not None) and (raw_std is not None):
             noise_bg = ffFootprintSkyNoise(
@@ -2442,7 +2455,8 @@ class ASTRA:
                 mask=valid_mask, local_slice=(slice(ymin, ymax), slice(xmin, xmax)),
                 dark=self.dark, flat_struct=self.flat_struct)
         else:
-            noise_bg, _ = footprintSkyNoise(corrected_frame, footprint, mask=valid_mask)
+            noise_bg, _ = footprintSkyNoise(corrected_frame, footprint, mask=valid_mask,
+                local_bg_std=local_bg_std)
             if (not np.isfinite(noise_bg)) and (raw_ave is not None) and (raw_std is not None):
                 noise_bg = ffFootprintSkyNoise(
                     raw_ave, raw_std, footprint,
@@ -2452,7 +2466,12 @@ class ASTRA:
 
         bg_vals_compressed = photom_excluded_sm_cropped_corrected_frame.compressed()
         bg_std_robust = robustStd(bg_vals_compressed)
-        bg_std_fallback = bg_std_robust if (np.isfinite(bg_std_robust) and (bg_std_robust > 0)) else background_stddev
+        if local_bg_std is not None:
+            bg_std_fallback = local_bg_std
+        elif np.isfinite(bg_std_robust) and (bg_std_robust > 0):
+            bg_std_fallback = bg_std_robust
+        else:
+            bg_std_fallback = background_stddev
         snr = regionBackgroundSNR(intensity_sum, source_px_count, bg_std_fallback, noise_bg=noise_bg)
 
         if self.save_animation:

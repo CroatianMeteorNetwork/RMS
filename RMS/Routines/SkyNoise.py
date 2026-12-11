@@ -843,13 +843,16 @@ def snrMagnitudeError(snr_bg, flux_floor=FLUX_FLOOR_FRAME, systematic=0.0, shot_
 
 
 
-def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, n_positions=200, min_samples=20, seed=0):
+def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std=None, n_positions=200,
+        min_samples=20, seed=0):
     """ The background noise of summing pixels over an arbitrary 2D footprint (circular aperture or meteor
         streak mask) on an image, measured at random empty places of the same image.
 
         Because the exact pixel footprint is evaluated on the real image, this captures any spatial noise
         correlation (e.g. video compression or ISP smoothing on meteor cameras) as well as white noise on raw
-        frames, without assuming a circular shape.
+        frames, without assuming a circular shape. When local_bg_std is given, each random placement's sum is
+        normalized by the sky scatter around that placement and scaled to local_bg_std so spatially varying
+        noise across the frame (e.g. moon glow or vignetting) is reflected at the source position.
 
     Arguments:
         img: [ndarray] 2D image (rows, columns) in the same units as the intensity sum (gamma corrected if the
@@ -862,6 +865,9 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, n_positions=
             or peripheral-background measurements). None by default (img is already background subtracted).
         mask: [ndarray or MaskStructure] Optional valid-pixel mask of the same shape as img (0/False where
             masked or excluded, e.g. camera mask or bright stars). None by default.
+        local_bg_std: [float] Optional local per-pixel sky scatter (robustStd) around the measured source on
+            the same image. When positive and finite, normalizes each sampled sum by its own local sky scatter
+            and rescales to local_bg_std. None by default.
         n_positions: [int] Number of random placements to sample. 200 by default.
         min_samples: [int] Fewest valid placements required for a finite result. 20 by default.
         seed: [int] Seed of the random placements, so the result is repeatable. 0 by default.
@@ -899,6 +905,30 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, n_positions=
     if bg_fp is not None:
         bg_fp = bg_fp[r0_trim:r1_trim, c0_trim:c1_trim]
 
+    use_local_norm = (local_bg_std is not None) and np.isfinite(local_bg_std) and (float(local_bg_std) > 0)
+    ring_coords = None
+    if use_local_norm:
+        # Use a wide, strided outer ring (pad=12, stride 2) around the footprint so per-placement scatter is
+        #   stable even on spatially correlated noise while staying local to the placement's sky region
+        pad = 12
+        fp_pad = np.pad(fp, pad, mode='constant', constant_values=False)
+        if bg_fp is not None:
+            bg_pad = np.pad(bg_fp, pad, mode='constant', constant_values=False)
+        else:
+            bg_pad = None
+        ring_cand = ~fp_pad if (bg_pad is None) else (~(fp_pad | bg_pad))
+        rr_all, cc_all = np.nonzero(ring_cand)
+        keep = ((rr_all % 2) == 0) & ((cc_all % 2) == 0)
+        rr_ring, cc_ring = rr_all[keep], cc_all[keep]
+        if (fp_pad.shape[0] < img.shape[0]) and (fp_pad.shape[1] < img.shape[1]) and (len(rr_ring) >= 10):
+            fp = fp_pad
+            bg_fp = bg_pad
+            ring_coords = (rr_ring, cc_ring)
+        elif (bg_fp is not None) and (int(np.count_nonzero(bg_fp)) >= 10):
+            ring_coords = np.nonzero(bg_fp)
+        else:
+            use_local_norm = False
+
     fp_h, fp_w = fp.shape
     nrows, ncols = img.shape
     max_r = nrows - fp_h
@@ -915,13 +945,23 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, n_positions=
 
     dr, dc = np.nonzero(fp)
     n_fp = len(dr)
+    check_parts_r = [dr]
+    check_parts_c = [dc]
     if bg_fp is not None:
         bdr, bdc = np.nonzero(bg_fp)
-        check_r = np.concatenate([dr, bdr])
-        check_c = np.concatenate([dc, bdc])
+        check_parts_r.append(bdr)
+        check_parts_c.append(bdc)
     else:
         bdr = bdc = None
-        check_r, check_c = dr, dc
+    if ring_coords is not None:
+        rdr, rdc = ring_coords
+        check_parts_r.append(rdr)
+        check_parts_c.append(rdc)
+    else:
+        rdr = rdc = None
+
+    check_r = np.concatenate(check_parts_r) if len(check_parts_r) > 1 else dr
+    check_c = np.concatenate(check_parts_c) if len(check_parts_c) > 1 else dc
 
     # Draw random top-left corners away from masked pixels
     rng = np.random.RandomState(seed)
@@ -960,6 +1000,17 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, n_positions=
     n_used = int(np.count_nonzero(finite))
     if n_used < min_samples:
         return np.nan, n_used
+
+    # When requested, normalize each sampled sum by its own local sky scatter and scale to local_bg_std
+    if use_local_norm and (rdr is not None):
+        ring_vals = img[r_arr[:, None] + rdr[None, :], c_arr[:, None] + rdc[None, :]]
+        ring_med = np.median(ring_vals, axis=1, keepdims=True)
+        place_std = 1.4826*np.median(np.abs(ring_vals - ring_med), axis=1)
+        ok_norm = finite & np.isfinite(place_std) & (place_std > 0)
+        if int(np.count_nonzero(ok_norm)) >= min_samples:
+            norm_noise = robustStd(sums[ok_norm]/place_std[ok_norm])
+            if np.isfinite(norm_noise) and (norm_noise > 0):
+                return float(norm_noise*float(local_bg_std)), int(np.count_nonzero(ok_norm))
 
     noise = robustStd(sums[finite])
     if (not np.isfinite(noise)) or (noise <= 0):
@@ -1023,10 +1074,12 @@ def ffFootprintSkyNoise(avepixel, stdpixel, footprint, gamma=1.0, bit_depth=8, m
     else:
         ave_d = ave_f
 
-    # Propagate stdpixel through any flat field and gamma correction around the sky level ave_d
-    hi_raw = np.clip(ave_d + std_f, 0.0, wp)
-    lo_raw = np.clip(ave_d - std_f, 0.0, wp)
-    mid_raw = np.clip(ave_d, 0.0, wp)
+    # Propagate stdpixel through any flat field and gamma correction around the sky level ave_d. Do not
+    #   upper-clip floating-point values at wp so flat-corrected skies above wp preserve their real noise,
+    #   matching gammaCorrectionImage on floating-point frames.
+    hi_raw = np.clip(ave_d + std_f, 0.0, None)
+    lo_raw = np.clip(ave_d - std_f, 0.0, None)
+    mid_raw = np.clip(ave_d, 0.0, None)
 
     if flat_struct is not None:
         from RMS.Routines.Image import applyFlat
@@ -1038,15 +1091,13 @@ def ffFootprintSkyNoise(avepixel, stdpixel, footprint, gamma=1.0, bit_depth=8, m
         hi_proc = hi_raw
         lo_proc = lo_raw
 
-    ave_g = gammaCorrectionImage(np.clip(ave_proc, 0.0, wp), gamma, bp=0, wp=wp, out_type=np.float32)
-    hi_g = gammaCorrectionImage(np.clip(hi_proc, 0.0, wp), gamma, bp=0, wp=wp, out_type=np.float32)
-    lo_g = gammaCorrectionImage(np.clip(lo_proc, 0.0, wp), gamma, bp=0, wp=wp, out_type=np.float32)
+    ave_g = gammaCorrectionImage(np.clip(ave_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+    hi_g = gammaCorrectionImage(np.clip(hi_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+    lo_g = gammaCorrectionImage(np.clip(lo_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
 
-    # Centered difference where both ave +/- std stay in [0, wp], one-sided near 0 or wp
+    # Centered difference where ave - std stays non-negative, one-sided upward near 0
     near_low = (ave_d - std_f) < 0.0
-    near_high = (ave_d + std_f) > wp
-    sigma_1_map = np.where(near_low & (~near_high), hi_g - ave_g,
-                  np.where(near_high & (~near_low), ave_g - lo_g, 0.5*(hi_g - lo_g)))
+    sigma_1_map = np.where(near_low, hi_g - ave_g, 0.5*(hi_g - lo_g))
 
     mask_img = getattr(mask, 'img', mask)
     if (mask_img is not None) and (np.shape(mask_img) == ave_f.shape):

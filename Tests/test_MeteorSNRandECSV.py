@@ -360,3 +360,68 @@ def testSkyFit2SaveECSVMetadataAndErrors(skyfit2, tmp_path):
     zero_cols = [c.strip() for c in data_lines[2].split(",")]
     assert float(zero_cols[12]) == pytest.approx(pp.mag_lev_stddev, abs=0.01)
     assert math.isfinite(float(zero_cols[12]))
+
+
+def testSpatiallyVaryingNoiseScalesToLocalCorner(skyfit2):
+    """ Both ASTRA and SkyFit2 scale empirical footprint noise to the local sky scatter when a meteor falls in
+        a small noisy corner of a mostly quiet frame. """
+
+    from Utils.Astra import ASTRA
+
+    H, W = 240, 320
+    noise = makeNoisyFrame((H, W), 2.0, correlated=False, seed=41)
+    noise[:90, :110] *= 4.0  # 8 ADU noise in upper-left corner, 2 ADU across the rest
+
+    # Same meteor intensity placed in the quiet region vs the 4x noisier corner
+    flux_per_px = 16.0  # total flux = 400 over 5x5 -> S/N ~ 40 in quiet (sigma=2*5=10), ~10 in noisy (sigma=8*5=40)
+    positions = [(220, 170), (50, 45)]
+
+    astra_snrs = []
+    skyfit_snrs = []
+    for cx, cy in positions:
+        photom_pixels = np.array([[cx + dx, cy + dy] for dy in range(-2, 3) for dx in range(-2, 3)],
+                                 dtype=np.int64)
+        photom_coords = [(cx + dx, cy + dy) for dx in range(-2, 3) for dy in range(-2, 3)]
+        frame = np.clip(60.0 + noise, 0.0, 255.0).astype(np.float32)
+        frame[cy - 2:cy + 3, cx - 2:cx + 3] += flux_per_px
+        ave = np.full((H, W), 60.0, dtype=np.float32)
+
+        astra = ASTRA.__new__(ASTRA)
+        astra.config = SimpleNamespace(bit_depth=8, gamma=1.0)
+        astra.img_obj = SimpleNamespace(input_type='video')
+        astra.dark = None
+        astra.flat_struct = None
+        astra.corrected_avepixel = ave
+        astra.raw_avepixel = ave
+        astra.raw_stdpixel = None
+        astra.star_mask = np.zeros((H, W), dtype=bool)
+        astra.saturation_threshold = 250.0
+        astra.save_animation = False
+        astra.verbose = False
+        astra.photometry_pixels = []
+        astra.saturated_bool_list = []
+        astra.abs_level_sums = []
+        astra.background_levels = []
+        corr = np.ma.masked_array((frame - ave).astype(np.float32), mask=astra.star_mask)
+        astra_snrs.append(astra.computeIntensitySum(photom_pixels, (float(cx), float(cy)), corr, frame, frame))
+
+        pick = {'photometry_pixels': list(photom_coords), 'intensity_sum': 0, 'snr': 0.0,
+                'background_intensity': 0, 'saturated': False}
+        pt = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
+        pt.img = SimpleNamespace(data=frame.T)
+        pt.img_handle = SimpleNamespace(input_type='video', ff=SimpleNamespace(avepixel=ave, stdpixel=None),
+                                        use_fr_files=False)
+        pt.dark = None
+        pt.flat_struct = None
+        pt.mask = None
+        pt.config = SimpleNamespace(gamma=1.0, bit_depth=8)
+        pt.no_background_subtraction = False
+        pt.peripheral_background_subtraction = False
+        pt.saturation_threshold = 250.0
+        pt.getCurrentPick = lambda p=pick: p
+        pt.computeIntensitySum()
+        skyfit_snrs.append(pick['snr'])
+
+    # In the 4x noisier corner, S/N must drop by ~4x (not stay near the quiet-frame value)
+    assert 2.5 < astra_snrs[0]/astra_snrs[1] < 6.0
+    assert 2.5 < skyfit_snrs[0]/skyfit_snrs[1] < 6.0

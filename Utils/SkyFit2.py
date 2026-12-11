@@ -18948,12 +18948,28 @@ class PlateTool(QtWidgets.QMainWindow):
             else:
                 cam_valid = None
 
+            bg_vals_compressed = crop_bg.compressed() if np.ma.isMaskedArray(crop_bg) else np.ravel(crop_bg)
+            bg_std_robust = robustStd(bg_vals_compressed)
+
+            # Measure local sky scatter in a wider neighbourhood (+/- 20 px outside the photometry pixels)
+            #   so local noise scaling is stable even on spatially correlated noise
+            pad_loc = 20
+            lx0, lx1 = max(0, x_min - pad_loc), min(self.img.data.shape[0], x_max + pad_loc)
+            ly0, ly1 = max(0, y_min - pad_loc), min(self.img.data.shape[1], y_max + pad_loc)
+            local_sky_mask = ~mask_img_bg[lx0:lx1, ly0:ly1]
+            if cam_valid is not None:
+                local_sky_mask = local_sky_mask & cam_valid[lx0:lx1, ly0:ly1]
+
             noise_bg = np.nan
             bg_px_count = None
             if background_lvl == 0:
                 gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
-                noise_bg, _ = footprintSkyNoise(gamma_img, footprint, mask=cam_valid)
+                loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
+                loc_std = robustStd(loc_vals)
+                local_bg_std = loc_std if (loc_vals.size >= 10) and np.isfinite(loc_std) and (loc_std > 0) else None
+                noise_bg, _ = footprintSkyNoise(gamma_img, footprint, mask=cam_valid,
+                    local_bg_std=local_bg_std)
 
             elif self.peripheral_background_subtraction \
                 or (self.img_handle.input_type == "dfn") \
@@ -18962,8 +18978,11 @@ class PlateTool(QtWidgets.QMainWindow):
                 bg_px_count = int(np.count_nonzero(bg_footprint))
                 gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
+                loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
+                loc_std = robustStd(loc_vals)
+                local_bg_std = loc_std if (loc_vals.size >= 10) and np.isfinite(loc_std) and (loc_std > 0) else None
                 noise_bg, _ = footprintSkyNoise(gamma_img, footprint, bg_footprint=bg_footprint,
-                    mask=cam_valid)
+                    mask=cam_valid, local_bg_std=local_bg_std)
 
             else:
                 valid_mask = (star_mask == 0)
@@ -18987,7 +19006,13 @@ class PlateTool(QtWidgets.QMainWindow):
                         - gammaCorrectionImage(avepixel, self.config.gamma, bp=0, wp=wp,
                             out_type=np.float32)
                     )
-                    noise_bg, _ = footprintSkyNoise(diff_img, footprint, mask=valid_mask)
+                    diff_local_mask = local_sky_mask & (star_mask[lx0:lx1, ly0:ly1] == 0)
+                    diff_bg_vals = diff_img[lx0:lx1, ly0:ly1][diff_local_mask]
+                    diff_local_std = robustStd(diff_bg_vals)
+                    local_diff_bg = diff_local_std if (diff_bg_vals.size >= 10) \
+                        and np.isfinite(diff_local_std) and (diff_local_std > 0) else None
+                    noise_bg, _ = footprintSkyNoise(diff_img, footprint, mask=valid_mask,
+                        local_bg_std=local_diff_bg)
                     if (not np.isfinite(noise_bg)) and hasattr(self.img_handle, 'ff') \
                         and (self.img_handle.ff is not None) \
                         and (getattr(self.img_handle.ff, 'stdpixel', None) is not None):
@@ -18997,8 +19022,6 @@ class PlateTool(QtWidgets.QMainWindow):
                             mask=valid_mask, local_slice=(slice(x_min, x_max), slice(y_min, y_max)),
                             dark=self.dark, flat_struct=self.flat_struct)
 
-            bg_vals_compressed = crop_bg.compressed() if np.ma.isMaskedArray(crop_bg) else np.ravel(crop_bg)
-            bg_std_robust = robustStd(bg_vals_compressed)
             bg_std_fallback = bg_std_robust if (np.isfinite(bg_std_robust) and (bg_std_robust > 0)) else background_stddev
             snr = regionBackgroundSNR(intensity_sum, source_px_count, bg_std_fallback,
                 bg_px_count=bg_px_count, noise_bg=noise_bg)

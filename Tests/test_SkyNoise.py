@@ -488,6 +488,16 @@ def testFootprintSkyNoise(correlated):
     assert np.isnan(SkyNoise.footprintSkyNoise(img, np.zeros((5, 5), dtype=bool))[0])
     assert np.isnan(SkyNoise.footprintSkyNoise(np.zeros((64, 64)), compact_fp)[0])
 
+    # Spatially varying noise: local_bg_std scales the footprint noise to the local sky scatter
+    if not correlated:
+        rng_v = np.random.RandomState(23)
+        var_img = rng_v.normal(0.0, 2.0, size=(240, 320)).astype(np.float32)
+        var_img[:80, :100] *= 4.0  # small 8-ADU noisy corner inside a 2-ADU frame
+        est_quiet, _ = SkyNoise.footprintSkyNoise(var_img, compact_fp, local_bg_std=2.0, n_positions=300, seed=9)
+        est_noisy, _ = SkyNoise.footprintSkyNoise(var_img, compact_fp, local_bg_std=8.0, n_positions=300, seed=9)
+        assert est_noisy/est_quiet == pytest.approx(4.0, rel=0.05)
+        assert abs(est_noisy/(8.0*math.sqrt(int(np.count_nonzero(compact_fp)))) - 1.0) < 0.20
+
 
 @pytest.mark.parametrize("correlated", [False, True])
 def testFfFootprintSkyNoise(correlated):
@@ -533,6 +543,18 @@ def testFfFootprintSkyNoise(correlated):
         est_low = SkyNoise.ffFootprintSkyNoise(ave, std_var, fp, local_slice=(slice(10, 60), slice(10, 60)))
         est_high = SkyNoise.ffFootprintSkyNoise(ave, std_var, fp, local_slice=(slice(110, 170), slice(110, 210)))
         assert est_high/est_low == pytest.approx(4.0, rel=0.05)
+
+        # Flat-corrected floating-point sky above wp (e.g. sky=150, std=5, flat gain=2 -> 300 +/- 10) must
+        #   not be clipped at wp=255
+        from types import SimpleNamespace
+        ave_bright = np.clip(150.0 + rng.normal(0.0, 1.0, size=(H, W)), 0.0, 255.0).astype(np.float32)
+        std_bright = np.full((H, W), 5.0, dtype=np.float32)
+        flat_2x = SimpleNamespace(flat_img=np.full((H, W), 500.0, dtype=np.float32), flat_avg=1000.0)
+        est_flat = SkyNoise.ffFootprintSkyNoise(ave_bright, std_bright, fp, gamma=1.0, bit_depth=8,
+            flat_struct=flat_2x, local_slice=(slice(80, 140), slice(80, 140)))
+        expected_flat = 10.0*math.sqrt(int(np.count_nonzero(fp)))
+        assert np.isfinite(est_flat)
+        assert abs(est_flat/expected_flat - 1.0) < 0.25
 
 
 def testRegionBackgroundSNR():
