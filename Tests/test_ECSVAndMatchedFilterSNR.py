@@ -69,11 +69,23 @@ def test_write_ecsv_uses_flux_floor_and_records_snr_definition(tmp_path):
         _makePick(snr=100.0, intensity=50000.0, dt_offset=1),
         _makePick(snr=0.0, intensity=50.0, dt_offset=2),
     ]
-    path = writeECSV(str(tmp_path), "snr_floor.ecsv", "TEST01", pp, picks, n_stars=40)
+    path = writeECSV(str(tmp_path), "snr_floor.ecsv", "TEST01", pp, picks, n_stars=40,
+                     snr_definition='background_limited')
 
     table = Table.read(path, delimiter=',', format='ascii.ecsv', guess=False)
     assert table.meta['snr_definition'] == 'background_limited'
     assert len(table) == 3
+
+    # Omitting snr_definition leaves it out of metadata (does not mislabel legacy detector exports)
+    path_default = writeECSV(str(tmp_path), "snr_default.ecsv", "TEST01", pp, picks[:1], n_stars=40)
+    table_default = Table.read(path_default, delimiter=',', format='ascii.ecsv', guess=False)
+    assert 'snr_definition' not in table_default.meta
+
+    # Explicit legacy label is preserved verbatim
+    path_legacy = writeECSV(str(tmp_path), "snr_legacy.ecsv", "TEST01", pp, picks[:1], n_stars=40,
+                            snr_definition='ccd_equation')
+    table_legacy = Table.read(path_legacy, delimiter=',', format='ascii.ecsv', guess=False)
+    assert table_legacy.meta['snr_definition'] == 'ccd_equation'
 
     for idx, snr_val in ((0, 5.0), (1, 100.0)):
         expected = snrMagnitudeError(snr_val, flux_floor=FLUX_FLOOR_FRAME, systematic=pp.mag_lev_stddev)

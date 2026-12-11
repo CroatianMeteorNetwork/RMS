@@ -950,6 +950,7 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
             load_all=True,
             generate_ufoorbit=False,
             ecsv_out=config.monitor_save_ecsv,
+            snr_definition='ccd_equation',
         )
 
     # The detections of the separate matched-filter pass get the same platepar; a failure there doesn't fail the
@@ -994,7 +995,7 @@ def _recalibrateMatchedFilter(results_dir, config, platepar_path, proc_log):
         proc_log.info("Running ApplyRecalibrate on: {}".format(ftp_path))
         copyAtomic(platepar_path, os.path.join(mf_dir, config.platepar_name))
         recalibrateAtomic(ftp_path, config, generate_plot=False, generate_ufoorbit=False,
-                          ecsv_out=config.monitor_save_ecsv)
+                          ecsv_out=config.monitor_save_ecsv, snr_definition='background_limited')
 
 
 def backfillCalibration(output_dir, config, night_name, proc_log=None, replaced_mtimes=None,

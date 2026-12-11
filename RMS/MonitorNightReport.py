@@ -774,7 +774,7 @@ def writeJoinedECSV(ecsv_dir, meteor_list, sources, config):
         # The ECSV file of the detection, named by its first row as for a whole file
         os.makedirs(ecsv_dir, exist_ok=True)
         if writeMeteorECSV(ecsv_dir, config.stationID, ff_name, platepar, np.array(meas, dtype=np.float64), fps,
-                           used_names, log) is not None:
+                           used_names, log, snr_definition='background_limited') is not None:
             written += 1
 
     return written

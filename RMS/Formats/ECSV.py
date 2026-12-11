@@ -43,7 +43,7 @@ ECSV_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
 
 def writeECSV(dir_path, file_name, station_id, platepar, picks, mag_band_string='V', n_stars=0,
     image_file='', isodate_start_obs='', flux_floor=FLUX_FLOOR_FRAME, shot_gain=0.0,
-    snr_definition='background_limited'):
+    snr_definition=None):
     """ Write a list of calibrated meteor picks into a GDEF ECSV file.
 
     Arguments:
@@ -72,7 +72,8 @@ def writeECSV(dir_path, file_name, station_id, platepar, picks, mag_band_string=
             (scintillation). FLUX_FLOOR_FRAME (0.11) by default.
         shot_gain: [float] Optional source photon-noise variance per unit of intensity (ADU^2/ADU). 0.0 by
             default.
-        snr_definition: [str] Metadata tag describing the SNR column. 'background_limited' by default.
+        snr_definition: [str or None] Optional metadata tag describing the SNR column (e.g.
+            'background_limited' or 'ccd_equation'). Omitted from metadata when None (default).
 
     Return:
         [str] Full path to the written ECSV file.
@@ -110,8 +111,9 @@ def writeECSV(dir_path, file_name, station_id, platepar, picks, mag_band_string=
         'obs_rot': rotationWrtHorizon(platepar),       # Rotation of the FOV from horizontal (deg, CW positive)
         'fov_horiz': fov_horiz,                        # Horizontal extent of the FOV (deg)
         'fov_vert': fov_vert,                          # Vertical extent of the FOV (deg)
-        'snr_definition': snr_definition,              # Definition of the reported SNR column
     }
+    if snr_definition is not None:
+        meta_dict['snr_definition'] = snr_definition   # Definition of the reported SNR column
 
     # Write the fixed ECSV header
     out_str = """# %ECSV 0.9
