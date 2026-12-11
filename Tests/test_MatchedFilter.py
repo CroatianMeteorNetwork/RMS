@@ -19,6 +19,7 @@ single frame (the peak of its PSF over the noise of a pixel).
 import json
 import os
 import math
+import time
 import datetime
 
 import cv2
@@ -1827,6 +1828,241 @@ def test_background_around_a_track_without_the_object(config):
     # No light of the object above the sky anywhere near its path in the background of the block
     region = det.backgrounds[k].median[50:79, 20:110]
     assert np.max(region) - SKY < 3*NOISE
+
+
+def test_mask_objects_matches_naive_reference(config):
+    """ The tiled implementation of maskObjects agrees with the per-track reference across crossing tracks,
+        tracks straddling a tile boundary, a stationary track hitting the reference-background fallback, and
+        leaves pixels outside all track boxes untouched. """
+
+    drift = (0.008, -0.004)
+    obj_slow = linearObject(25.0, 58, 60, 0.0, 0.0, 0, 1280)
+    obj_cross = linearObject(20.0, 42, 48, 0.04, 0.03, 0, 1280)
+
+    def _make_det():
+        h = _DriftHandle([obj_slow, obj_cross], total_frames=1280, n_stars=150, drift=drift, seed=11)
+        d = MatchedFilterDetector(h, config)
+        d.frame_first, d.frame_end = 0, 1280
+        d.block_starts, d.block_ends = [0, 256, 512, 768, 1024], [256, 512, 768, 1024, 1280]
+        d.psf_sigma = PSF_SIGMA
+        d.starDrift = lambda step=mfd.SLOW_REF_BLOCKS: drift
+        d.backgroundPass()
+        return d
+
+    det = _make_det()
+    det_ref = _make_det()
+
+    # Four tracks: crossing pair straddling x=64 and y=64 tile boundaries, stationary track triggering
+    #   referenceBackground fallback, and an isolated track in another tile
+    t_cross_a = np.array([[f, 42.0 + 0.04*f, 48.0 + 0.03*f] for f in range(256, 1024, 8)], dtype=np.float64)
+    t_cross_b = np.array([[f, 80.0 - 0.03*(f - 256), 54.0 + 0.02*(f - 256)] for f in range(256, 1024, 8)],
+                         dtype=np.float64)
+    t_slow = np.array([[f, 58.0, 60.0] for f in range(0, 1280, 8)], dtype=np.float64)
+    t_far = np.array([[f, 104.0 + 0.01*(f - 512), 104.0] for f in range(512, 768, 8)], dtype=np.float64)
+    tracks = [t_cross_a, t_cross_b, t_slow, t_far]
+
+    # Snapshot initial backgrounds before masking
+    orig_medians = {k: bg.median.copy() for k, bg in det.backgrounds.items()}
+    orig_noises = {k: bg.noise.copy() for k, bg in det.backgrounds.items()}
+
+    # Run the naive per-box reference on the independent detector copy (mutating backgrounds in block order)
+    radius = 4*det_ref.psf_sigma + 1
+    n_blocks = len(det_ref.block_starts)
+    drift_arr = np.array(drift, dtype=np.float64)
+    step = 4
+    references = {}
+    updated_masks = {}
+    for k in range(n_blocks):
+        near = range(max(k - 1, 0), min(k + 2, n_blocks))
+        lo, hi = det_ref.block_starts[near[0]], det_ref.block_ends[near[-1]]
+        active = [c for c in tracks if (c[-1, 0] >= lo) and (c[0, 0] < hi)]
+        bg = det_ref.backgrounds[k]
+        mid = (det_ref.block_starts[k] + det_ref.block_ends[k] - 1)/2.0
+        pad_x, pad_y = np.abs(drift_arr)*max(mid - lo, hi - mid)
+        upd = np.zeros((det_ref.height, det_ref.width), dtype=bool)
+        for c in active:
+            sel = (c[:, 0] >= lo - 64) & (c[:, 0] < hi + 64)
+            if sel.sum() == 0:
+                continue
+            pos = c[sel, 1:3]
+            x0 = int(max(np.floor(pos[:, 0].min() - radius - 2 - pad_x), 0))
+            x1 = int(min(np.ceil(pos[:, 0].max() + radius + 3 + pad_x), det_ref.width))
+            y0 = int(max(np.floor(pos[:, 1].min() - radius - 2 - pad_y), 0))
+            y1 = int(min(np.ceil(pos[:, 1].max() + radius + 3 + pad_y), det_ref.height))
+            if (x1 <= x0) or (y1 <= y0):
+                continue
+            upd[y0:y1, x0:x1] = True
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            centre = ((x0 + x1 - 1)/2.0, (y0 + y1 - 1)/2.0)
+            crops, smoothing = [], []
+            for j in near:
+                fr = np.arange(det_ref.block_starts[j], det_ref.block_ends[j], step)
+                frames = det_ref.readFrames(det_ref.block_starts[j], len(fr), step=step)
+                for f, img in zip(fr, frames):
+                    sx, sy = drift_arr*(f - mid)
+                    ax, ay = sx - np.floor(sx), sy - np.floor(sy)
+                    smoothing.append(math.sqrt(((1 - ax)**2 + ax**2)*((1 - ay)**2 + ay**2)))
+                    crop = cv2.getRectSubPix(img.astype(np.float32), (x1 - x0, y1 - y0),
+                                             (centre[0] + sx, centre[1] + sy)).astype(np.float64)
+                    for t in active:
+                        if t[0, 0] - 8 <= f <= t[-1, 0] + 8:
+                            px, py = np.interp(f, t[:, 0], t[:, 1]) - sx, np.interp(f, t[:, 0], t[:, 2]) - sy
+                            crop[(xx - px)**2 + (yy - py)**2 <= radius**2] = np.nan
+                    crops.append(crop)
+            crops = np.array(crops)
+            masked = mfd.nanMedian(crops)
+            mad = 1.4826*mfd.nanMedian(np.abs(crops - masked)/np.array(smoothing)[:, None, None])
+            few = np.isfinite(crops).sum(axis=0) < mfd.MIN_MASKED_FRACTION*len(crops)
+            if few.any():
+                if k not in references:
+                    references[k] = det_ref.referenceBackground(k)
+                if references[k][0] is not None:
+                    masked = np.where(few, references[k][0][y0:y1, x0:x1], masked)
+                    mad = np.where(few, references[k][1][y0:y1, x0:x1], mad)
+            bg.median[y0:y1, x0:x1] = np.where(
+                np.isfinite(masked), masked, bg.median[y0:y1, x0:x1]).astype(np.float32)
+            bg.noise[y0:y1, x0:x1] = np.where(
+                np.isfinite(mad), np.maximum(mad, 1.0), bg.noise[y0:y1, x0:x1]).astype(np.float32)
+            bg.noise[y0:y1, x0:x1] = det_ref.noiseFloor(
+                bg.noise[y0:y1, x0:x1], bg.sky_noise[y0:y1, x0:x1])
+        updated_masks[k] = upd
+
+    det.maskObjects(tracks, step=step)
+
+    for k in range(n_blocks):
+        assert np.allclose(det.backgrounds[k].median, det_ref.backgrounds[k].median, rtol=0, atol=2e-3)
+        assert np.allclose(det.backgrounds[k].noise, det_ref.backgrounds[k].noise, rtol=0, atol=2e-3)
+        untouched = ~updated_masks[k]
+        assert np.array_equal(det.backgrounds[k].median[untouched], orig_medians[k][untouched])
+        assert np.array_equal(det.backgrounds[k].noise[untouched], orig_noises[k][untouched])
+
+
+def test_mask_objects_scales_with_many_tracks(config):
+    """ maskObjects handles hundreds of simultaneous tracks across the image without quadratic blowup. """
+
+    handle = _DriftHandle([], total_frames=768, n_stars=20, drift=(0.005, -0.003), seed=12)
+    det = MatchedFilterDetector(handle, config)
+    det.frame_first, det.frame_end = 0, 768
+    det.block_starts, det.block_ends = [0, 256, 512], [256, 512, 768]
+    det.psf_sigma = PSF_SIGMA
+    det.starDrift = lambda step=mfd.SLOW_REF_BLOCKS: (0.005, -0.003)
+    det.backgroundPass()
+
+    rng = np.random.default_rng(13)
+    tracks = []
+    for _ in range(500):
+        x0, y0 = rng.uniform(8, SIZE - 8), rng.uniform(8, SIZE - 8)
+        vx, vy = rng.uniform(-0.02, 0.02), rng.uniform(-0.02, 0.02)
+        fr = np.array([128.0, 384.0, 640.0])
+        tracks.append(np.column_stack([fr, np.clip(x0 + vx*(fr - 128.0), 4, SIZE - 5),
+                                       np.clip(y0 + vy*(fr - 128.0), 4, SIZE - 5)]))
+
+    t0 = time.perf_counter()
+    det.maskObjects(tracks)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 5.0
+    for k in range(3):
+        assert np.all(np.isfinite(det.backgrounds[k].median))
+        assert np.all(np.isfinite(det.backgrounds[k].noise))
+
+
+def test_slow_search_masks_clouded_regions(config):
+    """ slowSearch skips clouded regions reported by sky_map so moving cloud edges do not emit bogus slow
+        tracks, while slow objects in clear regions are still found. """
+
+    # Two bright slow objects, one in the top half and one in the bottom half, across 8 blocks of 128 frames
+    obj_top = linearObject(25.0, 25, 30, 0.03, 0.0, 0, 1024)
+    obj_bot = linearObject(25.0, 25, 96, 0.03, 0.0, 0, 1024)
+    handle = _SynthHandle([obj_top, obj_bot], total_frames=1024, n_stars=10, seed=14)
+    config.mf_block_frames = 128
+    det = MatchedFilterDetector(handle, config)
+    det.frame_first, det.frame_end = 0, 1024
+    det.block_starts = [k*128 for k in range(8)]
+    det.block_ends = [(k + 1)*128 for k in range(8)]
+    det.psf_sigma = PSF_SIGMA
+    det.starDrift = lambda step=mfd.SLOW_REF_BLOCKS: (0.0, 0.0)
+    det.backgroundPass()
+
+    class _StubSkyMap(object):
+        def __init__(self, mask_fn):
+            self.mask_fn = mask_fn
+
+        def cloudMask(self, first_frame, last_frame, height, width, bin_factor=1):
+            return self.mask_fn(height, width)
+
+    # Clear sky: both slow objects are found
+    det.sky_map = _StubSkyMap(lambda h, w: np.zeros((h, w), dtype=bool))
+    assert len(det.slowSearch()) == 2
+
+    # Fully clouded sky: no slow tracks are emitted
+    det.sky_map = _StubSkyMap(lambda h, w: np.ones((h, w), dtype=bool))
+    assert det.slowSearch() == []
+
+    # Bottom half clouded, top half clear: only the top object is found
+    def _bottomClouded(h, w):
+        mask = np.zeros((h, w), dtype=bool)
+        mask[h//2:, :] = True
+        return mask
+
+    det.sky_map = _StubSkyMap(_bottomClouded)
+    tracks = det.slowSearch()
+    assert len(tracks) == 1
+    assert np.median(tracks[0][:, 2]) < SIZE/2
+
+
+def test_detect_from_hits_masks_only_kept_slow_tracks(config, monkeypatch):
+    """ detectFromHits masks only the slow tracks that survive acceptance, capping by max_tracks and the
+        measure_from cutoff, rather than all raw tracks returned by slowSearch. """
+
+    handle = _SynthHandle([], total_frames=768, n_stars=4, seed=15)
+    config.mf_max_tracks = 2
+    det = MatchedFilterDetector(handle, config)
+    det.frame_first, det.frame_end = 0, 768
+    det.block_starts, det.block_ends = [0, 256, 512], [256, 512, 768]
+    det.psf_sigma = PSF_SIGMA
+
+    def _make_slow_track(x0, y0, vx, vy, z, frames=(128.0, 384.0, 640.0), run=128.0):
+        fr = np.asarray(frames, dtype=np.float64)
+        return np.column_stack([fr, x0 + vx*(fr - fr[0]), y0 + vy*(fr - fr[0]),
+                                np.full(len(fr), z), np.full(len(fr), vx), np.full(len(fr), vy),
+                                np.full(len(fr), run), np.full(len(fr), det.search_bin)])
+
+    # 3 rejected stationary tracks + 4 valid moving slow tracks with distinct strengths (max_tracks=2 keeps top 2)
+    rejected = [_make_slow_track(15 + 10*i, 20, 0.0, 0.0, 30.0) for i in range(3)]
+    valid_early = _make_slow_track(20, 50, 0.04, 0.0, 25.0, frames=(64.0, 192.0, 320.0), run=32.0)
+    valid_late = _make_slow_track(20, 80, 0.04, 0.0, 20.0, frames=(128.0, 384.0, 640.0), run=128.0)
+    valid_weak_a = _make_slow_track(20, 100, 0.04, 0.0, 10.0)
+    valid_weak_b = _make_slow_track(20, 115, 0.04, 0.0, 9.0)
+    raw_slow = rejected + [valid_early, valid_late, valid_weak_a, valid_weak_b]
+
+    masked_calls = []
+    monkeypatch.setattr(det, 'slowSearch', lambda: [t.copy() for t in raw_slow])
+    monkeypatch.setattr(det, 'maskObjects', lambda cents, step=4: masked_calls.append(cents))
+    monkeypatch.setattr(det, 'faintTracks', lambda hits, tracks: [])
+    monkeypatch.setattr(det, 'measure', lambda tracks, faint: [])
+
+    # Without measure_from: only the 2 strongest surviving slow tracks are masked (not all 7 raw slow tracks)
+    det.detectFromHits([])
+    assert len(masked_calls) == 1
+    assert len(masked_calls[0]) == 2
+    ys = sorted(float(c[0, 2]) for c in masked_calls[0])
+    assert ys == [50.0, 80.0]
+
+    # With measure_from after valid_early ends (320 + 32 = 352 < 500): only valid_late is masked
+    masked_calls.clear()
+    det.measure_from = 500
+    det.detectFromHits([])
+    assert len(masked_calls) == 1
+    assert len(masked_calls[0]) == 1
+    assert float(masked_calls[0][0][0, 2]) == 80.0
+
+    # When all slowSearch candidates are rejected: maskObjects is not called
+    masked_calls.clear()
+    det.measure_from = None
+    monkeypatch.setattr(det, 'slowSearch', lambda: [t.copy() for t in rejected])
+    det.detectFromHits([])
+    assert masked_calls == []
 
 
 def test_track_deviation_from_one_smooth_curve():
