@@ -165,3 +165,31 @@ def test_matched_filter_stadium_aperture_noise_and_spill_radius():
     assert eff_r[0] == pytest.approx(radius)
     assert eff_r[1] == pytest.approx(SPILL_RADIUS)
     assert n_sat[1] >= 1
+
+
+def test_recalibrate_results_selects_snr_definition(tmp_path, monkeypatch):
+    """ recalibrateResults tags top-level matched-filter results (live pieces and mf_replace_detection,
+        marked by matched_filter_done.json) as 'background_limited' and legacy detector results as
+        'ccd_equation'. """
+
+    from types import SimpleNamespace
+    import RMS.MonitorProcessFrameInterface as mpfi
+
+    calls = []
+    monkeypatch.setattr(mpfi, "recalibrateAtomic", lambda ftp_path, config, **kw: calls.append(kw))
+    config = SimpleNamespace(platepar_name="platepar_cmn2010.cal", monitor_save_ecsv=True)
+
+    # Legacy detector results directory (no matched_filter_done.json)
+    legacy_dir = tmp_path/"legacy"
+    legacy_dir.mkdir()
+    (legacy_dir/"FTPdetectinfo_TEST01_20261210_010000_000000.txt").write_text("")
+    mpfi.recalibrateResults(str(legacy_dir), config)
+    assert calls[-1]['snr_definition'] == 'ccd_equation'
+
+    # Matched-filter top-level results directory (live piece or mf_replace_detection)
+    mf_dir = tmp_path/"live_piece"
+    mf_dir.mkdir()
+    (mf_dir/"FTPdetectinfo_TEST01_20261210_010000_000000.txt").write_text("")
+    (mf_dir/mpfi.MF_DONE_NAME).write_text("{}")
+    mpfi.recalibrateResults(str(mf_dir), config)
+    assert calls[-1]['snr_definition'] == 'background_limited'

@@ -847,6 +847,10 @@ def copyAtomic(src_path, dst_path):
 # Hidden subdirectory of a results directory in which its detections are recalibrated (see recalibrateAtomic)
 RECALIBRATION_WORK_DIR = '.recalibration'
 
+# Summary file written into a results directory when its top-level detections come from the matched filter
+#   (defined here as a string to avoid importing MatchedFilterDetection/CUDA in the monitor parent process)
+MF_DONE_NAME = 'matched_filter_done.json'
+
 
 def recalibrateAtomic(ftp_path, config, keep_temp=False, **kwargs):
     """ Recalibrate the detections of an FTPdetectinfo (ApplyRecalibrate) in a subdirectory of its results
@@ -904,7 +908,7 @@ def recalibrateAtomic(ftp_path, config, keep_temp=False, **kwargs):
 
 
 def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, matched_filter=False,
-                       keep_temp=False):
+                       keep_temp=False, snr_definition=None):
     """ Recalibrate the detections in the FTPdetectinfo of the results of a file (ApplyRecalibrate), which adds
         their astrometry and photometry, and if asked the completed results of the separate matched-filter pass.
         The platepar and the recalibrated platepars are written to temporary files which are renamed (see
@@ -941,6 +945,15 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
 
         proc_log.info("Running ApplyRecalibrate on: {}".format(ftpdetect_files[0]))
 
+        # Top-level detections come from the matched filter in live pieces and mf_replace_detection mode
+        #   (both write matched_filter_done.json into results_dir), and from the legacy detector otherwise
+        if snr_definition is not None:
+            top_snr_definition = snr_definition
+        elif os.path.isfile(os.path.join(results_dir, MF_DONE_NAME)):
+            top_snr_definition = 'background_limited'
+        else:
+            top_snr_definition = 'ccd_equation'
+
         # Run recalibration with load_all=True. The ECSV files of the detections are saved to the results directory
         #   and collected into the night directory by the night report
         recalibrateAtomic(
@@ -950,7 +963,7 @@ def recalibrateResults(results_dir, config, platepar_path=None, proc_log=None, m
             load_all=True,
             generate_ufoorbit=False,
             ecsv_out=config.monitor_save_ecsv,
-            snr_definition='ccd_equation',
+            snr_definition=top_snr_definition,
         )
 
     # The detections of the separate matched-filter pass get the same platepar; a failure there doesn't fail the
