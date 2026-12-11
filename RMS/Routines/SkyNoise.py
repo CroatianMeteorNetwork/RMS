@@ -799,6 +799,431 @@ def magnitudeError(snr):
 
 
 
+def snrMagnitudeError(snr_bg, flux_floor=FLUX_FLOOR_FRAME, systematic=0.0, shot_gain=0.0, intens=None):
+    """ The 1 sigma magnitude error from a background-limited S/N, combining sky noise, the relative flux
+        floor, optional source shot noise, and an optional systematic magnitude error (e.g. zero-point scatter
+        platepar.mag_lev_stddev) in quadrature.
+
+    Arguments:
+        snr_bg: [float or ndarray] S/N against the sky (intensity over empty-sky noise).
+
+    Keyword arguments:
+        flux_floor: [float] Relative flux scatter that does not average down (FLUX_FLOOR_FRAME on single
+            frames, FLUX_FLOOR_FF or the night's measured floor on FF averages).
+        systematic: [float] Systematic magnitude error added in quadrature (mag). 0.0 by default.
+        shot_gain: [float] Variance of the object's photon noise per unit of intensity (see snrTotal). 0.0 by
+            default.
+        intens: [float or ndarray] Background subtracted intensity, needed only when shot_gain > 0. None by
+            default.
+
+    Return:
+        [float or ndarray] Total 1 sigma magnitude error (mag), NaN where snr_bg is non-positive or non-finite.
+    """
+
+    scalar = np.ndim(snr_bg) == 0
+    snr_arr = np.asarray(snr_bg, dtype=np.float64)
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        valid = np.isfinite(snr_arr) & (snr_arr > 0)
+        if (intens is not None) and (shot_gain > 0):
+            intens_arr = np.asarray(intens, dtype=np.float64)
+            noise_bg = np.where(valid, intens_arr/snr_arr, np.nan)
+            snr_tot = snrTotal(intens_arr, noise_bg, flux_floor=flux_floor, shot_gain=shot_gain)
+        else:
+            noise_rel = np.where(valid, 1.0/snr_arr, np.nan)
+            snr_tot = snrTotal(1.0, noise_rel, flux_floor=flux_floor)
+
+        mag_err_random = magnitudeError(snr_tot)
+        mag_err_total = np.sqrt(mag_err_random**2 + float(systematic)**2)
+
+    if scalar:
+        return float(mag_err_total)
+
+    return mag_err_total
+
+
+
+def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std=None, n_positions=200,
+        min_samples=20, seed=0):
+    """ The background noise of summing pixels over an arbitrary 2D footprint (circular aperture or meteor
+        streak mask) on an image, measured at random empty places of the same image.
+
+        Because the exact pixel footprint is evaluated on the real image, this captures any spatial noise
+        correlation (e.g. video compression or ISP smoothing on meteor cameras) as well as white noise on raw
+        frames, without assuming a circular shape. When local_bg_std is given, each random placement's sum is
+        normalized by the sky scatter around that placement and scaled to local_bg_std so spatially varying
+        noise across the frame (e.g. moon glow or vignetting) is reflected at the source position.
+
+    Arguments:
+        img: [ndarray] 2D image (rows, columns) in the same units as the intensity sum (gamma corrected if the
+            intensity is gamma corrected, and background subtracted if bg_footprint is None).
+        footprint: [ndarray] 2D boolean array marking the photometric pixels (True where summed).
+
+    Keyword arguments:
+        bg_footprint: [ndarray] Optional 2D boolean array of the same shape as footprint marking local
+            background pixels whose median is subtracted per pixel of footprint at each placement (for static
+            or peripheral-background measurements). None by default (img is already background subtracted).
+        mask: [ndarray or MaskStructure] Optional valid-pixel mask of the same shape as img (0/False where
+            masked or excluded, e.g. camera mask or bright stars). None by default.
+        local_bg_std: [float] Optional local per-pixel sky scatter (robustStd) around the measured source on
+            the same image. When positive and finite, normalizes each sampled sum by its own local sky scatter
+            and rescales to local_bg_std. None by default.
+        n_positions: [int] Number of random placements to sample. 200 by default.
+        min_samples: [int] Fewest valid placements required for a finite result. 20 by default.
+        seed: [int] Seed of the random placements, so the result is repeatable. 0 by default.
+
+    Return:
+        (noise, n_used): [tuple] Robust standard deviation of the empty-sky sums (NaN if too few placements
+            fit or the scatter is zero) and the number of placements used.
+    """
+
+    img = np.asarray(img, dtype=np.float64)
+    if img.ndim != 2:
+        return np.nan, 0
+
+    fp = np.asarray(footprint, dtype=bool)
+    if (fp.ndim != 2) or (not np.any(fp)):
+        return np.nan, 0
+
+    # Trim footprint (and bg_footprint if given) to the tight bounding box of active pixels
+    if bg_footprint is not None:
+        bg_fp = np.asarray(bg_footprint, dtype=bool)
+        if (bg_fp.shape != fp.shape) or (not np.any(bg_fp)):
+            bg_fp = None
+    else:
+        bg_fp = None
+
+    active = fp if bg_fp is None else (fp | bg_fp)
+    rows_any = np.any(active, axis=1)
+    cols_any = np.any(active, axis=0)
+    r_idx = np.nonzero(rows_any)[0]
+    c_idx = np.nonzero(cols_any)[0]
+    r0_trim, r1_trim = int(r_idx[0]), int(r_idx[-1]) + 1
+    c0_trim, c1_trim = int(c_idx[0]), int(c_idx[-1]) + 1
+
+    fp = fp[r0_trim:r1_trim, c0_trim:c1_trim]
+    if bg_fp is not None:
+        bg_fp = bg_fp[r0_trim:r1_trim, c0_trim:c1_trim]
+
+    use_local_norm = (local_bg_std is not None) and np.isfinite(local_bg_std) and (float(local_bg_std) > 0)
+    ring_coords = None
+    max_ring_samples = 256
+    if use_local_norm:
+        # Use a wide, strided outer ring (pad=12, stride 2, capped at max_ring_samples) around the footprint
+        #   so per-placement scatter is stable on correlated noise without unbounded memory on long streaks
+        pad = 12
+        fp_pad = np.pad(fp, pad, mode='constant', constant_values=False)
+        if bg_fp is not None:
+            bg_pad = np.pad(bg_fp, pad, mode='constant', constant_values=False)
+        else:
+            bg_pad = None
+        ring_cand = ~fp_pad if (bg_pad is None) else (~(fp_pad | bg_pad))
+        rr_all, cc_all = np.nonzero(ring_cand)
+        keep = ((rr_all % 2) == 0) & ((cc_all % 2) == 0)
+        rr_ring, cc_ring = rr_all[keep], cc_all[keep]
+        if len(rr_ring) > max_ring_samples:
+            sel = np.linspace(0, len(rr_ring) - 1, max_ring_samples).astype(np.intp)
+            rr_ring, cc_ring = rr_ring[sel], cc_ring[sel]
+        if (fp_pad.shape[0] < img.shape[0]) and (fp_pad.shape[1] < img.shape[1]) and (len(rr_ring) >= 10):
+            fp = fp_pad
+            bg_fp = bg_pad
+            ring_coords = (rr_ring, cc_ring)
+        elif (bg_fp is not None) and (int(np.count_nonzero(bg_fp)) >= 10):
+            bdr_tmp, bdc_tmp = np.nonzero(bg_fp)
+            if len(bdr_tmp) > max_ring_samples:
+                sel = np.linspace(0, len(bdr_tmp) - 1, max_ring_samples).astype(np.intp)
+                bdr_tmp, bdc_tmp = bdr_tmp[sel], bdc_tmp[sel]
+            ring_coords = (bdr_tmp, bdc_tmp)
+        else:
+            use_local_norm = False
+
+    fp_h, fp_w = fp.shape
+    nrows, ncols = img.shape
+    max_r = nrows - fp_h
+    max_c = ncols - fp_w
+    if (max_r <= 0) or (max_c <= 0):
+        return np.nan, 0
+
+    # Optional valid-pixel mask (0/False where masked)
+    mask_img = getattr(mask, 'img', mask)
+    if (mask_img is not None) and (np.shape(mask_img) == img.shape):
+        valid_mask = np.asarray(mask_img) != 0
+    else:
+        valid_mask = None
+
+    dr, dc = np.nonzero(fp)
+    n_fp = len(dr)
+    check_parts_r = [dr]
+    check_parts_c = [dc]
+    if bg_fp is not None:
+        bdr, bdc = np.nonzero(bg_fp)
+        check_parts_r.append(bdr)
+        check_parts_c.append(bdc)
+    else:
+        bdr = bdc = None
+    if ring_coords is not None:
+        rdr, rdc = ring_coords
+        check_parts_r.append(rdr)
+        check_parts_c.append(rdc)
+    else:
+        rdr = rdc = None
+
+    check_r = np.concatenate(check_parts_r) if len(check_parts_r) > 1 else dr
+    check_c = np.concatenate(check_parts_c) if len(check_parts_c) > 1 else dc
+
+    # Bound peak working memory (~1 MB per chunk) regardless of footprint area
+    max_chunk_elems = 100000
+    eval_chunk = max(1, max_chunk_elems//max(len(check_r), 1))
+
+    # Draw random top-left corners away from masked pixels
+    rng = np.random.RandomState(seed)
+    r_list, c_list = [], []
+    if valid_mask is None:
+        n_draw = min(n_positions, (max_r + 1)*(max_c + 1))
+        r_arr = rng.randint(0, max_r + 1, size=n_draw)
+        c_arr = rng.randint(0, max_c + 1, size=n_draw)
+    else:
+        # Draw in memory-bounded chunks and filter placements that overlap masked pixels
+        max_candidates = max(n_positions*40, 2560)
+        drawn = 0
+        while (len(r_list) < n_positions) and (drawn < max_candidates):
+            batch = min(eval_chunk, max_candidates - drawn)
+            drawn += batch
+            rr = rng.randint(0, max_r + 1, size=batch)
+            cc = rng.randint(0, max_c + 1, size=batch)
+            ok = np.all(valid_mask[rr[:, None] + check_r[None, :], cc[:, None] + check_c[None, :]], axis=1)
+            if np.any(ok):
+                need = n_positions - len(r_list)
+                r_list.extend(rr[ok][:need].tolist())
+                c_list.extend(cc[ok][:need].tolist())
+        r_arr = np.asarray(r_list, dtype=np.intp)
+        c_arr = np.asarray(c_list, dtype=np.intp)
+
+    if len(r_arr) < min_samples:
+        return np.nan, int(len(r_arr))
+
+    # Evaluate the footprint sums (and optional local-ring scatters) in memory-bounded chunks
+    n_pos = len(r_arr)
+    sums = np.empty(n_pos, dtype=np.float64)
+    place_std = np.empty(n_pos, dtype=np.float64) if (use_local_norm and (rdr is not None)) else None
+
+    for i0 in range(0, n_pos, eval_chunk):
+        i1 = min(i0 + eval_chunk, n_pos)
+        rr = r_arr[i0:i1]
+        cc = c_arr[i0:i1]
+
+        fp_vals = img[rr[:, None] + dr[None, :], cc[:, None] + dc[None, :]]
+        chunk_sums = np.sum(fp_vals, axis=1)
+        if bg_fp is not None:
+            bg_vals = img[rr[:, None] + bdr[None, :], cc[:, None] + bdc[None, :]]
+            chunk_sums = chunk_sums - n_fp*np.median(bg_vals, axis=1)
+        sums[i0:i1] = chunk_sums
+
+        if place_std is not None:
+            ring_vals = img[rr[:, None] + rdr[None, :], cc[:, None] + rdc[None, :]]
+            ring_med = np.median(ring_vals, axis=1, keepdims=True)
+            place_std[i0:i1] = 1.4826*np.median(np.abs(ring_vals - ring_med), axis=1)
+
+    finite = np.isfinite(sums)
+    n_used = int(np.count_nonzero(finite))
+    if n_used < min_samples:
+        return np.nan, n_used
+
+    # When requested, center the sampled sums (so any constant sky pedestal does not couple with
+    #   per-placement scatter fluctuations), normalize by local sky scatter, and scale to local_bg_std
+    if place_std is not None:
+        ok_norm = finite & np.isfinite(place_std) & (place_std > 0)
+        if int(np.count_nonzero(ok_norm)) >= min_samples:
+            centered_sums = sums[ok_norm] - float(np.median(sums[ok_norm]))
+            norm_noise = robustStd(centered_sums/place_std[ok_norm])
+            if np.isfinite(norm_noise) and (norm_noise > 0):
+                return float(norm_noise*float(local_bg_std)), int(np.count_nonzero(ok_norm))
+
+    noise = robustStd(sums[finite])
+    if (not np.isfinite(noise)) or (noise <= 0):
+        return np.nan, n_used
+
+    return float(noise), n_used
+
+
+
+def ffFootprintSkyNoise(avepixel, stdpixel, footprint, gamma=1.0, bit_depth=8, mask=None, local_slice=None,
+        dark=None, flat_struct=None, n_positions=200, min_samples=20, seed=0):
+    """ Single-frame empty-sky noise of summing pixels over an arbitrary 2D footprint on an FF file, where a
+        reconstructed frame only holds maxpixel values at ~1/256 of pixels and equals avepixel everywhere else.
+
+        Combines the per-pixel single-frame temporal scatter (stdpixel, propagated through any flat and gamma
+        correction at the local sky level) with the spatial noise correlation factor of the exact footprint
+        measured on the high-pass filtered avepixel image.
+
+    Arguments:
+        avepixel: [ndarray] 2D FF avepixel image (raw ADU, before dark/flat/gamma).
+        stdpixel: [ndarray] 2D FF stdpixel image (same shape as avepixel, raw ADU per-pixel single-frame std).
+        footprint: [ndarray] 2D boolean array marking the photometric pixels (True where summed).
+
+    Keyword arguments:
+        gamma: [float] Camera gamma used for photometry. 1.0 by default.
+        bit_depth: [int] Bit depth of the image. 8 by default.
+        mask: [ndarray or MaskStructure] Optional valid-pixel mask of the same shape as avepixel (0/False
+            where masked or excluded, e.g. camera mask and bright stars). None by default.
+        local_slice: [tuple of slice] Optional (slice0, slice1) selecting the local neighbourhood of the
+            source for measuring the local per-pixel stdpixel noise. None by default (uses whole valid image).
+        dark: [ndarray] Optional dark frame (same shape as avepixel). None by default.
+        flat_struct: [Flat struct] Optional flat field structure (same shape as avepixel). None by default.
+        n_positions: [int] Number of random placements for measuring the spatial correlation factor. 200 by
+            default.
+        min_samples: [int] Fewest valid placements required for measuring the correlation factor. 20 by default.
+        seed: [int] Seed of the random placements. 0 by default.
+
+    Return:
+        [float] Single-frame empty-sky noise of the footprint sum in gamma-corrected units, NaN if it could
+            not be estimated.
+    """
+
+    import scipy.ndimage
+
+    ave_f = np.asarray(avepixel, dtype=np.float32)
+    std_f = np.asarray(stdpixel, dtype=np.float32)
+    if (ave_f.ndim != 2) or (std_f.shape != ave_f.shape):
+        return np.nan
+
+    fp = np.asarray(footprint, dtype=bool)
+    n_fp = int(np.count_nonzero(fp))
+    if (fp.ndim != 2) or (n_fp == 0):
+        return np.nan
+
+    wp = float(2**bit_depth - 1)
+
+    # Apply dark to avepixel (a constant dark offset does not change temporal stdpixel)
+    if dark is not None:
+        from RMS.Routines.Image import applyDark
+        ave_d = applyDark(ave_f, dark).astype(np.float32)
+    else:
+        ave_d = ave_f
+
+    # Propagate stdpixel through any flat field and gamma correction around the sky level ave_d. Do not
+    #   upper-clip floating-point values at wp so flat-corrected skies above wp preserve their real noise,
+    #   matching gammaCorrectionImage on floating-point frames.
+    hi_raw = np.clip(ave_d + std_f, 0.0, None)
+    lo_raw = np.clip(ave_d - std_f, 0.0, None)
+    mid_raw = np.clip(ave_d, 0.0, None)
+
+    if flat_struct is not None:
+        from RMS.Routines.Image import applyFlat
+        ave_proc = applyFlat(mid_raw, flat_struct).astype(np.float32)
+        hi_proc = applyFlat(hi_raw, flat_struct).astype(np.float32)
+        lo_proc = applyFlat(lo_raw, flat_struct).astype(np.float32)
+    else:
+        ave_proc = mid_raw
+        hi_proc = hi_raw
+        lo_proc = lo_raw
+
+    ave_g = gammaCorrectionImage(np.clip(ave_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+    hi_g = gammaCorrectionImage(np.clip(hi_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+    lo_g = gammaCorrectionImage(np.clip(lo_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+
+    # Centered difference where ave - std stays non-negative, one-sided upward near 0
+    near_low = (ave_d - std_f) < 0.0
+    sigma_1_map = np.where(near_low, hi_g - ave_g, 0.5*(hi_g - lo_g))
+
+    mask_img = getattr(mask, 'img', mask)
+    if (mask_img is not None) and (np.shape(mask_img) == ave_f.shape):
+        valid = np.asarray(mask_img) != 0
+    else:
+        valid = np.ones(ave_f.shape, dtype=bool)
+
+    # Local per-pixel single-frame noise if a local crop slice is given, else global median over valid pixels
+    sigma_1 = np.nan
+    if local_slice is not None:
+        local_vals = sigma_1_map[local_slice]
+        local_valid = valid[local_slice]
+        local_finite = local_vals[local_valid & np.isfinite(local_vals) & (local_vals > 0)]
+        if local_finite.size > 0:
+            sigma_1 = float(np.median(local_finite))
+
+    if (not np.isfinite(sigma_1)) or (sigma_1 <= 0):
+        global_finite = sigma_1_map[valid & np.isfinite(sigma_1_map) & (sigma_1_map > 0)]
+        if global_finite.size == 0:
+            return np.nan
+        sigma_1 = float(np.median(global_finite))
+
+    # Spatial correlation factor of the exact footprint on high-pass filtered avepixel (removes large-scale
+    #   sky gradients without affecting pixel-to-pixel correlation)
+    hp_sigma = max(15.0, float(max(fp.shape)))
+    ave_hp = ave_g - scipy.ndimage.gaussian_filter(ave_g, sigma=hp_sigma)
+    nf_ave, _ = footprintSkyNoise(ave_hp, fp, mask=valid, n_positions=n_positions, min_samples=min_samples,
+        seed=seed)
+
+    hp_vals = ave_hp[valid]
+    hp_vals = hp_vals[np.isfinite(hp_vals)]
+    s_ave = np.nan
+    if hp_vals.size >= 2:
+        med = float(np.median(hp_vals))
+        mad_s = 1.4826*float(np.median(np.abs(hp_vals - med)))
+        if mad_s > 0:
+            clipped = hp_vals[np.abs(hp_vals - med) <= 3.0*mad_s]
+            if clipped.size >= 2:
+                s_ave = float(np.std(clipped))
+        if not np.isfinite(s_ave):
+            s_ave = float(np.std(hp_vals))
+
+    if np.isfinite(nf_ave) and np.isfinite(s_ave) and (s_ave > 0):
+        corr = max(1.0, nf_ave/(s_ave*math.sqrt(n_fp)))
+    else:
+        corr = 1.0
+
+    return float(corr*sigma_1*math.sqrt(n_fp))
+
+
+
+def regionBackgroundSNR(intensity, source_px_count, bg_std, bg_px_count=None, noise_bg=None):
+    """ Background-limited S/N of a pixel-sum measurement (a manual pick or a meteor streak in one frame).
+
+        Uses an empirically measured empty-sky noise (noise_bg, e.g. from footprintSkyNoise or
+        emptySkyNoise) when available. Otherwise falls back to white-noise scaling of bg_std over
+        source_px_count pixels (plus the median-background variance term when bg_px_count is given). Never
+        counts the sky level as Poisson noise.
+
+    Arguments:
+        intensity: [float] Background subtracted intensity sum.
+        source_px_count: [int or float] Number of pixels summed in the source footprint.
+        bg_std: [float] Per-pixel sky scatter (used only when noise_bg is None or invalid).
+
+    Keyword arguments:
+        bg_px_count: [int or float] Number of background pixels whose median was subtracted from each source
+            pixel (adds pi/2*N**2/M to the white-noise variance fallback). None when the background was
+            subtracted from a multi-frame average (avepixel). None by default.
+        noise_bg: [float] Empirically measured empty-sky noise of the same footprint (from footprintSkyNoise).
+            None by default.
+
+    Return:
+        [float] S/N against the sky (0.0 if intensity or noise is non-positive or non-finite).
+    """
+
+    if (intensity is None) or (source_px_count is None):
+        return 0.0
+
+    intensity = float(intensity)
+    source_px_count = float(source_px_count)
+    if (not np.isfinite(intensity)) or (intensity <= 0) or (not np.isfinite(source_px_count)) or (source_px_count <= 0):
+        return 0.0
+
+    # Preferred: empirically measured empty-sky noise of the exact footprint
+    if (noise_bg is not None) and np.isfinite(noise_bg) and (noise_bg > 0):
+        return float(intensity/float(noise_bg))
+
+    # Fallback: white-noise scaling of the local sky scatter
+    if (bg_std is None) or (not np.isfinite(bg_std)) or (bg_std <= 0):
+        return 0.0
+
+    n_eff = source_px_count
+    if (bg_px_count is not None) and np.isfinite(bg_px_count) and (bg_px_count > 0):
+        n_eff = n_eff + (math.pi/2.0)*(source_px_count**2)/float(bg_px_count)
+
+    return float(intensity/(float(bg_std)*math.sqrt(n_eff)))
+
+
+
 def backgroundLimitedSNR(img, x_arr, y_arr, intens_arr, fwhm_arr, gamma=1.0, bit_depth=8, segment_radius=4,
         roundness_threshold=0.5, max_feature_ratio=0.8, mask=None, x_avoid=None, y_avoid=None,
         noise_factor=None, raw_img=None, dark=None, flat_struct=None):

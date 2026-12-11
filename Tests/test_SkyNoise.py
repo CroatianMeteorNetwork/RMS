@@ -393,3 +393,200 @@ def testExtractorFluxFloorWithTheFlatNoise():
     noise = SkyNoise.extractorNoise(img, 1.0, 4, **kwargs)
     assert noise['flux_floor'] >= noise['flux_floor_extractor']
     assert 0.5 < noise['noise_factor'] < 2.0
+
+
+def testSnrMagnitudeError():
+    """ Magnitude errors combine background-limited S/N, the relative flux floor, optional shot noise, and
+        any systematic zero-point scatter in quadrature. """
+
+    # At high S/N, the relative flux floor limits the random magnitude error instead of collapsing to zero
+    err_high = SkyNoise.snrMagnitudeError(1000.0, flux_floor=SkyNoise.FLUX_FLOOR_FRAME, systematic=0.0)
+    expected_floor = SkyNoise.MAG_PER_RELATIVE_FLUX*SkyNoise.FLUX_FLOOR_FRAME
+    assert err_high == pytest.approx(expected_floor, rel=1e-3)
+    assert err_high > 0.11
+
+    # Systematic zero-point scatter adds in quadrature
+    err_sys = SkyNoise.snrMagnitudeError(20.0, flux_floor=0.08, systematic=0.10)
+    snr_tot = SkyNoise.snrTotal(1.0, 1.0/20.0, flux_floor=0.08)
+    expected = math.sqrt(SkyNoise.magnitudeError(snr_tot)**2 + 0.10**2)
+    assert err_sys == pytest.approx(expected, rel=1e-6)
+
+    # Optional source shot noise lowers S/N_tot and increases magnitude error
+    err_no_shot = SkyNoise.snrMagnitudeError(20.0, flux_floor=0.0, shot_gain=0.0, intens=400.0)
+    err_shot = SkyNoise.snrMagnitudeError(20.0, flux_floor=0.0, shot_gain=4.0, intens=400.0)
+    assert err_shot > err_no_shot
+
+    # Array input and invalid/non-positive S/N values produce NaN
+    arr = SkyNoise.snrMagnitudeError(np.array([5.0, 0.0, -3.0, np.nan]), flux_floor=0.11, systematic=0.05)
+    assert arr.shape == (4,)
+    assert np.isfinite(arr[0])
+    assert np.all(np.isnan(arr[1:]))
+    assert np.isnan(SkyNoise.snrMagnitudeError(0.0))
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def testFootprintSkyNoise(correlated):
+    """ footprintSkyNoise reproduces the true empty-sky scatter for both compact and elongated footprints,
+        capturing spatial noise correlation, optional local background subtraction, and pixel masks. """
+
+    noise = 3.0
+    img = noiseImage((320, 480), noise, correlated, seed=101) - 40.0
+
+    # Compact 5x5 disk and elongated diagonal streak footprints
+    yy, xx = np.mgrid[-2:3, -2:3]
+    compact_fp = (xx**2 + yy**2) <= 2.3**2
+    streak_fp = np.zeros((12, 16), dtype=bool)
+    for t in np.linspace(0, 1, 40):
+        r = int(round(1 + 9*t))
+        c = int(round(1 + 13*t))
+        streak_fp[max(0, r - 1):r + 2, max(0, c - 1):c + 2] = True
+
+    for fp in (compact_fp, streak_fp):
+        est, n_used = SkyNoise.footprintSkyNoise(img, fp, n_positions=400, seed=7)
+        assert n_used == 400
+
+        # Ground truth from independent noise realisations
+        dr, dc = np.nonzero(fp)
+        fh, fw = fp.shape
+        gt_sums = []
+        for s in range(6):
+            im_s = noiseImage((200, 240), noise, correlated, seed=200 + s) - 40.0
+            rng_s = np.random.RandomState(300 + s)
+            rr = rng_s.randint(0, 200 - fh, size=100)
+            cc = rng_s.randint(0, 240 - fw, size=100)
+            gt_sums.append(np.sum(im_s[rr[:, None] + dr[None, :], cc[:, None] + dc[None, :]], axis=1))
+        truth = SkyNoise.robustStd(np.concatenate(gt_sums))
+
+        assert abs(est/truth - 1.0) < 0.18
+        if correlated:
+            assert est > 1.5*noise*math.sqrt(int(np.count_nonzero(fp)))
+
+    # Peripheral background subtraction removes a constant pedestal and scales with sqrt(N + pi/2*N^2/M) on
+    #   white noise
+    if not correlated:
+        padded = np.pad(compact_fp, 3, mode='constant', constant_values=False)
+        bg_fp = ~padded
+        est_bg, n_bg = SkyNoise.footprintSkyNoise(img + 120.0, padded, bg_footprint=bg_fp,
+            n_positions=500, seed=11)
+        assert n_bg == 500
+        n_fp = int(np.count_nonzero(padded))
+        m_bg = int(np.count_nonzero(bg_fp))
+        expected_bg = noise*math.sqrt(n_fp + (math.pi/2.0)*(n_fp**2)/m_bg)
+        assert abs(est_bg/expected_bg - 1.0) < 0.15
+
+    # Masked region with huge outliers must not contaminate the noise estimate
+    img_out = img.copy()
+    mask = np.ones(img.shape, dtype=np.uint8)
+    img_out[:120, :] = 5000.0
+    mask[:120, :] = 0
+    est_masked, n_m = SkyNoise.footprintSkyNoise(img_out, compact_fp, mask=mask, n_positions=300, seed=5)
+    est_clean, _ = SkyNoise.footprintSkyNoise(img, compact_fp, n_positions=300, seed=5)
+    assert n_m == 300
+    assert abs(est_masked/est_clean - 1.0) < 0.15
+
+    # Edge cases: empty footprint or constant image return NaN
+    assert np.isnan(SkyNoise.footprintSkyNoise(img, np.zeros((5, 5), dtype=bool))[0])
+    assert np.isnan(SkyNoise.footprintSkyNoise(np.zeros((64, 64)), compact_fp)[0])
+
+    # Spatially varying noise: local_bg_std scales the footprint noise to the local sky scatter
+    if not correlated:
+        rng_v = np.random.RandomState(23)
+        var_img = rng_v.normal(0.0, 2.0, size=(240, 320)).astype(np.float32)
+        var_img[:80, :100] *= 4.0  # small 8-ADU noisy corner inside a 2-ADU frame
+        est_quiet, _ = SkyNoise.footprintSkyNoise(var_img, compact_fp, local_bg_std=2.0, n_positions=300, seed=9)
+        est_noisy, _ = SkyNoise.footprintSkyNoise(var_img, compact_fp, local_bg_std=8.0, n_positions=300, seed=9)
+        assert est_noisy/est_quiet == pytest.approx(4.0, rel=0.05)
+        assert abs(est_noisy/(8.0*math.sqrt(int(np.count_nonzero(compact_fp)))) - 1.0) < 0.20
+
+        # A constant sky pedestal (e.g. no_background_subtraction) must not inflate locally normalized noise
+        est_pedestal, _ = SkyNoise.footprintSkyNoise(var_img + 100.0, compact_fp, local_bg_std=8.0,
+            n_positions=300, seed=9)
+        assert est_pedestal == pytest.approx(est_noisy, rel=1e-6)
+
+        # Long diagonal footprint with mask + local_bg_std runs fast and stays memory-bounded
+        long_fp = np.zeros((160, 200), dtype=bool)
+        for k in range(150):
+            long_fp[k, int(round(k*1.2))] = True
+            long_fp[k, int(round(k*1.2)) + 1] = True
+        full_valid = np.ones(img.shape, dtype=bool)
+        est_long, n_long = SkyNoise.footprintSkyNoise(img, long_fp, mask=full_valid, local_bg_std=noise,
+            n_positions=100, seed=13)
+        assert n_long == 100
+        assert abs(est_long/(noise*math.sqrt(int(np.count_nonzero(long_fp)))) - 1.0) < 0.25
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def testFfFootprintSkyNoise(correlated):
+    """ ffFootprintSkyNoise recovers single-frame footprint noise from FF avepixel and stdpixel for both
+        white and spatially correlated frame cubes, and respects local_slice and gamma. """
+
+    import scipy.ndimage
+
+    rng = np.random.RandomState(17)
+    H, W = 240, 320
+    cube = rng.normal(0.0, 5.0, size=(128, H, W)).astype(np.float32)
+    if correlated:
+        for k in range(128):
+            cube[k] = scipy.ndimage.gaussian_filter(cube[k], sigma=1.1)
+        cube *= 5.0/float(np.std(cube))
+    cube = np.clip(45.0 + cube, 0.0, 255.0)
+    ave = np.mean(cube, axis=0)
+    stdp = np.std(cube, axis=0)
+
+    yy, xx = np.mgrid[-2:3, -2:3]
+    fp = (xx**2 + yy**2) <= 2.3**2
+    dr, dc = np.nonzero(fp)
+    fh, fw = fp.shape
+
+    # Ground-truth single-frame footprint scatter on frame - ave
+    gt_sums = []
+    for k in range(0, 128, 8):
+        df = cube[k] - ave
+        rr = rng.randint(5, H - fh - 5, size=50)
+        cc = rng.randint(5, W - fw - 5, size=50)
+        gt_sums.append(np.sum(df[rr[:, None] + dr[None, :], cc[:, None] + dc[None, :]], axis=1))
+    truth = SkyNoise.robustStd(np.concatenate(gt_sums))
+
+    est = SkyNoise.ffFootprintSkyNoise(ave, stdp, fp, gamma=1.0, bit_depth=8, n_positions=300, seed=0)
+    assert abs(est/truth - 1.0) < 0.25
+    if correlated:
+        assert est > 1.5*5.0*math.sqrt(int(np.count_nonzero(fp)))
+
+    # local_slice uses local stdpixel when noise varies across the frame
+    if not correlated:
+        std_var = np.full((H, W), 2.0, dtype=np.float32)
+        std_var[100:180, 100:220] = 8.0
+        est_low = SkyNoise.ffFootprintSkyNoise(ave, std_var, fp, local_slice=(slice(10, 60), slice(10, 60)))
+        est_high = SkyNoise.ffFootprintSkyNoise(ave, std_var, fp, local_slice=(slice(110, 170), slice(110, 210)))
+        assert est_high/est_low == pytest.approx(4.0, rel=0.05)
+
+        # Flat-corrected floating-point sky above wp (e.g. sky=150, std=5, flat gain=2 -> 300 +/- 10) must
+        #   not be clipped at wp=255
+        from types import SimpleNamespace
+        ave_bright = np.clip(150.0 + rng.normal(0.0, 1.0, size=(H, W)), 0.0, 255.0).astype(np.float32)
+        std_bright = np.full((H, W), 5.0, dtype=np.float32)
+        flat_2x = SimpleNamespace(flat_img=np.full((H, W), 500.0, dtype=np.float32), flat_avg=1000.0)
+        est_flat = SkyNoise.ffFootprintSkyNoise(ave_bright, std_bright, fp, gamma=1.0, bit_depth=8,
+            flat_struct=flat_2x, local_slice=(slice(80, 140), slice(80, 140)))
+        expected_flat = 10.0*math.sqrt(int(np.count_nonzero(fp)))
+        assert np.isfinite(est_flat)
+        assert abs(est_flat/expected_flat - 1.0) < 0.25
+
+
+def testRegionBackgroundSNR():
+    """ regionBackgroundSNR uses empirically measured noise_bg when valid, falls back to white-noise scaling
+        otherwise, and never depends on the sky background level. """
+
+    # Empirical noise_bg takes priority over bg_std
+    assert SkyNoise.regionBackgroundSNR(250.0, 25, bg_std=2.0, noise_bg=50.0) == pytest.approx(5.0)
+
+    # White-noise fallback without and with median background variance term
+    assert SkyNoise.regionBackgroundSNR(100.0, 25, bg_std=2.0) == pytest.approx(10.0)
+    expected_bg = 100.0/(2.0*math.sqrt(25.0 + (math.pi/2.0)*(25.0**2)/100.0))
+    assert SkyNoise.regionBackgroundSNR(100.0, 25, bg_std=2.0, bg_px_count=100) == pytest.approx(expected_bg)
+
+    # Invalid / non-positive inputs return 0.0
+    assert SkyNoise.regionBackgroundSNR(0.0, 25, 2.0) == 0.0
+    assert SkyNoise.regionBackgroundSNR(-10.0, 25, 2.0) == 0.0
+    assert SkyNoise.regionBackgroundSNR(100.0, 25, 0.0, noise_bg=np.nan) == 0.0
+    assert SkyNoise.regionBackgroundSNR(None, 25, 2.0) == 0.0
