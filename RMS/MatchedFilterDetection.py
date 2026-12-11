@@ -3765,18 +3765,20 @@ class MatchedFilterDetector(object):
                     vx = float(np.median(np.gradient(c['on'][1])[sel])) if len(c['on'][1]) > 1 else 0.0
                     vy = float(np.median(np.gradient(c['on'][2])[sel])) if len(c['on'][2]) > 1 else 0.0
 
-                    # The sum within 3 PSF sigmas of the segment, and the number of saturated pixels
+                    # The sum within 3 PSF sigmas of the segment, saturated pixel count, and effective aperture
+                    #   radius (SPILL_RADIUS where charge spill was detected)
                     radius_phot = 3.0*self.psf_sigma
-                    sums, n_sat = framePhotometry(z, saturated, fr - first, noise, x, y, vx, vy,
-                                                  radius_phot)
+                    sums, n_sat, eff_radius = framePhotometry(z, saturated, fr - first, noise, x, y, vx, vy,
+                                                              radius_phot, return_radius=True)
                     c['phot'][sel] = sums
                     c['phot_sat'][sel] = n_sat
 
-                    # The noise of the sum: the noise of a pixel times the square root of the number of pixels in
-                    #   the aperture, sqrt(pi*r^2) = sqrt(pi)*r
+                    # The noise of the sum: the noise of a pixel times the square root of the area of the
+                    #   stadium aperture (pi*r^2 + 2*r*L for a streak of length L = hypot(vx, vy) px/frame)
                     xi = np.clip(np.round(x).astype(int), 0, noise.shape[1] - 1)
                     yi = np.clip(np.round(y).astype(int), 0, noise.shape[0] - 1)
-                    c['phot_noise'][sel] = noise[yi, xi]*math.sqrt(math.pi)*radius_phot
+                    speed = math.hypot(vx, vy)
+                    c['phot_noise'][sel] = noise[yi, xi]*np.sqrt(math.pi*eff_radius**2 + 2.0*eff_radius*speed)
 
                     # The frames stacked along the track, for the shape of the object (see extentConcentration).
                     #   Every EXTENT_STEP-th frame is enough; getRectSubPix shifts the patch by the subpixel
@@ -4106,7 +4108,7 @@ def extentLine(stack, psf_sigma, n_frames, motion=None):
     return float((core - axis_mean)/core), float(significance)
 
 
-def framePhotometry(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius):
+def framePhotometry(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius, return_radius=False):
     """ Photometry of a moving object in a few frames: the sum within radius of the segment it moved along in
         every frame, and its saturated pixels. A very bright object spills its charge along its row and column
         before its pixels saturate: in a frame where the sum within SPILL_RADIUS is more than SPILL_RATIO times
@@ -4121,26 +4123,37 @@ def framePhotometry(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius)
         vx, vy: [float] Velocity (px per frame).
         radius: [float] Radius of the aperture (px).
 
+    Keyword arguments:
+        return_radius: [bool] Also return the effective aperture radius used per frame (radius normally,
+            SPILL_RADIUS on charge-spill frames). False by default.
+
     Return:
-        (sums, n_saturated): [tuple of ndarrays] Intensity (ADU) and saturated pixel count per frame.
+        (sums, n_saturated): [tuple of ndarrays] Intensity (ADU) and saturated pixel count per frame, or
+            (sums, n_saturated, eff_radius) when return_radius is True.
     """
 
     # The sums within the aperture along the segment of every frame (see streakAperture)
     sums, n_sat = streakAperture(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius)
 
     # The noise of the sum, at the middle of the positions: the noise of a pixel times the square root of the
-    #   number of pixels in the aperture
+    #   area of the stadium aperture (pi*r^2 + 2*r*L)
     xi = int(min(max(round(float(np.median(xs))), 0), noise.shape[1] - 1))
     yi = int(min(max(round(float(np.median(ys))), 0), noise.shape[0] - 1))
-    core_noise = float(noise[yi, xi])*math.sqrt(math.pi)*radius
+    speed = math.hypot(vx, vy)
+    core_noise = float(noise[yi, xi])*math.sqrt(math.pi*radius**2 + 2.0*radius*speed)
+    eff_radius = np.full(len(sums), float(radius), dtype=np.float64)
 
     # The spilled charge is only looked for in the frames of very bright objects (the wide aperture adds a lot of
     #   noise to faint ones)
-    if np.max(sums) > SPILL_MIN_SNR*core_noise:
+    if (len(sums) > 0) and (np.max(sums) > SPILL_MIN_SNR*core_noise):
         wide, wide_sat = streakAperture(frames, saturated, frame_idx, noise, xs, ys, vx, vy, SPILL_RADIUS)
         spill = (sums > SPILL_MIN_SNR*core_noise) & (wide > SPILL_RATIO*sums)
         sums = np.where(spill, wide, sums)
         n_sat = np.where(spill, np.maximum(wide_sat, 1), n_sat)
+        eff_radius = np.where(spill, float(SPILL_RADIUS), eff_radius)
+
+    if return_radius:
+        return sums, n_sat, eff_radius
 
     return sums, n_sat
 
