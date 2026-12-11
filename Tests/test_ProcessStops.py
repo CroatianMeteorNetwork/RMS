@@ -364,6 +364,7 @@ class _UploadLoopStandIn(object):
     def __init__(self):
 
         self.exit = AtomicFlag()
+        self.urgent_pending = AtomicFlag()
         self.last_runtime_lock = BoundedLock('upload last_runtime')
         self.next_runtime_lock = BoundedLock('upload next_runtime')
         self.last_runtime = multiprocessing.Value('d', 0.0, lock=False)
@@ -376,6 +377,14 @@ class _UploadLoopStandIn(object):
 
     def loadQueue(self):
         """ No queue file. """
+
+
+    def loadUrgentQueue(self):
+        """ No urgent queue file. """
+
+
+    def uploadUrgentData(self):
+        """ No urgent uploads. """
 
 
     def uploadData(self):
