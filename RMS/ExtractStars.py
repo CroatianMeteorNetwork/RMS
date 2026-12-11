@@ -414,7 +414,8 @@ def extractStarsImgHandle(img_handle,
         border=10,
         max_global_intensity=150, 
         neighborhood_size=10, intensity_threshold=18, 
-        segment_radius=4, roundness_threshold=0.5, max_feature_ratio=0.8
+        segment_radius=4, roundness_threshold=0.5, max_feature_ratio=0.8,
+        extra_info=None
     ):
 
     """ Extracts stars on a given image handle by searching for local maxima and applying PSF fit for star 
@@ -463,6 +464,15 @@ def extractStarsImgHandle(img_handle,
 
 
     star_list = []
+    snr_sky_list = []
+    factors = []
+    floors = []
+    max_noise_chunks = 20
+    if img_handle.total_fr_chunks > 0:
+        sample_indices = set(np.round(np.linspace(0, img_handle.total_fr_chunks - 1,
+            min(img_handle.total_fr_chunks, max_noise_chunks))).astype(int))
+    else:
+        sample_indices = set()
 
 
     # Set the reference frame to 0
@@ -475,7 +485,8 @@ def extractStarsImgHandle(img_handle,
         ff_tmp = img_handle.loadChunk()
 
         # Extract the image to work on
-        avepixel = ff_tmp.avepixel
+        raw_avepixel = ff_tmp.avepixel
+        avepixel = raw_avepixel
 
 
         # Apply the dark frame
@@ -485,6 +496,9 @@ def extractStarsImgHandle(img_handle,
         # Apply the flat
         if flat_struct is not None:
             avepixel = Image.applyFlat(avepixel, flat_struct)
+
+        # Keep the calibrated average before the mask for sky-noise estimation
+        avepixel_calibrated = np.copy(avepixel) if (extra_info is not None) else None
 
         # Mask the FF file
         if mask is not None:
@@ -546,6 +560,31 @@ def extractStarsImgHandle(img_handle,
             [ff_name, list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))]
              )
 
+        # Measure per-chunk background-limited S/N (noise_factor=1) and sample chunks for extractor sky noise
+        if extra_info is not None:
+            snr_sky_list.append([float(value) for value in SkyNoise.backgroundLimitedSNR(
+                avepixel_calibrated, x_arr, y_arr, intensity, fwhm, gamma=config.gamma,
+                bit_depth=bit_depth, noise_factor=1.0)])
+
+            if (len(x_arr) >= 5) and ((chunk_no in sample_indices) or (len(factors) < max_noise_chunks)):
+                fwhm_arr = np.asarray(fwhm, dtype=np.float64)
+                sat_arr = np.asarray(saturated_count, dtype=np.float64)
+                good = (fwhm_arr > 0) & (sat_arr <= 0)
+                if np.any(good) and ((chunk_no in sample_indices) or (len(factors) < len(sample_indices))):
+                    sigma = float(np.median(fwhm_arr[good]))/2.355
+                    noise = SkyNoise.extractorNoise(
+                        avepixel_calibrated, sigma, segment_radius,
+                        x_avoid=np.asarray(x_arr, dtype=np.float64),
+                        y_avoid=np.asarray(y_arr, dtype=np.float64),
+                        mask=mask, gamma=config.gamma, bit_depth=bit_depth,
+                        roundness_threshold=roundness_threshold,
+                        max_feature_ratio=max_feature_ratio,
+                        seed=len(factors), raw_img=raw_avepixel, dark=dark, flat_struct=flat_struct)
+                    if np.isfinite(noise['noise_factor']):
+                        factors.append(noise['noise_factor'])
+                        floors.append(noise['flux_floor'] if np.isfinite(noise['flux_floor'])
+                                      else SkyNoise.FLUX_FLOOR_FF)
+
         # Go to the next chunk
         img_handle.nextChunk()
     
@@ -553,6 +592,22 @@ def extractStarsImgHandle(img_handle,
     # If the star list is empty, return the error return
     if not star_list:
         return error_return
+
+    # Replace the CCD-equation S/N with background-limited S/N when extra_info was requested and noise
+    #   could be measured on the sampled chunks
+    if extra_info is not None:
+        if factors and hasSkySNR(star_list, snr_sky_list):
+            snr_noise = {
+                'noise_factor': float(np.median(factors)),
+                'flux_floor': float(np.median(floors)),
+                'n_ff': len(factors)
+            }
+            log.info("Noise factor {:.3f}, flux floor {:.3f} ({:d} chunks)".format(
+                snr_noise['noise_factor'], snr_noise['flux_floor'], snr_noise['n_ff']))
+            star_list = applyNightSkyNoise(star_list, snr_sky_list, snr_noise['noise_factor'])
+            extra_info['snr_noise'] = snr_noise
+        else:
+            extra_info['snr_noise'] = None
 
     return star_list
 
@@ -1059,6 +1114,31 @@ def hasSkySNR(star_list, snr_sky_list):
 
 
 
+def applyNightSkyNoise(star_list, snr_sky_list, noise_factor):
+    """ Replace column 6 (SNR) of each star row with snr_sky/noise_factor (0.0 where snr_sky is non-finite).
+
+    Arguments:
+        star_list: [list] [ff_name, star_data] of the extracted stars (CALSTARS columns).
+        snr_sky_list: [list] For each entry of star_list, the per-star background-limited S/N with
+            noise_factor=1.
+        noise_factor: [float] Measured extractor sky noise factor.
+
+    Return:
+        [list] New star_list with background-limited S/N in column 6.
+    """
+
+    sky_star_list = []
+    for (ff_name, stars), snr_sky in zip(star_list, snr_sky_list):
+        rows = []
+        for star, snr in zip(stars, snr_sky):
+            snr = snr/noise_factor if np.isfinite(snr) else 0.0
+            rows.append(tuple(star[:6]) + (snr,) + tuple(star[7:]))
+        sky_star_list.append([ff_name, rows])
+
+    return sky_star_list
+
+
+
 def skySNRStarList(star_list, snr_sky_list, ff_dir, config, flat_struct=None, dark=None, mask=None):
     """ Replace the S/N of the stars by the S/N against the sky, with the noise factor of the night, if every file
         has it, for a CALSTARS file of version CALSTARS.SNR_VERSION.
@@ -1101,13 +1181,7 @@ def skySNRStarList(star_list, snr_sky_list, ff_dir, config, flat_struct=None, da
 
     # The S/N against the sky: the one with a noise factor of 1 over the factor of the night (NaN, where the sky
     #   could not be measured, becomes 0)
-    sky_star_list = []
-    for (ff_name, stars), snr_sky in zip(star_list, snr_sky_list):
-        rows = []
-        for star, snr in zip(stars, snr_sky):
-            snr = snr/snr_noise['noise_factor'] if np.isfinite(snr) else 0.0
-            rows.append(tuple(star[:6]) + (snr,) + tuple(star[7:]))
-        sky_star_list.append([ff_name, rows])
+    sky_star_list = applyNightSkyNoise(star_list, snr_sky_list, snr_noise['noise_factor'])
 
     return sky_star_list, snr_noise
 

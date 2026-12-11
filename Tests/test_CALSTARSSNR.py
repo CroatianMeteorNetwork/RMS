@@ -466,3 +466,145 @@ def testSkyFitReadsTheVersionOfAGeneratedCalstars(stationDir, monkeypatch):
     pt.close()
     pt.deleteLater()
     app.processEvents()
+
+
+def makeSyntheticChunkHandle(tmp_path, sky_level=40.0, n_chunks=3):
+    """ Synthetic FrameInterface-like chunk handle with noisy star-field averages. """
+
+    import datetime
+    from types import SimpleNamespace
+
+    H, W = 240, 320
+    rng = np.random.RandomState(42)
+    yy, xx = np.mgrid[0:H, 0:W]
+
+    # Place 16 well-separated Gaussian stars inside the frame
+    stars = [(40 + 60*ix, 40 + 45*iy, 60.0 + 15.0*((ix + iy) % 3))
+             for ix in range(4) for iy in range(4)]
+
+    chunks = []
+    for k in range(n_chunks):
+        img = sky_level + rng.normal(0.0, 2.0, size=(H, W))
+        for sx, sy, amp in stars:
+            img += amp*np.exp(-((xx - sx)**2 + (yy - sy)**2)/(2.0*1.2**2))
+        chunks.append(np.clip(np.round(img), 0, 255).astype(np.uint8))
+
+    dt0 = datetime.datetime(2026, 1, 20, 1, 0, 0)
+
+    class ChunkHandle:
+        dir_path = str(tmp_path)
+        file_name = "synthetic_video.bin"
+        input_type = "video"
+        beginning_datetime = dt0
+        total_fr_chunks = n_chunks
+        chunk_frames = 128
+        byteswap = False
+
+        def __init__(self):
+            self.chunk_idx = 0
+            self.ff = SimpleNamespace(dtype=np.uint8, avepixel=chunks[0])
+
+        def setFrame(self, fr):
+            self.chunk_idx = 0
+
+        def loadChunk(self):
+            return SimpleNamespace(avepixel=chunks[self.chunk_idx])
+
+        def nextChunk(self):
+            self.chunk_idx = min(self.chunk_idx + 1, n_chunks - 1)
+
+        def currentTime(self, dt_obj=True, beginning=True):
+            return dt0 + datetime.timedelta(seconds=5*self.chunk_idx)
+
+    return ChunkHandle()
+
+
+def testExtractStarsFrameInterfaceWritesTheSNRVersion(tmp_path):
+    """ extractStarsFrameInterface measures sky noise on frame chunks and writes a v2 CALSTARS file with
+        background-limited S/N (independent of sky pedestal) and noise metadata. """
+
+    from RMS.ExtractStarsFrameInterface import extractStarsFrameInterface
+
+    config = cr.Config()
+    config.stationID = "TEST01"
+    config.width = 320
+    config.height = 240
+    config.bit_depth = 8
+    config.gamma = 1.0
+    config.max_global_intensity = 220
+    config.border = 10
+    config.neighborhood_size = 10
+    config.intensity_threshold = 12
+    config.segment_radius = 4
+    config.roundness_threshold = 0.5
+    config.max_feature_ratio = 0.8
+    config.max_stars = 200
+
+    median_snrs = []
+    for sub, sky_level in (("low", 30.0), ("high", 130.0)):
+        out_dir = tmp_path/sub
+        out_dir.mkdir()
+        handle = makeSyntheticChunkHandle(out_dir, sky_level=sky_level, n_chunks=3)
+        info = {}
+        star_list = extractStarsFrameInterface(handle, config, chunk_frames=128,
+            save_calstars=True, extra_info=info)
+
+        assert star_list
+        assert info['snr_noise'] is not None
+        assert 0.5 < info['snr_noise']['noise_factor'] < 2.0
+        assert info['snr_noise']['n_ff'] == 3
+
+        cal_files = [n for n in os.listdir(out_dir) if n.startswith("CALSTARS_")]
+        assert len(cal_files) == 1
+        read_stars, chunk_frames = CALSTARS.readCALSTARS(str(out_dir), cal_files[0])
+        snr_info = CALSTARS.readCALSTARSSNRInfo(str(out_dir), cal_files[0])
+        assert chunk_frames == 128
+        assert snr_info['version'] == CALSTARS.SNR_VERSION
+        assert snr_info['noise_factor'] == pytest.approx(info['snr_noise']['noise_factor'], abs=0.01)
+        assert snr_info['flux_floor'] == pytest.approx(info['snr_noise']['flux_floor'], abs=0.01)
+
+        snrs = [row[6] for _, stars in read_stars for row in stars]
+        assert len(snrs) >= 15
+        median_snrs.append(float(np.median(snrs)))
+
+    # Background-limited S/N is invariant to a +100 ADU sky pedestal (the CCD equation drops markedly)
+    assert median_snrs[1] == pytest.approx(median_snrs[0], rel=0.15)
+
+
+def testSaveResultsFrameInterfaceWritesTheSNRVersion(tmp_path):
+    """ detectStarsAndMeteorsFrameInterface + saveResultsFrameInterface propagate snr_noise to write a v2
+        CALSTARS file. """
+
+    from RMS.DetectStarsAndMeteors import detectStarsAndMeteorsFrameInterface, saveResultsFrameInterface
+
+    config = cr.Config()
+    config.stationID = "TEST02"
+    config.width = 320
+    config.height = 240
+    config.bit_depth = 8
+    config.gamma = 1.0
+    config.max_global_intensity = 220
+    config.border = 10
+    config.neighborhood_size = 10
+    config.intensity_threshold = 12
+    config.segment_radius = 4
+    config.roundness_threshold = 0.5
+    config.max_feature_ratio = 0.8
+    config.max_stars = 200
+    config.ff_min_stars = 999  # skip meteor detection in this star-extraction test
+
+    handle = makeSyntheticChunkHandle(tmp_path, sky_level=40.0, n_chunks=2)
+    snr_info = {}
+    star_list, meteor_list = detectStarsAndMeteorsFrameInterface(handle, config,
+        chunk_frames=128, extra_info=snr_info)
+    assert snr_info['snr_noise'] is not None
+    assert meteor_list == []
+
+    saveResultsFrameInterface(star_list, meteor_list, handle, config,
+        chunk_frames=128, snr_noise=snr_info.get('snr_noise'))
+
+    cal_files = [n for n in os.listdir(tmp_path) if n.startswith("CALSTARS_")]
+    assert len(cal_files) == 1
+    read_info = CALSTARS.readCALSTARSSNRInfo(str(tmp_path), cal_files[0])
+    assert read_info['version'] == CALSTARS.SNR_VERSION
+    assert read_info['noise_factor'] == pytest.approx(snr_info['snr_noise']['noise_factor'], abs=0.01)
