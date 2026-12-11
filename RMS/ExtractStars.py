@@ -468,6 +468,8 @@ def extractStarsImgHandle(img_handle,
     factors = []
     floors = []
     max_noise_chunks = 20
+    noise_attempts = 0
+    missed_samples = 0
     if img_handle.total_fr_chunks > 0:
         sample_indices = set(np.round(np.linspace(0, img_handle.total_fr_chunks - 1,
             min(img_handle.total_fr_chunks, max_noise_chunks))).astype(int))
@@ -566,11 +568,16 @@ def extractStarsImgHandle(img_handle,
                 avepixel_calibrated, x_arr, y_arr, intensity, fwhm, gamma=config.gamma,
                 bit_depth=bit_depth, noise_factor=1.0)])
 
-            if (len(x_arr) >= 5) and ((chunk_no in sample_indices) or (len(factors) < max_noise_chunks)):
+            # Sample evenly across the recording, bounded strictly to <= max_noise_chunks attempts. If a
+            #   scheduled chunk has too few usable stars, carry that slot forward to the next eligible chunk.
+            scheduled = chunk_no in sample_indices
+            if scheduled or (missed_samples > 0):
                 fwhm_arr = np.asarray(fwhm, dtype=np.float64)
                 sat_arr = np.asarray(saturated_count, dtype=np.float64)
                 good = (fwhm_arr > 0) & (sat_arr <= 0)
-                if np.any(good) and ((chunk_no in sample_indices) or (len(factors) < len(sample_indices))):
+                if (len(x_arr) >= 5) and np.any(good) and (noise_attempts < max_noise_chunks):
+                    if not scheduled:
+                        missed_samples -= 1
                     sigma = float(np.median(fwhm_arr[good]))/2.355
                     noise = SkyNoise.extractorNoise(
                         avepixel_calibrated, sigma, segment_radius,
@@ -579,11 +586,14 @@ def extractStarsImgHandle(img_handle,
                         mask=mask, gamma=config.gamma, bit_depth=bit_depth,
                         roundness_threshold=roundness_threshold,
                         max_feature_ratio=max_feature_ratio,
-                        seed=len(factors), raw_img=raw_avepixel, dark=dark, flat_struct=flat_struct)
+                        seed=noise_attempts, raw_img=raw_avepixel, dark=dark, flat_struct=flat_struct)
+                    noise_attempts += 1
                     if np.isfinite(noise['noise_factor']):
                         factors.append(noise['noise_factor'])
                         floors.append(noise['flux_floor'] if np.isfinite(noise['flux_floor'])
                                       else SkyNoise.FLUX_FLOOR_FF)
+                elif scheduled:
+                    missed_samples += 1
 
         # Go to the next chunk
         img_handle.nextChunk()

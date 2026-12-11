@@ -608,3 +608,56 @@ def testSaveResultsFrameInterfaceWritesTheSNRVersion(tmp_path):
     read_info = CALSTARS.readCALSTARSSNRInfo(str(tmp_path), cal_files[0])
     assert read_info['version'] == CALSTARS.SNR_VERSION
     assert read_info['noise_factor'] == pytest.approx(snr_info['snr_noise']['noise_factor'], abs=0.01)
+
+
+def testExtractStarsImgHandleBoundsNoiseSamplingAttempts(tmp_path, monkeypatch):
+    """ extractStarsImgHandle samples evenly across long inputs and strictly caps extractorNoise attempts
+        at 20 even when measurements return NaN. """
+
+    from RMS import ExtractStars
+    from RMS.Routines import SkyNoise
+
+    config = cr.Config()
+    config.stationID = "TEST03"
+    config.width = 320
+    config.height = 240
+    config.bit_depth = 8
+    config.gamma = 1.0
+    config.max_global_intensity = 220
+    config.border = 10
+    config.neighborhood_size = 10
+    config.intensity_threshold = 12
+    config.segment_radius = 4
+    config.roundness_threshold = 0.5
+    config.max_feature_ratio = 0.8
+    config.max_stars = 200
+
+    # Fast stub for extractStars so a 50-chunk handle runs in milliseconds
+    fake_stars = (
+        [50.0, 100.0, 150.0, 200.0, 250.0, 80.0],
+        [60.0, 80.0, 100.0, 120.0, 140.0, 160.0],
+        [80.0]*6, [600.0]*6, [2.8]*6, [40.0]*6, [12.0]*6, [0]*6
+    )
+    monkeypatch.setattr(ExtractStars, "extractStars", lambda *a, **k: fake_stars)
+    monkeypatch.setattr(SkyNoise, "backgroundLimitedSNR", lambda *a, **k: np.full(6, 20.0))
+
+    for return_nan in (False, True):
+        calls = []
+
+        def fakeNoise(*a, **k):
+            calls.append(k.get('seed'))
+            if return_nan:
+                return {'noise_factor': np.nan, 'flux_floor_extractor': np.nan, 'flux_floor': np.nan}
+            return {'noise_factor': 1.25, 'flux_floor_extractor': 0.04, 'flux_floor': 0.05}
+
+        monkeypatch.setattr(SkyNoise, "extractorNoise", fakeNoise)
+        handle = makeSyntheticChunkHandle(tmp_path, sky_level=40.0, n_chunks=50)
+        info = {}
+        ExtractStars.extractStarsImgHandle(handle, config=config, extra_info=info)
+
+        assert len(calls) == 20
+        if return_nan:
+            assert info['snr_noise'] is None
+        else:
+            assert info['snr_noise']['n_ff'] == 20
+            assert info['snr_noise']['noise_factor'] == pytest.approx(1.25)
