@@ -907,9 +907,10 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
 
     use_local_norm = (local_bg_std is not None) and np.isfinite(local_bg_std) and (float(local_bg_std) > 0)
     ring_coords = None
+    max_ring_samples = 256
     if use_local_norm:
-        # Use a wide, strided outer ring (pad=12, stride 2) around the footprint so per-placement scatter is
-        #   stable even on spatially correlated noise while staying local to the placement's sky region
+        # Use a wide, strided outer ring (pad=12, stride 2, capped at max_ring_samples) around the footprint
+        #   so per-placement scatter is stable on correlated noise without unbounded memory on long streaks
         pad = 12
         fp_pad = np.pad(fp, pad, mode='constant', constant_values=False)
         if bg_fp is not None:
@@ -920,12 +921,19 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
         rr_all, cc_all = np.nonzero(ring_cand)
         keep = ((rr_all % 2) == 0) & ((cc_all % 2) == 0)
         rr_ring, cc_ring = rr_all[keep], cc_all[keep]
+        if len(rr_ring) > max_ring_samples:
+            sel = np.linspace(0, len(rr_ring) - 1, max_ring_samples).astype(np.intp)
+            rr_ring, cc_ring = rr_ring[sel], cc_ring[sel]
         if (fp_pad.shape[0] < img.shape[0]) and (fp_pad.shape[1] < img.shape[1]) and (len(rr_ring) >= 10):
             fp = fp_pad
             bg_fp = bg_pad
             ring_coords = (rr_ring, cc_ring)
         elif (bg_fp is not None) and (int(np.count_nonzero(bg_fp)) >= 10):
-            ring_coords = np.nonzero(bg_fp)
+            bdr_tmp, bdc_tmp = np.nonzero(bg_fp)
+            if len(bdr_tmp) > max_ring_samples:
+                sel = np.linspace(0, len(bdr_tmp) - 1, max_ring_samples).astype(np.intp)
+                bdr_tmp, bdc_tmp = bdr_tmp[sel], bdc_tmp[sel]
+            ring_coords = (bdr_tmp, bdc_tmp)
         else:
             use_local_norm = False
 
@@ -963,6 +971,10 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
     check_r = np.concatenate(check_parts_r) if len(check_parts_r) > 1 else dr
     check_c = np.concatenate(check_parts_c) if len(check_parts_c) > 1 else dc
 
+    # Bound peak working memory (~1 MB per chunk) regardless of footprint area
+    max_chunk_elems = 100000
+    eval_chunk = max(1, max_chunk_elems//max(len(check_r), 1))
+
     # Draw random top-left corners away from masked pixels
     rng = np.random.RandomState(seed)
     r_list, c_list = [], []
@@ -971,11 +983,12 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
         r_arr = rng.randint(0, max_r + 1, size=n_draw)
         c_arr = rng.randint(0, max_c + 1, size=n_draw)
     else:
-        # Draw in batches and filter placements that overlap masked pixels
-        batch = max(n_positions*4, 256)
-        for _ in range(10):
-            if len(r_list) >= n_positions:
-                break
+        # Draw in memory-bounded chunks and filter placements that overlap masked pixels
+        max_candidates = max(n_positions*40, 2560)
+        drawn = 0
+        while (len(r_list) < n_positions) and (drawn < max_candidates):
+            batch = min(eval_chunk, max_candidates - drawn)
+            drawn += batch
             rr = rng.randint(0, max_r + 1, size=batch)
             cc = rng.randint(0, max_c + 1, size=batch)
             ok = np.all(valid_mask[rr[:, None] + check_r[None, :], cc[:, None] + check_c[None, :]], axis=1)
@@ -989,12 +1002,27 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
     if len(r_arr) < min_samples:
         return np.nan, int(len(r_arr))
 
-    # Evaluate the footprint sum (minus local median per pixel if bg_footprint is given)
-    fp_vals = img[r_arr[:, None] + dr[None, :], c_arr[:, None] + dc[None, :]]
-    sums = np.sum(fp_vals, axis=1)
-    if bg_fp is not None:
-        bg_vals = img[r_arr[:, None] + bdr[None, :], c_arr[:, None] + bdc[None, :]]
-        sums = sums - n_fp*np.median(bg_vals, axis=1)
+    # Evaluate the footprint sums (and optional local-ring scatters) in memory-bounded chunks
+    n_pos = len(r_arr)
+    sums = np.empty(n_pos, dtype=np.float64)
+    place_std = np.empty(n_pos, dtype=np.float64) if (use_local_norm and (rdr is not None)) else None
+
+    for i0 in range(0, n_pos, eval_chunk):
+        i1 = min(i0 + eval_chunk, n_pos)
+        rr = r_arr[i0:i1]
+        cc = c_arr[i0:i1]
+
+        fp_vals = img[rr[:, None] + dr[None, :], cc[:, None] + dc[None, :]]
+        chunk_sums = np.sum(fp_vals, axis=1)
+        if bg_fp is not None:
+            bg_vals = img[rr[:, None] + bdr[None, :], cc[:, None] + bdc[None, :]]
+            chunk_sums = chunk_sums - n_fp*np.median(bg_vals, axis=1)
+        sums[i0:i1] = chunk_sums
+
+        if place_std is not None:
+            ring_vals = img[rr[:, None] + rdr[None, :], cc[:, None] + rdc[None, :]]
+            ring_med = np.median(ring_vals, axis=1, keepdims=True)
+            place_std[i0:i1] = 1.4826*np.median(np.abs(ring_vals - ring_med), axis=1)
 
     finite = np.isfinite(sums)
     n_used = int(np.count_nonzero(finite))
@@ -1002,10 +1030,7 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
         return np.nan, n_used
 
     # When requested, normalize each sampled sum by its own local sky scatter and scale to local_bg_std
-    if use_local_norm and (rdr is not None):
-        ring_vals = img[r_arr[:, None] + rdr[None, :], c_arr[:, None] + rdc[None, :]]
-        ring_med = np.median(ring_vals, axis=1, keepdims=True)
-        place_std = 1.4826*np.median(np.abs(ring_vals - ring_med), axis=1)
+    if place_std is not None:
         ok_norm = finite & np.isfinite(place_std) & (place_std > 0)
         if int(np.count_nonzero(ok_norm)) >= min_samples:
             norm_noise = robustStd(sums[ok_norm]/place_std[ok_norm])

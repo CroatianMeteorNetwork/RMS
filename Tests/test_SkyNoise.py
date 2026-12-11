@@ -498,6 +498,17 @@ def testFootprintSkyNoise(correlated):
         assert est_noisy/est_quiet == pytest.approx(4.0, rel=0.05)
         assert abs(est_noisy/(8.0*math.sqrt(int(np.count_nonzero(compact_fp)))) - 1.0) < 0.20
 
+        # Long diagonal footprint with mask + local_bg_std runs fast and stays memory-bounded
+        long_fp = np.zeros((160, 200), dtype=bool)
+        for k in range(150):
+            long_fp[k, int(round(k*1.2))] = True
+            long_fp[k, int(round(k*1.2)) + 1] = True
+        full_valid = np.ones(img.shape, dtype=bool)
+        est_long, n_long = SkyNoise.footprintSkyNoise(img, long_fp, mask=full_valid, local_bg_std=noise,
+            n_positions=100, seed=13)
+        assert n_long == 100
+        assert abs(est_long/(noise*math.sqrt(int(np.count_nonzero(long_fp)))) - 1.0) < 0.25
+
 
 @pytest.mark.parametrize("correlated", [False, True])
 def testFfFootprintSkyNoise(correlated):
