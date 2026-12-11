@@ -18960,9 +18960,44 @@ class PlateTool(QtWidgets.QMainWindow):
             if cam_valid is not None:
                 local_sky_mask = local_sky_mask & cam_valid[lx0:lx1, ly0:ly1]
 
+            is_peripheral = (background_lvl != 0) and (
+                self.peripheral_background_subtraction
+                or (self.img_handle.input_type == "dfn")
+                or (hasattr(self.img_handle, "single_image_mode") and self.img_handle.single_image_mode)
+            )
+            bg_footprint = ~np.ma.getmaskarray(crop_bg) if is_peripheral else None
+            bg_px_count = int(np.count_nonzero(bg_footprint)) if is_peripheral else None
+
+            # On FF files, a reconstructed frame equals avepixel at ~99.6% of pixels regardless of the
+            #   background-subtraction mode, so estimate single-frame footprint noise from stdpixel and the
+            #   spatial correlation of avepixel
+            is_ff_with_std = (
+                (self.img_handle.input_type == "ff")
+                and hasattr(self.img_handle, 'ff')
+                and (self.img_handle.ff is not None)
+                and (getattr(self.img_handle.ff, 'stdpixel', None) is not None)
+            )
+
             noise_bg = np.nan
-            bg_px_count = None
-            if background_lvl == 0:
+            if is_ff_with_std:
+                if (background_lvl != 0) and (not is_peripheral):
+                    ff_valid_mask = (star_mask == 0)
+                    if cam_valid is not None:
+                        ff_valid_mask = ff_valid_mask & cam_valid
+                else:
+                    ff_valid_mask = cam_valid
+
+                noise_bg = ffFootprintSkyNoise(
+                    self.img_handle.ff.avepixel.T, self.img_handle.ff.stdpixel.T, footprint,
+                    gamma=self.config.gamma, bit_depth=self.config.bit_depth,
+                    mask=ff_valid_mask, local_slice=(slice(x_min, x_max), slice(y_min, y_max)),
+                    dark=self.dark, flat_struct=self.flat_struct)
+
+                # Account for peripheral background-median variance when peripheral subtraction is active
+                if is_peripheral and np.isfinite(noise_bg) and (source_px_count > 0) and (bg_px_count > 0):
+                    noise_bg = noise_bg*math.sqrt(1.0 + (math.pi/2.0)*float(source_px_count)/float(bg_px_count))
+
+            elif background_lvl == 0:
                 gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
                 loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
@@ -18971,11 +19006,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 noise_bg, _ = footprintSkyNoise(gamma_img, footprint, mask=cam_valid,
                     local_bg_std=local_bg_std)
 
-            elif self.peripheral_background_subtraction \
-                or (self.img_handle.input_type == "dfn") \
-                or (hasattr(self.img_handle, "single_image_mode") and self.img_handle.single_image_mode):
-                bg_footprint = ~np.ma.getmaskarray(crop_bg)
-                bg_px_count = int(np.count_nonzero(bg_footprint))
+            elif is_peripheral:
                 gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
                 loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
@@ -18989,9 +19020,20 @@ class PlateTool(QtWidgets.QMainWindow):
                 if cam_valid is not None:
                     valid_mask = valid_mask & cam_valid
 
-                # On FF files, a reconstructed frame equals avepixel at ~99.6% of pixels, so measure the
-                #   single-frame footprint noise from stdpixel and the spatial correlation of avepixel
-                if (self.img_handle.input_type == "ff") and hasattr(self.img_handle, 'ff') \
+                diff_img = (
+                    gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                        out_type=np.float32)
+                    - gammaCorrectionImage(avepixel, self.config.gamma, bp=0, wp=wp,
+                        out_type=np.float32)
+                )
+                diff_local_mask = local_sky_mask & (star_mask[lx0:lx1, ly0:ly1] == 0)
+                diff_bg_vals = diff_img[lx0:lx1, ly0:ly1][diff_local_mask]
+                diff_local_std = robustStd(diff_bg_vals)
+                local_diff_bg = diff_local_std if (diff_bg_vals.size >= 10) \
+                    and np.isfinite(diff_local_std) and (diff_local_std > 0) else None
+                noise_bg, _ = footprintSkyNoise(diff_img, footprint, mask=valid_mask,
+                    local_bg_std=local_diff_bg)
+                if (not np.isfinite(noise_bg)) and hasattr(self.img_handle, 'ff') \
                     and (self.img_handle.ff is not None) \
                     and (getattr(self.img_handle.ff, 'stdpixel', None) is not None):
                     noise_bg = ffFootprintSkyNoise(
@@ -18999,28 +19041,6 @@ class PlateTool(QtWidgets.QMainWindow):
                         gamma=self.config.gamma, bit_depth=self.config.bit_depth,
                         mask=valid_mask, local_slice=(slice(x_min, x_max), slice(y_min, y_max)),
                         dark=self.dark, flat_struct=self.flat_struct)
-                else:
-                    diff_img = (
-                        gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
-                            out_type=np.float32)
-                        - gammaCorrectionImage(avepixel, self.config.gamma, bp=0, wp=wp,
-                            out_type=np.float32)
-                    )
-                    diff_local_mask = local_sky_mask & (star_mask[lx0:lx1, ly0:ly1] == 0)
-                    diff_bg_vals = diff_img[lx0:lx1, ly0:ly1][diff_local_mask]
-                    diff_local_std = robustStd(diff_bg_vals)
-                    local_diff_bg = diff_local_std if (diff_bg_vals.size >= 10) \
-                        and np.isfinite(diff_local_std) and (diff_local_std > 0) else None
-                    noise_bg, _ = footprintSkyNoise(diff_img, footprint, mask=valid_mask,
-                        local_bg_std=local_diff_bg)
-                    if (not np.isfinite(noise_bg)) and hasattr(self.img_handle, 'ff') \
-                        and (self.img_handle.ff is not None) \
-                        and (getattr(self.img_handle.ff, 'stdpixel', None) is not None):
-                        noise_bg = ffFootprintSkyNoise(
-                            self.img_handle.ff.avepixel.T, self.img_handle.ff.stdpixel.T, footprint,
-                            gamma=self.config.gamma, bit_depth=self.config.bit_depth,
-                            mask=valid_mask, local_slice=(slice(x_min, x_max), slice(y_min, y_max)),
-                            dark=self.dark, flat_struct=self.flat_struct)
 
             bg_std_fallback = bg_std_robust if (np.isfinite(bg_std_robust) and (bg_std_robust > 0)) else background_stddev
             snr = regionBackgroundSNR(intensity_sum, source_px_count, bg_std_fallback,

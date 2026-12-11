@@ -274,6 +274,14 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
     # True single-frame S/N is ~250 / (5*sqrt(25)) = 10 (not inflated by avepixel's 1 ADU scatter)
     assert 6.0 < pick_ff['snr'] < 13.0
 
+    # FF reconstructed frame with peripheral_background_subtraction also uses stdpixel (not avepixel scatter)
+    pick_ff_periph = {'photometry_pixels': list(photom_coords), 'intensity_sum': 0, 'snr': 0.0,
+                      'background_intensity': 0, 'saturated': False}
+    pt_ff.peripheral_background_subtraction = True
+    pt_ff.getCurrentPick = lambda: pick_ff_periph
+    pt_ff.computeIntensitySum()
+    assert 4.0 < pick_ff_periph['snr'] < pick_ff['snr']
+
     # 3) Peripheral background mode: invariant to sky pedestal
     white_noise = makeNoisyFrame((H, W), 3.0, correlated=False, seed=33)
     snrs_periph = []
