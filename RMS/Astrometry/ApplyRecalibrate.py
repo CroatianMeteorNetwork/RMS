@@ -1179,7 +1179,8 @@ def recalibrateSelectedFF(dir_path, ff_file_names, calstars_data, config, lim_ma
     return recalibrated_platepars
 
 
-def writeMeteorECSV(dir_path, station_id, ff_name, platepar, meteor_picks, fps, used_names, log):
+def writeMeteorECSV(dir_path, station_id, ff_name, platepar, meteor_picks, fps, used_names, log,
+    snr_definition=None):
     """ Write a single recalibrated meteor detection as a GDEF ECSV file.
 
     The per-pick UTC time is reconstructed from the FF reference time and the (fractional) frame number
@@ -1244,7 +1245,8 @@ def writeMeteorECSV(dir_path, station_id, ff_name, platepar, meteor_picks, fps, 
 
     ecsv_path = writeECSV(dir_path, file_name, station_id, platepar, picks,
         mag_band_string='V', n_stars=n_stars, image_file=ff_name,
-        isodate_start_obs=dt_ref.strftime("%Y-%m-%dT%H:%M:%S.%f"))
+        isodate_start_obs=dt_ref.strftime("%Y-%m-%dT%H:%M:%S.%f"),
+        snr_definition=snr_definition)
 
     log.info('ECSV file saved: {:s}'.format(file_name))
 
@@ -1466,7 +1468,8 @@ def ftpMatchTimes(meteor_list, meteor_fps_list, calstars_datetime_dict):
 
 def recalibrateIndividualFFsAndApplyAstrometry(
     dir_path, ftpdetectinfo_path, calstars_data, config, platepar,
-    generate_plot=True, load_all=False, debug=False, ecsv_out=False, calstars_fps=None
+    generate_plot=True, load_all=False, debug=False, ecsv_out=False, calstars_fps=None,
+    snr_definition=None
 ):
     """Recalibrate FF files with detections and apply the recalibrated platepar to those detections.
     
@@ -1813,7 +1816,7 @@ def recalibrateIndividualFFsAndApplyAstrometry(
             # Dump the calibrated detection as an ECSV file
             if ecsv_out:
                 writeMeteorECSV(ecsv_dir, config.stationID, ff_name, working_platepar, meteor_picks,
-                    fps_meteor, used_ecsv_names, log)
+                    fps_meteor, used_ecsv_names, log, snr_definition=snr_definition)
 
         # Calibration string to be written to the FTPdetectinfo file
         calib_str = 'Recalibrated with RMS on: ' + str(RmsDateTime.utcnow()) + ' UTC'
@@ -1906,7 +1909,7 @@ def recalibrateIndividualFFsAndApplyAstrometry(
 
 
 def applyRecalibrate(ftpdetectinfo_path, config, generate_plot=True, load_all=False, generate_ufoorbit=True,
-                     debug=False, ecsv_out=False):
+                     debug=False, ecsv_out=False, snr_definition=None):
     """Recalibrate FF files with detections and apply the recalibrated platepar to those detections.
     Arguments:
         ftpdetectinfo_path: [str] Path to an FTPdetectinfo file.
@@ -1983,7 +1986,7 @@ def applyRecalibrate(ftpdetectinfo_path, config, generate_plot=True, load_all=Fa
     recalibrated_platepars, ftpdetectinfo_file_list = recalibrateIndividualFFsAndApplyAstrometry(
         dir_path, ftpdetectinfo_path, calstars_data, config, platepar,
         generate_plot=generate_plot, load_all=load_all, debug=debug, ecsv_out=ecsv_out,
-        calstars_fps=calstars_fps
+        calstars_fps=calstars_fps, snr_definition=snr_definition
     )
 
     ### Generate the updated UFOorbit file ###

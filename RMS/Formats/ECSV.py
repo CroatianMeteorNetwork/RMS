@@ -7,9 +7,34 @@ directly by the ASTRA refinement pipeline.
 
 from __future__ import print_function, division, absolute_import
 
+import math
 import os
 
 import numpy as np
+
+try:
+    from RMS.Routines.SkyNoise import snrMagnitudeError, FLUX_FLOOR_FRAME
+except ImportError:
+    FLUX_FLOOR_FRAME = 0.11
+    _MAG_PER_RELATIVE_FLUX = 2.5/math.log(10)
+
+    def snrMagnitudeError(snr_bg, flux_floor=FLUX_FLOOR_FRAME, systematic=0.0, shot_gain=0.0, intens=None):
+        """ 1 sigma magnitude error from background-limited S/N, flux floor, optional shot noise, and
+            systematic zero-point scatter in quadrature (fallback matching RMS.Routines.SkyNoise). """
+
+        if (snr_bg is None) or (not np.isfinite(snr_bg)) or (float(snr_bg) <= 0):
+            return float('nan')
+
+        snr_val = float(snr_bg)
+        if (intens is not None) and (shot_gain > 0) and np.isfinite(intens) and (float(intens) > 0):
+            intens_val = float(intens)
+            noise_bg = intens_val/snr_val
+            snr_tot = intens_val/math.sqrt(noise_bg**2 + float(shot_gain)*intens_val + (float(flux_floor)*intens_val)**2)
+        else:
+            snr_tot = 1.0/math.sqrt((1.0/snr_val)**2 + float(flux_floor)**2)
+
+        mag_err_random = _MAG_PER_RELATIVE_FLUX/snr_tot
+        return math.sqrt(mag_err_random**2 + float(systematic)**2)
 
 
 # Datetime format used in the data rows (microsecond precision). ASTRA's reader parses this exact format.
@@ -17,7 +42,8 @@ ECSV_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
 
 
 def writeECSV(dir_path, file_name, station_id, platepar, picks, mag_band_string='V', n_stars=0,
-    image_file='', isodate_start_obs=''):
+    image_file='', isodate_start_obs='', flux_floor=FLUX_FLOOR_FRAME, shot_gain=0.0,
+    snr_definition=None):
     """ Write a list of calibrated meteor picks into a GDEF ECSV file.
 
     Arguments:
@@ -42,6 +68,12 @@ def writeECSV(dir_path, file_name, station_id, platepar, picks, mag_band_string=
         n_stars: [int] Number of stars used in the astrometric calibration. 0 by default.
         image_file: [str] Name of the original image/video (e.g. the FF file name). Empty by default.
         isodate_start_obs: [str] ISO date/time of the start of the observation. Empty by default.
+        flux_floor: [float] Per-frame relative flux scatter floor that does not average down with sky noise
+            (scintillation). FLUX_FLOOR_FRAME (0.11) by default.
+        shot_gain: [float] Optional source photon-noise variance per unit of intensity (ADU^2/ADU). 0.0 by
+            default.
+        snr_definition: [str or None] Optional metadata tag describing the SNR column (e.g.
+            'background_limited' or 'ccd_equation'). Omitted from metadata when None (default).
 
     Return:
         [str] Full path to the written ECSV file.
@@ -80,6 +112,8 @@ def writeECSV(dir_path, file_name, station_id, platepar, picks, mag_band_string=
         'fov_horiz': fov_horiz,                        # Horizontal extent of the FOV (deg)
         'fov_vert': fov_vert,                          # Vertical extent of the FOV (deg)
     }
+    if snr_definition is not None:
+        meta_dict['snr_definition'] = snr_definition   # Definition of the reported SNR column
 
     # Write the fixed ECSV header
     out_str = """# %ECSV 0.9
@@ -126,21 +160,29 @@ def writeECSV(dir_path, file_name, station_id, platepar, picks, mag_band_string=
         if np.isnan(pick['x']) or np.isnan(pick['y']):
             continue
 
-        # Read the SNR and compute the magnitude uncertainty
+        # Read the SNR and compute the magnitude uncertainty from S/N_tot (sky noise, relative flux floor,
+        #   optional source shot noise, and photometric zero-point scatter in quadrature)
+        sys_err = float(platepar.mag_lev_stddev) if (platepar.mag_lev_stddev is not None) \
+            and np.isfinite(platepar.mag_lev_stddev) else 0.0
         snr = pick['snr']
-        if (snr is None) or np.isnan(snr) or (snr <= 0):
+        if (snr is None) or (not np.isfinite(snr)) or (snr <= 0):
 
-            # If the SNR is unusable, set it and the random magnitude error to zero
+            # If the SNR is unusable, report 0 and only the systematic magnitude error
             snr = 0.0
-            mag_err_random = 0.0
+            mag_err_total = sys_err
 
         else:
 
-            # Compute the random error based on the SNR
-            mag_err_random = 2.5*np.log10(1 + 1/snr)
-
-        # Combine the random and systematic photometric errors
-        mag_err_total = np.sqrt(mag_err_random**2 + platepar.mag_lev_stddev**2)
+            # Multi-frame picks average down per-frame scintillation and shot noise
+            n_frames_raw = pick.get('n_frames', 1.0)
+            if (n_frames_raw is None) or (not np.isfinite(n_frames_raw)) or (float(n_frames_raw) < 1.0):
+                n_frames = 1.0
+            else:
+                n_frames = float(n_frames_raw)
+            pick_floor = max(float(flux_floor), 0.0)/math.sqrt(n_frames)
+            pick_shot = max(float(shot_gain), 0.0)/n_frames
+            mag_err_total = snrMagnitudeError(snr, flux_floor=pick_floor,
+                systematic=sys_err, shot_gain=pick_shot, intens=pick.get('intensity'))
 
         entry = [
             pick['datetime'].strftime(ECSV_DATETIME_FORMAT),
