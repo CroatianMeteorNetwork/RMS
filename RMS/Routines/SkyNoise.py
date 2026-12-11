@@ -1029,11 +1029,13 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
     if n_used < min_samples:
         return np.nan, n_used
 
-    # When requested, normalize each sampled sum by its own local sky scatter and scale to local_bg_std
+    # When requested, center the sampled sums (so any constant sky pedestal does not couple with
+    #   per-placement scatter fluctuations), normalize by local sky scatter, and scale to local_bg_std
     if place_std is not None:
         ok_norm = finite & np.isfinite(place_std) & (place_std > 0)
         if int(np.count_nonzero(ok_norm)) >= min_samples:
-            norm_noise = robustStd(sums[ok_norm]/place_std[ok_norm])
+            centered_sums = sums[ok_norm] - float(np.median(sums[ok_norm]))
+            norm_noise = robustStd(centered_sums/place_std[ok_norm])
             if np.isfinite(norm_noise) and (norm_noise > 0):
                 return float(norm_noise*float(local_bg_std)), int(np.count_nonzero(ok_norm))
 

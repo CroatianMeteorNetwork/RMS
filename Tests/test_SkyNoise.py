@@ -498,6 +498,11 @@ def testFootprintSkyNoise(correlated):
         assert est_noisy/est_quiet == pytest.approx(4.0, rel=0.05)
         assert abs(est_noisy/(8.0*math.sqrt(int(np.count_nonzero(compact_fp)))) - 1.0) < 0.20
 
+        # A constant sky pedestal (e.g. no_background_subtraction) must not inflate locally normalized noise
+        est_pedestal, _ = SkyNoise.footprintSkyNoise(var_img + 100.0, compact_fp, local_bg_std=8.0,
+            n_positions=300, seed=9)
+        assert est_pedestal == pytest.approx(est_noisy, rel=1e-6)
+
         # Long diagonal footprint with mask + local_bg_std runs fast and stays memory-bounded
         long_fp = np.zeros((160, 200), dtype=bool)
         for k in range(150):
