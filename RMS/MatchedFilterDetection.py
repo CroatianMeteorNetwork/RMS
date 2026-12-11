@@ -1986,6 +1986,13 @@ class MatchedFilterDetector(object):
         # (middle frame of the block, x, y, significance, block index)
         cands = []
         for k in range(n):
+            cloud_mask = None
+            if self.sky_map is not None:
+                cloud_mask = self.sky_map.cloudMask(self.block_starts[k], self.block_ends[k] - 1, self.height,
+                                                    self.width, bin_factor=self.det_bin)
+                if cloud_mask.all():
+                    continue
+
             bg = self.backgrounds[k]
             mid = (self.block_starts[k] + self.block_ends[k] - 1)/2.0
             ref, _ = self.referenceBackground(k)
@@ -2004,10 +2011,13 @@ class MatchedFilterDetector(object):
             #   has to be at least half of the (smoothed) star in the reference at its position
             star = cv2.GaussianBlur((ref - bg.sky).astype(np.float32), (0, 0), sigma)/noise
 
-            # The candidates are the local maxima above SLOW_THRESHOLD, outside the mask and the border
+            # The candidates are the local maxima above SLOW_THRESHOLD, outside the mask, clouded regions and the
+            #   border
             peaks = (z == cv2.dilate(z, np.ones((5, 5), np.uint8))) & (z > SLOW_THRESHOLD) & (z > 0.5*star)
             if self.mask is not None:
                 peaks &= self.mask.img > 0
+            if cloud_mask is not None:
+                peaks &= ~cloud_mask
             peaks[:m] = peaks[-m:] = False
             peaks[:, :m] = peaks[:, -m:] = False
             for y, x in zip(*np.nonzero(peaks)):
@@ -3048,11 +3058,17 @@ class MatchedFilterDetector(object):
             len(hits), len(tracks), len(slow_tracks)))
 
         # The background of the slow objects is estimated without them before they are measured, or they would
-        #   be measured on a background which contains them (and on pixels masked as stars)
+        #   be measured on a background which contains them (and on pixels masked as stars). Only the kept slow
+        #   tracks that will actually be measured are masked, so rejected or dropped candidates do not stall the
+        #   background re-estimation
         if slow_tracks:
-            t1 = time()
-            self.maskObjects([tr[:, :3] for tr in self.cropContinued(slow_tracks)])
-            self.timing['slow_background'] += time() - t1
+            slow_to_mask = [tr for tr in tracks if trackSpeed(tr) < SLOW_SPEED]
+            if self.measure_from is not None:
+                slow_to_mask = [tr for tr in slow_to_mask if np.max(tr[:, 0] + tr[:, 6]) >= self.measure_from]
+            if slow_to_mask:
+                t1 = time()
+                self.maskObjects([tr[:, :3] for tr in self.cropContinued(slow_to_mask)])
+                self.timing['slow_background'] += time() - t1
 
         # Faint objects: chains of the hits down to the faint threshold away from these tracks, measured with them
         faint = self.faintTracks(hits, tracks)
@@ -3457,7 +3473,9 @@ class MatchedFilterDetector(object):
 
         # Pixels within 4 PSF sigmas (plus 1 px for the position error) of an object contain its light
         radius = 4*self.psf_sigma + 1
+        radius2 = radius**2
         n_blocks = len(self.block_starts)
+        tile_size = 64
 
         # The motion of the stars (px per frame), which the samples are aligned with
         drift = np.array(self.drift(), dtype=np.float64)
@@ -3474,7 +3492,9 @@ class MatchedFilterDetector(object):
             if j not in samples:
                 first, last = self.block_starts[j], self.block_ends[j]
                 fr = np.arange(first, last, step)
-                samples[j] = (fr, self.readFrames(first, len(fr), step=step))
+                frames = self.readFrames(first, len(fr), step=step)
+                frames = [img if img.dtype == np.float32 else img.astype(np.float32) for img in frames]
+                samples[j] = (fr, frames)
             return samples[j]
 
         for k in range(n_blocks):
@@ -3487,13 +3507,14 @@ class MatchedFilterDetector(object):
             if not tracks:
                 continue
 
-            # A region around every track, and in it the samples masked where any of the tracks is at the time
-            #   of the sample. The samples are aligned with the motion of the stars to the middle of the block (see
-            #   below), which moves the object in them by up to the motion over the neighbouring blocks: the region
-            #   is enlarged by that much
+            # The union of the regions around the tracks whose background is estimated again. The samples are
+            #   aligned with the motion of the stars to the middle of the block (see below), which moves the
+            #   object in them by up to the motion over the neighbouring blocks: each region is enlarged by that
+            #   much
             bg = self.backgrounds[k]
             mid = (self.block_starts[k] + self.block_ends[k] - 1)/2.0
             pad_x, pad_y = np.abs(drift)*max(mid - lo, hi - mid)
+            update = np.zeros((self.height, self.width), dtype=bool)
             for c in tracks:
 
                 # The bounding box of the positions of the track during the neighbouring blocks (with a margin of
@@ -3508,71 +3529,125 @@ class MatchedFilterDetector(object):
                 y1 = int(min(np.ceil(pos[:, 1].max() + radius + 3 + pad_y), self.height))
                 if (x1 <= x0) or (y1 <= y0):
                     continue
+                update[y0:y1, x0:x1] = True
 
-                # The region in every sample of the neighbouring blocks, with the pixels near any of the tracks at
-                #   the time of the sample set to NaN (the positions are interpolated between the measurements, and
-                #   the tracks are masked up to 8 frames beyond their ends). The region of a sample is taken where
-                #   the stars were at its time (shifted by the motion of the stars from the middle of the block, with
-                #   subpixel interpolation), so the stars of all samples are where they are in the block, as in the
-                #   rest of its background (see backgroundPass); the positions of the objects are shifted the same way
-                yy, xx = np.mgrid[y0:y1, x0:x1]
-                centre = ((x0 + x1 - 1)/2.0, (y0 + y1 - 1)/2.0)
-                crops = []
-                smoothing = []
-                for j in near:
-                    fr, frames = blockSamples(j)
-                    for f, img in zip(fr, frames):
-                        sx, sy = drift*(f - mid)
+            if not update.any():
+                continue
 
-                        # The bilinear interpolation of the shift averages neighbouring pixels, which reduces the
-                        #   standard deviation of their independent noise by this factor (1 for whole pixels)
-                        ax, ay = sx - np.floor(sx), sy - np.floor(sy)
-                        smoothing.append(math.sqrt(((1 - ax)**2 + ax**2)*((1 - ay)**2 + ay**2)))
+            # Sampled frames of the neighbouring blocks and their star-aligned shifts, computed once per block
+            fr_list = []
+            srcs = []
+            for j in near:
+                fr, frames = blockSamples(j)
+                fr_list.append(fr)
+                srcs.extend(frames)
+            fr_all = np.concatenate(fr_list).astype(np.float64)
+            if len(fr_all) == 0:
+                continue
+            sx_all = drift[0]*(fr_all - mid)
+            sy_all = drift[1]*(fr_all - mid)
 
-                        # The region of the sample where the stars were at its time, and the tracks masked in it
-                        src = img if img.dtype == np.float32 else img.astype(np.float32)
-                        crop = cv2.getRectSubPix(src, (x1 - x0, y1 - y0),
-                                                 (centre[0] + sx, centre[1] + sy)).astype(np.float64)
-                        for t in tracks:
-                            if t[0, 0] - 8 <= f <= t[-1, 0] + 8:
-                                px, py = np.interp(f, t[:, 0], t[:, 1]) - sx, np.interp(f, t[:, 0], t[:, 2]) - sy
-                                crop[(xx - px)**2 + (yy - py)**2 <= radius**2] = np.nan
-                        crops.append(crop)
+            # The bilinear interpolation of the shift averages neighbouring pixels, which reduces the standard
+            #   deviation of their independent noise by this factor (1 for whole pixels)
+            ax = sx_all - np.floor(sx_all)
+            ay = sy_all - np.floor(sy_all)
+            smoothing = np.sqrt(((1 - ax)**2 + ax**2)*((1 - ay)**2 + ay**2))[:, None, None]
 
-                # The median of every pixel over the samples in which it is not covered by an object
-                crops = np.array(crops)
-                masked = nanMedian(crops)
+            # Shifted interpolated positions and bounding boxes of all tracks active in these samples, computed
+            #   once per block so each tile only masks tracks whose footprint overlaps it
+            mask_tracks = []
+            t_boxes = []
+            for t in tracks:
+                active = (fr_all >= t[0, 0] - 8) & (fr_all <= t[-1, 0] + 8)
+                if not active.any():
+                    continue
+                idx = np.nonzero(active)[0]
+                px = np.interp(fr_all[idx], t[:, 0], t[:, 1]) - sx_all[idx]
+                py = np.interp(fr_all[idx], t[:, 0], t[:, 2]) - sy_all[idx]
+                mask_tracks.append((idx, px, py))
+                t_boxes.append((int(math.floor(px.min() - radius)), int(math.ceil(px.max() + radius)),
+                                int(math.floor(py.min() - radius)), int(math.ceil(py.max() + radius))))
+            t_boxes = np.array(t_boxes, dtype=np.int64) if t_boxes else np.zeros((0, 4), dtype=np.int64)
 
-                # The noise too: the pixels which the object crosses during the block vary between the sky and the
-                #   object, and their noise would weigh down the object itself in the fits. It is the MAD of the
-                #   unmasked samples, scaled by 1.4826 to the standard deviation of Gaussian noise. The deviations of
-                #   every sample are divided by the smoothing of its interpolation, so the noise is the one of the
-                #   frames, which are normalized with it
-                smoothing = np.array(smoothing)[:, None, None]
-                mad = 1.4826*nanMedian(np.abs(crops - masked)/smoothing)
+            # Process the pixels to update in tiles shrunk to their active bounding boxes so every pixel is
+            #   estimated once and memory stays bounded even when many tracks cover the image
+            for by in range(0, self.height, tile_size):
+                by1 = min(by + tile_size, self.height)
+                if not update[by:by1].any():
+                    continue
+                for bx in range(0, self.width, tile_size):
+                    bx1 = min(bx + tile_size, self.width)
+                    sub = update[by:by1, bx:bx1]
+                    if not sub.any():
+                        continue
 
-                # A very slow object covers some pixels in most of the samples of three blocks: there, the
-                #   background of blocks further away, aligned on the stars, is used
-                few = np.isfinite(crops).sum(axis=0) < MIN_MASKED_FRACTION*len(crops)
-                if few.any():
-                    if k not in references:
-                        references[k] = self.referenceBackground(k)
-                    ref_median, ref_noise = references[k]
-                    if ref_median is not None:
-                        masked = np.where(few, ref_median[y0:y1, x0:x1], masked)
-                        mad = np.where(few, ref_noise[y0:y1, x0:x1], mad)
+                    ys, xs = np.nonzero(sub)
+                    ty0, ty1 = by + int(ys.min()), by + int(ys.max()) + 1
+                    tx0, tx1 = bx + int(xs.min()), bx + int(xs.max()) + 1
+                    sub_upd = update[ty0:ty1, tx0:tx1]
 
-                # Replace the background of the region where enough samples were left (the background is never
-                #   below 1 ADU of noise, as in backgroundPass)
-                region = bg.median[y0:y1, x0:x1]
-                bg.median[y0:y1, x0:x1] = np.where(np.isfinite(masked), masked, region).astype(np.float32)
-                region = bg.noise[y0:y1, x0:x1]
-                bg.noise[y0:y1, x0:x1] = np.where(np.isfinite(mad), np.maximum(mad, 1.0), region).astype(np.float32)
+                    # The tile in every sample of the neighbouring blocks, shifted to where the stars were at its
+                    #   time, with the pixels near any overlapping track set to NaN (interpolated between the
+                    #   measurements, and masked up to 8 frames beyond the ends of each track)
+                    centre = ((tx0 + tx1 - 1)/2.0, (ty0 + ty1 - 1)/2.0)
+                    crops = np.empty((len(srcs), ty1 - ty0, tx1 - tx0), dtype=np.float64)
+                    for s, src in enumerate(srcs):
+                        crops[s] = cv2.getRectSubPix(src, (tx1 - tx0, ty1 - ty0),
+                                                     (centre[0] + sx_all[s], centre[1] + sy_all[s]))
 
-                # The noise of the remaining samples has the same pixel pattern, so it is not taken below the noise
-                #   of the sky either (see noiseFloor)
-                bg.noise[y0:y1, x0:x1] = self.noiseFloor(bg.noise[y0:y1, x0:x1], bg.sky_noise[y0:y1, x0:x1])
-                touched.add(k)
+                    if len(t_boxes):
+                        near_t = np.nonzero((t_boxes[:, 1] >= tx0) & (t_boxes[:, 0] <= tx1 - 1)
+                                            & (t_boxes[:, 3] >= ty0) & (t_boxes[:, 2] <= ty1 - 1))[0]
+                        for ti in near_t:
+                            idx, px_arr, py_arr = mask_tracks[ti]
+                            for s, px, py in zip(idx, px_arr, py_arr):
+                                rx0 = max(int(math.floor(px - radius)) - tx0, 0)
+                                rx1 = min(int(math.ceil(px + radius)) - tx0 + 1, tx1 - tx0)
+                                ry0 = max(int(math.floor(py - radius)) - ty0, 0)
+                                ry1 = min(int(math.ceil(py + radius)) - ty0 + 1, ty1 - ty0)
+                                if (rx1 > rx0) and (ry1 > ry0):
+                                    dx = np.arange(tx0 + rx0, tx0 + rx1, dtype=np.float64) - px
+                                    dy = np.arange(ty0 + ry0, ty0 + ry1, dtype=np.float64) - py
+                                    crops[s, ry0:ry1, rx0:rx1][dx[None, :]**2 + dy[:, None]**2 <= radius2] = np.nan
+
+                    # The median of every pixel over the samples in which it is not covered by an object
+                    masked = nanMedian(crops)
+
+                    # The noise too: the pixels which the object crosses during the block vary between the sky
+                    #   and the object, and their noise would weigh down the object itself in the fits. It is the
+                    #   MAD of the unmasked samples, scaled by 1.4826 to the standard deviation of Gaussian noise.
+                    #   The deviations of every sample are divided by the smoothing of its interpolation, so the
+                    #   noise is the one of the frames, which are normalized with it
+                    mad = 1.4826*nanMedian(np.abs(crops - masked)/smoothing)
+
+                    # A very slow object covers some pixels in most of the samples of three blocks: there, the
+                    #   background of blocks further away, aligned on the stars, is used
+                    few = sub_upd & (np.isfinite(crops).sum(axis=0) < MIN_MASKED_FRACTION*len(crops))
+                    if few.any():
+                        if k not in references:
+                            references[k] = self.referenceBackground(k)
+                        ref_median, ref_noise = references[k]
+                        if ref_median is not None:
+                            masked = np.where(few, ref_median[ty0:ty1, tx0:tx1], masked)
+                            mad = np.where(few, ref_noise[ty0:ty1, tx0:tx1], mad)
+
+                    # Replace the background of the region where enough samples were left (the background is
+                    #   never below 1 ADU of noise, as in backgroundPass), leaving pixels outside the track
+                    #   regions untouched
+                    upd_med = sub_upd & np.isfinite(masked)
+                    bg.median[ty0:ty1, tx0:tx1] = np.where(
+                        upd_med, masked, bg.median[ty0:ty1, tx0:tx1]).astype(np.float32)
+                    upd_mad = sub_upd & np.isfinite(mad)
+                    noise_patch = np.where(
+                        upd_mad, np.maximum(mad, 1.0), bg.noise[ty0:ty1, tx0:tx1]).astype(np.float32)
+
+                    # The noise of the remaining samples has the same pixel pattern, so it is not taken below the
+                    #   noise of the sky either (see noiseFloor)
+                    bg.noise[ty0:ty1, tx0:tx1] = np.where(
+                        sub_upd, self.noiseFloor(noise_patch, bg.sky_noise[ty0:ty1, tx0:tx1]),
+                        bg.noise[ty0:ty1, tx0:tx1])
+
+            touched.add(k)
 
             # Drop the samples which are not needed any more
             for j in list(samples):
