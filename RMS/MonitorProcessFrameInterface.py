@@ -1581,6 +1581,11 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
 
         else:
 
+            # Remove any stale top-level matched-filter summary left from an earlier mf_replace_detection run
+            stale_mf_done = os.path.join(results_dir, MF_DONE_NAME)
+            if os.path.isfile(stale_mf_done):
+                os.remove(stale_mf_done)
+
             # Run star extraction and meteor detection
             star_list, meteor_list = detectStarsAndMeteorsFrameInterface(
                 img_handle, config, flat_struct=flat_struct, dark=dark, mask=mask,
@@ -1673,7 +1678,8 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
             proc_log.info("No platepar, skipping recalibration for: {}".format(file_name))
 
         elif ftpdetect_files:
-            recalibrateResults(results_dir, config, proc_log=proc_log)
+            recalibrateResults(results_dir, config, proc_log=proc_log,
+                               snr_definition='background_limited' if mf_only else 'ccd_equation')
             proc_log.info("Recalibration complete for: {}".format(file_name))
 
         else:
