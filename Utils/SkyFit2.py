@@ -667,9 +667,10 @@ from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList,
 from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
-from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, signalToNoise, gammaCorrectionImage, adjustLevels, saveImage, loadImage
+from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, gammaCorrectionImage, adjustLevels, saveImage, loadImage
 from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySkyNoise, annulusSkyStd, \
-    snrTotal, magnitudeError, FLUX_FLOOR_FF
+    snrTotal, magnitudeError, snrMagnitudeError, footprintSkyNoise, ffFootprintSkyNoise, \
+    regionBackgroundSNR, robustStd, FLUX_FLOOR_FF, FLUX_FLOOR_FRAME
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
 from RMS.Routines import RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
@@ -17511,9 +17512,11 @@ class PlateTool(QtWidgets.QMainWindow):
                 avepixel_data = applyDark(avepixel_data, self.dark)
             if self.flat_struct is not None:
                 avepixel_data = applyFlat(avepixel_data, self.flat_struct)
+            full_img_T = avepixel_data
             img_crop_orig = avepixel_data[x_min:x_max, y_min:y_max]
         else:
             # For ManualReduction mode or non-FF inputs, use the current displayed image
+            full_img_T = self.img.data
             img_crop_orig = self.img.data[x_min:x_max, y_min:y_max]
 
         # Perform gamma correction
@@ -17717,8 +17720,20 @@ class PlateTool(QtWidgets.QMainWindow):
         # ######################################################################################################
 
 
-        # Compute the SNR using the "CCD equation" (Howell et al., 1989)
-        snr = signalToNoise(source_intens, source_px_count, bg_median, bg_std)
+        # Compute background-limited SNR from the empirically measured empty-sky aperture noise (cached per
+        #   image, radius and gamma), falling back to white-noise annulus scaling when it cannot be measured
+        bg_std_ann = annulusSkyStd(img_crop.T, img_crop.shape[0]/2.0, img_crop.shape[1]/2.0,
+            self.star_aperture_radius, outer_radius)
+        noise_per_std = self.limitingMagnitudeApertureNoise(full_img_T.T, self.star_aperture_radius,
+            gamma=self.config.gamma)
+        if np.isfinite(noise_per_std) and np.isfinite(bg_std_ann) and (bg_std_ann > 0):
+            noise_bg = noise_per_std*bg_std_ann
+        else:
+            noise_bg = None
+        bg_px_count = int(np.count_nonzero(annulus_mask == 1))
+        snr = regionBackgroundSNR(source_intens, source_px_count,
+            bg_std_ann if np.isfinite(bg_std_ann) else bg_std,
+            bg_px_count=bg_px_count, noise_bg=noise_bg)
 
         # Debug print
         if prev_x_cent is not None:
@@ -18162,10 +18177,10 @@ class PlateTool(QtWidgets.QMainWindow):
             img_x, img_y, fwhm, sum_intens, snr, saturated = paired_stars[0]
             ra, dec, mag = cat_coords
 
-            # Compute magnitude error from SNR (same formula as used in lightcurve plots and FTPdetectinfo)
-            if snr > 0:
-                mag_err_random = 2.5*np.log10(1 + 1/snr)
-                mag_err = np.sqrt(mag_err_random**2 + self.platepar.mag_lev_stddev**2)
+            # Compute magnitude error from background-limited SNR, the flux floor, and zero-point scatter
+            if (snr is not None) and np.isfinite(snr) and (snr > 0):
+                mag_err = snrMagnitudeError(snr, flux_floor=self.photometryFluxFloor(),
+                    systematic=self.platepar.mag_lev_stddev)
             else:
                 mag_err = 0.0
 
@@ -18920,10 +18935,73 @@ class PlateTool(QtWidgets.QMainWindow):
             background_stddev = np.ma.std(crop_bg)
 
             # Count the number of pixels in the photometric area
-            source_px_count = np.ma.sum(~crop_img.mask)
+            source_px_count = int(np.ma.sum(~crop_img.mask))
 
-            # Compute the signal to noise ratio using the CCD equation
-            snr = signalToNoise(intensity_sum, source_px_count, background_lvl, background_stddev)
+            # Compute background-limited SNR using the empirically measured empty-sky noise of the exact
+            #   photometric footprint (capturing any spatial noise correlation), never counting the sky
+            #   level as Poisson noise
+            wp = float(2**self.config.bit_depth - 1)
+            footprint = ~np.ma.getmaskarray(crop_img)
+            cam_mask = getattr(self, 'mask', None)
+            if (cam_mask is not None) and (cam_mask.img.T.shape == self.img.data.shape):
+                cam_valid = cam_mask.img.T != 0
+            else:
+                cam_valid = None
+
+            noise_bg = np.nan
+            bg_px_count = None
+            if background_lvl == 0:
+                gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                    out_type=np.float32)
+                noise_bg, _ = footprintSkyNoise(gamma_img, footprint, mask=cam_valid)
+
+            elif self.peripheral_background_subtraction \
+                or (self.img_handle.input_type == "dfn") \
+                or (hasattr(self.img_handle, "single_image_mode") and self.img_handle.single_image_mode):
+                bg_footprint = ~np.ma.getmaskarray(crop_bg)
+                bg_px_count = int(np.count_nonzero(bg_footprint))
+                gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                    out_type=np.float32)
+                noise_bg, _ = footprintSkyNoise(gamma_img, footprint, bg_footprint=bg_footprint,
+                    mask=cam_valid)
+
+            else:
+                valid_mask = (star_mask == 0)
+                if cam_valid is not None:
+                    valid_mask = valid_mask & cam_valid
+
+                # On FF files, a reconstructed frame equals avepixel at ~99.6% of pixels, so measure the
+                #   single-frame footprint noise from stdpixel and the spatial correlation of avepixel
+                if (self.img_handle.input_type == "ff") and hasattr(self.img_handle, 'ff') \
+                    and (self.img_handle.ff is not None) \
+                    and (getattr(self.img_handle.ff, 'stdpixel', None) is not None):
+                    noise_bg = ffFootprintSkyNoise(
+                        self.img_handle.ff.avepixel.T, self.img_handle.ff.stdpixel.T, footprint,
+                        gamma=self.config.gamma, bit_depth=self.config.bit_depth,
+                        mask=valid_mask, local_slice=(slice(x_min, x_max), slice(y_min, y_max)),
+                        dark=self.dark, flat_struct=self.flat_struct)
+                else:
+                    diff_img = (
+                        gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                            out_type=np.float32)
+                        - gammaCorrectionImage(avepixel, self.config.gamma, bp=0, wp=wp,
+                            out_type=np.float32)
+                    )
+                    noise_bg, _ = footprintSkyNoise(diff_img, footprint, mask=valid_mask)
+                    if (not np.isfinite(noise_bg)) and hasattr(self.img_handle, 'ff') \
+                        and (self.img_handle.ff is not None) \
+                        and (getattr(self.img_handle.ff, 'stdpixel', None) is not None):
+                        noise_bg = ffFootprintSkyNoise(
+                            self.img_handle.ff.avepixel.T, self.img_handle.ff.stdpixel.T, footprint,
+                            gamma=self.config.gamma, bit_depth=self.config.bit_depth,
+                            mask=valid_mask, local_slice=(slice(x_min, x_max), slice(y_min, y_max)),
+                            dark=self.dark, flat_struct=self.flat_struct)
+
+            bg_vals_compressed = crop_bg.compressed() if np.ma.isMaskedArray(crop_bg) else np.ravel(crop_bg)
+            bg_std_robust = robustStd(bg_vals_compressed)
+            bg_std_fallback = bg_std_robust if (np.isfinite(bg_std_robust) and (bg_std_robust > 0)) else background_stddev
+            snr = regionBackgroundSNR(intensity_sum, source_px_count, bg_std_fallback,
+                bg_px_count=bg_px_count, noise_bg=noise_bg)
 
             # Set the SNR to the pick
             pick['snr'] = snr
@@ -19055,9 +19133,10 @@ class PlateTool(QtWidgets.QMainWindow):
             # Compute the magnitudes
             _, _, _, mag_data = xyToRaDecPP(time_data, x_centroids, y_centroids, intensities, self.platepar)
 
-            # Compute the total magnitude error as the combination of the photometric fit errors and SNR
-            mag_err_random = 2.5*np.log10(1 + 1/snr)
-            mag_err_total = np.sqrt(mag_err_random**2 + self.platepar.mag_lev_stddev**2)
+            # Compute the total magnitude error from background-limited SNR, per-frame flux floor, and
+            #   zero-point scatter
+            mag_err_total = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME,
+                systematic=self.platepar.mag_lev_stddev)
 
             # Apply exposure ratio correction
             mag_data += self.computeExposureRatioCorrection()
@@ -19097,8 +19176,8 @@ class PlateTool(QtWidgets.QMainWindow):
             # Apply exposure ratio correction
             inst_mag += self.computeExposureRatioCorrection()
 
-            # Compute the SNR error
-            mag_err_random = 2.5*np.log10(1 + 1/snr)
+            # Compute the random magnitude error from background-limited SNR and per-frame flux floor
+            mag_err_random = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME)
 
             # Plot the magnitudes
             ax_p.errorbar(frames, inst_mag, yerr=mag_err_random, capsize=5, color='k')
@@ -19948,6 +20027,7 @@ class PlateTool(QtWidgets.QMainWindow):
             'obs_rot': rotationWrtHorizon(self.platepar),             # Rotation of the field of view from horizontal, decimal degrees. Clockwise is positive
             'fov_horiz': fov_horiz,                                   # Horizontal extent of the field of view, decimal degrees
             'fov_vert': fov_vert,                                     # Vertical extent of the field of view, decimal degrees
+            'snr_definition': 'background_limited',                   # Definition of the reported SNR column
            }
 
 
@@ -19999,23 +20079,20 @@ class PlateTool(QtWidgets.QMainWindow):
             if pick['mode'] == 0:
                 continue
             
-            # Read the SNR and make sure it is not None
+            # Read the SNR and make sure it is finite and positive
             snr = pick['snr']
-            if snr is None:
+            if (snr is None) or (not np.isfinite(snr)) or (snr <= 0):
 
-                # If SNR is None, then set it to 0
+                # If SNR is missing or non-positive, report 0 and only the systematic magnitude error
                 snr = 0.0
-
-                # If SNR is None, then set the random error to 0
-                mag_err_random = 0
+                mag_err_total = float(self.platepar.mag_lev_stddev)
 
             else:
 
-                # Compute the random error based on the SNR
-                mag_err_random = 2.5*np.log10(1 + 1/pick['snr'])
-
-            # Compute the magnitude errors
-            mag_err_total = np.sqrt(mag_err_random**2 + self.platepar.mag_lev_stddev**2)
+                # Compute total magnitude error from background-limited SNR, per-frame flux floor, and
+                #   photometric zero-point scatter
+                mag_err_total = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME,
+                    systematic=self.platepar.mag_lev_stddev)
 
             # Use a modified platepar if ground points are being picked
             pp_tmp = copy.deepcopy(self.platepar)
