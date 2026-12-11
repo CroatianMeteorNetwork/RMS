@@ -23,6 +23,14 @@ CAPTURE_HORIZON_DEG = "-5:26"  # Used for standard capture start/stop (matches C
 SHUTDOWN_INERTIA_SECONDS = 300  # 5 minutes - generous buffer since mode-based splitting prevents mixing
 
 
+# A failed switch is retried, but not on every capture block: the caller asks again every
+# ~10 s while the trigger is set, and each attempt sends the whole mode to the camera. The
+# wait doubles after each failure, from RETRY_WAIT_MIN to RETRY_WAIT_MAX seconds.
+RETRY_WAIT_MIN = 20
+RETRY_WAIT_MAX = 300
+_retry_state = {"mode": None, "wait": 0, "not_before": 0.0}
+
+
 def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger):
     """
     Attempt to switch the camera to 'day' or 'night' using external JSON-based mode definitions.
@@ -35,6 +43,13 @@ def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger):
     mode_name = "day" if daytime_mode.value else "night"
 
     mode_path = config.camera_settings_path
+
+    # A new target mode starts with a clean slate; a failed one waits before the next try
+    if _retry_state["mode"] != mode_name:
+        _retry_state.update(mode=mode_name, wait=0, not_before=0.0)
+
+    if time.time() < _retry_state["not_before"]:
+        return
 
     try:
         if not os.path.exists(mode_path):
@@ -53,10 +68,13 @@ def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger):
 
         # After successful camera mode switching, don't keep trying
         camera_mode_switch_trigger.value = False
+        _retry_state.update(wait=0, not_before=0.0)
         log.info("Successfully switched camera mode to %s", mode_name)
 
     except Exception as e:
-        log.warning("Camera switch to %s mode failed: %s. Will retry later.", mode_name, e)
+        wait = min(max(2*_retry_state["wait"], RETRY_WAIT_MIN), RETRY_WAIT_MAX)
+        _retry_state.update(wait=wait, not_before=time.time() + wait)
+        log.warning("Camera switch to %s mode failed: %s. Will retry in %d s.", mode_name, e, wait)
 
         # After failure, retry on next opportunity
         camera_mode_switch_trigger.value = True

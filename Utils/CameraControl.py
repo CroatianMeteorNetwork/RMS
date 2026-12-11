@@ -644,7 +644,32 @@ def setAutoReboot(cam, opts):
     cam.set_info("General.AutoMaintain", info)
 
 
-def ispControl(camera_ip, cmd_line, port=9600, timeout=5):
+class CameraControlError(RuntimeError):
+    """A camera control command did not take effect.
+
+    Raised on the OpenIPC (:9600) path so that a caller which retries on failure -- the
+    day/night switcher, the init sequence -- actually sees the failure. Before, every
+    failure was only logged and the caller reported success: on 2026-12-11 four cameras
+    answered the sunrise switch with ERROR, RMS logged "Successfully switched camera mode
+    to day", and they stayed on the night exposure all day.
+    """
+
+
+class CameraUnreachableError(CameraControlError):
+    """The camera's control server did not answer at all (nothing was applied)."""
+
+
+def ispReplyFailed(resp):
+    """True if a :9600 reply reports a failure.
+
+    The control server's contract is that every failure reply contains the word ERROR
+    (in capitals; 'HistError' in a healthy `query` reply does not count). No reply at
+    all is a failure too.
+    """
+    return resp is None or re.search(r'\bERROR\b', resp) is not None
+
+
+def ispControl(camera_ip, cmd_line, port=9600, timeout=5, quiet=False):
     """Send a command to the isp_ctl TCP daemon running on the camera.
 
     The isp_ctl daemon listens for one text command per TCP connection,
@@ -656,6 +681,7 @@ def ispControl(camera_ip, cmd_line, port=9600, timeout=5):
         cmd_line (str): Command to send (e.g. "query", "manual -a 2048", "auto")
         port (int): TCP port (default 9600)
         timeout (int): Socket timeout in seconds
+        quiet (bool): Do not log a failed connection (for callers that poll)
 
     Returns:
         str: Response text from isp_ctl, or None on error
@@ -682,7 +708,8 @@ def ispControl(camera_ip, cmd_line, port=9600, timeout=5):
         s.close()
         return b"".join(chunks).decode(errors="replace")
     except Exception as e:
-        log.error("isp_ctl connection to %s:%d failed: %s", camera_ip, port, e)
+        if not quiet:
+            log.error("isp_ctl connection to %s:%d failed: %s", camera_ip, port, e)
         return None
 
 
@@ -1292,6 +1319,10 @@ def ispCall(camera_ip, cmd, opts):
 
     Single source of truth for the Isp* command family, shared by the DVRIP
     dispatcher (dvripCall) and the login-free fast path in cameraControl().
+
+    Return:
+        [bool] True if the camera took the command, False if there was no reply or the
+            reply reports an ERROR.
     """
     if not opts:
         opts = []
@@ -1304,8 +1335,13 @@ def ispCall(camera_ip, cmd, opts):
     else:  # 'Isp' -- generic verbatim pass-through; empty -> query (both daemons)
         line = " ".join(opts) if opts else "query"
     resp = ispControl(camera_ip, line)
+    if ispReplyFailed(resp):
+        log.error("Camera %s refused '%s': %s", camera_ip, line,
+                  resp.strip() if resp else "no reply")
+        return False
     if resp:
         log.info(resp.rstrip())
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1318,9 +1354,9 @@ def ispCall(camera_ip, cmd, opts):
 # camera_settings.json provisioning + day/night switch work unchanged on OpenIPC.
 # ---------------------------------------------------------------------------
 
-def ispReachable(camera_ip, timeout=2):
+def ispReachable(camera_ip, timeout=2, quiet=False):
     """True if the isp_ctl/hisp_ctl daemon answers on :9600 (OpenIPC science cam)."""
-    r = ispControl(camera_ip, "query", timeout=timeout)
+    r = ispControl(camera_ip, "query", timeout=timeout, quiet=quiet)
     return bool(r) and ("Exposure" in r or "AGain" in r or "AE Route" in r)
 
 
@@ -1392,9 +1428,16 @@ def _openipc_line_for(cmd, opts):
 
 
 def openipcCall(camera_ip, cmd, opts, camera_settings_path='./camera_settings.json'):
-    """Execute one camera-control command on an OpenIPC science camera (:9600)."""
+    """Execute one camera-control command on an OpenIPC science camera (:9600).
+
+    Raises CameraControlError if the camera did not take the command: no reply
+    (CameraUnreachableError) or a reply that reports an ERROR.
+    """
     if cmd in ISP_COMMANDS:
-        ispCall(camera_ip, cmd, opts)
+        if not ispCall(camera_ip, cmd, opts):
+            if not ispReachable(camera_ip, quiet=True):
+                raise CameraUnreachableError("no reply from %s:9600" % camera_ip)
+            raise CameraControlError("camera refused %s %s" % (cmd, " ".join(opts or [])))
         return
     if cmd == 'SwitchMode':
         mode = opts if isinstance(opts, str) else (opts[0] if opts else None)
@@ -1412,8 +1455,22 @@ def openipcCall(camera_ip, cmd, opts, camera_settings_path='./camera_settings.js
         log.info("OpenIPC: %s (ack)", mapped[1])
         return
     resp = ispControl(camera_ip, mapped)
+    if resp is None:
+        raise CameraUnreachableError("no reply from %s:9600 to '%s'" % (camera_ip, mapped))
+    if ispReplyFailed(resp):
+        raise CameraControlError("camera refused '%s': %s" % (mapped, resp.strip()))
     if resp:
         log.info(resp.rstrip())
+
+
+def _waitForControlServer(camera_ip, timeout=60, poll=3):
+    """Wait until the :9600 control server answers again. True if it did."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if ispReachable(camera_ip, quiet=True):
+            return True
+        sleep(poll)
+    return False
 
 
 def openipcSwitchMode(camera_ip, mode_name, path='./camera_settings.json'):
@@ -1422,6 +1479,13 @@ def openipcSwitchMode(camera_ip, mode_name, path='./camera_settings.json'):
     Mirrors switchMode() but dispatches each command through openipcCall (:9600)
     instead of DVRIP. Each command is guarded so one unsupported line does not
     abort the whole mode.
+
+    A command that restarts the encoder (a changed resolution, flip or mirror) also
+    restarts the camera's control server, which is then away for some seconds; a command
+    that gets no reply is therefore sent once more after the server answers again.
+
+    Raises CameraControlError if any command failed, AFTER the whole mode has been sent,
+    so the caller does not report a mode the camera is not in.
     """
     if not os.path.isfile(path):
         raise FileNotFoundError("Camera settings file '{}' not found.".format(path))
@@ -1439,14 +1503,25 @@ def openipcSwitchMode(camera_ip, mode_name, path='./camera_settings.json'):
             log.warning("Ignoring SwitchMode command inside JSON to prevent recursion.")
             continue
         try:
-            openipcCall(camera_ip, cmd, opts, path)
+            try:
+                openipcCall(camera_ip, cmd, opts, path)
+            except CameraUnreachableError:
+                log.info("No reply to %s %s; waiting for the control server on %s ...",
+                         cmd, opts, camera_ip)
+                if not _waitForControlServer(camera_ip):
+                    raise
+                openipcCall(camera_ip, cmd, opts, path)
         except Exception as e:
             failed.append((param, e))
-            log.error('Skipping %s %s: %s', cmd, opts, e)
+            log.error('Failed %s %s: %s', cmd, opts, e)
     if failed:
         log.error('%d of %d "%s" commands failed:', len(failed), len(modes[mode_name]), mode_name)
         for param, e in failed:
             log.error('  %s: %s', param, e)
+        raise CameraControlError('%d of %d "%s" commands failed on %s (first: %s -> %s)'
+                                 % (len(failed), len(modes[mode_name]), mode_name, camera_ip,
+                                    failed[0][0], failed[0][1]))
+    log.info('All %d "%s" commands applied', len(modes[mode_name]), mode_name)
 
 
 def cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts='', camera_settings_path='./camera_settings.json'):
@@ -1458,6 +1533,9 @@ def cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts='', camera_setti
         camera_pwd: password of user
         cmd (string): Command to be executed
         opts (array of strings): Optional array of field, subfield and value for the SetParam command
+
+    Raises CameraControlError for a SwitchMode that did not reach the camera at all, or
+    that an OpenIPC camera did not fully apply. Other commands only log, as before.
     """
     # ISP-daemon commands go straight to :9600 with no DVRIP login. This is what
     # makes runtime ISP control work on OpenIPC cameras (no DVRIP service), and
@@ -1520,8 +1598,15 @@ def cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts='', camera_setti
             openipcCall(camera_ip, cmd, opts, camera_settings_path)
         except Exception as e:
             log.error("OpenIPC command error: %s", e)
+            # A mode switch that did not go through must not look like one that did:
+            # the callers (day/night switcher, init) retry only when this raises.
+            if cmd == 'SwitchMode':
+                raise
     else:
         log.info("Failure. Could not connect (no DVRIP, no isp_ctl on :9600).")
+        if cmd == 'SwitchMode':
+            raise CameraUnreachableError(
+                "could not connect to %s (no DVRIP, no isp_ctl on :9600)" % camera_ip)
 
 
 def cameraControlV2(config, cmd, opts='', camera_user=None, camera_pwd=None):
@@ -1652,12 +1737,20 @@ if __name__ == '__main__':
             exit(1)
         camera_user = cml_args.user if cml_args.user is not None else 'admin'
         camera_pwd = cml_args.password if cml_args.password is not None else ''
-        cameraControl(cml_args.ip, camera_user, camera_pwd, cmd, opts)
+        try:
+            cameraControl(cml_args.ip, camera_user, camera_pwd, cmd, opts)
+        except CameraControlError as e:
+            log.error("FAILED: %s", e)
+            exit(1)
 
     else:
         # Load the config file and drive the camera its device URL points at.
         config = cr.loadConfigFromDirectory(cml_args.config, 'notused')
-        cameraControlV2(config, cmd, opts, camera_user=cml_args.user, camera_pwd=cml_args.password)
+        try:
+            cameraControlV2(config, cmd, opts, camera_user=cml_args.user, camera_pwd=cml_args.password)
+        except CameraControlError as e:
+            log.error("FAILED: %s", e)
+            exit(1)
 
 
 """Known Field mappings
