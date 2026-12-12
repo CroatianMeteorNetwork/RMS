@@ -257,7 +257,7 @@ def photometry(args):
 
 
 BIN_FRAMES = 16             # 0.64 s summary bins at 25 fps
-CELL_NY, CELL_NX = 5, 8     # the transparency map's grid (Utils.VoronoiTreeEstimator)
+CELL_NY, CELL_NX = 5, 8     # sky cells of the per-cell statistics
 
 
 def catalogColumns(config, lim_mag, fields):
@@ -274,11 +274,10 @@ def catalogColumns(config, lim_mag, fields):
 
 def clouds(args):
     """ Per-star transmission against the clear-sky model, per 0.64 s bin and per block, and its
-    comparison with the transparency tree, the stills photometry and the flux cloud intervals. """
+    comparison with the flux cloud intervals. """
 
     from RMS.Astrometry.Conversions import raDec2AltAz
     from RMS.Formats.Platepar import Platepar
-    from RMS.PatchPhotometry import CLEAR_FLUX_FRAC, SNR_MIN
     import RMS.ConfigReader as cr
 
     model = json.loads(str(np.load(args.model)['model']))
@@ -292,10 +291,8 @@ def clouds(args):
     colour = dict(zip(ex['oid'].astype(int), ex['phot_bp_mean_mag'] - ex['phot_rp_mean_mag']))
 
     W, H = model['X_res'], model['Y_res']
-    blk_t, blk_t0, blk_T, blk_n, cell_T, cell_n, cell_bg = [], [], [], [], [], [], []
-    frames_t, frames_F, frames_Fm, frames_oid, frames_sky = [], [], [], [], []
+    blk_t, blk_T, blk_n, cell_T, cell_n, cell_bg = [], [], [], [], [], []
     bin_T = []
-    probe_noise = []
     for p in paths:
         d = np.load(p)
         s, _ = blockStats(p)
@@ -318,7 +315,6 @@ def clouds(args):
         use = (Fm/(s['sky_fr']/np.sqrt(Ff.shape[0])) >= 10) & (d['n_sat'] == 0) & (s['hot'] == 0)
         T = Ff.mean(axis=0)/Fm
         blk_t.append(float(np.mean(t)))
-        blk_t0.append(float(t[0]))
         blk_T.append(np.median(T[use]) if use.any() else np.nan)
         blk_n.append(int(use.sum()))
         bin_T.append(np.median(Fb[:, use]/Fm[use][None, :], axis=1) if use.any() else np.full(n_bins, np.nan))
@@ -341,13 +337,6 @@ def clouds(args):
         cell_n.append(cN)
         cell_bg.append(cB)
 
-        frames_t.append(t)
-        frames_F.append(Ff)
-        frames_Fm.append(Fm)
-        frames_oid.append(d['oid'])
-        frames_sky.append(s['sky_fr'])
-        probe_noise.append(np.median((d['probe_flux'] - APERTURE_AREA*d['probe_bg']).std(axis=0)))
-
     blk_t, blk_T, blk_n = np.array(blk_t), np.array(blk_T), np.array(blk_n)
     cell_T, cell_n, cell_bg = np.array(cell_T), np.array(cell_n), np.array(cell_bg)
     bin_T = np.array(bin_T)
@@ -368,80 +357,6 @@ def clouds(args):
         print("  {:6d} {:9.2f} {:10.2f} {:12.2f} {:17.1f} {:10.2f}".format(int(m), np.nanmedian(blk_T[k]),
               np.nanmin(bin_T[k]), np.nanmean(ct[np.isfinite(ct)] > 0.5) if np.isfinite(ct).any() else np.nan,
               np.mean(np.isfinite(ct).reshape(k.sum(), -1).sum(axis=1)), np.nanmedian(cell_bg[k])))
-
-    # Transparency tree: its per-cell delta magnitude of the same FF (t_unix = FF start) vs ours
-    if args.tree:
-        tr = np.load(args.tree, allow_pickle=True)
-        tt, dm = tr['t_unix'], tr['dm']
-        ours, theirs = [], []
-        for b in range(len(blk_t)):
-            j = int(np.argmin(np.abs(tt - blk_t0[b])))
-            if abs(tt[j] - blk_t0[b]) > 0.5:
-                continue
-            ok = np.isfinite(cell_T[b]) & (cell_T[b] > 0) & np.isfinite(dm[j])
-            ours.append(-2.5*np.log10(cell_T[b][ok]))
-            theirs.append(dm[j][ok])
-        if ours:
-            o, th = np.concatenate(ours), np.concatenate(theirs)
-            print("\ntree vs light curves, per cell and block: n {:d}, Pearson r {:.3f}, median(ours - tree) "
-                  "{:+.3f} mag, MAD {:.3f} mag".format(len(o), np.corrcoef(o, th)[0, 1], np.median(o - th),
-                                                     1.4826*np.median(np.abs(o - th - np.median(o - th)))))
-            for lo, hi in ((-9, 0.25), (0.25, 0.75), (0.75, 1.5), (1.5, 9)):
-                k = (th >= lo) & (th < hi)
-                if k.sum():
-                    print("  tree dm {:5.2f}..{:5.2f}: n {:5d}  ours median {:.2f}".format(max(lo, -1), min(hi, 5),
-                          int(k.sum()), np.median(o[k])))
-
-    # Stills: the same frames, photometred on the saved JPEG stills (code domain, PatchPhotometry)
-    if args.stills:
-        st = np.load(args.stills, allow_pickle=True)
-        sh = json.loads(str(st['header']))
-        s_cat, s_ex = catalogColumns(config, float(sh['catalog_lim_mag']), [])
-        s_oid = s_ex['oid'][st['bright_cat_id']].astype(int)
-        s_t = st['t_unix']
-
-        # Read each array once: indexing an NpzFile decompresses the array again every time
-        s_flux = st['bright_flux'].astype(np.float64)
-        s_det = st['bright_detected']
-        s_ref = np.nanmedian(s_flux, axis=1)
-        floor = float(np.median(probe_noise))
-        pairs_T, pairs_det, n_match = [], [], 0
-        for b, t in enumerate(frames_t):
-            for j in np.flatnonzero((s_t >= t[0] - 0.001) & (s_t <= t[-1] + 0.001)):
-                n = int(np.argmin(np.abs(t - s_t[j])))
-                if not (0 <= t[n] - s_t[j] < 0.001):
-                    continue
-                n_match += 1
-                pos = {int(o): i for i, o in enumerate(frames_oid[b])}
-                for k, o in enumerate(s_oid):
-                    i = pos.get(int(o))
-                    if (i is None) or not np.isfinite(s_flux[k, j]):
-                        continue
-                    F = frames_F[b][n, i]
-                    Fm = frames_Fm[b][i]
-                    noise = max(frames_sky[b][i], floor)
-                    det = (F/noise >= SNR_MIN) and (F >= CLEAR_FLUX_FRAC*Fm)
-                    pairs_T.append((F/Fm, s_flux[k, j]/s_ref[k], Fm/noise))
-                    pairs_det.append((det, bool(s_det[k, j])))
-        if pairs_T:
-            a = np.array(pairs_T)
-            dd = np.array(pairs_det)
-            ok = np.all(np.isfinite(a), axis=1)
-            print("\nstills vs light curves at the same frames: {:d} stills matched to a frame (|dt| < 1 ms), "
-                  "{:d} star-frames".format(n_match, len(a)))
-            print("  transmission, each normalised to its own clear reference (LC: clear-sky model, linear; "
-                  "still: the star's night median, code domain, JPEG), by expected single-frame S/N:")
-            for lo, hi in ((0, 3), (3, 6), (6, 12), (12, 1e9)):
-                k = ok & (a[:, 2] >= lo) & (a[:, 2] < hi) & (a[:, 1] > 0)
-                if k.sum() > 10:
-                    print("    S/N {:>4s}..{:<4s}: n {:6d}  Pearson r {:.3f}  median LC/still {:.3f}  "
-                          "MAD of LC - still {:.3f}".format(str(lo), str(hi) if hi < 1e9 else 'inf', int(k.sum()),
-                          np.corrcoef(a[k, 0], a[k, 1])[0, 1], np.median(a[k, 0]/a[k, 1]),
-                          1.4826*np.median(np.abs(a[k, 0] - a[k, 1] - np.median(a[k, 0] - a[k, 1])))))
-            print("  detection state agreement: {:.3f} (LC det & still det {:d}, LC only {:d}, still only {:d}, "
-                  "neither {:d})".format(np.mean(dd[:, 0] == dd[:, 1]), int(np.sum(dd[:, 0] & dd[:, 1])),
-                  int(np.sum(dd[:, 0] & ~dd[:, 1])), int(np.sum(~dd[:, 0] & dd[:, 1])),
-                  int(np.sum(~dd[:, 0] & ~dd[:, 1]))))
 
     # Flux cloud intervals (Utils.Flux.detectClouds), clear periods
     if args.intervals:
@@ -855,13 +770,11 @@ def main(argv=None):
     p.add_argument('--out', help="npz of the per-star results")
     p.set_defaults(func=photometry)
 
-    c = sub.add_parser('clouds', help="transmission vs the clear-sky model; tree, stills, flux intervals")
+    c = sub.add_parser('clouds', help="transmission vs the clear-sky model; flux intervals")
     c.add_argument('--lc-dir', required=True)
     c.add_argument('--model', required=True, help="npz written by 'photometry --out' on a clear stretch")
     c.add_argument('--config', required=True)
     c.add_argument('--platepar', required=True)
-    c.add_argument('--tree', help="<night>_transparency_map_tree.npz")
-    c.add_argument('--stills', help="<night>_still_star_states.npz")
     c.add_argument('--intervals', help="flux_time_intervals.json (clear intervals)")
     c.add_argument('--out', help="npz of the per-block results")
     c.set_defaults(func=clouds)

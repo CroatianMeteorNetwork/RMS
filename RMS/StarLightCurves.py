@@ -190,8 +190,8 @@ class StarField(object):
         pp = self.platepar
         x, y = raDecToXYPP(ra, dec, jd, pp)
 
-        # The distortion polynomial folds stars far off the axis back into the frame (see
-        # Utils.StillsSampler.inFrontOfCamera)
+        # The distortion polynomial folds stars far off the axis back into the frame: a star
+        # more than ~72 deg from the optical axis cannot be inside any RMS field of view
         az, alt = raDec2AltAz(ra, dec, jd, pp.lat, pp.lon)
         az, alt = np.radians(az), np.radians(alt)
         az_c, alt_c = np.radians(pp.az_centre), np.radians(pp.alt_centre)
