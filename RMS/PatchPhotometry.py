@@ -1,8 +1,7 @@
 """ Forced aperture photometry at known star positions.
 
-The shared primitive behind the star-evidence channels that do not depend on the
-star extractor: the scoring product's forced-photometry match class (saturated
-and extractor-culled stars) and the 5 s stills sampler. Unlike blind extraction
+The primitive behind star evidence that does not depend on the star extractor
+(the aperture geometry is shared with RMS.StarLightCurves). Unlike blind extraction
 there is no candidate search and no PSF shape gate - the only question asked is
 "how much flux sits in this small aperture above its local background", which
 works on saturated stars, on single video frames, and through JPEG compression
