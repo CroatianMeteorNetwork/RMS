@@ -65,7 +65,6 @@ conda install -y -c conda-forge pygobject
 conda install -y -c conda-forge opencv
 conda install -y -c astropy astropy
 pip install rawpy'<0.22'
-pip install git+[https://github.com/matejak/imreg_dft@master#egg=imreg_dft](https://github.com/matejak/imreg_dft@master#egg=imreg_dft)'>2.0.0'
 pip install astrometry
 ```
 
@@ -89,6 +88,17 @@ pip install .
 
 Once your system is fully set up and configured (via the `.config` file, as explained in the Wiki), you can run various RMS modules. 
 
+### Available tools
+To see a list of the most commonly used tools with short descriptions, run:
+
+```bash
+python -m RMS
+```
+
+Any of the listed commands can then be run as e.g. `python -m RMS skyfit .` or `python -m RMS status`. A full catalog of the utility scripts is in [Utils/README.md](Utils/README.md).
+
+To watch a running station, e.g. over SSH, run `python -m RMS status --live`: a full-screen view refreshed every few seconds with what the station is doing, the sky conditions from the stars of the last images (clear, hazy or partly cloudy, cloudy), the capture, detection and upload progress, the disk, and the last log lines. Press `q` to quit. On a multi-camera station it shows one row per camera; a camera's number shows its details. It only reads files, so it can't disturb the capture.
+
 ### Capturing video and saving data
 To start the automated video capture, navigate to your base RMS folder in the terminal and run:
 
@@ -102,6 +112,16 @@ If you want to start the capture right away for a specified duration, run this c
 ```bash
 python -m RMS.StartCapture -d 1.5
 ```
+
+### Frame requests
+A station which saves single frames (`save_frames: true`) can be asked by the GMN for the frames of given time windows, and send them soon after each window ends instead of the next morning with the timelapse. While the night is captured, RMS asks for the station's own schedule (a list of anonymous time windows) about every 30 minutes, and after each window has ended and its frames are on the disk, it packs the frames saved inside the window into one uncompressed tar file, named by the times of its first and last frame, `<STATION>_<YYYYMMDD-HHMMSS>_to_<YYYYMMDD-HHMMSS>_frame_request.tar` (e.g. `US0001_20261208-041002_to_20261208-041158_frame_request.tar`), with a `manifest.json` (the window, the number and names of the frames) first. When the night capture ends, RMS stops asking for the schedule, packs the windows of the night as soon as their frames are on the disk, and the frame cleanup keeps the frames of any window not packed yet. During polar nights it keeps running across the daily session splits. The state and the files are kept in `data_dir/FrameRequests/` (`state.json`, `outbox/`); windows and their files are forgotten 2 days after the window ended. At most 1000 frames are sent in any 24 hours; a window which would go over that is logged and skipped. The camera learns only the times of the windows, and a failure of this feature never affects the capture.
+
+The options are in the `[Upload]` section of the `.config`:
+
+- `frame_requests` - on (`true`) by default; `false` opts the station out.
+- `frame_requests_mode` - what is done with the frames of an ended window: `dry_run` (only log the windows and their frames), `outbox` (pack them into `data_dir/FrameRequests/outbox/`, no upload) or `upload` (pack them and upload them immediately to the station's normal directory on the server, the default). Frame requests can upload even when `upload_enabled: false` without enabling uploads of nightly `_metadata`/`_imgdata` archives or timelapses (uploads are still disabled for the default `XX0001` station code).
+
+To try it on one camera without sending anything, set `frame_requests_mode: dry_run` in its `.config` and restart the capture; the log then shows the schedule requests (`Frame requests: ...`) and, after each window, the number of frames found. Then switch to `outbox` to check the tar files in `data_dir/FrameRequests/outbox/`, and to `upload` to send them.
 
 ### Live Stream
 To test your camera with the RMS configuration without running a real capture session, you can run the Live Stream module:

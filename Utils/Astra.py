@@ -18,11 +18,12 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 
 from RMS import ConfigReader
 from RMS.Astrometry.ApplyAstrometry import computeFOVSize, xyToRaDecPP, rotationWrtHorizon
-from RMS.Astrometry.Conversions import trueRaDec2ApparentAltAz
+from RMS.Astrometry.Conversions import trueRaDec2ApparentAltAz, trueOfDateRaDec2ApparentAltAz
 from RMS.Formats.Platepar import Platepar
 from RMS.Formats.FrameInterface import detectInputTypeFolder, detectInputTypeFile
-from RMS.Routines.Image import signalToNoise
 from RMS.Routines import Image
+from RMS.Routines.SkyNoise import footprintSkyNoise, ffFootprintSkyNoise, regionBackgroundSNR, \
+    snrMagnitudeError, robustStd, FLUX_FLOOR_FRAME
 
 try:
     from pyswarms.single.global_best import GlobalBestPSO
@@ -228,6 +229,8 @@ class ASTRA:
 
         # Set backgrounds as a class var
         self.corrected_avepixel = corrected_avepixel
+        self.raw_avepixel = fake_ff_obj.avepixel
+        self.raw_stdpixel = getattr(fake_ff_obj, 'stdpixel', None)
         
         # 2) -- Star Masking --
 
@@ -524,7 +527,7 @@ class ASTRA:
         """ Filter out low-SNR or out-of-bounds picks and materialize global outputs.
 
         For each fitted crop, build a photometric mask from the fitted image,
-        measure SNR using a CCD equation, enforce geometric in-bounds constraints,
+        measure background-limited SNR, enforce geometric in-bounds constraints,
         and retain only valid frames. Also translates centers into global coordinates
         and moves them to the leading edge of the streak.
 
@@ -2423,8 +2426,53 @@ class ASTRA:
         self.abs_level_sums.append(intensity_sum)
         self.background_levels.append(background_lvl)
 
-        # Compute SNR using CCD equation
-        snr = signalToNoise(intensity_sum, source_px_count, background_lvl, background_stddev)
+        # Compute background-limited SNR from the empirically measured empty-sky noise of the exact
+        #   photometric footprint (never counting the sky level as Poisson noise)
+        footprint = ~np.ma.getmaskarray(photom_pixels_nobg)
+        valid_mask = (np.asarray(star_mask) == 0)
+        raw_ave = getattr(self, 'raw_avepixel', None)
+        raw_std = getattr(self, 'raw_stdpixel', None)
+        is_ff_input = (getattr(self.img_obj, 'input_type', None) == 'ff')
+
+        # Local sky scatter around the meteor in a wider neighbourhood (+/- 20 px outside photometry pixels
+        #   and stars) on the background-subtracted frame, used both to scale footprintSkyNoise to spatially
+        #   varying noise and as the white-noise fallback
+        pad_loc = 20
+        ly0, ly1 = max(0, ymin - pad_loc), min(H, ymax + pad_loc)
+        lx0, lx1 = max(0, xmin - pad_loc), min(W, xmax + pad_loc)
+        local_valid = valid_mask[ly0:ly1, lx0:lx1].copy()
+        local_valid[ymin - ly0:ymax - ly0, xmin - lx0:xmax - lx0] &= (~cropped_mask_photom_excluded)
+        diff_bg_vals = corrected_frame[ly0:ly1, lx0:lx1][local_valid]
+        diff_bg_std = robustStd(diff_bg_vals)
+        local_bg_std = diff_bg_std if (diff_bg_vals.size >= 10) and np.isfinite(diff_bg_std) \
+            and (diff_bg_std > 0) else None
+
+        noise_bg = np.nan
+        if is_ff_input and (raw_ave is not None) and (raw_std is not None):
+            noise_bg = ffFootprintSkyNoise(
+                raw_ave, raw_std, footprint,
+                gamma=self.config.gamma, bit_depth=self.config.bit_depth,
+                mask=valid_mask, local_slice=(slice(ymin, ymax), slice(xmin, xmax)),
+                dark=self.dark, flat_struct=self.flat_struct)
+        else:
+            noise_bg, _ = footprintSkyNoise(corrected_frame, footprint, mask=valid_mask,
+                local_bg_std=local_bg_std)
+            if (not np.isfinite(noise_bg)) and (raw_ave is not None) and (raw_std is not None):
+                noise_bg = ffFootprintSkyNoise(
+                    raw_ave, raw_std, footprint,
+                    gamma=self.config.gamma, bit_depth=self.config.bit_depth,
+                    mask=valid_mask, local_slice=(slice(ymin, ymax), slice(xmin, xmax)),
+                    dark=self.dark, flat_struct=self.flat_struct)
+
+        bg_vals_compressed = photom_excluded_sm_cropped_corrected_frame.compressed()
+        bg_std_robust = robustStd(bg_vals_compressed)
+        if local_bg_std is not None:
+            bg_std_fallback = local_bg_std
+        elif np.isfinite(bg_std_robust) and (bg_std_robust > 0):
+            bg_std_fallback = bg_std_robust
+        else:
+            bg_std_fallback = background_stddev
+        snr = regionBackgroundSNR(intensity_sum, source_px_count, bg_std_fallback, noise_bg=noise_bg)
 
         if self.save_animation:
             try:
@@ -2712,7 +2760,7 @@ class ASTRA:
         ecsv_file_name = dt_ref.strftime(isodate_format_file) + '_ASTRA_' + self.config.stationID + ".ecsv"
 
         # Compute alt/az pointing
-        azim, elev = trueRaDec2ApparentAltAz(self.platepar.RA_d, self.platepar.dec_d, self.platepar.JD,
+        azim, elev = trueOfDateRaDec2ApparentAltAz(self.platepar.RA_d, self.platepar.dec_d, self.platepar.JD,
             self.platepar.lat, self.platepar.lon, refraction=False)
 
         # Compute FOV size
@@ -2753,6 +2801,7 @@ class ASTRA:
             'obs_rot': rotationWrtHorizon(self.platepar),
             'fov_horiz': fov_horiz,
             'fov_vert': fov_vert,
+            'snr_definition': 'background_limited',
         }
 
         # Write the header
@@ -2799,9 +2848,8 @@ class ASTRA:
 
             else:
 
-                mag_err_random = 2.5*np.log10(1 + 1/snr)
-
-                mag_err_total = np.sqrt(mag_err_random**2 + self.platepar.mag_lev_stddev**2)
+                mag_err_total = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME,
+                    systematic=self.platepar.mag_lev_stddev)
 
                 pp_tmp = copy.deepcopy(self.platepar)
                 
