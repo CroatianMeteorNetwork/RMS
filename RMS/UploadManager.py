@@ -8,6 +8,8 @@ import ctypes
 import multiprocessing
 import random
 import time
+import sys
+
 from queue import Empty
 from multiprocessing import Manager
 
