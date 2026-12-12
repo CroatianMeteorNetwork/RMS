@@ -1754,29 +1754,6 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
 
             gc.collect()
 
-        # The Voronoi tree estimator (parallel-run dual-write) runs BEFORE the
-        # calibration update, consuming the trailing file as it existed before
-        # tonight. The reverse order is circular: a calibration folded from
-        # tonight's own weather encodes detection-under-cloud as each star's
-        # normal, and the tree goes blind to exactly tonight's clouds
-        # (observed: a recovered overcast night reading clear). Night 1 with
-        # no file uses the normalized model-p seed.
-        try:
-            from Utils.VoronoiTreeEstimator import computeAndSaveTreeMap
-            computeAndSaveTreeMap(config, dir_path)
-        except Exception as e:
-            log.warning("Could not compute the tree transparency map: {}".format(e))
-
-        # Fold the night into the trailing per-star calibration (measured
-        # rates/baselines per star per channel + the nightly extinction slope)
-        # FOR FUTURE NIGHTS. Needs the map just written for its clear
-        # conditioning. Guarded - never blocks the pipeline.
-        try:
-            from Utils.StarCalibration import updateStarCalibration
-            updateStarCalibration(config, dir_path)
-        except Exception as e:
-            log.warning("Could not update the star calibration: {}".format(e))
-
         # The expected counts are calibrated per sky position, so no cap or deficit
         # correction applies - the clear-sky ratio is ~1 by construction at the fit epoch.
         # What remains is the slow drift of the light-pollution amplitude (aerosols, e.g.
