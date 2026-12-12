@@ -401,7 +401,7 @@ def test_captureParentDoesNotImportTheFluxStack():
     """ The point of the split: the flux stack must stay out of the capture parent.
 
     Reprocess is imported by StartCapture, so an import of Utils.Flux here would put the
-    whole scoring/stills/tree stack in the address space of every long-lived station
+    whole flux stack in the address space of every long-lived station
     process, which is what this change exists to stop.
     """
 

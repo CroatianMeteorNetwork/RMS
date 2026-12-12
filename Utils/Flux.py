@@ -1491,11 +1491,9 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
         # FF files on disk with NO CALSTARS entry were seen by the star
         # extractor and yielded nothing. On a dark frame that absence IS the
         # measurement - fully obstructed - not missing data, so include them
-        # as zero-detection frames and let the transparency map saturate
-        # instead of leaving a hole (observed: 101 min of "no data" on an
-        # overcast CAWEC4 night). Twilight frames stay out (a bright sky also
-        # yields nothing); FF files genuinely absent from disk (capture gap)
-        # correctly remain holes.
+        # as zero-detection frames instead of leaving a hole. Twilight frames
+        # stay out (a bright sky also yields nothing); FF files genuinely
+        # absent from disk (capture gap) correctly remain holes.
         n_synth = 0
         for ff in file_list:
             if FFfile.validFFName(ff) and (ff not in calstars_positions):
@@ -1510,57 +1508,20 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
                      "CALSTARS scored as zero-detection (fully obstructed) "
                      "frames".format(n_synth))
 
-        # Score EVERY FF frame, gated ones included: scoring is a measurement,
-        # gating is a per-consumer judgment (see RMS.Formats.StarScoring). The flux
-        # verdict below consumes only the binned dark/moonless domain subset -
-        # bit-identical to the previous binned behavior - while the full-cadence
-        # (10 s) product is persisted for downstream consumers (transparency maps
-        # for contrail attribution, segmented cloud detection, diagnostics). Full
-        # cadence became affordable when the FOV polygon check was vectorized
-        # (~5 ms/frame; a whole night scores in under a minute).
+        # Score EVERY FF frame, gated ones included: the flux verdict below consumes
+        # only the binned dark/moonless domain subset, the gated frames are shown
+        # in the plots and the moonlit ones calibrate the moon gain
+        # (see denseDomeRatios)
         all_scored_files = sorted(calstars_positions.keys())
-        matched_all, predicted_all, star_records = denseDomeRatios(config, dome_model,
+        matched_all, predicted_all = denseDomeRatios(config, dome_model,
             all_scored_files, calstars_positions, recalibrated_platepars, mask,
-            collect_stars=True, dir_path=dir_path)
-
-        scoring_records = star_records
-        scoring_platepar_source = "recalibrated"
+            dir_path=dir_path)
 
         if not predicted_all:
             # Expected on fully overcast nights (nothing recalibrates without stars),
             # so info, not warning - the verdict correctly yields no clear intervals
             log.info("No valid recalibrated platepar this night - "
                      "cannot score frames with the dome model")
-
-            # SCORING-ONLY fallback to the static nightly platepar. The
-            # transparency/cloud products are most valuable on exactly these
-            # nights and need pixel-level star positions, not the arc-second
-            # astrometry the recalibration gate protects. The flux verdict,
-            # the normalization history and meteor astrometry keep requiring
-            # recalibrated knots (matched_all/predicted_all stay empty); only
-            # the persisted scoring product uses this, and its header records
-            # the provenance. Caveat noted in the header: if the camera was
-            # bumped, the static platepar mislabels a clear night as opaque -
-            # but on such a night recalibration would have succeeded.
-            if platepar is not None and len(all_scored_files):
-                try:
-                    import copy
-                    pp_fb = copy.deepcopy(platepar)
-                    pp_fb.auto_recalibrated = True
-                    fb_pps = {all_scored_files[0]: pp_fb}
-                    _, _, scoring_records = denseDomeRatios(config, dome_model,
-                        all_scored_files, calstars_positions, fb_pps, mask,
-                        collect_stars=True, dir_path=dir_path)
-                    if scoring_records:
-                        scoring_platepar_source = "static_fallback"
-                        log.info("Cloud scoring: falling back to the static "
-                                 "nightly platepar for the scoring product "
-                                 "only ({:d} frames)".format(
-                                 len(scoring_records)))
-                except Exception as e:
-                    log.warning("Static-platepar scoring fallback failed: "
-                                "{}".format(e))
-                    scoring_records = star_records
 
         # Verdict subset: ONLY the gated (dark, moonless) frames feed the ratio,
         # the normalization and the clear-sky intervals
@@ -1575,7 +1536,7 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
         # in a way the parameter guards did not catch (observed: a degenerate site
         # fit predicting a ridiculous star count) - discard the model for this
         # night, fall back to the scalar path, and keep the insane ratio OUT of the
-        # normalization history and the scoring product.
+        # normalization history.
         _sanity_vals = [matched_count[ff]/predicted_stars[ff]
                         for ff in predicted_stars if predicted_stars[ff] > 0.001]
         _sanity_med = float(np.median([r for r in _sanity_vals if r > 0])) \
@@ -1589,98 +1550,6 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
             matched_all = predicted_all = None
 
     if dome_model is not None and matched_all is not None:
-
-        # Persist the ungated scoring product - never blocks the pipeline
-        try:
-            from RMS.Formats.StarScoring import saveStarScoring
-
-            night_name = os.path.basename(os.path.normpath(dir_path))
-            epoch = datetime.datetime(1970, 1, 1)
-            f_meta = dict(frame_names=[], frame_time_unix=[], sun_alt=[], moon_alt=[],
-                          moon_phase=[], n_detected=[], in_flux_domain=[], p_chance=[],
-                          cell_bg=[], frame_noise=[])
-            s_arrs = dict(star_frame=[], star_cat_id=[], star_x=[], star_y=[],
-                          star_mag=[], star_p=[], star_flux_snr=[], calstars_row=[],
-                          star_forced_flux=[])
-            pp_ref = platepar
-
-            # Accumulate per-frame ARRAYS and concatenate once. Extending Python
-            # lists with numpy scalars boxes every element (~30 bytes each) - at
-            # tens of millions of records that is gigabytes of pure overhead and
-            # got the capture process OOM-killed. Frames are consumed (popped)
-            # as they are appended so the night is never held twice.
-            for k, ff in enumerate(sorted(scoring_records.keys())):
-                t = FFfile.filenameToDatetime(ff)
-                date = FFfile.getMiddleTimeFF(ff, config.fps, ret_milliseconds=True)
-                jd_f = date2JD(*date)
-                m_alt, m_phase = moonAltPhase(jd_f, pp_ref.lat, pp_ref.lon)
-                f_meta["frame_names"].append(ff)
-                f_meta["frame_time_unix"].append((t - epoch).total_seconds())
-                f_meta["sun_alt"].append(sunAltitude(jd_f, pp_ref.lat, pp_ref.lon))
-                f_meta["moon_alt"].append(m_alt)
-                f_meta["moon_phase"].append(m_phase)
-                f_meta["n_detected"].append(len(calstars_positions.get(ff, [])))
-                f_meta["in_flux_domain"].append(ff in domain_set)
-
-                rec = scoring_records.pop(ff)
-                f_meta["p_chance"].append(float(rec.get("p_chance", 0.0)))
-                f_meta["cell_bg"].append(rec.pop("cell_bg",
-                    np.full((5, 8), np.nan, dtype=np.float32)))
-                f_meta["frame_noise"].append(float(rec.pop("frame_noise", np.nan)))
-
-                # Records arrive already floored at STORE_P_MIN (cut at collection
-                # in denseDomeRatios so the faint tail is never held in memory)
-                s_arrs["star_frame"].append(
-                    np.full(len(rec["x"]), k, dtype=np.int32))
-                s_arrs["star_cat_id"].append(rec["cat_id"])
-                s_arrs["star_x"].append(rec["x"])
-                s_arrs["star_y"].append(rec["y"])
-                s_arrs["star_mag"].append(rec["mag"])
-                s_arrs["star_p"].append(rec["p"])
-                s_arrs["star_flux_snr"].append(rec.get("flux_snr",
-                    np.full(len(rec["x"]), np.nan, dtype=np.float16)))
-                s_arrs["star_forced_flux"].append(rec.pop("forced_flux",
-                    np.full(len(rec["x"]), np.nan, dtype=np.float32)))
-                s_arrs["calstars_row"].append(rec["calstars_row"])
-
-            s_arrs = {key: (np.concatenate(chunks) if chunks
-                            else np.zeros(0, dtype=np.float32))
-                      for key, chunks in s_arrs.items()}
-
-            header = dict(
-                stationID=str(config.stationID),
-                night=night_name,
-                match_radius_px=DENSE_MATCH_RADIUS_PX,
-                dome_fit_date=str(dome_model.model.get("fit_date")),
-                catalog_lim_mag=dome_model.catalogLimMag(),
-                dome_s=float(dome_model.s),
-                cadence="per_ff",
-                star_gate_factor=float(getattr(config, "star_gate_factor", 3.0)),
-                store_p_min=STORE_P_MIN,
-                platepar_source=scoring_platepar_source,
-                # Provenance: star_p includes the scattered-moonlight LM penalty
-                # at the PER-SITE CALIBRATED gain below (0 = no correction -
-                # the warmup and the currently measured value). Products
-                # without these fields predate the calibrated term.
-                moon_corrected=True,
-                **{("moon_gain_" + k): v for k, v in
-                   getattr(denseDomeRatios, "last_moon_gain", {}).items()},
-            )
-            out_path = saveStarScoring(dir_path, night_name, header, f_meta, s_arrs)
-            log.info("Star scoring product written: {:s} ({:d} frames, {:d} star "
-                     "records)".format(os.path.basename(out_path),
-                     len(f_meta["frame_names"]), len(s_arrs["star_x"])))
-        except Exception as e:
-            log.warning("Could not write the star scoring product: {}".format(e))
-
-        # Release the build-time structures: nothing below reads them
-        star_records = None
-        try:
-            del s_arrs, f_meta
-        except NameError:
-            pass
-        import gc
-        gc.collect()
 
         # The expected counts are calibrated per sky position, so no cap or deficit
         # correction applies - the clear-sky ratio is ~1 by construction at the fit epoch.
@@ -2038,23 +1907,6 @@ SCORING_PROGRESS_EVERY = 100  # frames between progress lines out of the scoring
                               # A night is ~3400 frames, so this is ~34 lines - enough to
                               # place a kill to the minute without bulking up the log.
 
-STORE_P_MIN = 0.02            # persisted-product floor on the model detection probability.
-                              # An adaptive-depth fit can go very deep (catalog mag ~9,
-                              # >10k stars/frame); below this floor a star's matches are
-                              # dominated by the chance-coincidence channel, which the
-                              # per-cell consumers do not model - such records add bias and
-                              # bulk (observed: 38M records -> ~400 MB npz -> OOM-killed
-                              # capture), not information. The cut is match-independent, so
-                              # the observed and expected channels shrink consistently. The
-                              # VERDICT path is unaffected: it uses the full catalog above.
-
-
-FORCED_P_BOOTSTRAP = 0.9      # forced-photometry bright set: stars the model expects at
-                              # this probability or better. Bootstrap only - once the
-                              # trailing per-star calibration exists, the set comes from
-                              # measured single-frame SNR (no magnitude constants)
-
-
 MOON_GAIN_SAMPLE = 120       # star records sampled per moonlit frame for the gain fit
 MOON_GAIN_MIN_FRAMES = 50    # moonlit dark frames a night needs to fit a gain
 MOON_GAIN_MIN_NIGHTS = 3     # fitted nights required before a gain is applied
@@ -2186,7 +2038,7 @@ def recordMoonGain(config, night_id, g_star, ref_src):
 
 
 def denseDomeRatios(config, dome_model, ff_list, calstars_positions, recalibrated_platepars, mask,
-        collect_stars=False, dir_path=None):
+        dir_path=None):
     """ Score EVERY frame with the light-dome model, independent of its own recalibration.
 
     The per-frame recalibration fails preferentially on cloudy frames (too few stars to
@@ -2209,20 +2061,12 @@ def denseDomeRatios(config, dome_model, ff_list, calstars_positions, recalibrate
         mask: [Mask object]
 
     Keyword arguments:
-        collect_stars: [bool] Also return per-star outcome arrays for the scoring
-            product (see RMS.Formats.StarScoring). False by default.
-        dir_path: [str] Night directory holding the FF files. When given (and
-            collect_stars is on), bright-set stars that CALSTARS missed are
-            re-examined by forced patch photometry on the FF avepixel -
-            saturated and extractor-culled stars become the calstars_row = -2
-            evidence class instead of false absences. The VERDICT channel
-            (matched counts) never includes these; only the persisted product.
+        dir_path: [str] Night directory. Its name is the night the fitted moon gain is
+            recorded under.
 
     Return:
-        (matched, expected[, star_records]): [dict, dict(, dict)] ff_name -> matched
-            count / expected count(, per-star arrays: cat_id, x, y, mag, p,
-            flux_snr, calstars_row with -1 = unmatched, -2 = forced-photometry
-            match). Empty if the night has no valid platepar at all.
+        (matched, expected): [dict, dict] ff_name -> matched count / expected count.
+            Empty if the night has no valid platepar at all.
     """
 
     # Time-sorted valid platepars to source projections from
@@ -2232,7 +2076,7 @@ def denseDomeRatios(config, dome_model, ff_list, calstars_positions, recalibrate
     )
 
     if not valid_pps:
-        return ({}, {}, {}) if collect_stars else ({}, {})
+        return {}, {}
 
     valid_times = [t for t, _ in valid_pps]
     valid_times_arr = np.array(valid_times)
@@ -2248,30 +2092,12 @@ def denseDomeRatios(config, dome_model, ff_list, calstars_positions, recalibrate
 
     matched = {}
     expected = {}
-    star_records = {}
 
     # Per-site moon gain: applied value from PRIOR nights' calibration history;
     # tonight's own fit accumulates below and is recorded for future nights
-    mg_applied = moonGainApplied(config) if collect_stars else 0.0
+    mg_applied = moonGainApplied(config)
     mg_samples = []
     mg_dark_ratios = []
-
-    # FF-less replay support: a prior scoring product renamed to the cache file
-    # supplies the forced-photometry channel the FF avepixels would have
-    forced_cache = None
-    if collect_stars and (dir_path is not None):
-        from RMS.Formats.StarScoring import FORCED_CACHE_SUFFIX, loadForcedFluxCache
-        cache_path = os.path.join(dir_path, "{:s}_{:s}".format(
-            os.path.basename(os.path.normpath(dir_path)), FORCED_CACHE_SUFFIX))
-        if os.path.isfile(cache_path):
-            try:
-                forced_cache = loadForcedFluxCache(cache_path) or None
-            except Exception as e:
-                log.warning("Forced-flux cache unreadable ({}) - falling back "
-                            "to FF reads".format(e))
-            if forced_cache:
-                log.info("Forced-flux cache loaded: {:d} frames (FF-less "
-                         "replay)".format(len(forced_cache)))
 
     # Usable area for the chance-match floor (same floor the fit models: a catalog
     # star matches either by true detection or by a random detection within the
@@ -2343,22 +2169,21 @@ def denseDomeRatios(config, dome_model, ff_list, calstars_positions, recalibrate
         # Moon-gain calibration bookkeeping: stash the frame's dark-sky logits
         # and brightness ratios now; the detection counts join after matching
         mg_pending = None
-        if collect_stars:
-            from Utils.FitLightDome import sunAltitude as _sunAlt, SUN_ALT_MAX as _SUN_MAX
-            sun_now = _sunAlt(jd, platepar.lat, platepar.lon)
-            if sun_now <= _SUN_MAX:
-                if (moon_ctx is not None) and (moon_ctx[2] > 25.0):
-                    p_dark = dome_model.detectionProbability(mag, az, alt,
-                        station_id=config.stationID)
-                    step = max(1, len(p_dark)//MOON_GAIN_SAMPLE)
-                    smp = np.arange(0, len(p_dark), step)
-                    p0 = np.clip(p_dark[smp], 1e-4, 1 - 1e-4)
-                    mg_pending = ("moon", smp,
-                        np.log(p0/(1 - p0)).astype(np.float32),
-                        dome_model.moonBrightnessRatio(az[smp], alt[smp],
-                            *moon_ctx).astype(np.float32))
-                elif moon_ctx is None:
-                    mg_pending = ("dark", None, p_det, None)
+        from Utils.FitLightDome import sunAltitude as _sunAlt, SUN_ALT_MAX as _SUN_MAX
+        sun_now = _sunAlt(jd, platepar.lat, platepar.lon)
+        if sun_now <= _SUN_MAX:
+            if (moon_ctx is not None) and (moon_ctx[2] > 25.0):
+                p_dark = dome_model.detectionProbability(mag, az, alt,
+                    station_id=config.stationID)
+                step = max(1, len(p_dark)//MOON_GAIN_SAMPLE)
+                smp = np.arange(0, len(p_dark), step)
+                p0 = np.clip(p_dark[smp], 1e-4, 1 - 1e-4)
+                mg_pending = ("moon", smp,
+                    np.log(p0/(1 - p0)).astype(np.float32),
+                    dome_model.moonBrightnessRatio(az[smp], alt[smp],
+                        *moon_ctx).astype(np.float32))
+            elif moon_ctx is None:
+                mg_pending = ("dark", None, p_det, None)
 
         area = usable_px if usable_px is not None \
             else float(platepar.X_res*platepar.Y_res)
@@ -2373,12 +2198,11 @@ def denseDomeRatios(config, dome_model, ff_list, calstars_positions, recalibrate
             # allocated up to hundreds of MB per frame; thousands of those
             # transients interleaved with the retained per-frame records
             # fragmented the heap to a multi-GB peak RSS (OOM-killed a station)
-            dist, nearest = scipy.spatial.cKDTree(detections).query(
+            dist, _ = scipy.spatial.cKDTree(detections).query(
                 np.column_stack([x, y]), k=1)
             hit = dist <= DENSE_MATCH_RADIUS_PX
             matched[ff_file] = int(np.sum(hit))
         else:
-            nearest = np.zeros(len(x), dtype=int)
             hit = np.zeros(len(x), dtype=bool)
             matched[ff_file] = 0
 
@@ -2389,148 +2213,25 @@ def denseDomeRatios(config, dome_model, ff_list, calstars_positions, recalibrate
             elif np.sum(arr_a) > 5:
                 mg_dark_ratios.append(float(np.sum(hit)/np.sum(arr_a)))
 
-        if collect_stars:
-            # Persist only stars above the store floor (see STORE_P_MIN) - the
-            # chance-dominated faint tail is dropped HERE, not at save time, so
-            # a deep-catalog night never holds it in memory
-            keep = p_det >= STORE_P_MIN
-
-            # Forced patch photometry on the bright set: measure EVERY bright
-            # star's aperture flux on the FF avepixel (matched ones supply the
-            # clear-flux calibration, unmatched ones are detection candidates).
-            # Detection bits are decided in a post-pass once the night's noise
-            # floor and per-star clear medians exist (see the loop below).
-            forced_flux = np.full(int(np.count_nonzero(keep)), np.nan,
-                dtype=np.float32)
-            frame_noise = np.nan
-            cell_bg = np.full((5, 8), np.nan, dtype=np.float32)
-            if dir_path is not None:
-                try:
-                    bright = p_det[keep] >= FORCED_P_BOOTSTRAP
-                    if np.any(bright) and (forced_cache is None):
-                        ff = FFfile.read(dir_path, ff_file)
-                        ave = getattr(ff, "avepixel", None)
-
-                        # Use the full-precision average when the FF file carries one - the
-                        # forced patch fluxes and per-cell backgrounds then resolve sub-ADU
-                        if getattr(ff, "avepixel16", None) is not None:
-                            ave = ff.avepixel16.astype(np.float32)/256.0
-
-                        if ave is not None:
-                            from RMS.PatchPhotometry import measurePatchFluxes
-                            fl, frame_noise = measurePatchFluxes(
-                                ave, x[keep][bright], y[keep][bright])
-                            forced_flux[bright] = fl
-
-                            # Per-cell median background radiance (ADU), same
-                            # 8x5 grid as the transparency map. Clouds read
-                            # brighter or darker than the clear sky depending
-                            # on the illumination at THEIR position - jointly
-                            # with dm this makes every cloud a probe of the
-                            # light-pollution field (the SQM channel measures
-                            # one patch and deliberately excludes clouds).
-                            sub = ave[2::5, 2::5].astype(np.float32)
-                            if (mask is not None)                                     and (getattr(mask, "img", None) is not None):
-                                msub = mask.img[2::5, 2::5]
-                                sub = np.where(msub > 0, sub, np.nan)
-                            hh, ww = sub.shape
-                            ys = np.linspace(0, hh, 6).astype(int)
-                            xs = np.linspace(0, ww, 9).astype(int)
-                            with np.errstate(all="ignore"):
-                                for iy in range(5):
-                                    for ix in range(8):
-                                        cell_bg[iy, ix] = np.nanmedian(
-                                            sub[ys[iy]:ys[iy + 1],
-                                                xs[ix]:xs[ix + 1]])
-                except Exception:
-                    # A single unreadable FF must never break the scoring pass
-                    pass
-
-            # FF-less replay: source the forced channel from a prior product
-            # (see RMS.Formats.StarScoring.loadForcedFluxCache), joined by the
-            # stable catalog id - the replay's predicted set can differ
-            if (forced_cache is not None) and (ff_file in forced_cache):
-                ce = forced_cache[ff_file]
-                order_c = np.argsort(ce["cat_id"])
-                sc = ce["cat_id"][order_c]
-                kidx = np.asarray(cat_idx[keep], dtype=np.int64)
-                pos = np.searchsorted(sc, kidx)
-                ok = (pos < len(sc)) & (sc[np.minimum(pos, len(sc) - 1)] == kidx)
-                forced_flux[ok] = ce["flux"][order_c][pos[ok]]
-                frame_noise = ce["frame_noise"]
-                cell_bg = ce["cell_bg"].astype(np.float32)
-
-            star_records[ff_file] = dict(
-                cat_id=np.asarray(cat_idx[keep], dtype=np.int32),
-                x=np.asarray(x[keep], dtype=np.float32),
-                y=np.asarray(y[keep], dtype=np.float32),
-                mag=np.asarray(mag[keep], dtype=np.float32),
-                p=np.asarray(p_det[keep], dtype=np.float32),
-                p_chance=float(p_chance),
-                calstars_row=np.where(hit[keep], nearest[keep], -1).astype(np.int32),
-                forced_flux=forced_flux,
-                frame_noise=float(frame_noise),
-                cell_bg=cell_bg,
-            )
-
-    # Forced-photometry post-pass: with the whole night measured, derive the
-    # non-collapsible noise floor and each star's clear-flux median (its flux on
-    # frames where CALSTARS itself matched it - visible moments by definition),
-    # then promote unmatched bright stars that pass BOTH floors to the -2 class
-    if collect_stars and (dir_path is not None) and star_records:
-
-        from RMS.PatchPhotometry import detectStars, nightNoiseFloor
-
-        floor = nightNoiseFloor([rec["frame_noise"] for rec in star_records.values()])
-
-        flux_acc = {}
-        for rec in star_records.values():
-            m = (rec["calstars_row"] >= 0) & np.isfinite(rec["forced_flux"])
-            for cid, fl in zip(rec["cat_id"][m], rec["forced_flux"][m]):
-                flux_acc.setdefault(int(cid), []).append(float(fl))
-        clear_med = {cid: float(np.median(v)) for cid, v in flux_acc.items()
-                     if len(v) >= 5}
-
-        n_forced = 0
-        for rec in star_records.values():
-            cfm = np.array([clear_med.get(int(c), np.nan) for c in rec["cat_id"]])
-            det, snr = detectStars(rec["forced_flux"], rec["frame_noise"], floor,
-                clear_flux_median=cfm)
-            promote = det & (rec["calstars_row"] == -1)
-            rec["calstars_row"][promote] = -2
-            rec["flux_snr"] = snr.astype(np.float16)
-            n_forced += int(promote.sum())
-            # forced_flux and frame_noise stay on the record: the product
-            # persists them (schema v5) so replays never need the FF files
-
-        log.info("Forced photometry: {:d} bright-star matches recovered "
-                 "(noise floor {:.1f} ADU)".format(n_forced, floor))
-
     # Fit tonight's moon gain and record it for FUTURE nights (tonight already
-    # ran on the prior-nights value). Stashed on the function for the scoring
-    # header (read immediately after the call in detectClouds - single thread).
-    if collect_stars:
-        mg_fitted = None
-        ref_src = "night" if len(mg_dark_ratios) >= 10 else "default"
-        r_dark = float(np.percentile(mg_dark_ratios, MOON_GAIN_PCT)) \
-            if len(mg_dark_ratios) >= 10 else 1.0
-        try:
-            mg_fitted = fitMoonGain(mg_samples, r_dark, float(dome_model.s))
-            if mg_fitted is not None:
-                night_id = os.path.basename(os.path.normpath(dir_path)) \
-                    if dir_path else "unknown"
-                recordMoonGain(config, night_id, mg_fitted, ref_src)
-                log.info("Moon gain: fitted {:.2f} tonight ({:d} moonlit frames, "
-                         "ref {:.3f} [{:s}]); applied {:.2f} from prior "
-                         "nights".format(mg_fitted, len(mg_samples), r_dark,
-                         ref_src, mg_applied))
-        except Exception as e:
-            log.warning("Moon gain fit failed ({}) - continuing".format(e))
-        denseDomeRatios.last_moon_gain = dict(applied=round(float(mg_applied), 3),
-            fitted=(round(float(mg_fitted), 3) if mg_fitted is not None else None),
-            ref=ref_src)
+    # ran on the prior-nights value)
+    ref_src = "night" if len(mg_dark_ratios) >= 10 else "default"
+    r_dark = float(np.percentile(mg_dark_ratios, MOON_GAIN_PCT)) \
+        if len(mg_dark_ratios) >= 10 else 1.0
+    try:
+        mg_fitted = fitMoonGain(mg_samples, r_dark, float(dome_model.s))
+        if mg_fitted is not None:
+            night_id = os.path.basename(os.path.normpath(dir_path)) \
+                if dir_path else "unknown"
+            recordMoonGain(config, night_id, mg_fitted, ref_src)
+            log.info("Moon gain: fitted {:.2f} tonight ({:d} moonlit frames, "
+                     "ref {:.3f} [{:s}]); applied {:.2f} from prior "
+                     "nights".format(mg_fitted, len(mg_samples), r_dark,
+                     ref_src, mg_applied))
+    except Exception as e:
+        log.warning("Moon gain fit failed ({}) - continuing".format(e))
 
-    return (matched, expected, star_records) if collect_stars else (matched, expected)
+    return matched, expected
 
 
 def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config, mask=None, \
@@ -5171,12 +4872,10 @@ def prepareFluxFiles(config, dir_path, ftpdetectinfo_path, mask=None, platepar=N
     #   just recalibrate the platepar)
     #
     # Held under the machine-wide flux slot gate: everything expensive in the night's
-    # processing lives below this call - the dense per-frame scoring, the stills
-    # sampler, the transparency map and the tree estimator - and
-    # co-located stations reach it within minutes of each other because they share a
-    # sunrise. Their peaks are set by star-record count, not camera resolution, so they
-    # do not shrink with the hardware and six of them coinciding is what OOM-kills a
-    # pod. See RMS.SlotGate; a station on its own is never gated.
+    # processing lives below this call (the dense per-frame scoring), and co-located
+    # stations reach it within minutes of each other because they share a sunrise. Six
+    # of them coinciding is what OOM-killed a pod. See RMS.SlotGate; a station on its
+    # own is never gated.
     #
     # The gate sits at the call rather than around the heavy phases inside
     # detectClouds because those phases are not one block: the body dedents between
