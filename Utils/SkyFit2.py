@@ -10581,8 +10581,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Remove other PlotCurveItem objects which cannot be pickled
         # Generic scrubber for pyqtgraph/qt items
         # Cover every Qt binding pyqtgraph might have selected, not just PyQt5
+        # threading covers the runInBackground worker handle kept for the window-close check
         unpicklable_modules = ('pyqtgraph', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6',
-                               'RMS.Routines.CustomPyqtgraphClasses', 'matplotlib')
+                               'RMS.Routines.CustomPyqtgraphClasses', 'matplotlib', 'threading')
         keys_to_remove = []
         for k, v in dic.items():
 

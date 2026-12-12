@@ -41,6 +41,12 @@ class FakeGui(object):
         self.messages.append(message)
 
 
+class FakeImageHandle(object):
+    """ Picklable stand-in for the image handle saveState stores. """
+
+    input_type = 'images'
+
+
 def test_scope_shows_and_hides_the_stop_button(qapp):
     gui = FakeGui()
 
@@ -137,3 +143,25 @@ def test_a_plain_worker_is_still_abandoned(qapp):
 
     assert gui._background_thread.is_alive(), "plain worker should be abandoned, not stopped"
     gui._background_thread.join(timeout=2.0)
+
+
+def test_save_state_after_a_background_operation(qapp, tmp_path):
+    """ The worker thread handle left by runInBackground must not reach the state pickle. """
+
+    gui = FakeGui()
+    del gui.stop_button
+    del gui.status_bar
+    gui.img_handle = FakeImageHandle()
+    gui.dir_path = str(tmp_path)
+    gui.kept_value = 5.2
+
+    thread = threading.Thread(target=lambda: None, daemon=True)
+    thread.start()
+    thread.join()
+    gui._background_thread = thread
+
+    PlateTool.saveState(gui)
+
+    state = SkyFit2.loadPickle(str(tmp_path), 'skyFitMR_latest.state')
+    assert '_background_thread' not in state
+    assert state['kept_value'] == 5.2
