@@ -1673,14 +1673,7 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
         except Exception as e:
             log.warning("Could not write the star scoring product: {}".format(e))
 
-        # Release the build-time structures HERE, before the stills sampler runs.
-        # The sampler re-reads the product from disk (loadStarScoring in
-        # Utils.StillsSampler.sampleStillsForNight), so holding this copy across its
-        # run keeps the night's records resident twice for the whole sampling pass -
-        # measured at 35 min on a six-camera pod, and the stretch both observed pod
-        # OOM kills landed inside. This release used to sit below the sampler, which
-        # is the same double-hold it was added to prevent, one step too late.
-        # Nothing between here and the end of the block reads them.
+        # Release the build-time structures: nothing below reads them
         star_records = None
         try:
             del s_arrs, f_meta
@@ -1688,29 +1681,6 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
             pass
         import gc
         gc.collect()
-
-        # Sample the night's stills NOW, while they are still on disk and the
-        # scoring product exists (the sampler falls back to the static platepar
-        # on recalibration-starved nights, like the scoring pass): the tree estimator
-        # fuses the instantaneous stills detections into its evidence (the
-        # 10 s maxpixel window alone under-reads thin fast cloud - measured
-        # on the A6 parity lab). The frames step later reuses this sidecar
-        # instead of re-sampling. Guarded - never blocks.
-        try:
-            import datetime as _dt
-            from Utils.GenerateTimelapse import listImageBlocksBefore
-            from Utils.StillsSampler import sampleStillsForNight, sidecarFileName
-            _night_name = os.path.basename(os.path.normpath(dir_path))
-            if not os.path.isfile(os.path.join(dir_path,
-                    sidecarFileName(_night_name))):
-                _fdir = os.path.join(config.data_dir, config.frame_dir)
-                if os.path.isdir(_fdir):
-                    _blocks = listImageBlocksBefore(
-                        _dt.datetime.utcnow() + _dt.timedelta(days=1), _fdir)
-                    if _blocks:
-                        sampleStillsForNight(config, _blocks, dir_path)
-        except Exception as e:
-            log.warning("Stills sampling at scoring time failed: {}".format(e))
 
         # The expected counts are calibrated per sky position, so no cap or deficit
         # correction applies - the clear-sky ratio is ~1 by construction at the fit epoch.
