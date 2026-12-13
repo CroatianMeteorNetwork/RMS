@@ -239,11 +239,18 @@ def readCALSTARS(file_path, file_name, chunk_frames=256, return_fps=False):
         # Read Nframes and FPS from the header. These set the chunk timing, reconstructed downstream as
         #   "FF header time + Nframes/(2*FPS)", so a wrong frame count or fps shifts the assigned star time.
         #   The FWHM of older files, without the line of its definition (see writeCALSTARS), is larger by
-        #   sqrt(2), and it is divided by sqrt(2) so all files give the same quantity
+        #   sqrt(2), and it is divided by sqrt(2) so all files give the same quantity. Files with a
+        #   "Version = N" header line, N of 2 or more, have the FWHM of a round star as well
         fwhm_factor = 1.0/math.sqrt(2)
         for line in all_lines[:body_start]:
             if line.startswith("FWHM"):
                 fwhm_factor = 1.0
+            if line.startswith("Version"):
+                try:
+                    if int(line.split('=')[-1]) >= 2:
+                        fwhm_factor = 1.0
+                except (ValueError, IndexError):
+                    pass
             if "Nframes" in line:
                 try:
                     chunk_frames = int(line.split('=')[-1])
