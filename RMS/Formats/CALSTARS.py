@@ -22,9 +22,17 @@ import os
 # CALSTARS format version, written into the file header as "Version = N".
 # - Files without a Version line (implicit version 1) carry FWHM values inflated by sqrt(2):
 #   they were computed as 2.355*sqrt(sigma_x^2 + sigma_y^2), the quadrature sum of the two
-#   axis sigmas instead of their RMS mean.
-# - Version 2: the FWHM column is the standard Gaussian FWHM (2.355*sigma for a circular
-#   star). readCALSTARS() normalizes version 1 files to this convention on read.
+#   axis sigmas instead of their RMS mean. Their SNR is the one of the CCD equation, and
+#   IntensSum, Ampltd and BgLvl are truncated to integers.
+# - Version 2:
+#   - FWHM is the standard Gaussian FWHM (2.355*sigma for a circular star). readCALSTARS()
+#     normalizes version 1 files to this convention on read.
+#   - SNR is the intensity over the noise measured on the background around the star.
+#   - IntensSum, Ampltd and BgLvl are rounded to the nearest integer.
+#   - IResid, after NSatPx, is the part of the intensity IntensSum leaves out, in 1/256
+#     (the first version 2 files do not have the column).
+# - Files without a Version line but with a "FWHM = ..." header line, which gives the
+#   definition of the column, have the standard FWHM too; the rest is as in version 1.
 CALSTARS_VERSION = 2
 
 
@@ -160,24 +168,46 @@ def readCALSTARS(file_path, file_name, chunk_frames=256):
         # sqrt(2), normalized below)
         version = 1
 
+        # The header fields follow the title, which is between the first two separator lines, and
+        # end at the next separator. Their number depends on the optional lines, so the end is
+        # found by that separator instead of by a fixed number of lines
+        all_lines = star_file.readlines()
+        separators = [i for i, line in enumerate(all_lines) if ("===" in line) or ("###" in line)]
+        body_start = separators[2] if len(separators) > 2 else len(all_lines)
+
+        # A header line with the definition of the FWHM column marks the standard FWHM in files
+        # without a Version line
+        fwhm_standard = False
+        for line in all_lines[:body_start]:
+
+            # Read the number of frames if given (Nframes = ...)
+            if line.startswith("Nframes"):
+                try:
+                    chunk_frames = int(line.split('=')[-1])
+                except ValueError:
+                    pass
+
+            # Read the format version if given (Version = ...)
+            elif line.startswith("Version"):
+                try:
+                    version = int(line.split('=')[-1])
+                except ValueError:
+                    pass
+
+            elif line.startswith("FWHM"):
+                fwhm_standard = True
+
+        if version >= 2:
+            fwhm_standard = True
+
         ff_name = ''
         star_data = []
         skip_lines = 0
-        for line in star_file.readlines()[11:]:
+        for line in all_lines[body_start:]:
 
             # Skip lines if necessary
             if skip_lines > 0:
                 skip_lines -= 1
-                continue
-
-            # Read the number of frames if given (Nframes = ...)
-            if "Nframes" in line:
-                chunk_frames = int(line.split('=')[-1])
-                continue
-
-            # Read the format version if given (Version = ...)
-            if "Version" in line:
-                version = int(line.split('=')[-1])
                 continue
 
             # Check for end of star entry
@@ -223,7 +253,7 @@ def readCALSTARS(file_path, file_name, chunk_frames=256):
 
                 # Normalize version 1 FWHM values (quadrature sum of axis sigmas) to the
                 # standard convention, leaving the -1.0 "not available" sentinel untouched
-                if (version < 2) and (fwhm > 0):
+                if (not fwhm_standard) and (fwhm > 0):
                     fwhm = fwhm/math.sqrt(2)
 
             else:
