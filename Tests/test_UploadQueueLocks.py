@@ -159,3 +159,40 @@ def test_urgent_upload_proceeds_after_orphaned_lock(tmp_path, manager, monkeypat
     assert manager.getUrgentFileList() == []
     assert not manager.urgent_pending.is_set()
     assert not os.path.exists(manager.urgent_queue_file_path)
+
+
+@fork_only
+def test_add_files_does_not_wedge_on_orphaned_file_queue_lock(tmp_path, manager):
+    """ A process killed while holding the file queue lock (e.g. during the last queue read of an upload run)
+        no longer blocks addFiles() forever: the file is queued and saved in the upload queue file.
+    """
+
+    night = makeFile(str(tmp_path / "ArchivedFiles" / "night.tar.bz2"))
+
+    killWhileHolding(manager.file_queue_lock)
+
+    t_beg = time.monotonic()
+    manager.addFiles([night])
+    assert time.monotonic() - t_beg < TEST_LOCK_TIMEOUT_S + 5
+
+    assert manager.getFileList() == [night]
+    assert readLines(manager.upload_queue_file_path) == [night]
+
+
+@fork_only
+def test_add_urgent_files_does_not_wedge_on_both_orphaned_locks(tmp_path, manager):
+    """ addUrgentFiles() also reads the regular queue, so it must return in a bounded time when the holder
+        died with both queue locks taken.
+    """
+
+    tar1 = makeFile(str(tmp_path / "FrameRequests" / "outbox" / "w1.tar"))
+
+    killWhileHolding(manager.file_queue_lock)
+    killWhileHolding(manager.urgent_queue_lock)
+
+    t_beg = time.monotonic()
+    manager.addUrgentFiles([tar1])
+    assert time.monotonic() - t_beg < 2*TEST_LOCK_TIMEOUT_S + 5
+
+    assert manager.getUrgentFileList() == [tar1]
+    assert readLines(manager.urgent_queue_file_path) == [tar1]

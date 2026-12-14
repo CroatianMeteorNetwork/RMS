@@ -903,7 +903,11 @@ class UploadManager(multiprocessing.Process):
         # These will be defined in .run()
         self._mgr = Manager()
         self.file_queue      = self._mgr.Queue()
-        self.file_queue_lock = self._mgr.Lock()
+
+        # The file queue lock is BOUNDED for the same reason as the urgent queue lock below: the upload process
+        #   takes it for up to 1 s at the end of every upload run (the last queue read), and if it is killed
+        #   then, a Manager lock stays taken and addFiles() and addUrgentFiles() in the parent block forever
+        self.file_queue_lock = BoundedLock('upload file_queue', timeout=QUEUE_LOCK_TIMEOUT_S)
 
         # Separate queue for time-critical uploads (e.g. frame requests) that bypass upload_delay.
         #   urgent_in_flight tracks items currently drained by uploadUrgentData() so concurrent
@@ -990,9 +994,11 @@ class UploadManager(multiprocessing.Process):
         Required under the 'forkserver'/'spawn' start methods (the default on Linux from
         Python 3.14), where .start() pickles self and sends it to the child. The SyncManager
         instance (self._mgr) is not picklable and is not needed in the child - the parent
-        keeps it alive, and the Queue/Lock proxies it created (self.file_queue,
-        self.file_queue_lock) are picklable and reconnect on the child side. Under 'fork' no
-        pickling occurs, so this is never called and behavior is unchanged.
+        keeps it alive, and the Queue/list proxies it created (self.file_queue,
+        self.urgent_queue, self.urgent_in_flight) are picklable and reconnect on the child side.
+        The bounded queue locks go to the child when it starts, like the other multiprocessing
+        primitives. Under 'fork' no pickling occurs, so this is never called and behavior is
+        unchanged.
         """
         state = self.__dict__.copy()
         state['_mgr'] = None
