@@ -196,3 +196,18 @@ def test_add_urgent_files_does_not_wedge_on_both_orphaned_locks(tmp_path, manage
 
     assert manager.getUrgentFileList() == [tar1]
     assert readLines(manager.urgent_queue_file_path) == [tar1]
+
+
+def test_new_files_saved_when_queue_snapshot_misses_them(tmp_path, manager, monkeypatch):
+    """ Files queued by addFiles() are saved in the upload queue file even if the queue snapshot taken for the
+        save misses them, as one taken without the lock can while another thread has the queue drained.
+    """
+
+    night = makeFile(str(tmp_path / "ArchivedFiles" / "night.tar.bz2"))
+
+    # Every snapshot sees the queue drained by another thread
+    monkeypatch.setattr(manager, "getFileList", lambda: [])
+
+    manager.addFiles([night])
+
+    assert readLines(manager.upload_queue_file_path) == [night]

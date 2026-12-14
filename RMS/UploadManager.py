@@ -1093,10 +1093,12 @@ class UploadManager(multiprocessing.Process):
 
         time.sleep(0.1)
 
-        # Save only if new files were added
+        # Save only if new files were added. The new files are named explicitly, so they are saved even if the
+        #   queue snapshot misses them (a snapshot taken without the bounded lock, after its holder died, can
+        #   run while another thread has the queue drained)
         if new_files:
 
-            self.saveQueue(overwrite=False)
+            self.saveQueue(overwrite=False, extra_files=new_files)
 
             if wake:
                 # Make sure the data gets uploaded right away
@@ -1528,16 +1530,20 @@ class UploadManager(multiprocessing.Process):
 
 
 
-    def saveQueue(self, overwrite=False):
+    def saveQueue(self, overwrite=False, extra_files=None):
         """ Save the list of file to upload to disk, for bookkeeping in case of a power failure. 
     
         Keyword arguments:
             overwrite: [bool] If True, the holding file will be overwritten. Otherwise (default), the entries
                 that are not in the file will be added at the end of the file.
+            extra_files: [list] Files which are saved even if they are missing from the queue snapshot (e.g.
+                files just queued by the caller). None by default.
         """
 
-        # Convert the queue to a list
+        # Convert the queue to a list, and add the files which must be saved even if the snapshot missed them
         file_list = self.getFileList()
+        if extra_files:
+            file_list += [f for f in extra_files if f not in file_list]
 
         # Make the data directory if it doesn't exist
         mkdirP(self.config.data_dir)
