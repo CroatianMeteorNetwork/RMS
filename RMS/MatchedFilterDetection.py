@@ -83,7 +83,7 @@ from RMS.Routines.DynamicFTPCompressionCy import sampleMedianMAD
 from RMS.Routines.SkyQuality import CalibrationError, SkyQualityMap, SkyReference, chunkFirstFrames
 from RMS.Routines.MatchedFilterKernels import (DeviceFrames, VelocityStacker, fitMovingPSF, forcedTrackSignal,
                                                streakAperture, CUDA_AVAILABLE)
-from RMS.Detection import getPolarLine, removeDuplicateDetections, joinContinuousDetections
+from RMS.Detection import getPolarLine, removeDuplicateDetections, joinContinuousDetections, rollingShutterFPS
 
 
 log = getLogger("logger")
@@ -5417,11 +5417,15 @@ def correctRollingShutter(detections, img_handle, config):
     n_rows = img_handle.nrows*det_bin
     cropped = RollingShutterCorrection.croppedInput(img_handle.input_type)
 
+    # The frame rate of the correction: of the input, or of the camera when the frames have their own times (their
+    #   spacing is not a frame period of the camera, see rollingShutterFPS)
+    fps = rollingShutterFPS(img_handle, config)
+
     # Move the frame of every centroid by the time its row was read after the top row
     for det in detections:
         cent = det[2]
-        cent[:, 0] = RollingShutterCorrection.correctFrameTime(cent[:, 0], cent[:, 2], n_rows, config,
-                                                               fps=getattr(img_handle, 'fps', None), cropped=cropped)
+        cent[:, 0] = RollingShutterCorrection.correctFrameTime(cent[:, 0], cent[:, 2], n_rows, config, fps=fps,
+                                                               cropped=cropped)
 
     return detections
 

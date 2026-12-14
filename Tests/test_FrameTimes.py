@@ -1070,3 +1070,25 @@ def test_frame_interface_ftpdetectinfo_frames_have_the_frame_times(tmp_path):
                 captureTimes()[5] + datetime.timedelta(seconds=0.25/CAPTURE_FPS)]
     for fr, t in zip(picks[:, 1], expected):
         assert abs((t_ref + datetime.timedelta(seconds=fr/fps) - t).total_seconds()) < 1e-3
+
+
+def test_matched_filter_rolling_shutter_delay_on_a_timelapse(tmp_path):
+
+    # A matched filter centroid halfway down a frame of a timelapse, with a readout time of 40 ms: the delay of its
+    #   row is half the readout time, expressed in frames of the camera (the export of table-timed inputs, see
+    #   ftpCentroidFrames), not in frames of the 5 s spacing of the images
+    from RMS.MatchedFilterDetection import correctRollingShutter
+
+    config = makeConfig()
+    config.deinterlace_order = -1
+    config.rolling_shutter_readout = 0.04
+    handle = InputTypeVideo(writeTimelapse(tmp_path), config)
+
+    n_rows = handle.nrows*config.detection_binning_factor
+    centroids = np.array([[2.0, 10.0, n_rows/2.0]])
+    correctRollingShutter([[0.0, 0.0, centroids]], handle, config)
+
+    expected = RollingShutterCorrection.correctFrameTime(np.array([2.0]), np.array([n_rows/2.0]), n_rows, config,
+                                                         fps=config.fps, cropped=False)[0]
+    assert centroids[0, 0] == pytest.approx(expected)
+    assert (centroids[0, 0] - 2.0)/config.fps == pytest.approx(0.02, abs=1e-3)
