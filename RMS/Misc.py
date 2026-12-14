@@ -797,13 +797,17 @@ def randomCharacters(length):
 
 
 
-def checkListEquality(t1, t2):
+def checkListEquality(t1, t2, ignore_attrs=()):
     """ Given two lists or tuples, compare every element and make sure they are the same. This function takes care
         of comparing two objects attribute-wise.
     
     Arguments:
         t1: [tuple] First list or tuple.
         t2: [tuple] Second list or tuple.
+
+    Keyword arguments:
+        ignore_attrs: [tuple of str] Names of object attributes which are left out of the attribute-wise
+            comparison, i.e. objects differing only in these are considered the same. Empty by default.
 
     Return:
         [bool] True if equal, False otherwise.
@@ -827,7 +831,7 @@ def checkListEquality(t1, t2):
 
         # If they are tuples or lists, recursively check equality
         if (type(e1) is list) or (type(e1) is tuple):
-            if not checkListEquality(e1, e2):
+            if not checkListEquality(e1, e2, ignore_attrs=ignore_attrs):
                 return False
 
 
@@ -849,6 +853,10 @@ def checkListEquality(t1, t2):
 
                 # If they are instances of objects, compare their attributes
                 for key1 in e1.__dict__:
+
+                    # Skip the attributes which do not count
+                    if key1 in ignore_attrs:
+                        continue
 
                     # If the other dictionary doesn't have the same keys, it's obviously not the same dict
                     if key1 not in e2.__dict__:
@@ -879,13 +887,16 @@ def checkListEquality(t1, t2):
 
 
 
-def isListKeyInDict(lst, dct):
+def isListKeyInDict(lst, dct, ignore_attrs=()):
     """ Given the list or a tuple, check if it is a key in the dictionary. Difference instances of same 
         classes are handled as well.
 
     Arguments:
         lst: [list or tuple] Input list.
         dct: [dict] Dictionary to be checked.
+
+    Keyword arguments:
+        ignore_attrs: [tuple of str] Object attributes left out of the comparison, see checkListEquality.
 
     Return:
         (status, key): [bool, obj] True if list/tuple in dictionary, False otherwise. The key for value
@@ -896,7 +907,7 @@ def isListKeyInDict(lst, dct):
     for key in dct:
 
         # If the list was found, return True
-        if checkListEquality(lst, key):
+        if checkListEquality(lst, key, ignore_attrs=ignore_attrs):
             return True, key
 
 

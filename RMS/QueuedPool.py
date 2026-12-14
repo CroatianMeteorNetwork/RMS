@@ -246,6 +246,11 @@ class QueuedPool(object):
         self.bkup_file_extension = '.pickle'
         self.bkup_dict = {}
 
+        # Attributes of the objects among the inputs (the config) which do not count when a job is
+        #   looked up in the backup: they change how the work is run, not its result, so changing
+        #   them must not throw away the results already computed
+        self.bkup_key_ignore_attrs = ('num_cores',)
+
         # Load all previous backup files in the given directory, if any
         if self.bkup_dir is not None:
             self.loadBackupFiles()
@@ -351,7 +356,8 @@ class QueuedPool(object):
             bkup_inputs = listToTupleRecursive(bkup_obj.inputs)
 
             # Make sure the value-key pair does not exist
-            key_status, _ = isListKeyInDict(bkup_inputs, self.bkup_dict)
+            key_status, _ = isListKeyInDict(bkup_inputs, self.bkup_dict, \
+                ignore_attrs=self.bkup_key_ignore_attrs)
             if not key_status:
 
                 # Add the pair of inputs vs. outputs to the lookup dictionary
@@ -450,7 +456,8 @@ class QueuedPool(object):
             args_tpl = listToTupleRecursive(args)
 
             # Check if the key exists. Return the found key as object instances might differ
-            key_status, key = isListKeyInDict(args_tpl, self.bkup_dict)
+            key_status, key = isListKeyInDict(args_tpl, self.bkup_dict, \
+                ignore_attrs=self.bkup_key_ignore_attrs)
 
             if key_status:
 
