@@ -205,7 +205,7 @@ from RMS.RunExternalScript import runExternalScript
 from RMS.FrameRequests import startFrameRequests, stopFrameRequests, finishFrameRequests, \
     captureStoppedFrameRequests, flushEndedWindows, keepFramesFrom, frameRequestsActive, \
     frameRequestsUploadEnabled
-from RMS.UploadManager import UploadManager
+from RMS.UploadManager import SupervisedUploadManager
 from RMS.EventMonitor import EventMonitor
 from RMS.DownloadMask import downloadNewMask
 from RMS.Formats.ObservationSummary import startObservationSummaryReport
@@ -2185,7 +2185,8 @@ if __name__ == "__main__":
                 log.info('Starting the upload manager...')
             else:
                 log.info('Starting the upload manager for frame requests...')
-            upload_manager = UploadManager(config)
+            # The upload manager is restarted if its process dies
+            upload_manager = SupervisedUploadManager(config)
             upload_manager.start()
 
 
@@ -2234,7 +2235,8 @@ if __name__ == "__main__":
             log.info('Starting the upload manager...')
         else:
             log.info('Starting the upload manager for frame requests...')
-        upload_manager = UploadManager(config)
+        # The upload manager is restarted if its process dies
+        upload_manager = SupervisedUploadManager(config)
         upload_manager.start()
 
     eventmonitor = None

@@ -70,6 +70,19 @@ URGENT_AUTH_MAX_COOLDOWN_S = 7200.0
 #   this leaves ample room for a slow SD card. A longer wait means that the holder died with the lock taken
 QUEUE_LOCK_TIMEOUT_S = 10.0
 
+# Restarts of an upload manager process which died (SupervisedUploadManager): at most UPLOAD_RESTART_MAX
+#   restarts within a rolling window of UPLOAD_RESTART_WINDOW_S, each after a wait which starts at
+#   UPLOAD_RESTART_BACKOFF_S and doubles with every restart in the window. The process is checked every
+#   UPLOAD_WATCHDOG_INTERVAL_S
+UPLOAD_RESTART_MAX = 3
+UPLOAD_RESTART_WINDOW_S = 3600.0
+UPLOAD_RESTART_BACKOFF_S = 30.0
+UPLOAD_WATCHDOG_INTERVAL_S = 10.0
+
+# Longest wait (s) of a call which queues files for the end of an upload manager restart. A restart reads the
+#   queue of the dead process (bounded by QUEUE_LOCK_TIMEOUT_S per lock) and starts a new process
+UPLOAD_RESTART_LOCK_TIMEOUT_S = 60.0
+
 # Fingerprints of local files, keyed by the path, size and modification time of the file
 _FINGERPRINT_CACHE = {}
 
@@ -1769,6 +1782,290 @@ class UploadManager(multiprocessing.Process):
             self.uploadData()
 
             time.sleep(0.1)
+
+
+
+class SupervisedUploadManager(object):
+    """ An upload manager whose process is started again if it dies (killed by the OOM killer, a crash), so the
+        uploads do not stop until RMS is restarted. If it keeps dying (more than max_restarts times within
+        restart_window), it is not restarted again and an error is logged; the queued files stay in the queue
+        files on disk and are uploaded after the next start of RMS.
+
+    It is used like UploadManager: start(), stop(), is_alive(), addFiles(), addUrgentFiles() and
+    delayNextUpload(). All other attributes are those of the upload manager which currently runs. A stop()
+    is never taken for a death.
+    """
+
+    def __init__(self, config, max_restarts=UPLOAD_RESTART_MAX, restart_window=UPLOAD_RESTART_WINDOW_S,
+            backoff=UPLOAD_RESTART_BACKOFF_S, check_interval=UPLOAD_WATCHDOG_INTERVAL_S):
+        """
+        Arguments:
+            config: [Config] Configuration.
+
+        Keyword arguments:
+            max_restarts: [int] Most restarts within restart_window. UPLOAD_RESTART_MAX by default.
+            restart_window: [float] Length of the rolling window of the restart count (s).
+                UPLOAD_RESTART_WINDOW_S by default.
+            backoff: [float] Wait before the first restart in the window (s), doubled with every further
+                restart in the window. UPLOAD_RESTART_BACKOFF_S by default.
+            check_interval: [float] Time between the checks of the upload manager process (s).
+                UPLOAD_WATCHDOG_INTERVAL_S by default.
+        """
+
+        self.config = config
+        self.max_restarts = max_restarts
+        self.restart_window = restart_window
+        self.backoff = backoff
+        self.check_interval = check_interval
+
+        # The upload manager which does the uploads, replaced by a new one when its process dies
+        self.manager = UploadManager(config)
+
+        # Times of the restarts (monotonic, s), to count the restarts within the rolling window
+        self.restart_times = []
+
+        # Set when the restarts were given up after too many deaths
+        self.gave_up = False
+
+        # Serialises the swap of the upload manager with the calls which queue files, so no file goes to the
+        #   dead upload manager after its queue was carried over to the new one
+        self._lock = threading.Lock()
+
+        # Set when stop() begins (no restarts from then on) and when the upload manager has stopped (the
+        #   watchdog thread ends)
+        self._stopping = threading.Event()
+        self._stopped = threading.Event()
+
+        self._started = False
+        self._watchdog = None
+
+
+    def __getattr__(self, name):
+        """ Return the attributes which are not set here (e.g. upload_in_progress) from the running upload
+            manager.
+        """
+
+        # The upload manager itself is looked up here only before __init__ has set it
+        if name == 'manager':
+            raise AttributeError(name)
+
+        return getattr(self.manager, name)
+
+
+    def start(self):
+        """ Start the upload manager and the watchdog thread which restarts it if it dies. """
+
+        self.manager.start()
+        self._started = True
+
+        self._watchdog = threading.Thread(target=self._watch, name='rms-upload-watchdog')
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+
+    def is_alive(self):
+        """ True from start() until stop(), also while a dead upload manager waits for its restart or after the
+            restarts were given up, so the callers always call stop(), which releases the resources of the
+            upload manager.
+        """
+
+        return self._started and (not self._stopping.is_set())
+
+
+    def stop(self, timeout=5*60):
+        """ Stop the upload manager. It is not restarted after this.
+
+        Keyword arguments:
+            timeout: [float] Longest wait for the upload manager to stop on its own (s), see UploadManager.stop().
+        """
+
+        # Stop the restarts first, so the upload manager stopped below is not taken for dead and restarted
+        self._stopping.set()
+
+        # Wait for a restart in progress, so the upload manager which it starts is the one which is stopped
+        acquired = self._acquireLock()
+        manager = self.manager
+        if acquired:
+            self._lock.release()
+
+        try:
+            manager.stop(timeout=timeout)
+
+        finally:
+
+            # End the watchdog thread only after the upload manager has stopped (see _watch())
+            self._stopped.set()
+            if self._watchdog is not None:
+                self._watchdog.join(10)
+
+
+    def addFiles(self, file_list):
+        """ Add files to the regular upload queue (see UploadManager.addFiles()). """
+
+        self._callLocked('addFiles', file_list)
+
+
+    def addUrgentFiles(self, file_list):
+        """ Add files to the urgent upload queue (see UploadManager.addUrgentFiles()). """
+
+        self._callLocked('addUrgentFiles', file_list)
+
+
+    def delayNextUpload(self, delay=0):
+        """ Delay the next regular upload (see UploadManager.delayNextUpload()). """
+
+        self._callLocked('delayNextUpload', delay=delay)
+
+
+    def _acquireLock(self):
+        """ Wait for a restart in progress to finish, at most UPLOAD_RESTART_LOCK_TIMEOUT_S.
+
+        Return:
+            [bool] True if the lock was acquired (the caller releases it), False if the wait timed out.
+        """
+
+        acquired = self._lock.acquire(timeout=UPLOAD_RESTART_LOCK_TIMEOUT_S)
+        if not acquired:
+            log.warning("The upload manager restart did not finish within {:.0f} s, going on without "
+                "waiting for it".format(UPLOAD_RESTART_LOCK_TIMEOUT_S))
+
+        return acquired
+
+
+    def _callLocked(self, method_name, *args, **kwargs):
+        """ Call a method of the running upload manager, after a restart in progress has finished. """
+
+        acquired = self._acquireLock()
+        try:
+            return getattr(self.manager, method_name)(*args, **kwargs)
+
+        finally:
+            if acquired:
+                self._lock.release()
+
+
+    def _watch(self):
+        """ Watchdog thread: check the upload manager process and restart it if it died. """
+
+        # The thread runs until the upload manager has stopped, not only until stop() begins: under 'fork' the
+        #   death signal of an upload manager started by this thread fires when this thread ends (see
+        #   setParentDeathSignal), which would kill it in the middle of its stop
+        while not self._stopped.wait(self.check_interval):
+
+            # No restarts once the stop has begun
+            if self._stopping.is_set():
+                continue
+
+            # A failed check or restart is logged and tried again at the next check (the restarts stay capped)
+            try:
+                self._checkManager()
+            except Exception:
+                log.warning("The check of the upload manager failed", exc_info=True)
+
+
+    def _checkManager(self):
+        """ Restart the upload manager if its process died, unless it was restarted too often. """
+
+        manager = self.manager
+        if self.gave_up or manager.is_alive():
+            return
+
+        log.error("The upload manager process died (exit code {}).".format(manager.exitcode))
+
+        # Count the restarts within the rolling window
+        now = time.monotonic()
+        self.restart_times = [t for t in self.restart_times if (now - t) < self.restart_window]
+
+        # Give up after too many restarts. The dead process can not finish its upload, so it does not delay
+        #   a reboot
+        if len(self.restart_times) >= self.max_restarts:
+            self.gave_up = True
+            manager.upload_in_progress.clear()
+            log.error("The upload manager died {:d} times within {:.0f} min, it is not restarted again. "
+                "No files are uploaded until RMS is restarted; the queued files stay in the upload queue "
+                "file.".format(len(self.restart_times) + 1, self.restart_window/60))
+            return
+
+        # Wait before the restart, longer after every restart in the window (a stop ends the wait)
+        delay = self.backoff*2**len(self.restart_times)
+        log.info("Restarting the upload manager in {:.0f} s (restart {:d} of at most {:d} within {:.0f} "
+            "min)...".format(delay, len(self.restart_times) + 1, self.max_restarts, self.restart_window/60))
+        if self._stopping.wait(delay):
+            return
+
+        # Restart under the lock, so no file is queued with the dead upload manager meanwhile. The restart
+        #   counts even if it fails, so a restart which keeps failing is capped too
+        acquired = self._acquireLock()
+        try:
+            if self._stopping.is_set():
+                return
+
+            self.restart_times.append(time.monotonic())
+            self.manager = self._restart(manager)
+
+        finally:
+            if acquired:
+                self._lock.release()
+
+        log.info("The upload manager was restarted (PID {}).".format(self.manager.pid))
+
+        # A stop which did not wait for this restart to finish (see _acquireLock()) stopped the dead upload
+        #   manager, so the new one is stopped here
+        if self._stopping.is_set():
+            self.manager.stop()
+
+
+    def _restart(self, old):
+        """ Start a new upload manager in place of a dead one, with the files queued in the dead one.
+
+        Arguments:
+            old: [UploadManager] The upload manager whose process died.
+
+        Return:
+            [UploadManager] The new upload manager, started.
+        """
+
+        # The files queued in the memory of the dead upload manager. They are also in the queue files, which
+        #   the new upload manager loads when it starts, but a process killed while it rewrote a queue file can
+        #   leave it cut short
+        normal_files = []
+        urgent_files = []
+        try:
+            normal_files = old.getFileList()
+            urgent_files = list(old.urgent_in_flight) + old.getUrgentFileList()
+        except Exception:
+            log.warning("The queue of the dead upload manager could not be read, using the upload queue files",
+                exc_info=True)
+
+        new = UploadManager(self.config)
+
+        # Keep the upload delay and the cool-off of the urgent uploads (plain reads: the dead process can have
+        #   left their locks taken)
+        new.next_runtime.value = old.next_runtime.value
+        new.urgent_cooldown_until.value = old.urgent_cooldown_until.value
+        new.urgent_backoff_s.value = old.urgent_backoff_s.value
+
+        # Load the queue files first: queueing an urgent file rewrites the urgent queue file from the queue in
+        #   memory, which would drop the files found only on disk (e.g. drained from the urgent queue by the dead
+        #   process just before it died)
+        new.loadQueue()
+        new.loadUrgentQueue()
+
+        # Then queue the files of the dead upload manager which are missing on disk. Each file is queued once,
+        #   also when the new process loads the queue files again as it starts
+        if normal_files:
+            new._enqueueNormal(normal_files, wake=False)
+        if urgent_files:
+            new.addUrgentFiles(urgent_files)
+
+        new.start()
+
+        # Reap the dead process and shut down its queue server
+        old.join(1)
+        old._shutdownManager()
+
+        return new
+
 
 
 
