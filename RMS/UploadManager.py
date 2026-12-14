@@ -901,6 +901,59 @@ def formatSize(size_bytes):
     else:
         return "{:.2f} GB".format(size_bytes/(1024*1024*1024))
 
+
+def queueFilePaths(config):
+    """ Paths of the files which keep the upload queues on the disk.
+
+    Arguments:
+        config: [Config] Configuration.
+
+    Return:
+        (queue, urgent, urgent_fallback): [tuple] The regular queue, the urgent queue (with the urgent files being
+            uploaded), and the regular queue used instead of the first one when regular uploads are disabled.
+    """
+
+    base_queue_path = os.path.join(config.data_dir, getattr(config, 'upload_queue_file', 'FILES_TO_UPLOAD.inf'))
+
+    return base_queue_path, base_queue_path + '.urgent', base_queue_path + '.urgent_fallback'
+
+
+def queuedFiles(config):
+    """ Files still waiting to be uploaded, read from the queue files on the disk. A file stays in them until it
+        is uploaded: an urgent file which fails to upload is written into the regular queue before it leaves the
+        urgent one, and the regular queue file is rewritten only after a successful upload. The files are
+        therefore known even when the upload manager is not running or was restarted.
+
+    Arguments:
+        config: [Config] Configuration.
+
+    Return:
+        [set] Absolute paths of the queued files.
+
+    Raises:
+        OSError, ValueError: A queue file exists but cannot be read.
+    """
+
+    files = set()
+
+    for path in queueFilePaths(config):
+
+        # A missing queue file holds no files (the urgent queue file is removed when it is empty)
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+
+        except FileNotFoundError:
+            continue
+
+        # The queued paths, in the same form as the paths they are compared with
+        for file_name in lines:
+            if file_name:
+                files.add(os.path.abspath(os.path.expanduser(file_name)))
+
+    return files
+
+
 class UploadManager(multiprocessing.Process):
     def __init__(self, config):
         """ Uploads all processed data which has not yet been uploaded to the server. The files will be tried 
@@ -940,13 +993,12 @@ class UploadManager(multiprocessing.Process):
         #   (upload_enabled: false, UploadManager running only for frame requests), isolate the
         #   fallback queue file so stale _metadata/_imgdata entries in FILES_TO_UPLOAD.inf are never
         #   picked up and uploaded.
-        base_queue_path = os.path.join(self.config.data_dir, self.config.upload_queue_file)
-        self.urgent_fallback_queue_file_path = base_queue_path + '.urgent_fallback'
+        base_queue_path, self.urgent_queue_file_path, self.urgent_fallback_queue_file_path = \
+            queueFilePaths(self.config)
         if getattr(self.config, 'upload_enabled', True):
             self.upload_queue_file_path = base_queue_path
         else:
             self.upload_queue_file_path = self.urgent_fallback_queue_file_path
-        self.urgent_queue_file_path = base_queue_path + '.urgent'
 
         # Lock-free flag: stop() escalates to terminate(), which must not be able to
         # orphan an Event lock (see AtomicFlag)
