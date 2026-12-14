@@ -9,6 +9,7 @@ import multiprocessing
 import random
 import time
 import sys
+import threading
 
 from queue import Empty
 from multiprocessing import Manager
@@ -63,6 +64,11 @@ URGENT_COOLDOWN_JITTER_S = 60.0
 #   does not pummel sshd or trip fail2ban
 URGENT_AUTH_COOLDOWN_S = 3600.0
 URGENT_AUTH_MAX_COOLDOWN_S = 7200.0
+
+# Longest wait for an upload queue lock (s) before going on without it. The queue locks are held for at most
+#   about a second (a queue drain, a 1 s queue read, a small queue file rewrite), never during an upload, so
+#   this leaves ample room for a slow SD card. A longer wait means that the holder died with the lock taken
+QUEUE_LOCK_TIMEOUT_S = 10.0
 
 # Fingerprints of local files, keyed by the path, size and modification time of the file
 _FINGERPRINT_CACHE = {}
@@ -903,8 +909,15 @@ class UploadManager(multiprocessing.Process):
         #   urgent_in_flight tracks items currently drained by uploadUrgentData() so concurrent
         #   addUrgentFiles() writes never drop in-flight files from the crash-recovery file.
         self.urgent_queue      = self._mgr.Queue()
-        self.urgent_queue_lock = self._mgr.Lock()
         self.urgent_in_flight  = self._mgr.list()
+
+        # The urgent queue lock is BOUNDED: it is taken by the parent (frame requests) and by this process,
+        #   which stop() can terminate() and the OOM killer can SIGKILL while it holds the lock. A Manager
+        #   lock is never released when its holder dies, so every later addUrgentFiles() blocked forever, and
+        #   the frame request worker with it. The lock is held only while the queue is drained and the small
+        #   .urgent file is rewritten (never during an upload), so a wait of QUEUE_LOCK_TIMEOUT_S means
+        #   that its holder is gone
+        self.urgent_queue_lock = BoundedLock('upload urgent_queue', timeout=QUEUE_LOCK_TIMEOUT_S)
 
         # Construct the path to the queue backup file. When normal archive uploads are disabled
         #   (upload_enabled: false, UploadManager running only for frame requests), isolate the
@@ -1092,7 +1105,9 @@ class UploadManager(multiprocessing.Process):
 
 
     def _snapshotUrgentLocked(self):
-        """ Return a list snapshot of urgent_queue while caller holds urgent_queue_lock. """
+        """ Return a list snapshot of urgent_queue while caller holds urgent_queue_lock (or went on without
+            it after the bounded wait).
+        """
 
         items = []
         while True:
@@ -1131,7 +1146,9 @@ class UploadManager(multiprocessing.Process):
                 pass
             return
 
-        tmp_path = self.urgent_queue_file_path + '.tmp'
+        # The temporary file is unique to the process and thread: two writers which went on without the
+        #   bounded lock must not write into one temporary file, and each os.replace() stays atomic
+        tmp_path = '{:s}.{:d}.{:d}.tmp'.format(self.urgent_queue_file_path, os.getpid(), threading.get_ident())
         with open(tmp_path, 'w') as f:
             for file_name in items:
                 f.write(file_name + '\n')
