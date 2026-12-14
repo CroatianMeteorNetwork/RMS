@@ -1288,13 +1288,28 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
         log.info("Recalibrated platepar file not available!")
         log.info("Recalibrating...")
 
+        # Catalog depth of the recalibration: the stellar LM of the zero point model, or, on a camera
+        #   whose zero point the model cannot read (see zeroPointInModelUnits), the depth the meteor
+        #   recalibration uses (the model would cut the catalog to a handful of bright stars there,
+        #   and no frame would recalibrate)
+        if zeroPointInModelUnits(config):
+            recalibration_lim_mag = stellarLMModel(platepar.mag_lev)
+        else:
+            detected_intens = [np.array(star_data)[:, 2] for _, star_data in calstars_list if len(star_data)]
+            recalibration_lim_mag = StarCatalog.automaticCatalogLimMag(config, config.catalog_mag_limit + 1,
+                detected_lim_mag=StarCatalog.detectedStarsLimMag(
+                    np.concatenate(detected_intens) if detected_intens else [],
+                    platepar.mag_lev, platepar.mag_lev_stddev))
+            log.info("Zero point not in the units of the stellar LM model (gamma {:.2f}): recalibrating "
+                     "against the catalog to {:+.1f} mag".format(float(config.gamma), recalibration_lim_mag))
+
         # Recalibrate the platepar and store the recalibrated files to disk
         recalibrated_platepars = recalibrateSelectedFF(
             dir_path,
             recorded_files,
             calstars_data,
             config,
-            stellarLMModel(platepar.mag_lev),
+            recalibration_lim_mag,
             config.platepars_flux_recalibrated_name,
             ignore_distance_threshold=True,
             ignore_max_stars=True,
@@ -1331,7 +1346,11 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
     # this by +1.9 mag and flag clear nights cloudy). The per-camera empirical LM
     # correction downstream absorbs residuals; the real repair belongs to the planned
     # scalar-path depth alignment.
-    star_det_mag_corr = -1.2
+    star_det_mag_corr = STAR_DET_MAG_CORR
+
+    # What the zero point model's LM is off by on a camera whose zero point is not in its units
+    #   (0 on every other camera)
+    zp_lm_offset = zeroPointLMOffset(config, recalibrated_platepars)
 
     # Compute the limiting magnitude of the star detector
     # None marks frames the prediction must skip: failed recalibrations AND frames
@@ -1340,7 +1359,7 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
     recorded_files_set = set(recorded_files)
     ff_limiting_magnitude = {
         ff_file: (
-            stellarLMModel(recalibrated_platepars[ff_file].mag_lev) + star_det_mag_corr
+            stellarLMModel(recalibrated_platepars[ff_file].mag_lev) + zp_lm_offset + star_det_mag_corr
             if (ff_file in recorded_files_set
                 and recalibrated_platepars[ff_file].auto_recalibrated)
             else None
@@ -3053,6 +3072,82 @@ def stellarLMModel(p0):
     return lm_s
 
 
+# Depth of the star detector relative to the stellar limiting magnitude, pinned to the historical
+#   network reference (intensity_threshold 18, empirically -1.2 mag)
+STAR_DET_MAG_CORR = -1.2
+
+
+def zeroPointInModelUnits(config):
+    """ Whether the station's photometric zero point is in the units stellarLMModel was derived in:
+        sums of the camera's codes, taken as linear light (gamma 1.0).
+
+    A camera with another response (a gamma other than 1.0, or its own decode table) has its codes
+    decoded to linear light before any star is measured, so its zero point is on another scale: the
+    same sky, to the same depth, reads magnitudes lower (a gamma 0.5 camera reaching +6.2 mag has a
+    zero point near 6.6, where a gamma 1.0 camera of that depth has 10.7), and by an amount that
+    moves with the sky level. The model then places the limiting magnitude magnitudes too bright.
+
+    Arguments:
+        config: [Config]
+
+    Return:
+        [bool]
+    """
+
+    return (getattr(config, 'response', None) is None) and (float(config.gamma) == 1.0)
+
+
+def zeroPointLMOffset(config, *recalibrated_platepars_dicts):
+    """ What is added to stellarLMModel(mag_lev) on a camera whose zero point is not in the model's
+        units (see zeroPointInModelUnits), so that the model reads the depth the night's frames
+        reach. 0 on every other camera: nothing changes there.
+
+    The depth of a frame is measured the way measureNightMatchedDepth does it (90th percentile of
+    the catalog magnitudes of its matched stars): that is the depth of the star detector, which is
+    STAR_DET_MAG_CORR from the stellar limiting magnitude. The offset is the night's median of the
+    difference between that and the model, so the model keeps following the zero point from frame
+    to frame (transparency), and only its level comes from the measurement. A cloud lowers the
+    zero point and the depth together, which leaves the difference nearly as it was.
+
+    Arguments:
+        config: [Config]
+        recalibrated_platepars_dicts: [dict] ff_name -> recalibrated Platepar, one or more: the
+            first one that has LM_DEPTH_MIN_FRAMES well-matched frames is used.
+
+    Return:
+        [float] Offset in magnitudes. 0 if the zero point is in the model's units, or if no
+            dictionary has enough well-matched frames (the model is then left as it is, and says
+            so in the log).
+    """
+
+    if zeroPointInModelUnits(config):
+        return 0.0
+
+    for recalibrated_platepars in recalibrated_platepars_dicts:
+
+        differences = []
+        for pp in (recalibrated_platepars or {}).values():
+
+            star_list = getattr(pp, "star_list", None)
+            mag_lev = getattr(pp, "mag_lev", None)
+
+            if (not getattr(pp, "auto_recalibrated", False)) or (not star_list) \
+                or (len(star_list) < LM_DEPTH_MIN_STARS) or (mag_lev is None) or (not np.isfinite(mag_lev)):
+                continue
+
+            detector_depth = float(np.percentile([entry[6] for entry in star_list], 90))
+            differences.append(detector_depth - STAR_DET_MAG_CORR - stellarLMModel(mag_lev))
+
+        if len(differences) >= LM_DEPTH_MIN_FRAMES:
+            return float(np.median(differences))
+
+    log.warning("Zero point not in the units of the stellar LM model (gamma {:.2f}) and too few "
+                "well-matched frames to measure the depth instead: the model LM is used as it is, "
+                "and is probably magnitudes off".format(float(config.gamma)))
+
+    return 0.0
+
+
 def computeFluxCorrectionsOnBins(
     bin_meteor_information,
     bin_intervals,
@@ -3092,6 +3187,10 @@ def computeFluxCorrectionsOnBins(
             zero-point LM model alone. None by default.
 
     """
+
+    # What the zero point model's LM is off by on a camera whose zero point is not in its units
+    #   (0 on every other camera)
+    zp_lm_offset = zeroPointLMOffset(config, recalibrated_flux_platepars, recalibrated_platepars)
 
     # Track values used for flux
     sol_data = []
@@ -3416,7 +3515,7 @@ def computeFluxCorrectionsOnBins(
             if sensitivity_map is not None:
                 lm_s = sensitivity_map.binStellarLM(mag_lev_bin, platepar, stellarLMModel)
             else:
-                lm_s = stellarLMModel(mag_lev_bin)
+                lm_s = stellarLMModel(mag_lev_bin) + zp_lm_offset
 
             # Add a loss due to minimum number of frames used
             lm_s += frame_min_loss
@@ -4304,7 +4403,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         # Compute the average limiting magnitude to which all flux will be normalized
 
         # Compute the theoretical stellar limiting magnitude using an empirical model (nightly average)
-        lm_s_nightly_mean = stellarLMModel(mag_lev_nightly_mean)
+        lm_s_nightly_mean = stellarLMModel(mag_lev_nightly_mean) + zeroPointLMOffset(config,
+            recalibrated_flux_platepars, recalibrated_platepars)
 
         # A meteor needs to be visible on at least 4 frames, thus it needs to have at least 4x the mass to produce
         #   that amount of light. 1 magnitude difference scales as -0.4 of log of mass, thus:
