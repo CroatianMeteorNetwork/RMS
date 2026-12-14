@@ -1854,13 +1854,16 @@ class SupervisedUploadManager(object):
     is never taken for a death.
     """
 
-    def __init__(self, config, max_restarts=UPLOAD_RESTART_MAX, restart_window=UPLOAD_RESTART_WINDOW_S,
-            backoff=UPLOAD_RESTART_BACKOFF_S, check_interval=UPLOAD_WATCHDOG_INTERVAL_S):
+    def __init__(self, config, watch_parent=False, max_restarts=UPLOAD_RESTART_MAX,
+            restart_window=UPLOAD_RESTART_WINDOW_S, backoff=UPLOAD_RESTART_BACKOFF_S,
+            check_interval=UPLOAD_WATCHDOG_INTERVAL_S):
         """
         Arguments:
             config: [Config] Configuration.
 
         Keyword arguments:
+            watch_parent: [bool] Every upload manager, also a restarted one, stops after the upload in progress
+                when the process which created this object is gone (see UploadManager). False by default.
             max_restarts: [int] Most restarts within restart_window. UPLOAD_RESTART_MAX by default.
             restart_window: [float] Length of the rolling window of the restart count (s).
                 UPLOAD_RESTART_WINDOW_S by default.
@@ -1871,13 +1874,14 @@ class SupervisedUploadManager(object):
         """
 
         self.config = config
+        self.watch_parent = watch_parent
         self.max_restarts = max_restarts
         self.restart_window = restart_window
         self.backoff = backoff
         self.check_interval = check_interval
 
         # The upload manager which does the uploads, replaced by a new one when its process dies
-        self.manager = UploadManager(config)
+        self.manager = UploadManager(config, watch_parent=watch_parent)
 
         # Times of the restarts (monotonic, s), to count the restarts within the rolling window
         self.restart_times = []
@@ -2095,7 +2099,9 @@ class SupervisedUploadManager(object):
             log.warning("The queue of the dead upload manager could not be read, using the upload queue files",
                 exc_info=True)
 
-        new = UploadManager(self.config)
+        # The new upload manager watches the same parent: it is created in this process (by the watchdog
+        #   thread), so it records the same parent PID as the first one
+        new = UploadManager(self.config, watch_parent=self.watch_parent)
 
         # Keep the upload delay and the cool-off of the urgent uploads (plain reads: the dead process can have
         #   left their locks taken)
