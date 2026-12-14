@@ -1044,3 +1044,51 @@ def test_table_timed_inputs_take_the_table_export():
     # With a table, the rolling shutter offsets are fractions of a camera frame, not of the image spacing
     assert rollingShutterFPS(accurate_table, config) == 25.0
     assert rollingShutterFPS(accurate, config) == 0.2
+
+
+def test_frame_interface_ftpdetectinfo_frames_have_the_frame_times(tmp_path):
+
+    # A detection on a timelapse saved by saveResultsFrameInterface: the FTPdetectinfo file gives back the times of
+    #   the frames plus the fractional part of a frame period of the camera, not of the 5 s spacing of the images
+    from RMS.DetectStarsAndMeteors import saveResultsFrameInterface
+    from RMS.Formats.FTPdetectinfo import readFTPdetectinfo
+
+    config = makeConfig()
+    handle = InputTypeVideo(writeTimelapse(tmp_path), config)
+    centroids = np.array([[1.0, 10.0, 10.0, 100.0, 5.0, 10.0, 0], [2.5, 11.0, 11.0, 100.0, 5.0, 10.0, 0],
+                          [5.25, 12.0, 12.0, 100.0, 5.0, 10.0, 0]])
+
+    out_dir = str(tmp_path/"out")
+    os.makedirs(out_dir)
+    _, _, ftp_name = saveResultsFrameInterface([], [(0.0, 0.0, centroids)], handle, config, output_dir=out_dir)
+
+    meteor = readFTPdetectinfo(out_dir, ftp_name)[0]
+    ff_name, fps, picks = meteor[0], meteor[4], np.array(meteor[11])
+    t_ref = FFfile.filenameToDatetime(ff_name)
+
+    expected = [captureTimes()[1], captureTimes()[2] + datetime.timedelta(seconds=0.5/CAPTURE_FPS),
+                captureTimes()[5] + datetime.timedelta(seconds=0.25/CAPTURE_FPS)]
+    for fr, t in zip(picks[:, 1], expected):
+        assert abs((t_ref + datetime.timedelta(seconds=fr/fps) - t).total_seconds()) < 1e-3
+
+
+def test_matched_filter_rolling_shutter_delay_on_a_timelapse(tmp_path):
+
+    # A matched filter centroid halfway down a frame of a timelapse, with a readout time of 40 ms: the delay of its
+    #   row is half the readout time, expressed in frames of the camera (the export of table-timed inputs, see
+    #   ftpCentroidFrames), not in frames of the 5 s spacing of the images
+    from RMS.MatchedFilterDetection import correctRollingShutter
+
+    config = makeConfig()
+    config.deinterlace_order = -1
+    config.rolling_shutter_readout = 0.04
+    handle = InputTypeVideo(writeTimelapse(tmp_path), config)
+
+    n_rows = handle.nrows*config.detection_binning_factor
+    centroids = np.array([[2.0, 10.0, n_rows/2.0]])
+    correctRollingShutter([[0.0, 0.0, centroids]], handle, config)
+
+    expected = RollingShutterCorrection.correctFrameTime(np.array([2.0]), np.array([n_rows/2.0]), n_rows, config,
+                                                         fps=config.fps, cropped=False)[0]
+    assert centroids[0, 0] == pytest.approx(expected)
+    assert (centroids[0, 0] - 2.0)/config.fps == pytest.approx(0.02, abs=1e-3)

@@ -353,3 +353,35 @@ def test_first_frame_offset_is_used():
     meteor_list = [[ff_name, 1, 0, 0, [[184.0, 10, 20]]]]
 
     assert _closestChunk(meteor_list, [fps], chunk_names, 128, fps)[ff_name] == chunk_names[1]
+
+
+def test_chunk_sky_snr_on_the_gamma_scale_of_the_extraction(config):
+
+    # 8-bit frames with a larger configured bit depth and a gamma: the star extraction runs on a float copy, so its
+    #   gamma white point is that of the configured bit depth, and the S/N against the sky must be measured on the
+    #   same scale, as if the frames were given as floats
+    config.bit_depth = 16
+    config.gamma = 0.45
+
+    rng = np.random.default_rng(1)
+    img = rng.normal(20.0, 2.0, (256, 256))
+    yy, xx = np.mgrid[0:256, 0:256]
+    for x0, y0 in [(60, 70), (180, 90), (120, 190), (200, 200), (40, 200)]:
+        img += 120.0*np.exp(-((xx - x0)**2 + (yy - y0)**2)/(2*1.5**2))
+    img = np.clip(np.round(img), 0, 255).astype(np.uint8)
+
+    settings = {
+        'max_global_intensity': config.max_global_intensity, 'border': config.border,
+        'neighborhood_size': config.neighborhood_size, 'intensity_threshold': config.intensity_threshold,
+        'segment_radius': config.segment_radius, 'roundness_threshold': config.roundness_threshold,
+        'max_feature_ratio': config.max_feature_ratio, 'debug': False,
+        'bin_factor': 1, 'intens_factor': 1, 'level_factor': 1, 'bit_depth': config.bit_depth,
+    }
+
+    status = es.chunkStars(img, config, settings)
+    assert status and len(status[0]) >= 3
+
+    snr_int, _ = es.chunkSkySNR(img, config, settings, status)
+    snr_float, _ = es.chunkSkySNR(img.astype(np.float32), config, settings, status)
+
+    assert np.allclose(snr_int, snr_float, rtol=1e-6)

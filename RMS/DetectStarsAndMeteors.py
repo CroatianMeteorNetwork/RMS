@@ -32,7 +32,7 @@ from RMS.Formats.FFfile import validFFName, constructFFName, filenameToDatetime
 from RMS.Formats.FrameInterface import detectInputType, detectInputTypeFile, checkIfVideoFile
 from RMS.ExtractStars import extractStarsFF, hasSkySNR, skySNRStarList
 from RMS.ExtractStarsFrameInterface import extractStarsFrameInterface
-from RMS.Detection import detectMeteors, subframePickTime
+from RMS.Detection import detectMeteors, subframePickTime, ftpCentroidFrames
 from RMS.DetectionTools import loadImageCalibration
 from RMS.QueuedPool import QueuedPool
 from RMS.Logger import LoggingManager, getLogger
@@ -232,15 +232,26 @@ def saveResultsFrameInterface(star_list, meteor_list, img_handle, config, chunk_
                     first_pick_time = img_handle.currentFrameTime(frame_no=int(centroids[0][0]), dt_obj=True)
                     ff_file_name = constructFFName(config.stationID, first_pick_time)
 
-                fps_meas = round(img_handle.fps, 2)
-                ref_time = filenameToDatetime(ff_file_name)
-
                 centroids = np.array(centroids, dtype=np.float64)
-                for entry in centroids:
-                    entry[0] = (subframePickTime(img_handle, entry[0], fps_meas) - ref_time).total_seconds()\
-                        *fps_meas
 
-                meteor_fps = fps_meas
+                # An input with a table of frame times (e.g. --frametimes, a timelapse): the frames are not
+                #   evenly spaced and the fractional part of a frame (rolling shutter) is a fraction of a frame
+                #   period of the camera, so the frame numbers are set from the table with the frame rate of the
+                #   camera (the frame rate in the header, see ftpCentroidFrames)
+                if getattr(img_handle, 'frame_time_table', None) is not None:
+                    centroids = ftpCentroidFrames(img_handle, centroids, ff_file_name, config.fps)
+
+                # Other inputs: the frame numbers are set from the real frame times with the measured frame rate
+                else:
+
+                    fps_meas = round(img_handle.fps, 2)
+                    ref_time = filenameToDatetime(ff_file_name)
+
+                    for entry in centroids:
+                        entry[0] = (subframePickTime(img_handle, entry[0], fps_meas) - ref_time).total_seconds()\
+                            *fps_meas
+
+                    meteor_fps = fps_meas
 
             meteor_counts[ff_file_name] = meteor_counts.get(ff_file_name, 0) + 1
             meteor_No = meteor_counts[ff_file_name]
