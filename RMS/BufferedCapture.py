@@ -44,7 +44,8 @@ from RMS.Misc import obfuscatePassword
 from RMS.Routines.GstreamerCapture import GstVideoFile, getStructureValue
 from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict
 from RMS.RawFrameSave import RawFrameSaver
-from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, runWithTimeout, AtomicFlag
+from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, runWithTimeout, AtomicFlag, \
+    setParentDeathSignal, exitIfParentGone, startParentWatch, RAW_FRAME_BLOCK, FRAME_DIR_FORMAT
 from RMS.Formats import FTfile, FTStruct
 from RMS.Logger import LoggingManager, getLogger, gstDebugLogger, getLoggingQueue, initChildProcess
 from RMS.CaptureModeSwitcher import switchCameraMode
@@ -113,8 +114,14 @@ def validVideoCrop(crop_str):
         crop_str: [str] The video_crop value from the config.
 
     Return:
-        [bool] True if the string is a well-formed videocrop spec, False otherwise.
+        [bool] True if the string is a well-formed videocrop spec, False otherwise. An empty or
+            whitespace-only string is rejected, as it would put a bare 'videocrop !' element in the
+            pipeline.
     """
+
+    # Reject a missing or empty crop (no tokens would leave the loop below with nothing to check)
+    if (crop_str is None) or (not crop_str.split()):
+        return False
 
     valid_keys = {"top", "bottom", "left", "right"}
     for token in crop_str.split():
@@ -194,7 +201,7 @@ class BufferedCapture(Process):
         if self.config.save_frames:
 
             # Frame saving block size - these many raw frames are written to buffer before saving to disk
-            self.num_raw_frames = 10
+            self.num_raw_frames = RAW_FRAME_BLOCK
 
             self.start_raw_time1 = Value('d', 0.0, lock=False)
             self.start_raw_time2 = Value('d', 0.0, lock=False)
@@ -296,6 +303,10 @@ class BufferedCapture(Process):
         except (ValueError, IndexError):
             return False
 
+        # PID of the logical parent, recorded here because __init__ runs in the parent. The capture stops when
+        #   the parent is gone (see run())
+        self.parent_pid = os.getpid()
+
 
     def startCapture(self, cameraID=0):
         """ Start capture using specified camera.
@@ -361,8 +372,13 @@ class BufferedCapture(Process):
             except Exception as e:
                 log.error("Error during termination: {}".format(e))
             
-            # Always join to reap zombie (returns instantly if already dead)
-            self.join()
+            # Reap the zombie (returns at once if it is already dead). Bounded: a capture process stuck in
+            #   uninterruptible (D-state) V4L2 or USB I/O survives even SIGKILL, and an unbounded join would
+            #   wedge the end-of-night stop on it, so the process is left behind instead
+            self.join(5)
+            if self.is_alive():
+                log.warning("Capture process {} still alive after SIGKILL (stuck in uninterruptible I/O?), "
+                    "leaving it without joining".format(self.pid))
             
             # Note: RTSP connections are cleaned up by releaseResources() in the child process
             
@@ -1001,7 +1017,7 @@ class BufferedCapture(Process):
             self.last_segment_savetime = time.time()
 
         segment_filename = segment_time.strftime("{}_%Y%m%d_%H%M%S_%f_video.mkv".format(self.config.stationID))
-        segment_subpath = os.path.join(self.config.data_dir, self.config.video_dir, segment_time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H"))
+        segment_subpath = os.path.join(self.config.data_dir, self.config.video_dir, segment_time.strftime(FRAME_DIR_FORMAT))
 
         # Create full path for the segment
         mkdirP(segment_subpath)
@@ -1847,8 +1863,10 @@ class BufferedCapture(Process):
             finally:
                 self.raw_frame_saver = None
 
-        # Clean up array resources
+        # Clean up array resources, the shape of the raw array too, so a RawFrameSaver can never be
+        #   made with the shape of the released arrays
         self.current_raw_frame_shape = None
+        self.raw_array_shape = None
         self.shared_raw_array = None
         
         # Safely delete shared memory arrays
@@ -1903,8 +1921,17 @@ class BufferedCapture(Process):
         """ Main process function - initializes all process-specific resources and runs capture loop.
         """
         try:
+            # Die with the parent: an orphaned capture would keep the camera streaming after StartCapture was
+            #   killed, next to the capture of the restarted instance
+            death_signal = setParentDeathSignal()
+
             # Re-establish logging and signal handling in the child (no-op under 'fork')
             initChildProcess(self.logging_queue, self.config)
+
+            # Exit if the parent died before the death signal was armed, and keep watching the parent
+            #   where the death signal does not see it (forkserver)
+            exitIfParentGone(self.parent_pid, 'BufferedCapture')
+            startParentWatch(self.parent_pid, 'BufferedCapture', self.exit, death_signal=death_signal)
 
             # Rebuild numpy views over the shared frame buffers in this process. Under
             # forkserver/spawn the views cannot be inherited, so build them here from the
@@ -2609,7 +2636,7 @@ class BufferedCapture(Process):
 
                 base_time = UTCFromTimestamp.utcfromtimestamp(first_frame_timestamp)
                 ft_filename = base_time.strftime("FT_{}_%Y%m%d_%H%M%S.bin".format(self.config.stationID))
-                ft_subpath = os.path.join(self.config.data_dir, self.config.times_dir, base_time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H"))
+                ft_subpath = os.path.join(self.config.data_dir, self.config.times_dir, base_time.strftime(FRAME_DIR_FORMAT))
 
                 mkdirP(ft_subpath)
                 FTfile.write(ft, ft_subpath, ft_filename)

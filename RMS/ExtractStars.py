@@ -44,6 +44,7 @@ from RMS.Logger import getLogger
 from RMS.Routines import MaskImage
 from RMS.Routines import Image
 from RMS.Routines.PSFFitCy import twoDGaussianResidual
+from RMS.Routines import SkyNoise
 from RMS.QueuedPool import QueuedPool
 from RMS.Misc import setMultiprocessingStartMethod
 
@@ -93,7 +94,8 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
         roundness_threshold: [float] Minimum ratio of 2D Gaussian sigma X and sigma Y to be taken as a stars
             (hot pixels are narrow, while stars are round).
         max_feature_ratio: [float] Maximum ratio between 2 sigma of the star and the image segment area.
-        bit_depth: [int] Bit depth of the image. 8 bits by default.
+        bit_depth: [int] Bit depth of the image. 8 bits by default. For integer images it is capped at the
+            size of the data type (see Image.effectiveBitDepth).
         debug: [bool] Log the number of threshold passers, candidates and fitted stars. False by default.
         show_candidates: [bool] Show the raw star candidates before PSF fitting and the successfully fitted
             stars afterwards. False by default.
@@ -120,6 +122,9 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     img_max = filters.maximum_filter(img_convolved, neighborhood_size)
     maxima = (img_convolved == img_max)
     img_min = filters.minimum_filter(img_convolved, neighborhood_size)
+
+    # Cap the bit depth at what the image data type can hold (e.g. 8-bit data with a larger config value)
+    bit_depth = Image.effectiveBitDepth(img, bit_depth)
 
     # Scale the detection threshold to the image's actual background noise rather than the
     # nominal container bit depth. The base thresholds are tuned for ~8-bit sky noise; for
@@ -280,7 +285,7 @@ def extractStarsAuto(img, mask=None,
     for intens_thresh in intens_thresh_list:
 
         if verbose:
-            print("Detecting stars with intensity threshold: ", intens_thresh)
+            print("Detecting stars with intensity threshold (8-bit reference): ", intens_thresh)
 
         status = extractStars(img, img_median=img_median, mask=mask, 
                                 max_star_candidates=max_star_candidates, segment_radius=segment_radius, 
@@ -343,6 +348,11 @@ def extractStarsFF(
         mask: [ndarray] Mask image. None by default.
         show_candidates: [bool] Show the raw star candidates before PSF fitting and the successfully fitted
             stars afterwards. False by default.
+        extra_info: [dict] If given, filled with the number of star candidates ('num_candidates') and the S/N of
+            the stars against the sky with a noise factor of 1 ('snr_sky', SkyNoise.backgroundLimitedSNR: the
+            intensity over the scatter of the sky around the star times the square root of the star area). The
+            S/N of a CALSTARS file of version CALSTARS.SNR_VERSION is it divided by the noise factor of the
+            night (measureNightSkyNoise). The returned S/N is the one of the CCD equation, as before.
 
     Return:
         x2, y2, background, intensity, fwhm: [list of ndarrays]
@@ -383,6 +393,10 @@ def extractStarsFF(
     if flat_struct is not None:
         ff.avepixel = Image.applyFlat(ff.avepixel, flat_struct)
 
+    # The calibrated average before the mask, for the scatter of the sky around the stars (the masked pixels are
+    #   zero)
+    avepixel_calibrated = np.copy(ff.avepixel)
+
     # Mask the FF file
     if mask is not None:
         ff = MaskImage.applyMask(ff, mask, ff_flag=True)
@@ -391,8 +405,11 @@ def extractStarsFF(
     # Calculate image mean and stddev
     img_median = np.median(ff.avepixel)
 
+    # Get the bit depth of the image data (capped at the data type size) before converting it to float
+    bit_depth = Image.effectiveBitDepth(ff.avepixel, config.bit_depth)
+
     # Check if the image is too bright and skip the image (scale the cutoff to the image bit depth)
-    if img_median > max_global_intensity*(2**(config.bit_depth - 8)):
+    if img_median > max_global_intensity*(2**(bit_depth - 8)):
         return error_return
 
     # Get the image data from the average pixel image
@@ -406,7 +423,7 @@ def extractStarsFF(
         max_star_candidates=config.max_stars, border=border,
         neighborhood_size=neighborhood_size, intensity_threshold=intensity_threshold,
         segment_radius=segment_radius, roundness_threshold=roundness_threshold,
-        max_feature_ratio=max_feature_ratio, bit_depth=config.bit_depth,
+        max_feature_ratio=max_feature_ratio, bit_depth=bit_depth,
         extra_info=extra_info, show_candidates=show_candidates
     )
 
@@ -416,6 +433,11 @@ def extractStarsFF(
     
     # Unpack the star data
     x_arr, y_arr, amplitude, intensity, fwhm, background, snr, saturated_count = status
+
+    # The S/N of the stars against the sky with a noise factor of 1, for the S/N of the CALSTARS file
+    if extra_info is not None:
+        extra_info['snr_sky'] = [float(value) for value in SkyNoise.backgroundLimitedSNR(avepixel_calibrated,
+            x_arr, y_arr, intensity, fwhm, gamma=config.gamma, bit_depth=bit_depth, noise_factor=1.0)]
 
 
     log.debug('extracted ' + str(len(x_arr)) + ' stars from ' + ff_name)
@@ -448,7 +470,7 @@ def extractStarsImgHandle(img_handle,
         max_global_intensity=150, 
         neighborhood_size=10, intensity_threshold=18, 
         segment_radius=4, roundness_threshold=0.5, max_feature_ratio=0.8,
-        debug=False, chunk_callback=None, chunk_range=None
+        debug=False, chunk_callback=None, chunk_range=None, extra_info=None
     ):
 
     """ Extracts stars on a given image handle by searching for local maxima and applying PSF fit for star 
@@ -477,6 +499,10 @@ def extractStarsImgHandle(img_handle,
             chunk. None by default.
         chunk_range: [tuple] (first chunk, end chunk) of the chunks to extract the stars from, e.g. those of a
             segment of the input (see RMS.Formats.FrameBuffer). None by default (all chunks).
+        extra_info: [dict] If given, the S/N of the stars is the S/N against the sky with the noise of the star
+            extractor measured on the chunks (for a CALSTARS file of version CALSTARS.SNR_VERSION), and
+            'snr_noise' is set to that noise (the snr_noise of CALSTARS.writeCALSTARS), or to None if it could
+            not be measured (the S/N of the CCD equation is kept). None by default.
 
     Return:
         star_list: [list] Stars of every chunk in the CALSTARS format: [[ff_name, [(Y, X, IntensSum, Ampltd,
@@ -508,6 +534,21 @@ def extractStarsImgHandle(img_handle,
     # The chunks to go through, all of them by default
     first_chunk, end_chunk = chunk_range if (chunk_range is not None) else (0, img_handle.total_fr_chunks)
 
+    # The S/N of the stars against the sky of every chunk with stars, and the noise factors and flux floors of the
+    #   star extractor measured on up to max_noise_chunks chunks spread evenly over the chunks (if requested)
+    snr_sky_list = []
+    factors = []
+    floors = []
+    max_noise_chunks = 20
+    noise_attempts = 0
+    missed_samples = 0
+    n_chunks = end_chunk - first_chunk
+    if n_chunks > 0:
+        sample_indices = set(np.round(np.linspace(first_chunk, end_chunk - 1,
+            min(n_chunks, max_noise_chunks))).astype(int))
+    else:
+        sample_indices = set()
+
     # Start from the first chunk
     img_handle.setFrame(first_chunk*getattr(img_handle, 'chunk_frames', 0))
     if hasattr(img_handle, 'current_frame_chunk'):
@@ -536,9 +577,73 @@ def extractStarsImgHandle(img_handle,
         if entry is not None:
             star_list.append(entry)
 
+        # Measure the background-limited S/N of the stars (noise_factor=1) and sample chunks for the extractor sky
+        #   noise, if the S/N against the sky was requested
+        if extra_info is not None:
+
+            # Sample evenly across the chunks, bounded strictly to <= max_noise_chunks attempts. If a scheduled
+            #   chunk has too few usable stars (or none), carry that slot forward to the next eligible chunk
+            scheduled = chunk_no in sample_indices
+            measure_noise = False
+            if entry is not None:
+                fwhm_arr = np.asarray(status[4], dtype=np.float64)
+                sat_arr = np.asarray(status[7], dtype=np.float64)
+                good = (fwhm_arr > 0) & (sat_arr <= 0)
+                measure_noise = (scheduled or (missed_samples > 0)) and (len(fwhm_arr) >= 5) and np.any(good) \
+                    and (noise_attempts < max_noise_chunks)
+
+            if measure_noise and (not scheduled):
+                missed_samples -= 1
+            elif (not measure_noise) and scheduled:
+                missed_samples += 1
+
+            if entry is not None:
+                snr_sky, noise = chunkSkySNR(ff_tmp.avepixel, config, settings, status, dark=dark,
+                    flat_struct=flat_struct, mask=mask, measure_noise=measure_noise, seed=noise_attempts)
+                snr_sky_list.append(snr_sky)
+
+                if measure_noise:
+                    noise_attempts += 1
+                    if np.isfinite(noise['noise_factor']):
+                        factors.append(noise['noise_factor'])
+                        floors.append(noise['flux_floor'] if np.isfinite(noise['flux_floor'])
+                                      else SkyNoise.FLUX_FLOOR_FF)
+
 
     # Go back to the first chunk (the chunk counter wraps around)
     img_handle.nextChunk()
+
+    # Replace the CCD-equation S/N with background-limited S/N when extra_info was requested and noise
+    #   could be measured on the sampled chunks
+    if extra_info is not None:
+        if factors and hasSkySNR(star_list, snr_sky_list):
+            snr_noise = {
+                'noise_factor': float(np.median(factors)),
+                'flux_floor': float(np.median(floors)),
+                'n_ff': len(factors)
+            }
+            log.info("Noise factor {:.3f}, flux floor {:.3f} ({:d} chunks)".format(
+                snr_noise['noise_factor'], snr_noise['flux_floor'], snr_noise['n_ff']))
+            star_list = applyNightSkyNoise(star_list, snr_sky_list, snr_noise['noise_factor'])
+            extra_info['snr_noise'] = snr_noise
+        else:
+            extra_info['snr_noise'] = None
+
+    # Replace the CCD-equation S/N with background-limited S/N when extra_info was requested and noise
+    #   could be measured on the sampled chunks
+    if extra_info is not None:
+        if factors and hasSkySNR(star_list, snr_sky_list):
+            snr_noise = {
+                'noise_factor': float(np.median(factors)),
+                'flux_floor': float(np.median(floors)),
+                'n_ff': len(factors)
+            }
+            log.info("Noise factor {:.3f}, flux floor {:.3f} ({:d} chunks)".format(
+                snr_noise['noise_factor'], snr_noise['flux_floor'], snr_noise['n_ff']))
+            star_list = applyNightSkyNoise(star_list, snr_sky_list, snr_noise['noise_factor'])
+            extra_info['snr_noise'] = snr_noise
+        else:
+            extra_info['snr_noise'] = None
 
     return star_list
 
@@ -620,8 +725,10 @@ def chunkStars(avepixel, config, settings, dark=None, flat_struct=None, mask=Non
     # Calculate image mean and stddev
     img_median = np.median(avepixel)
 
-    # The limit of the median brightness, scaled to the bit depth and to summed binned pixels
-    max_median = settings['max_global_intensity']*(2**(config.bit_depth - 8))*settings['level_factor']
+    # The limit of the median brightness, scaled to the bit depth of the image data (capped at the data type size,
+    #   e.g. 8-bit data with a larger config value) and to summed binned pixels
+    data_bit_depth = Image.effectiveBitDepth(avepixel, config.bit_depth)
+    max_median = settings['max_global_intensity']*(2**(data_bit_depth - 8))*settings['level_factor']
 
     if settings['debug']:
         log.debug(f"[extractStarsImgHandle] Image median brightness: {img_median:.2f} (max allowed: "
@@ -703,6 +810,61 @@ def chunkStarEntry(img_handle, config, settings, status, chunk_name=None):
     # CALSTARS format: Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7)
     # Note: intensity=IntensSum (integrated), amplitude=Ampltd (peak)
     return [ff_name, list(zip(y_arr, x_arr, intensity, amplitude, fwhm, background, snr, saturated_count))]
+
+
+def chunkSkySNR(avepixel, config, settings, status, dark=None, flat_struct=None, mask=None, measure_noise=False,
+        seed=0):
+    """ The S/N against the sky (with a noise factor of 1) of the stars of a chunk, and optionally the noise of the
+        star extractor measured on the chunk, for a CALSTARS file with the S/N against the sky.
+
+    Arguments:
+        avepixel: [ndarray] The average image of the chunk, as given to chunkStars (not changed).
+        config: [Config] Configuration object.
+        settings: [dict] The settings of the extraction (see chunkSettings).
+        status: The stars of the chunk as chunkStars returns them (on the image of the chunk).
+
+    Keyword arguments:
+        dark, flat_struct, mask: Calibration, as the chunk is binned. None by default.
+        measure_noise: [bool] Measure the noise of the star extractor on the chunk (SkyNoise.extractorNoise).
+            False by default.
+        seed: [int] Seed of the test stars of the noise measurement. 0 by default.
+
+    Return:
+        (snr_sky, noise): [tuple] The S/N of every star against the sky (list), and the result of
+            SkyNoise.extractorNoise (None if not measured).
+    """
+
+    x_arr, y_arr, _, intensity, fwhm, _, _, saturated_count = status
+
+    # The calibrated image the stars were measured on, before the mask
+    raw_img = avepixel
+    img = np.copy(avepixel)
+    if dark is not None:
+        img = Image.applyDark(img, dark)
+    if flat_struct is not None:
+        img = Image.applyFlat(img, flat_struct)
+
+    # The bit depth of the image data (capped at the data type size), which sets the gamma white point
+    bit_depth = Image.effectiveBitDepth(img, settings['bit_depth'])
+
+    # The S/N of every star against the sky with a noise factor of 1
+    snr_sky = [float(value) for value in SkyNoise.backgroundLimitedSNR(img, x_arr, y_arr, intensity, fwhm,
+        gamma=config.gamma, bit_depth=bit_depth, noise_factor=1.0)]
+
+    # The noise of the star extractor, with test stars of the median size of the unsaturated stars put away
+    #   from the stars
+    noise = None
+    if measure_noise:
+        fwhm_arr = np.asarray(fwhm, dtype=np.float64)
+        good = (fwhm_arr > 0) & (np.asarray(saturated_count, dtype=np.float64) <= 0)
+        sigma = float(np.median(fwhm_arr[good]))/2.355
+        noise = SkyNoise.extractorNoise(img, sigma, settings['segment_radius'],
+            x_avoid=np.asarray(x_arr, dtype=np.float64), y_avoid=np.asarray(y_arr, dtype=np.float64),
+            mask=mask, gamma=config.gamma, bit_depth=bit_depth,
+            roundness_threshold=settings['roundness_threshold'], max_feature_ratio=settings['max_feature_ratio'],
+            seed=seed, raw_img=raw_img, dark=dark, flat_struct=flat_struct)
+
+    return snr_sky, noise
 
 
 
@@ -1171,7 +1333,8 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
         roundness_threshold: [float] Minimum ratio of 2D Gaussian sigma X and sigma Y to be taken as a stars
             (hot pixels are narrow, while stars are round).
         max_feature_ratio: [float] Maximum ratio between 2 sigma of the star and the image segment area.
-        bit_depth: [int] Bit depth of the image.
+        bit_depth: [int] Bit depth of the image. For integer images it is capped at the size of the data
+            type (see Image.effectiveBitDepth).
 
     """
 
@@ -1192,6 +1355,9 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
 
     # Get the image dimensions
     nrows, ncols = img.shape
+
+    # Cap the bit depth at what the image data type can hold
+    bit_depth = Image.effectiveBitDepth(img, bit_depth)
 
     # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
     saturation_threshold_report = int(round(0.98*(2**bit_depth - 1)))
@@ -1443,6 +1609,24 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
 
 
 
+def printStarTable(star_data):
+    """ Print the extracted stars of one FF file as a table.
+
+    Arguments:
+        star_data: [list] Star rows in the CALSTARS column order: Y (row), X (column), IntensSum, Ampltd,
+            FWHM, BgLvl, SNR, NSatPx.
+
+    Return:
+        None
+    """
+
+    # Print the header and one row per star, with the amplitude before the integrated intensity
+    print('  ROW     COL       amp  intens FWHM Bg SNR SatCount')
+    for y, x, intensity, amplitude, fwhm, background, snr, saturated_count in star_data:
+        print(' {:7.2f} {:7.2f} {:6d} {:6d} {:5.2f} {:6d} {:5.2f} {:6d}'.format(round(y, 2), round(x, 2),
+            int(amplitude), int(intensity), fwhm, int(background), snr, int(saturated_count)))
+
+
 def plotStars(img, x2, y2, bit_depth=None, title=None, x_fitted=None, y_fitted=None):
     """ Plots detected stars on the input image.
 
@@ -1511,6 +1695,202 @@ def plotStars(img, x2, y2, bit_depth=None, title=None, x_fitted=None, y_fitted=N
 
 
 
+def extractStarsFFSkySNR(ff_dir, ff_name, **kwargs):
+    """ extractStarsFF with the S/N of the stars against the sky with a noise factor of 1 added to its result, for
+        a pool of workers (which return the results only).
+
+    Arguments:
+        ff_dir: [str] Path to directory where FF files are.
+        ff_name: [str] Name of the FF file.
+
+    Keyword arguments:
+        The keyword arguments of extractStarsFF.
+
+    Return:
+        The result of extractStarsFF, and the S/N of the stars against the sky with a noise factor of 1 (see
+            extractStarsFF, extra_info['snr_sky']) as the last element.
+    """
+
+    extra_info = {}
+    result = extractStarsFF(ff_dir, ff_name, extra_info=extra_info, **kwargs)
+
+    return tuple(result) + (extra_info.get('snr_sky', []),)
+
+
+
+def measureNightSkyNoise(ff_dir, star_list, config, flat_struct=None, dark=None, mask=None, n_ff=20):
+    """ The noise factor of the star extractor (SkyNoise.extractorNoiseFactor) and the flux floor (relative flux
+        scatter of the extractor and the flat, SkyNoise.extractorFluxFloor) of a night, for the S/N of the
+        CALSTARS file and the magnitude errors.
+
+        They are measured on n_ff FF files spread over the night which have enough stars (SkyNoise.extractorNoise),
+        with test stars put into the average pixel as the light of real stars (the rounding of its pixels, the
+        dark and the flat as in the star extraction), and the medians over the files are taken.
+
+    Arguments:
+        ff_dir: [str] Path to the directory of the FF files.
+        star_list: [list] [ff_name, star_data] of the extracted stars (CALSTARS columns), to choose the files and
+            to put the test stars away from the stars.
+        config: [Config] Configuration (gamma, bit depth and the settings of the star fit).
+
+    Keyword arguments:
+        flat_struct: [FlatStruct] The flat of the extraction. None by default.
+        dark: [ndarray] The dark of the extraction. None by default.
+        mask: [MaskStructure] The mask of the extraction. None by default.
+        n_ff: [int] Number of FF files to measure on. 20 by default: the factor of a night measured on 20 files
+            is stable to 2-3 %, on 5 files it scatters by about 10 % (the factor of single files varies by 5-15 %).
+
+    Return:
+        [dict] 'noise_factor', 'flux_floor' and 'n_ff' (the number of files measured on), None if they could
+            not be measured on any file.
+    """
+
+    # The files with enough stars (20, else 5), in time order, and n_ff of them spread over the night
+    star_list = sorted([entry for entry in star_list if len(entry) > 1], key=lambda entry: entry[0])
+    candidates = [entry for entry in star_list if len(entry[1]) >= 20]
+    if len(candidates) < n_ff:
+        candidates = [entry for entry in star_list if len(entry[1]) >= 5]
+    if not candidates:
+        return None
+    indices = sorted(set(np.round(np.linspace(0, len(candidates) - 1, n_ff)).astype(int)))
+
+    factors = []
+    floors = []
+    for seed, i in enumerate(indices):
+        ff_name, star_data = candidates[i]
+
+        # The average pixel of the file, and the calibrated image the stars were measured on
+        ff = FFfile.read(ff_dir, ff_name)
+        if ff is None:
+            continue
+        raw_img = ff.avepixel
+        img = raw_img
+        if dark is not None:
+            img = Image.applyDark(img, dark)
+        if flat_struct is not None:
+            img = Image.applyFlat(img, flat_struct)
+
+        # The median size of the unsaturated stars of the file
+        stars = np.array(star_data, dtype=np.float64)
+        good = (stars[:, 4] > 0) & (stars[:, 7] <= 0)
+        if not np.any(good):
+            continue
+        sigma = np.median(stars[good, 4])/2.355
+
+        # The settings of the measurements: the stars of the file avoided, the calibration of the extraction
+        kwargs = dict(x_avoid=stars[:, 1], y_avoid=stars[:, 0], mask=mask, gamma=config.gamma,
+            bit_depth=config.bit_depth, roundness_threshold=config.roundness_threshold,
+            max_feature_ratio=config.max_feature_ratio, seed=seed, raw_img=raw_img, dark=dark,
+            flat_struct=flat_struct)
+
+        # The factor and the floor of the file
+        noise = SkyNoise.extractorNoise(img, sigma, config.segment_radius, **kwargs)
+        if not np.isfinite(noise['noise_factor']):
+            continue
+
+        factors.append(noise['noise_factor'])
+        floors.append(noise['flux_floor'] if np.isfinite(noise['flux_floor']) else SkyNoise.FLUX_FLOOR_FF)
+
+    if not factors:
+        return None
+
+    return {'noise_factor': float(np.median(factors)), 'flux_floor': float(np.median(floors)),
+            'n_ff': len(factors)}
+
+
+
+def hasSkySNR(star_list, snr_sky_list):
+    """ Whether every file of a star list has the S/N of its stars against the sky (extractStarsFF,
+        extra_info['snr_sky']), which a CALSTARS file of version CALSTARS.SNR_VERSION needs.
+
+    Arguments:
+        star_list: [list] [ff_name, star_data] of the extracted stars.
+        snr_sky_list: [list] For each file of star_list, the S/N of its stars against the sky, None where not
+            known.
+
+    Return:
+        [bool] True if there are stars and every file has the S/N of each of its stars.
+    """
+
+    return bool(star_list) and (len(snr_sky_list) == len(star_list)) and all(
+        (snr_sky is not None) and (len(snr_sky) == len(stars))
+        for (_, stars), snr_sky in zip(star_list, snr_sky_list))
+
+
+
+def applyNightSkyNoise(star_list, snr_sky_list, noise_factor):
+    """ Replace column 6 (SNR) of each star row with snr_sky/noise_factor (0.0 where snr_sky is non-finite).
+
+    Arguments:
+        star_list: [list] [ff_name, star_data] of the extracted stars (CALSTARS columns).
+        snr_sky_list: [list] For each entry of star_list, the per-star background-limited S/N with
+            noise_factor=1.
+        noise_factor: [float] Measured extractor sky noise factor.
+
+    Return:
+        [list] New star_list with background-limited S/N in column 6.
+    """
+
+    sky_star_list = []
+    for (ff_name, stars), snr_sky in zip(star_list, snr_sky_list):
+        rows = []
+        for star, snr in zip(stars, snr_sky):
+            snr = snr/noise_factor if np.isfinite(snr) else 0.0
+            rows.append(tuple(star[:6]) + (snr,) + tuple(star[7:]))
+        sky_star_list.append([ff_name, rows])
+
+    return sky_star_list
+
+
+
+def skySNRStarList(star_list, snr_sky_list, ff_dir, config, flat_struct=None, dark=None, mask=None):
+    """ Replace the S/N of the stars by the S/N against the sky, with the noise factor of the night, if every file
+        has it, for a CALSTARS file of version CALSTARS.SNR_VERSION.
+
+    Arguments:
+        star_list: [list] [ff_name, star_data] of the extracted stars (CALSTARS columns, the S/N of the CCD
+            equation).
+        snr_sky_list: [list] For each file of star_list, the S/N of its stars against the sky with a noise factor
+            of 1 (extractStarsFF, extra_info['snr_sky']), None where not known.
+        ff_dir: [str] Path to the directory of the FF files.
+        config: [Config] Configuration.
+
+    Keyword arguments:
+        flat_struct: [FlatStruct] The flat of the extraction. None by default.
+        dark: [ndarray] The dark of the extraction. None by default.
+        mask: [MaskStructure] The mask of the extraction. None by default.
+
+    Return:
+        (star_list, snr_noise): [tuple] The stars with the S/N against the sky and the noise of the night (see
+            measureNightSkyNoise, the snr_noise of CALSTARS.writeCALSTARS), or the stars as given and None if a
+            file has no S/N against the sky (results of an older version) or the noise could not be measured.
+    """
+
+    # Every file needs the S/N against the sky, aligned with its stars
+    if not hasSkySNR(star_list, snr_sky_list):
+        if star_list:
+            log.info("Not every image has the S/N of its stars against the sky, the CALSTARS file keeps the S/N "
+                "of the CCD equation")
+        return star_list, None
+
+    # The noise of the night
+    snr_noise = measureNightSkyNoise(ff_dir, star_list, config, flat_struct=flat_struct, dark=dark, mask=mask)
+    if snr_noise is None:
+        log.warning("The noise of the night could not be measured, the CALSTARS file keeps the S/N of the CCD "
+            "equation")
+        return star_list, None
+
+    log.info("Noise factor of the night {:.3f}, flux floor {:.3f} ({:d} files)".format(snr_noise['noise_factor'],
+        snr_noise['flux_floor'], snr_noise['n_ff']))
+
+    # The S/N against the sky: the one with a noise factor of 1 over the factor of the night (NaN, where the sky
+    #   could not be measured, becomes 0)
+    sky_star_list = applyNightSkyNoise(star_list, snr_sky_list, snr_noise['noise_factor'])
+
+    return sky_star_list, snr_noise
+
+
+
 def extractStarsAndSave(config, ff_dir, show_candidates=False):
     """ Extract stars in the given folder and save the CALSTARS file. 
     
@@ -1557,8 +1937,8 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
         for ff_name in extraction_list:
             log.info('Extracting stars from ' + ff_name)
 
-            # Run the extraction
-            result = extractStarsFF(
+            # Run the extraction, with the S/N of the stars against the sky
+            result = extractStarsFFSkySNR(
                 ff_dir, ff_name, flat_struct=flat_struct, dark=dark, mask=mask,
                 config=config, show_candidates=show_candidates
             )
@@ -1572,14 +1952,18 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
         # workers waiting for the tasks to finish
         num_cores = min(config.num_cores, len(extraction_list))
 
-        # Run the QueuedPool for detection
-        workpool = QueuedPool(extractStarsFF, cores=num_cores, backup_dir=ff_dir, input_queue_maxsize=None)
+        # Run the QueuedPool for detection. The calibration is the same for every file, so it is given to
+        # the workers once instead of being pickled into every queued job (the mask alone is ~0.9 MB per
+        # FF file at 720p, a flat adds ~15 MB, and all jobs are queued before the pool starts)
+        workpool = QueuedPool(extractStarsFFSkySNR, cores=num_cores, backup_dir=ff_dir, input_queue_maxsize=None,
+            func_kwargs={'flat_struct': flat_struct, 'dark': dark, 'mask': mask, 'config': config},
+            config=config)
 
 
         # Add jobs for the pool
         for ff_name in extraction_list:
             log.info('Adding for extraction: ' + ff_name)
-            workpool.addJob([ff_dir, ff_name, flat_struct, dark, mask, config, None, None, None, None, None, None, None])
+            workpool.addJob([ff_dir, ff_name])
 
 
         log.info('Starting pool...')
@@ -1597,9 +1981,17 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
         workpool.shutdownManager()
 
 
-    # Get extraction results
+    # Get extraction results, with the S/N of the stars against the sky (a noise factor of 1) where given
     star_list = []
+    snr_sky_list = []
     for result in results:
+
+        # The S/N against the sky is the last element of the results of extractStarsFFSkySNR (results of
+        #   extractStarsFF backed up by an older version have none)
+        snr_sky = None
+        if len(result) == 10:
+            snr_sky = result[-1]
+            result = result[:-1]
 
         try:
             ff_name, x2, y2, amplitude, intensity, fwhm_data, background, snr, saturated_count = result
@@ -1622,7 +2014,12 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
 
         # Add star info to the star list
         star_list.append([ff_name, star_data])
+        snr_sky_list.append(snr_sky)
 
+
+    # The S/N against the sky, with the noise of the night, if every file has it
+    star_list, snr_noise = skySNRStarList(star_list, snr_sky_list, ff_dir, config, flat_struct=flat_struct,
+        dark=dark, mask=mask)
 
 
     dir_name = os.path.basename(os.path.abspath(ff_dir))
@@ -1638,7 +2035,7 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
     # Write detected stars to the CALSTARS file. FF input has no per-frame timestamps, so record the
     #   config fps for the timing reconstruction.
     CALSTARS.writeCALSTARS(star_list, ff_dir, calstars_name, config.stationID, config.height, config.width,
-        fps=config.fps)
+        fps=config.fps, snr_noise=snr_noise)
 
     # Delete QueuedPool backed up files
     if workpool is not None:
@@ -1712,13 +2109,10 @@ if __name__ == "__main__":
 
         print()
         print(ff_name)
-        print('  ROW     COL       amp  intens FWHM Bg SNR SatCount')
-        for x, y, max_ampl, level, fwhm, background, snr, saturated_count in star_data:
-            print(' {:7.2f} {:7.2f} {:6d} {:6d} {:5.2f} {:6d} {:5.2f} {:6d}'.format(round(y, 2), round(x, 2), int(max_ampl), \
-                int(level), fwhm, int(background), snr, saturated_count))
+        printStarTable(star_data)
 
-
-        x2, y2, amplitude, intensity, fwhm_data, background, snr, saturated_count = np.array(star_data).T
+        # Unpack the CALSTARS columns: Y X IntensSum Ampltd FWHM BgLvl SNR NSatPx
+        y2, x2, intensity, amplitude, fwhm_data, background, snr, saturated_count = np.array(star_data).T
 
         # Store the star info to list        
         x_list += x2.tolist()

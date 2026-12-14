@@ -9,13 +9,11 @@ import Utils.CameraControl as cc
 from RMS.Logger import getLogger
 from RMS.Misc import RmsDateTime
 
+# The Sun altitudes of the mode switch and of the capture start/stop are defined once, in CaptureDuration
+from RMS.CaptureDuration import SWITCH_HORIZON_DEG, CAPTURE_HORIZON_DEG
+
 # Get the logger from the main module
 log = getLogger("rmslogger")
-
-# Sun altitude (in degrees) that defines the switch point.
-# Negative numbers mean the Sun is below the horizon.
-SWITCH_HORIZON_DEG = "-9"  # Used for continuous capture mode switching
-CAPTURE_HORIZON_DEG = "-5:26"  # Used for standard capture start/stop (matches CaptureDuration.py)
 
 # Buffer time (seconds) to account for capture pipeline shutdown inertia.
 # Capture continues briefly after the calculated end time while the pipeline shuts down.

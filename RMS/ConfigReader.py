@@ -22,6 +22,7 @@ import math
 import os
 import sys
 from RMS.CompileArgs import getCompileArgs
+from RMS.Logger import installEarlyLogBuffer
 from RMS.Misc import getRmsRootDir
 from Utils.GenerateTimelapse import isFfmpegWorking
 import matplotlib.colors as mcolors
@@ -284,7 +285,7 @@ class Config:
         self.deinterlace_order = -2
 
         # Rolling shutter (deinterlace_order -1): the measured time in which the sensor reads all its rows (s), 0
-        #   for no correction (see RMS.Routines.RollingShutterCorrection)
+        #   for the whole frame period (see RMS.Routines.RollingShutterCorrection)
         self.rolling_shutter_readout = 0.0
 
         # Correction of the timestamps of the frames (s), added when the frames of a recording are read for
@@ -494,6 +495,15 @@ class Config:
 
         # 1 - Normal, 2 - Skip uploading FFs, 3 - Skip FFs and FRs
         self.upload_mode = 1
+
+        # Frame requests: send the single frames saved during the time windows requested for the camera soon
+        #   after each window ends (see RMS/FrameRequests.py). On by default (false opts out), needs save_frames
+        self.frame_requests = True
+
+        # What is done with the frames of an ended window: 'dry_run' (only log), 'outbox' (pack them into
+        #   data_dir/FrameRequests/outbox), 'upload' (pack them and put them up for the normal upload; only
+        #   logged if the station does not upload)
+        self.frame_requests_mode = "upload"
 
         self.event_monitor_enabled = True
         self.event_monitor_db_name = "event_monitor.db"
@@ -880,9 +890,9 @@ class Config:
         # Maximum number of stars to use for recalibration on a single FF
         self.recalibration_max_stars = 200
 
-        # Minimum fraction of detected stars that a per-FF recalibration fit
-        #   must match to be accepted (guards against sparse spurious fits
-        #   chaining forward on cloudy nights)
+        # Minimum fraction of the possible star matches (the detected stars, or the catalog stars in the
+        #   image if there are fewer) that a per-FF recalibration fit must match to be accepted (guards
+        #   against sparse spurious fits chaining forward on cloudy nights)
         self.recalibration_min_match_fraction = 0.6
 
         # Refine the pointing of every per-FF recalibration by least squares on the matched stars (the search
@@ -1255,6 +1265,27 @@ def removeInlineComments(cfgparser, delimiter):
 
 
 
+def hasNonEmptyOption(parser, section, option):
+    """ Return True when the option exists in the section and its value is non-blank.
+
+    Arguments:
+        parser: [RawConfigParser] Loaded configuration parser.
+        section: [str] Section name.
+        option: [str] Option name.
+
+    Return:
+        [bool] True if the option exists and its value is not blank.
+    """
+
+    if not parser.has_option(section, option):
+        return False
+
+    value = parser.get(section, option)
+
+    return (value is not None) and (value.strip() != '')
+
+
+
 def parse(path, strict=True):
     """ Parses config file at the given path and returns the corresponding Config object.
 
@@ -1266,6 +1297,10 @@ def parse(path, strict=True):
         config: [Config]
 
     """
+
+    # Keep the warnings of the config parser until logging is initialized, so they also get into the night
+    #   log (see installEarlyLogBuffer)
+    installEarlyLogBuffer()
 
     delimiter = ";"
 
@@ -1557,11 +1592,12 @@ def parseCapture(config, parser):
         config.height_device = config.height
 
 
-    # for scaling and or cropping source raw video for further processing
-    if parser.has_option(section, "video_scale_width"):
+    # Optional scaling and/or cropping of the source raw video for further processing. An empty value
+    #   keeps the default (no scaling) instead of failing the whole config
+    if hasNonEmptyOption(parser, section, "video_scale_width"):
         config.video_scale_width = parser.getint(section, "video_scale_width")
 
-    if parser.has_option(section, "video_scale_height"):
+    if hasNonEmptyOption(parser, section, "video_scale_height"):
         config.video_scale_height = parser.getint(section, "video_scale_height")
 
     if parser.has_option(section, "video_crop"):
@@ -1639,16 +1675,22 @@ def parseCapture(config, parser):
         pass
 
     if parser.has_option(section, "protocol"):
-        config.protocol = parser.get(section, "protocol")
+        config.protocol = parser.get(section, "protocol").strip().lower()
 
-    if parser.has_option(section, "udp_buffer_size"):
+    # UDP receive buffer for the GStreamer rtspsrc element (an empty value keeps the default)
+    if hasNonEmptyOption(parser, section, "udp_buffer_size"):
         config.udp_buffer_size = parser.getint(section, "udp_buffer_size")
 
     if parser.has_option(section, "media_backend"):
-        config.media_backend = parser.get(section, "media_backend")
+        config.media_backend = parser.get(section, "media_backend").strip().lower()
 
     if parser.has_option(section, "gst_colorspace"):
-        config.gst_colorspace = parser.get(section, "gst_colorspace")
+        gst_colorspace = parser.get(section, "gst_colorspace").strip()
+
+        # Normalize the formats explicitly supported by RMS, while preserving the case of other
+        # GStreamer formats (e.g. RGBx and v210) whose canonical names are case-sensitive.
+        supported_gst_colorspaces = {'bgr': 'BGR', 'gray8': 'GRAY8'}
+        config.gst_colorspace = supported_gst_colorspaces.get(gst_colorspace.lower(), gst_colorspace)
 
     if parser.has_option(section, "gst_decoder"):
         config.gst_decoder = parser.get(section, "gst_decoder")
@@ -1830,7 +1872,7 @@ def parseCapture(config, parser):
         config.save_frames = save_requested
 
     if parser.has_option(section, "frame_file_type"):
-        config.frame_file_type = parser.get(section, "frame_file_type")
+        config.frame_file_type = parser.get(section, "frame_file_type").strip().lower()
 
     # Load the JPEG quality
     if parser.has_option(section, "jpgs_quality"):
@@ -1857,7 +1899,7 @@ def parseCapture(config, parser):
 
     # Set whether to delete, archive, or leave saved frames after making timelapse ('delete', 'tar', 'none')
     if parser.has_option(section, "frame_cleanup"):
-        config.frame_cleanup = parser.get(section, "frame_cleanup")
+        config.frame_cleanup = parser.get(section, "frame_cleanup").strip().lower()
 
     # Enable/disable showing a slideshow of last night's meteor detections on the screen during the day
     if parser.has_option(section, "slideshow_enable"):
@@ -1868,8 +1910,8 @@ def parseCapture(config, parser):
     if parser.has_option(section, "auto_reprocess"):
         config.auto_reprocess = parser.getboolean(section, "auto_reprocess")
 
-    # Load the cap on failed auto-reprocess attempts per capture directory
-    if parser.has_option(section, "auto_reprocess_max_attempts"):
+    # Load the cap on failed auto-reprocess attempts per capture directory (an empty value keeps the default)
+    if hasNonEmptyOption(parser, section, "auto_reprocess_max_attempts"):
         config.auto_reprocess_max_attempts = int(parser.get(section, "auto_reprocess_max_attempts"))
 
         if config.auto_reprocess_max_attempts < 0:
@@ -1968,6 +2010,21 @@ def parseUpload(config, parser):
     # SSH port
     if parser.has_option(section, "upload_mode"):
         config.upload_mode = parser.getint(section, "upload_mode")
+
+    # Frame requests on/off
+    if parser.has_option(section, "frame_requests"):
+        config.frame_requests = parser.getboolean(section, "frame_requests")
+
+    # What is done with the frames of the requested windows (an empty value keeps the default)
+    if hasNonEmptyOption(parser, section, "frame_requests_mode"):
+        mode = parser.get(section, "frame_requests_mode").strip().lower()
+
+        if mode in ("dry_run", "outbox", "upload"):
+            config.frame_requests_mode = mode
+
+        else:
+            log.warning("Unknown frame_requests_mode '{:s}', using '{:s}'!".format(mode,
+                config.frame_requests_mode))
 
     # Event monitor enabled
     if parser.has_option(section, "event_monitor_enabled"):
@@ -2369,8 +2426,10 @@ def parseMeteorDetection(config, parser):
     if parser.has_option(section, "min_patch_intensity_multiplier"):
         config.min_patch_intensity_multiplier = parser.getfloat(section, "min_patch_intensity_multiplier")
 
-    if parser.has_option(section, "ml_model_file"):
-        config.ml_model_file = parser.get(section, "ml_model_file")
+    # Name of the ML model file in the share directory (an empty value keeps the default model rather than
+    #   pointing the path at the share directory itself)
+    if hasNonEmptyOption(parser, section, "ml_model_file"):
+        config.ml_model_file = parser.get(section, "ml_model_file").strip()
         config.ml_model_path = os.path.join(config.rms_root_dir, "share", config.ml_model_file)
 
     if parser.has_option(section, "ml_filter"):
