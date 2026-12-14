@@ -11,6 +11,9 @@ the single frames RMS saved inside it (data_dir/frame_dir, see RMS.RawFrameSave)
 a manifest. Depending on frame_requests_mode the file is only logged (dry_run), left in the outbox (outbox), or put
 up for the normal upload (upload, UploadManager.addFiles).
 
+The windows and their files are forgotten two days after the window, but a file still waiting in the upload queue
+(the station cannot reach the server) is kept until it has been uploaded, for at most two weeks.
+
 The camera learns only when to send frames, nothing else. A failure of this feature must never affect the capture:
 the worker runs in its own daemon thread, contains every exception, and never retries in a tight loop.
 """
@@ -34,6 +37,7 @@ from urllib.error import HTTPError, URLError
 from RMS.Astrometry.Conversions import datetime2UnixTime, timeStringToDatetime
 from RMS.Logger import getLogger
 from RMS.Misc import FRAME_DIR_FORMAT, RAW_FRAME_BLOCK, UTCFromTimestamp, mkdirP
+from RMS.UploadManager import queuedFiles
 from Utils.GenerateTimelapse import IMAGE_PATTERN, buildFrameName, timestampFromFrameName
 
 # Get the logger from the main module
@@ -81,6 +85,17 @@ CHECK_INTERVAL_S = 10
 #   latest SETTLE_MAX_S after its end; windows are forgotten FORGET_S after their end
 SETTLE_MAX_S = 900
 FORGET_S = 2*86400
+
+# A window whose file is still waiting in the upload queue (the station cannot reach the server) is kept, and its
+#   file with it, until the file is uploaded, but at most KEEP_QUEUED_S after the window end. Two weeks outlast the
+#   usual outages of a station (a weekend or a holiday until the operator restarts a router or a modem) with a
+#   margin, while the outbox of a station which never reaches the server again stays bounded: at most two weeks of
+#   the daily frame limit (14000 frames, about 2 to 4 GB at 150 to 300 kB per frame)
+KEEP_QUEUED_S = 14*86400
+
+# The queue files are read again after this pause before a file missing from them is deleted, as the regular queue
+#   file is rewritten in place after every upload and a read at that moment can miss its files
+QUEUE_REREAD_S = 1.0
 
 # A window whose frames could not be packed this many times is given up
 MAX_PACK_ERRORS = 3
@@ -543,6 +558,64 @@ def packWindow(station, window, frames, outbox, schedule_generated):
     return path
 
 
+def windowString(window):
+    """ The window as text for the log.
+
+    Arguments:
+        window: [dict] The window (start, end as unix times).
+
+    Return:
+        [str] 'YYYYMMDD_HHMMSS-YYYYMMDD_HHMMSS' (UTC).
+    """
+
+    return "{:s}-{:s}".format(time.strftime("%Y%m%d_%H%M%S", time.gmtime(window["start"])),
+        time.strftime("%Y%m%d_%H%M%S", time.gmtime(window["end"])))
+
+
+def waitingForUpload(paths, queued, reread_s=QUEUE_REREAD_S):
+    """ Which of the files are still waiting in the upload queue. A file is taken as uploaded only if it is missing
+        from two reads of the queue reread_s apart, so that a read while the queue file is rewritten never makes a
+        file which still waits look uploaded.
+
+    Arguments:
+        paths: [list] Paths of the files.
+        queued: [function] Returns the set of the queued files (absolute paths), raises OSError or ValueError if
+            the queue cannot be read. None if there is no upload queue.
+
+    Keyword arguments:
+        reread_s: [float] Pause before the second read (s). QUEUE_REREAD_S by default.
+
+    Return:
+        [set] The paths still waiting, all of them if the queue cannot be read.
+    """
+
+    if (not paths) or (queued is None):
+        return set()
+
+    waiting = set()
+    for attempt in range(2):
+
+        # Read the queue; if it cannot be read, every file is kept
+        try:
+            listed = queued()
+
+        except (OSError, ValueError) as e:
+            log.warning("Frame requests: the upload queue could not be read, its files are kept: {:s}".format(
+                repr(e)))
+            return set(paths)
+
+        waiting |= set(p for p in paths if os.path.abspath(p) in listed)
+
+        # Read again after a pause only if a file seems to have been uploaded
+        if len(waiting) == len(paths):
+            break
+
+        if attempt == 0:
+            time.sleep(reread_s)
+
+    return waiting
+
+
 def settleTime(config):
     """ Longest wait after the end of a window for its frames: SETTLE_MAX_S, or longer if the frames are saved so
         rarely that a block of them (RAW_FRAME_BLOCK) takes longer to fill, with two frames to spare.
@@ -563,9 +636,9 @@ def settleTime(config):
 
 
 def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, flush=False, capture_stopped=None,
-        settle_s=SETTLE_MAX_S):
+        settle_s=SETTLE_MAX_S, queued=None, reread_s=QUEUE_REREAD_S):
     """ Collect the frames of the windows which have ended, pack them and hand them over to the upload, and forget
-        old windows.
+        old windows (not while their file still waits in the upload queue, up to KEEP_QUEUED_S).
 
     A window is collected once a frame later than its end is on the disk, or settle_s after its end. With flush,
     every ended window is collected at once: the capture has stopped, so all its frames are on the disk. With
@@ -588,6 +661,9 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
             while it runs. None by default.
         settle_s: [float] Longest wait for the frames after the end of a window (see settleTime). SETTLE_MAX_S by
             default.
+        queued: [function] Returns the set of the files waiting in the upload queue (see waitingForUpload). None
+            by default, no file waits.
+        reread_s: [float] Pause before the queue is read again (see waitingForUpload). QUEUE_REREAD_S by default.
 
     Return:
         [int] Number of windows handled.
@@ -605,9 +681,7 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
     for key in sorted(windows, key=lambda k: windows[k].get("start", 0)):
 
         w = windows[key]
-        window_str = "{:s}-{:s}".format(
-            time.strftime("%Y%m%d_%H%M%S", time.gmtime(w["start"])),
-            time.strftime("%Y%m%d_%H%M%S", time.gmtime(w["end"])))
+        window_str = windowString(w)
 
         try:
 
@@ -711,12 +785,43 @@ def processWindows(state, station, frames_dir, outbox, mode, now, upload=None, f
                 handled += 1
 
 
-    # Forget the windows FORGET_S after their end, with their files in the outbox, but not before their frames have
-    #   stopped counting towards the daily limit
-    for key in [k for k, w in windows.items() if (now > w["end"] + FORGET_S)
-            and (now > w.get("handled_at", 0) + LIMIT_PERIOD_S)]:
+    ### Forget old windows ###
 
+    # Windows due to be forgotten FORGET_S after their end, but not before their frames have stopped counting towards
+    #   the daily limit
+    due = [k for k, w in windows.items() if (now > w["end"] + FORGET_S)
+        and (now > w.get("handled_at", 0) + LIMIT_PERIOD_S)]
+
+    # Their files still in the outbox, and which of them still wait in the upload queue (the station could not
+    #   upload them yet)
+    archives = {}
+    for key in due:
         file_name = windows[key].get("file")
+        if file_name and os.path.isfile(os.path.join(outbox, file_name)):
+            archives[key] = os.path.join(outbox, file_name)
+
+    waiting = waitingForUpload(sorted(archives.values()), queued, reread_s=reread_s)
+
+    for key in due:
+
+        w = windows[key]
+        path = archives.get(key)
+
+        # A file still waiting for the upload is kept with its window, up to KEEP_QUEUED_S after the window end
+        if path in waiting:
+
+            if now <= w["end"] + KEEP_QUEUED_S:
+                if "kept_for_upload" not in w:
+                    w["kept_for_upload"] = now
+                    log.info("Requested window {:s}: {:s} still waits for the upload, kept until it is uploaded "
+                        "(at most {:.0f} days after the window)".format(windowString(w), path, KEEP_QUEUED_S/86400))
+                continue
+
+            log.warning("Requested window {:s}: {:s} was never uploaded, deleted {:.0f} days after the window "
+                "ended".format(windowString(w), path, KEEP_QUEUED_S/86400))
+
+        # Forget the window with its file in the outbox
+        file_name = w.get("file")
         if file_name:
             try:
                 os.remove(os.path.join(outbox, file_name))
@@ -849,9 +954,13 @@ def handleWindows(config, upload_manager=None, now=None, flush=False, capture_st
         before = json.dumps(state.data, sort_keys=True)
 
         frames_dir = os.path.join(os.path.abspath(os.path.expanduser(config.data_dir)), config.frame_dir)
+
+        # The files still waiting for the upload are read from the queue files of the upload manager, which keep
+        #   them whether the upload manager runs or not
         handled = processWindows(state, config.stationID, frames_dir, os.path.join(base_dir, OUTBOX_DIR),
             effectiveMode(config, upload_manager), now, upload=uploadFunction(upload_manager), flush=flush,
-            capture_stopped=capture_stopped, settle_s=settleTime(config))
+            capture_stopped=capture_stopped, settle_s=settleTime(config), queued=lambda: queuedFiles(config),
+            reread_s=QUEUE_REREAD_S)
 
         # Save only a changed state
         if json.dumps(state.data, sort_keys=True) != before:
