@@ -44,6 +44,17 @@ def start_method(request):
     multiprocessing.set_start_method(previous, force=True)
 
 
+@pytest.fixture(autouse=True)
+def no_logging_queue(monkeypatch):
+    """ Start the upload managers without the logging queue of an earlier test. The queue left by a test which
+        set up the RMS logging can't go to a 'forkserver' child (created in the 'fork' context), and a child
+        which attaches to it needs the full config (the test config is minimal), so the upload manager died
+        at once and the tests failed depending on which tests ran before them.
+    """
+
+    monkeypatch.setattr(um, "getLoggingQueue", lambda: None)
+
+
 def makeConfig(tmp_path):
     """ Minimal configuration for the upload manager. """
 
