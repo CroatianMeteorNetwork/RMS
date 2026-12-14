@@ -11,6 +11,7 @@ import signal
 import threading
 import time
 import sys
+import threading
 
 from queue import Empty
 from multiprocessing import Manager
@@ -65,6 +66,11 @@ URGENT_COOLDOWN_JITTER_S = 60.0
 #   does not pummel sshd or trip fail2ban
 URGENT_AUTH_COOLDOWN_S = 3600.0
 URGENT_AUTH_MAX_COOLDOWN_S = 7200.0
+
+# Longest wait for an upload queue lock (s) before going on without it. The queue locks are held for at most
+#   about a second (a queue drain, a 1 s queue read, a small queue file rewrite), never during an upload, so
+#   this leaves ample room for a slow SD card. A longer wait means that the holder died with the lock taken
+QUEUE_LOCK_TIMEOUT_S = 10.0
 
 # Fingerprints of local files, keyed by the path, size and modification time of the file
 _FINGERPRINT_CACHE = {}
@@ -911,14 +917,25 @@ class UploadManager(multiprocessing.Process):
         self._mgr = Manager()
         self._mgr_pid = self._mgr._process.pid
         self.file_queue      = self._mgr.Queue()
-        self.file_queue_lock = self._mgr.Lock()
+
+        # The file queue lock is BOUNDED for the same reason as the urgent queue lock below: the upload process
+        #   takes it for up to 1 s at the end of every upload run (the last queue read), and if it is killed
+        #   then, a Manager lock stays taken and addFiles() and addUrgentFiles() in the parent block forever
+        self.file_queue_lock = BoundedLock('upload file_queue', timeout=QUEUE_LOCK_TIMEOUT_S)
 
         # Separate queue for time-critical uploads (e.g. frame requests) that bypass upload_delay.
         #   urgent_in_flight tracks items currently drained by uploadUrgentData() so concurrent
         #   addUrgentFiles() writes never drop in-flight files from the crash-recovery file.
         self.urgent_queue      = self._mgr.Queue()
-        self.urgent_queue_lock = self._mgr.Lock()
         self.urgent_in_flight  = self._mgr.list()
+
+        # The urgent queue lock is BOUNDED: it is taken by the parent (frame requests) and by this process,
+        #   which stop() can terminate() and the OOM killer can SIGKILL while it holds the lock. A Manager
+        #   lock is never released when its holder dies, so every later addUrgentFiles() blocked forever, and
+        #   the frame request worker with it. The lock is held only while the queue is drained and the small
+        #   .urgent file is rewritten (never during an upload), so a wait of QUEUE_LOCK_TIMEOUT_S means
+        #   that its holder is gone
+        self.urgent_queue_lock = BoundedLock('upload urgent_queue', timeout=QUEUE_LOCK_TIMEOUT_S)
 
         # Construct the path to the queue backup file. When normal archive uploads are disabled
         #   (upload_enabled: false, UploadManager running only for frame requests), isolate the
@@ -991,9 +1008,11 @@ class UploadManager(multiprocessing.Process):
         Required under the 'forkserver'/'spawn' start methods (the default on Linux from
         Python 3.14), where .start() pickles self and sends it to the child. The SyncManager
         instance (self._mgr) is not picklable and is not needed in the child - the parent
-        keeps it alive, and the Queue/Lock proxies it created (self.file_queue,
-        self.file_queue_lock) are picklable and reconnect on the child side. Under 'fork' no
-        pickling occurs, so this is never called and behavior is unchanged.
+        keeps it alive, and the Queue/list proxies it created (self.file_queue,
+        self.urgent_queue, self.urgent_in_flight) are picklable and reconnect on the child side.
+        The bounded queue locks go to the child when it starts, like the other multiprocessing
+        primitives. Under 'fork' no pickling occurs, so this is never called and behavior is
+        unchanged.
         """
         state = self.__dict__.copy()
         state['_mgr'] = None
@@ -1088,10 +1107,12 @@ class UploadManager(multiprocessing.Process):
 
         time.sleep(0.1)
 
-        # Save only if new files were added
+        # Save only if new files were added. The new files are named explicitly, so they are saved even if the
+        #   queue snapshot misses them (a snapshot taken without the bounded lock, after its holder died, can
+        #   run while another thread has the queue drained)
         if new_files:
 
-            self.saveQueue(overwrite=False)
+            self.saveQueue(overwrite=False, extra_files=new_files)
 
             if wake:
                 # Make sure the data gets uploaded right away
@@ -1106,7 +1127,9 @@ class UploadManager(multiprocessing.Process):
 
 
     def _snapshotUrgentLocked(self):
-        """ Return a list snapshot of urgent_queue while caller holds urgent_queue_lock. """
+        """ Return a list snapshot of urgent_queue while caller holds urgent_queue_lock (or went on without
+            it after the bounded wait).
+        """
 
         items = []
         while True:
@@ -1145,7 +1168,9 @@ class UploadManager(multiprocessing.Process):
                 pass
             return
 
-        tmp_path = self.urgent_queue_file_path + '.tmp'
+        # The temporary file is unique to the process and thread: two writers which went on without the
+        #   bounded lock must not write into one temporary file, and each os.replace() stays atomic
+        tmp_path = '{:s}.{:d}.{:d}.tmp'.format(self.urgent_queue_file_path, os.getpid(), threading.get_ident())
         with open(tmp_path, 'w') as f:
             for file_name in items:
                 f.write(file_name + '\n')
@@ -1519,16 +1544,20 @@ class UploadManager(multiprocessing.Process):
 
 
 
-    def saveQueue(self, overwrite=False):
+    def saveQueue(self, overwrite=False, extra_files=None):
         """ Save the list of file to upload to disk, for bookkeeping in case of a power failure. 
     
         Keyword arguments:
             overwrite: [bool] If True, the holding file will be overwritten. Otherwise (default), the entries
                 that are not in the file will be added at the end of the file.
+            extra_files: [list] Files which are saved even if they are missing from the queue snapshot (e.g.
+                files just queued by the caller). None by default.
         """
 
-        # Convert the queue to a list
+        # Convert the queue to a list, and add the files which must be saved even if the snapshot missed them
         file_list = self.getFileList()
+        if extra_files:
+            file_list += [f for f in extra_files if f not in file_list]
 
         # Make the data directory if it doesn't exist
         mkdirP(self.config.data_dir)
