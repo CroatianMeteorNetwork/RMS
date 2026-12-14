@@ -80,9 +80,11 @@ STABLE_GROWTH = 1.1
 # Number of fits of the distortion in a joint fit
 JOINT_ITERATIONS = 3
 
-# Minimum SNR of the stars of a joint fit: not applied, the SNR of the CALSTARS files of the classic stations is on
-#   another scale than the default of the joint fit (the clear chunks and the matching select the stars)
-JOINT_SNR_MIN = 0
+# Minimum SNR of the stars of a joint fit, for the CALSTARS files with the S/N against the sky (version 2). The S/N
+#   of the older files is not used (JOINT_SNR_MIN_V1 = 0): it is on another scale, and the clear chunks and the
+#   matching select their stars
+JOINT_SNR_MIN = 15.0
+JOINT_SNR_MIN_V1 = 0
 
 
 
@@ -293,7 +295,8 @@ def _quietJointFit(dir_paths, platepar, config, **kwargs):
         config: [Config] Configuration.
 
     Keyword arguments:
-        The keyword arguments of jointDistortionFit (the minimum SNR is JOINT_SNR_MIN).
+        The keyword arguments of jointDistortionFit (the minimum SNR is JOINT_SNR_MIN, and JOINT_SNR_MIN_V1 for
+            the older CALSTARS files).
 
     Return:
         (platepar, report): [tuple] The fitted platepar and the report, (None, None) if the fit failed.
@@ -305,7 +308,8 @@ def _quietJointFit(dir_paths, platepar, config, **kwargs):
     kwargs.setdefault('fit_by', 'NightCalibration')
 
     try:
-        return jointDistortionFit(dir_paths, platepar, config, snr_min=JOINT_SNR_MIN, **kwargs)
+        return jointDistortionFit(dir_paths, platepar, config, snr_min=JOINT_SNR_MIN, snr_min_v1=JOINT_SNR_MIN_V1,
+            **kwargs)
 
     except Exception as e:
         log.warning("Automatic calibration: the joint fit failed: {:s}".format(repr(e)))

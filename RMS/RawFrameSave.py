@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
-from RMS.Misc import mkdirP, setParentDeathSignal, AtomicFlag, stableDoubleRead
+from RMS.Misc import mkdirP, setParentDeathSignal, AtomicFlag, stableDoubleRead, FRAME_DIR_FORMAT
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
@@ -148,7 +148,7 @@ class RawFrameSaver(multiprocessing.Process):
 
             # Generate names for the file and path
             date_string = time.strftime("%Y%m%d_%H%M%S", time.gmtime(timestamp))
-            timed_dir_string = time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H", time.gmtime(timestamp))
+            timed_dir_string = time.strftime(FRAME_DIR_FORMAT, time.gmtime(timestamp))
 
             # Calculate milliseconds
             millis = int((timestamp - floor(timestamp))*1000)
@@ -226,18 +226,13 @@ class RawFrameSaver(multiprocessing.Process):
         # Flush any frames whose TS array still has data.
         #
         # Defensive read: BufferedCapture.releaseRawArrays() calls stop() both on shutdown AND
-        # on every day/night mode switch. Guard against a released/None buffer so a teardown
-        # path can never zip None ("TypeError: 'NoneType' object is not iterable"), which RMS
-        # would otherwise log as a traceback on a perfectly healthy station (twice a day, per
-        # camera). There is nothing to flush in that case.
+        # on every day/night mode switch. ensureViews() above has just built all four views, so
+        # none is None here; the per-buffer None checks below only keep a teardown path from ever
+        # zipping None ("TypeError: 'NoneType' object is not iterable") should that change.
         array1 = getattr(self, 'array1', None)
         array2 = getattr(self, 'array2', None)
         timestamps1 = getattr(self, 'timeStamps1', None)
         timestamps2 = getattr(self, 'timeStamps2', None)
-
-        if array1 is None and array2 is None:
-            log.debug('Raw frame saver buffers already released - '
-                      'nothing to flush')
 
         leftovers = []
         if (array1 is not None) and (timestamps1 is not None):

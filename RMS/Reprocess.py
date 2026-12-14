@@ -5,11 +5,10 @@ from __future__ import print_function, division, absolute_import
 
 
 import os
-import sys
+import errno
 import glob
 import json
 import collections
-import traceback
 import argparse
 import random
 import shutil
@@ -245,9 +244,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                 from RMS.Astrometry.NightCalibration import endOfNightCalibration
                 platepar, platepar_path, platepar_fmt = endOfNightCalibration(config, night_data_dir, calstars_name,
                                                                               platepar, platepar_path, platepar_fmt)
-            except Exception as e:
-                log.warning("The automatic calibration at the end of the night failed: {:s}".format(repr(e)))
-                log.warning(repr(traceback.format_exception(*sys.exc_info())))
+            except Exception:
+                log.warning("The automatic calibration at the end of the night failed", exc_info=True)
 
 
         # Run calibration check and auto astrometry refinement
@@ -271,7 +269,9 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                 platepar.write(platepar_path, fmt=platepar_fmt)
 
             else:
-                log.info('Astrometric calibration FAILED!, Using old platepar for calibration...')
+                log.info('Astrometric calibration FAILED! The platepar is not saved, the recalibration starts from '
+                         'the last successful step of the check (the NN alignment or a fit of the pointing), or '
+                         'from the old platepar if no step succeeded...')
                 addObsParam(obs_dict, "photometry_good", "False")
 
             saveObservationSummaryDict(obs_dict)
@@ -304,9 +304,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
             try:
                 generateCalibrationReport(config, night_data_dir, platepar=platepar)
 
-            except Exception as e:
-                log.warning('Generating calibration report failed with the message:\n' + repr(e))
-                log.warning(repr(traceback.format_exception(*sys.exc_info())))
+            except Exception:
+                log.warning('Generating calibration report failed', exc_info=True)
 
 
 
@@ -317,9 +316,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                     save_plot=True, plot_activity=True, color_map=config.shower_color_map, 
                     sporadic_color=config.sporadic_color)
 
-            except Exception as e:
-                log.warning('Shower association failed with the message:\n' + repr(e))
-                log.warning(repr(traceback.format_exception(*sys.exc_info())))
+            except Exception:
+                log.warning('Shower association failed', exc_info=True)
 
 
 
@@ -366,9 +364,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
 
 
 
-            except Exception as e:
-                log.warning("Generating a FOV KML file failed with the message:\n" + repr(e))
-                log.warning(repr(traceback.format_exception(*sys.exc_info())))
+            except Exception:
+                log.warning("Generating a FOV KML file failed", exc_info=True)
 
 
 
@@ -378,9 +375,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                 prepareFluxFiles(config, night_data_dir, os.path.join(night_data_dir, ftpdetectinfo_name),
                                  mask=mask, platepar=platepar)
 
-            except Exception as e:
-                log.warning("Preparing flux files failed with the message:\n" + repr(e))
-                log.warning(repr(traceback.format_exception(*sys.exc_info())))
+            except Exception:
+                log.warning("Preparing flux files failed", exc_info=True)
 
 
     else:
@@ -396,9 +392,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
     try:
         plotFieldsums(night_data_dir, config)
 
-    except Exception as e:
-        log.warning('Plotting field sums failed with message:\n' + repr(e))
-        log.warning(repr(traceback.format_exception(*sys.exc_info())))
+    except Exception:
+        log.warning('Plotting field sums failed', exc_info=True)
 
 
 
@@ -439,7 +434,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                         tar_path = os.path.join(year_dir, '{}_{}_FT.tar.bz2'.format(config.stationID, day))
                         
                         # Use the tarWithProgress function with removal of source
-                        print("Creating archive for {} FT files...".format(day))
+                        log.info("Creating archive for {} FT files...".format(day))
                         archive_success = tarWithProgress(
                             source_dir=day_dir,
                             tar_path=tar_path,
@@ -448,17 +443,17 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                         )
                         
                         if archive_success:
-                            print("Successfully created tar archive at: {}".format(tar_path))
+                            log.info("Successfully created tar archive at: {}".format(tar_path))
                             # Add to extra files for upload
                             extra_files.append(tar_path)
                         else:
-                            print("Archive creation failed, keeping original directory: {}".format(day_dir))
-                            
-                    except Exception as e:
-                        print("Error in archiving process: {}".format(e))
-        except Exception as e:
-            log.warning('Archiving FT files failed with message:\n' + repr(e))
-            log.warning(repr(traceback.format_exception(*sys.exc_info())))
+                            log.warning("Archive creation failed, keeping original directory: {}".format(
+                                day_dir))
+
+                    except Exception:
+                        log.warning("Error in archiving process for {}".format(day), exc_info=True)
+        except Exception:
+            log.warning('Archiving FT files failed', exc_info=True)
 
 
     log.info('Making a flat...')
@@ -467,9 +462,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
     try:
         flat_img = makeFlat(night_data_dir, config)
 
-    except Exception as e:
-        log.warning('Making a flat failed with message:\n' + repr(e))
-        log.warning(repr(traceback.format_exception(*sys.exc_info())))
+    except Exception:
+        log.warning('Making a flat failed', exc_info=True)
         flat_img = None
         
 
@@ -506,9 +500,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
             # Add the timelapse to the extra files
             extra_files.append(timelapse_path)
 
-        except Exception as e:
-            log.warning('Generating a timelapse failed with message:\n' + repr(e))
-            log.warning(repr(traceback.format_exception(*sys.exc_info())))
+        except Exception:
+            log.warning('Generating a timelapse failed', exc_info=True)
 
     log.info('Plotting timestamp intervals...')
 
@@ -531,9 +524,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
         addObsParam(obs_dict,"dropped_frame_rate",dropped_frame_rate)
 
 
-    except Exception as e:
-        log.warning('Plotting timestamp interval failed with message:\n' + repr(e))
-        log.warning(repr(traceback.format_exception(*sys.exc_info())))
+    except Exception:
+        log.warning('Plotting timestamp interval failed', exc_info=True)
 
     # Generate a config audit report
     log.info('Generate config audit report')
@@ -555,9 +547,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
 
         extra_files.append(audit_file_path)
 
-    except Exception as e:
-        log.warning('Generating config audit failed with message:\n' + repr(e))
-        log.warning(repr(traceback.format_exception(*sys.exc_info())))
+    except Exception:
+        log.warning('Generating config audit failed', exc_info=True)
 
 
     ### Add extra files to archive
@@ -682,9 +673,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
         extra_files.append(observation_summary_json_path_file_name)
 
 
-    except Exception as e:
-        log.warning('Finalizing Observation Summary failed with message:\n' + repr(e))
-        log.warning(repr(traceback.format_exception(*sys.exc_info())))
+    except Exception:
+        log.warning('Finalizing Observation Summary failed', exc_info=True)
 
     obs_summary_to_log = serialize(config, night_directory=night_data_dir, final=True)
     log.info("\n\nObservation Summary\n===================\n\n" + obs_summary_to_log + "\n\n")
@@ -933,7 +923,7 @@ def cleanupTempArtifacts(config):
                     log.warning("Failed to remove %s: %s", tmpFile, exc)
 
 
-def processFramesFiles(config, cutoff_utc=None):
+def processFramesFiles(config, cutoff_utc=None, keep_from_utc=None):
     """Convert saved frame files into timelapse videos and archive them.
 
     Arguments:
@@ -943,6 +933,8 @@ def processFramesFiles(config, cutoff_utc=None):
         cutoff_utc: [datetime] Naive UTC time, only frames before it are used. None by default, in which
             case the cutoff is the last night-to-day switch (end of the night just captured). Given when
             the capture session is split during polar day or night.
+        keep_from_utc: [datetime] Naive UTC time, the frames from it on are kept for the next run (frames of
+            requested windows which are not packed yet, see RMS.FrameRequests). None by default.
 
     Return:
         archive_paths: [list[str] | None] Paths to the .tar archives produced,
@@ -974,6 +966,11 @@ def processFramesFiles(config, cutoff_utc=None):
                 cutoff_utc = last_night_frame_ts + timedelta(seconds=1)
             else:
                 cutoff_utc = sunrise_utc
+
+        # Keep the frames which are still needed, they are used the next time
+        if (keep_from_utc is not None) and (keep_from_utc < cutoff_utc):
+            log.info("Keeping the frames from %s for the frame requests", keep_from_utc)
+            cutoff_utc = keep_from_utc
 
         log.info("Using frames captured before %s", cutoff_utc)
 
@@ -1008,8 +1005,14 @@ def processFramesFiles(config, cutoff_utc=None):
                 continue
             try:
                 os.rmdir(root)  # succeeds only if empty
-            except OSError:
-                pass
+            except OSError as e:
+
+                # A directory that still has files is expected and kept; any other failure (e.g. no
+                #   permission) leaves frame directories behind for good, so it is logged as a warning
+                if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    log.debug("Frame directory not empty, kept: %s", root)
+                else:
+                    log.warning("Could not remove the frame directory %s: %s", root, e)
 
     return archive_paths
 

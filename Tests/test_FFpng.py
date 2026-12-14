@@ -86,8 +86,11 @@ def test_validFFName_other_formats_unchanged():
 
     assert FFfile.validFFName('FF_XX0001_20251225_100000_069_0000000.fits')
     assert FFfile.validFFName('FF_XX0001_20251225_100000_069_0000000.bin')
-    assert FFfile.validFFName('FF_XX0001_20251225_100000_069_0000000.png')
     assert not FFfile.validFFName('XX_XX0001_20251225_100000_069_0000000_maxpixel.png')
+
+    # A plain FF*.png (e.g. an image made by BatchFFtoImage) is not an FF file unless asked for explicitly
+    assert not FFfile.validFFName('FF_XX0001_20251225_100000_069_0000000.png')
+    assert FFfile.validFFName('FF_XX0001_20251225_100000_069_0000000.png', fmt='png')
 
 
 ### Read/write ###

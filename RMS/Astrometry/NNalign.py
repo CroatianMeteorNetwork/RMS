@@ -10,13 +10,12 @@ from __future__ import print_function, division, absolute_import
 import os
 import sys
 import copy
-import datetime
 import argparse
 
 import numpy as np
 
 from RMS.Astrometry import ApplyAstrometry
-from RMS.Astrometry.Conversions import date2JD
+from RMS.Astrometry.Conversions import date2JD, jd2YearsFromJ2000
 from RMS.Math import angularSeparationDeg
 import RMS.ConfigReader as cr
 from RMS.Formats import CALSTARS
@@ -32,6 +31,18 @@ from RMS.Astrometry.CyFunctions import subsetCatalog
 
 
 log = getLogger('rmslogger')
+
+
+# Range of the catalog limiting magnitude inferred from the photometric calibration (mag). The floor keeps a
+#   few bright detections from giving a uselessly shallow catalog, the cap keeps a wrong zero point from
+#   pulling in a deep catalog which cannot be matched
+INFERRED_LM_MIN = 4.0
+INFERRED_LM_MAX = 12.0
+
+# Percentile of the estimated catalog magnitudes of the detected stars taken as the limiting magnitude, and the
+#   margin added to it so the catalog covers all detections (mag)
+INFERRED_LM_PERCENTILE = 95
+INFERRED_LM_MARGIN = 1.0
 
 
 def alignPlatepar(config, platepar, calstars_time, calstars_coords, scale_update=False, show_plot=False,
@@ -68,18 +79,18 @@ def alignPlatepar(config, platepar, calstars_time, calstars_coords, scale_update
     # Create a copy of the config not to mess with the original config parameters
     config = copy.deepcopy(config)
 
-    year, month, day, hour, minute, second, millisecond = calstars_time
-    ts = datetime.datetime(year, month, day, hour, minute, second, int(round(millisecond * 1000)))
-    J2000 = datetime.datetime(2000, 1, 1, 12, 0, 0)
-
-    # Compute the number of years from J2000
-    years_from_J2000 = (ts - J2000).total_seconds() / (365.25 * 24 * 3600)
-
-    # Compute Julian date
+    # Compute Julian date and years from J2000 directly from the JD (avoids constructing a datetime with
+    #   int(round(ms*1000)), which raises ValueError when ms rounds up to 1000000 microseconds)
     jd = date2JD(*calstars_time)
+    years_from_J2000 = jd2YearsFromJ2000(jd)
 
     # Extract coordinates and optionally infer catalog LM from intensities
-    calstars_coords = np.array(calstars_coords)
+    calstars_coords = np.asarray(calstars_coords)
+    if (calstars_coords.ndim != 2) or (calstars_coords.shape[0] == 0) or (calstars_coords.shape[1] < 2):
+        log.warning("alignPlatepar: Empty or invalid calstars_coords shape {}, returning original platepar.".format(
+            calstars_coords.shape))
+        return platepar, config.catalog_mag_limit
+
     if calstars_coords.shape[1] >= 3:
         # Full CALSTARS format: (y, x, intensity, ...)
         det_x = calstars_coords[:, 1]
@@ -95,9 +106,10 @@ def alignPlatepar(config, platepar, calstars_time, calstars_coords, scale_update
                 inst_mags = -2.5 * np.log10(valid_intens)
                 est_cat_mags = inst_mags + platepar.mag_lev
 
-                # Use 95th percentile + margin to ensure catalog covers all detections
-                inferred_lim_mag = min(np.percentile(est_cat_mags, 95) + 1.0, 12.0)
-                inferred_lim_mag = max(inferred_lim_mag, 4.0)  # Floor at 4.0
+                # Take a high percentile plus a margin so the catalog covers all detections, kept within the
+                #   plausible range
+                inferred_lim_mag = np.percentile(est_cat_mags, INFERRED_LM_PERCENTILE) + INFERRED_LM_MARGIN
+                inferred_lim_mag = min(max(inferred_lim_mag, INFERRED_LM_MIN), INFERRED_LM_MAX)
 
                 log.info("alignPlatepar: Inferred LM={:.1f} from {} detected stars (mag_lev={:.1f})".format(
                     inferred_lim_mag, len(valid_intens), platepar.mag_lev))
@@ -262,8 +274,9 @@ if __name__ == "__main__":
 
     # Find the CALSTARS file in the given folder
     calstars_file = None
-    for calstars_file in file_list:
-        if ('CALSTARS' in calstars_file) and ('.txt' in calstars_file):
+    for file_name in file_list:
+        if ('CALSTARS' in file_name) and ('.txt' in file_name):
+            calstars_file = file_name
             break
 
     if calstars_file is None:

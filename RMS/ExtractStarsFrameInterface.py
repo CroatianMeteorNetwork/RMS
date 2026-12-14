@@ -10,7 +10,8 @@ from RMS.DetectionTools import loadImageCalibration
 def extractStarsFrameInterface(img_handle, config, 
                                chunk_frames=128, 
                                flat_struct=None, dark=None, mask=None, 
-                               save_calstars=True, debug=False, chunk_callback=None, chunk_range=None):
+                               save_calstars=True, debug=False, chunk_callback=None, chunk_range=None,
+                               extra_info=None):
     """ Given an image handle, extract the stars from the image data.
 
     Arguments:
@@ -25,15 +26,27 @@ def extractStarsFrameInterface(img_handle, config,
         save_calstars: [bool] Flag to indicate if the CALSTARS file should be saved.
         chunk_callback: [callable] Called for every loaded chunk, see extractStarsImgHandle. None by default.
         chunk_range: [tuple] (first chunk, end chunk) to extract, see extractStarsImgHandle. None by default.
+        extra_info: [dict] Optional dictionary populated with 'snr_noise' (for CALSTARS v2), which makes the S/N
+            of the stars the S/N against the sky (see extractStarsImgHandle). None by default, in which case the
+            S/N against the sky is measured only if the CALSTARS file is saved here.
 
     Return:
         star_list: [list] List of stars detected in the image.
     """
 
+    # Measure the S/N of the stars against the sky if it is requested, or for the CALSTARS file saved here. A
+    #   caller which saves the stars itself and does not ask for it keeps the S/N of the CCD equation, which its
+    #   CALSTARS file declares
+    if extra_info is not None:
+        snr_info = extra_info
+    else:
+        snr_info = {} if save_calstars else None
+
     # Extract the stars on the image handle
     star_list = extractStarsImgHandle(img_handle, config=config, 
                                       flat_struct=flat_struct, dark=dark, mask=mask, debug=debug,
-                                      chunk_callback=chunk_callback, chunk_range=chunk_range)
+                                      chunk_callback=chunk_callback, chunk_range=chunk_range,
+                                      extra_info=snr_info)
     
     if save_calstars:
 
@@ -49,7 +62,7 @@ def extractStarsFrameInterface(img_handle, config,
         #   frame rate rather than a possibly-wrong config fps.
         CALSTARS.writeCALSTARS(star_list, img_handle.dir_path, calstars_name,
                             config.stationID, config.height, config.width, chunk_frames=chunk_frames,
-                            fps=img_handle.fps)
+                            fps=img_handle.fps, snr_noise=snr_info.get('snr_noise'))
         
         print("Stars extracted and written to {:s}".format(calstars_name))
 

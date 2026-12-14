@@ -13,15 +13,18 @@ from astropy.visualization import ZScaleInterval
 
 from RMS.Astrometry.ApplyAstrometry import computeFOVSize, xyToRaDecPP, raDecToXYPP, \
     photometryFitRobust, correctVignetting, photomLine, rotationWrtHorizon, \
-    extinctionCorrectionTrueToApparent, getFOVSelectionRadius, limitingMagnitude
+    extinctionCorrectionTrueToApparent, getFOVSelectionRadius, limitingMagnitude, \
+    limitingMagnitudeExcludeMask, CALSTARS_SNR_CAP
 from RMS.Astrometry.CheckFit import matchStarsResiduals
 from RMS.Astrometry.Conversions import date2JD, jd2Date, raDec2AltAz
-from RMS.Formats.CALSTARS import readCALSTARS
+from RMS.DetectionTools import loadImageCalibration
+from RMS.Formats.CALSTARS import readCALSTARS, readCALSTARSSNRInfo
 from RMS.Formats.FFfile import validFFName, getMiddleTimeFF
 from RMS.Formats.FFfile import read as readFF
 from RMS.Formats.Platepar import Platepar
 from RMS.Formats import StarCatalog, FFfile
 from RMS.Routines import Image
+from RMS.Routines import SkyNoise
 from RMS.Routines.AddCelestialGrid import addEquatorialGrid
 
 # Import Cython functions
@@ -60,9 +63,10 @@ def generateCalibrationReport(config, night_dir_path, match_radius=2.0, platepar
         return None
 
 
-    # Load the calstars file
+    # Load the calstars file, and which S/N it has
     calstars_data = readCALSTARS(night_dir_path, calstars_file)
     calstars_list, ff_frames = calstars_data
+    calstars_snr_info = readCALSTARSSNRInfo(night_dir_path, calstars_file)
 
     # If there are no CALSTARS entries, abort the report generation
     if not calstars_list:
@@ -522,13 +526,39 @@ def generateCalibrationReport(config, night_dir_path, match_radius=2.0, platepar
 
         photom_offset, _ = photom_params
 
-        # Fit the limiting magnitude model: log10(S/N) vs the calibrated (vignetting + extinction
-        # corrected) apparent magnitude. Use the full unfiltered matched set, since image_stars
-        # still holds the S/N at column 6 (CALSTARS format) aligned with all matched stars.
+        # Compute the limiting magnitude from the calibrated (vignetting + extinction corrected) apparent
+        #   magnitudes and the S/N of all matched stars (image_stars still holds the CALSTARS columns)
         lm_intens = image_stars[:, 2]
         lm_radius = np.hypot(image_stars[:, 0] - img_h/2, image_stars[:, 1] - img_w/2)
         lm_pred_mags = photomLine((lm_intens, lm_radius), photom_offset, platepar.vignetting_coeff)
-        lm_info = limitingMagnitude(lm_pred_mags, image_stars[:, 6], snr_targets=(5, 10))
+
+        # Measure the S/N against the noise the extractor's intensity has on empty sky, on the average image with
+        #   the dark and the flat of the star extraction (the S/N of the older CALSTARS files counts the
+        #   background level as noise). The noise factor of the night is taken from the CALSTARS file if it has
+        #   it, else measured on this image away from all its stars and from the mask (the test stars put into
+        #   the average pixel before the dark and the flat, as the light of real stars)
+        lm_mask, lm_dark, lm_flat_struct = loadImageCalibration(night_dir_path, config, dtype=ff.avepixel.dtype)
+        lm_img = ff.avepixel
+        if lm_dark is not None:
+            lm_img = Image.applyDark(lm_img, lm_dark)
+        if lm_flat_struct is not None:
+            lm_img = Image.applyFlat(lm_img, lm_flat_struct)
+        all_stars = np.array(star_dict[max_jd])
+        lm_noise_factor = calstars_snr_info['noise_factor'] if calstars_snr_info is not None else None
+        lm_snr = SkyNoise.backgroundLimitedSNR(lm_img, image_stars[:, 1], image_stars[:, 0], lm_intens,
+            image_stars[:, 4], gamma=config.gamma, bit_depth=config.bit_depth,
+            segment_radius=config.segment_radius, roundness_threshold=config.roundness_threshold,
+            max_feature_ratio=config.max_feature_ratio, mask=lm_mask, x_avoid=all_stars[:, 1],
+            y_avoid=all_stars[:, 0], noise_factor=lm_noise_factor, raw_img=ff.avepixel, dark=lm_dark,
+            flat_struct=lm_flat_struct)
+
+        # Leave out the stars at the S/N cap of the CALSTARS file (by its version) and the saturated ones (number
+        #   of saturated pixels in column 7), as SkyFit2 does
+        lm_saturated = image_stars[:, 7] if image_stars.shape[1] > 7 else None
+        lm_snr_cap = calstars_snr_info['snr_cap'] if calstars_snr_info is not None else CALSTARS_SNR_CAP
+        lm_info = limitingMagnitude(lm_pred_mags, lm_snr, snr_targets=(5, 10),
+            exclude_mask=limitingMagnitudeExcludeMask(image_stars[:, 6], saturated=lm_saturated,
+                                                      snr_cap=lm_snr_cap))
 
         ### ###
 

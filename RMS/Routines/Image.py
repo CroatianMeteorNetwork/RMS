@@ -110,7 +110,7 @@ class CoordinateFilter:
 
             valid_flags[valid_flags] &= mask_ok
 
-        filtered_coords = coords[valid_flags]
+        filtered_coords = coords_array[valid_flags]
 
         return filtered_coords, valid_flags
 
@@ -495,6 +495,31 @@ def thresholdFF(ff, k1, j1, mask=None, mask_ave_bright=False, border=0):
     return thresholdImg(ff.maxpixel, ff.avepixel, ff.stdpixel, k1, j1, ff=True, mask=mask, \
         mask_ave_bright=mask_ave_bright, border=border)
 
+
+
+def effectiveBitDepth(img, bit_depth):
+    """ Return the bit depth that the given image data can actually have.
+
+    The configured bit depth describes the camera, but the data may be stored at a lower depth (e.g. live
+    capture always produces 8-bit FF files). Scaling thresholds, cutoffs or the gamma white point with a
+    bit depth larger than the image data type can hold would make every pixel look faint, so for integer
+    images the bit depth is capped at the number of bits of the data type. Floating-point images carry no
+    such information, so the configured value is used for them.
+
+    Arguments:
+        img: [ndarray] Image data.
+        bit_depth: [int] Configured bit depth (e.g. config.bit_depth).
+
+    Return:
+        [int] Effective bit depth of the image data.
+    """
+
+    # Cap the bit depth at the size of the integer data type
+    if np.issubdtype(img.dtype, np.integer):
+        return min(int(bit_depth), 8*img.dtype.itemsize)
+
+    # Floating-point images keep the configured bit depth
+    return int(bit_depth)
 
 
 def gammaCorrectionScalar(intensity, gamma, bp=0, wp=255):
