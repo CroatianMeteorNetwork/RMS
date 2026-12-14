@@ -499,22 +499,27 @@ def makeSyntheticChunkHandle(tmp_path, sky_level=40.0, n_chunks=3):
         total_fr_chunks = n_chunks
         chunk_frames = 128
         byteswap = False
+        fps = 25.0
 
         def __init__(self):
-            self.chunk_idx = 0
+            self.current_frame_chunk = 0
             self.ff = SimpleNamespace(dtype=np.uint8, avepixel=chunks[0])
 
         def setFrame(self, fr):
-            self.chunk_idx = 0
+            self.current_frame_chunk = 0
 
         def loadChunk(self):
-            return SimpleNamespace(avepixel=chunks[self.chunk_idx])
+            return SimpleNamespace(avepixel=chunks[self.current_frame_chunk])
 
         def nextChunk(self):
-            self.chunk_idx = min(self.chunk_idx + 1, n_chunks - 1)
+            self.current_frame_chunk = min(self.current_frame_chunk + 1, n_chunks - 1)
 
         def currentTime(self, dt_obj=True, beginning=True):
-            return dt0 + datetime.timedelta(seconds=5*self.chunk_idx)
+            return dt0 + datetime.timedelta(seconds=5*self.current_frame_chunk)
+
+        def currentFrameTime(self, frame_no=None, dt_obj=True):
+            # The chunks are 5 s apart, as currentTime gives them
+            return dt0 + datetime.timedelta(seconds=5*(frame_no//self.chunk_frames))
 
     return ChunkHandle()
 

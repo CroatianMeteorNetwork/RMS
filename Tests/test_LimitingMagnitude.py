@@ -76,8 +76,8 @@ def recordLimitingMagnitude(records):
         [function] The stand-in.
     """
 
-    def record(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
-        result = limitingMagnitude(mags, snr_arr, snr_targets=snr_targets, exclude_mask=exclude_mask)
+    def record(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None, **kwargs):
+        result = limitingMagnitude(mags, snr_arr, snr_targets=snr_targets, exclude_mask=exclude_mask, **kwargs)
         records.append({'mags': np.array(mags, dtype=np.float64), 'snr': np.array(snr_arr, dtype=np.float64),
                         'exclude': exclude_mask, 'result': result})
         return result

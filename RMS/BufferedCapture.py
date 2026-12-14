@@ -280,6 +280,10 @@ class BufferedCapture(Process):
         # The is no current file yet                        
         self.video_file = None
         self.video_file_index = 0
+
+        # PID of the logical parent, recorded here because __init__ runs in the parent. The capture stops when
+        #   the parent is gone (see run())
+        self.parent_pid = os.getpid()
         
 
     def isValidVideoFile(self, filename):
@@ -302,10 +306,6 @@ class BufferedCapture(Process):
             return True
         except (ValueError, IndexError):
             return False
-
-        # PID of the logical parent, recorded here because __init__ runs in the parent. The capture stops when
-        #   the parent is gone (see run())
-        self.parent_pid = os.getpid()
 
 
     def startCapture(self, cameraID=0):
