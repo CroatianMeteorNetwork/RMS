@@ -5,6 +5,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import contextlib
 import os
 import signal
 import time
@@ -409,3 +410,169 @@ def testStopIsNotADeath(tmp_path):
 
     finally:
         stopSupervisor(sup)
+
+
+def testWatchParentIsKeptAfterRestart(tmp_path, start_method):
+    """ An upload manager which stops when its parent is gone (watch_parent, used by the monitor) is restarted
+        as one which does the same, watching the same parent.
+    """
+
+    sup = makeSupervisor(tmp_path, watch_parent=True)
+    sup.start()
+    try:
+        assert waitFor(lambda: sup.manager.is_alive())
+        assert sup.manager.watch_parent
+        assert sup.manager.parent_pid == os.getpid()
+
+        # The restarted upload manager watches this process too, although the watchdog thread created it
+        old_pid = killManager(sup)
+        assert waitForRestart(sup, old_pid)
+        assert sup.manager.watch_parent
+        assert sup.manager.parent_pid == os.getpid()
+
+        # It stops normally
+        new_manager = sup.manager
+        sup.stop(timeout=10)
+        assert not new_manager.is_alive()
+        assert new_manager.exitcode == 0
+
+    finally:
+        stopSupervisor(sup)
+
+
+### Upload manager of the night-report monitor ###
+
+
+class FastSupervisor(um.SupervisedUploadManager):
+    """ Supervised upload manager with the short restart timings of the tests, made by the night reporter. """
+
+    def __init__(self, config, **kwargs):
+        """ See SupervisedUploadManager. """
+
+        kwargs.setdefault("check_interval", TEST_CHECK_INTERVAL_S)
+        kwargs.setdefault("backoff", TEST_BACKOFF_S)
+        super(FastSupervisor, self).__init__(config, **kwargs)
+
+
+def makeReporter(tmp_path, monkeypatch):
+    """ Make a night reporter of the monitor which uploads its night archives, with an upload manager which
+        uploads nothing (the regular upload is delayed by an hour).
+
+    Return:
+        [NightReporter] The night reporter, with its upload manager started.
+    """
+
+    import RMS.ConfigReader as cr
+    import RMS.MonitorNightReport as mnr
+
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    # The config of the camera, with the upload of the night archives enabled and an unreachable server
+    config = cr.parse(os.path.join(repo_dir, ".config"))
+    config.monitor_upload = True
+    config.upload_enabled = True
+    config.hostname = "example.invalid"
+    config.data_dir = str(tmp_path)
+    monkeypatch.setattr(mnr.cr, "parse", lambda path: config)
+
+    # Short restart timings
+    monkeypatch.setattr(um, "SupervisedUploadManager", FastSupervisor)
+
+    output_dir = os.path.join(str(tmp_path), "out")
+    os.makedirs(output_dir)
+    reporter = mnr.NightReporter(output_dir, os.path.join(str(tmp_path), "test.config"), camera_id="XX0001")
+
+    # No uploads in the tests
+    reporter.upload_manager.delayNextUpload(delay=3600)
+
+    return reporter
+
+
+def stopReporterUploads(sup):
+    """ Kill the upload manager of a night reporter left running by a failed test, so pytest does not wait for
+        it at exit. Also works with an unsupervised upload manager (the code before the restarts).
+    """
+
+    if sup is None:
+        return
+
+    # Kill the upload process, whose stop could be the code under test
+    manager = getattr(sup, "manager", sup)
+    if manager.is_alive():
+        with contextlib.suppress(OSError):
+            os.kill(manager.pid, signal.SIGKILL)
+
+    # Reap it and shut down its queue server
+    with contextlib.suppress(Exception):
+        sup.stop(timeout=1)
+
+
+def testMonitorRestartsItsUploadManager(tmp_path, monkeypatch, start_method):
+    """ The upload manager of the monitor is started again when its process is killed, still stopping when the
+        monitor is gone, and the stop of the monitor stops it within its bound without a restart.
+    """
+
+    reporter = makeReporter(tmp_path, monkeypatch)
+    sup = reporter.upload_manager
+    try:
+        assert isinstance(sup, um.SupervisedUploadManager)
+        assert waitFor(lambda: sup.manager.is_alive())
+        assert sup.manager.watch_parent
+
+        # A killed upload manager is restarted, again watching the monitor
+        old_pid = killManager(sup)
+        assert waitForRestart(sup, old_pid)
+        assert sup.manager.watch_parent
+        assert sup.manager.parent_pid == os.getpid()
+
+        # The stop of the monitor stops it normally and in time
+        manager = sup.manager
+        t_beg = time.monotonic()
+        reporter.stop(timeout=10)
+        assert (time.monotonic() - t_beg) < 10.0
+        assert reporter.upload_manager is None
+        assert not manager.is_alive()
+        assert manager.exitcode == 0
+
+        # It is not restarted after the stop
+        time.sleep(10*TEST_CHECK_INTERVAL_S + TEST_BACKOFF_S)
+        assert sup.manager is manager
+        assert len(sup.restart_times) == 1
+        assert not sup._watchdog.is_alive()
+
+    finally:
+        stopReporterUploads(sup)
+
+
+def testMonitorStopKillsAStuckUploadManager(tmp_path, monkeypatch):
+    """ The stop of the monitor kills an upload manager which does not react (here: stopped by SIGSTOP), within
+        a bounded time, and does not restart it.
+    """
+
+    reporter = makeReporter(tmp_path, monkeypatch)
+    sup = reporter.upload_manager
+    try:
+        assert waitFor(lambda: sup.manager.is_alive())
+        manager = sup.manager
+
+        # The upload manager does not run anymore, but its process stays: it is not taken for dead
+        os.kill(manager.pid, signal.SIGSTOP)
+        time.sleep(5*TEST_CHECK_INTERVAL_S)
+        assert sup.manager is manager
+
+        # The stop waits for the timeout, then terminates the process, which can't react, and kills it (5 s
+        #   after the terminate)
+        timeout = 1.0
+        t_beg = time.monotonic()
+        reporter.stop(timeout=timeout)
+        assert (time.monotonic() - t_beg) < timeout + 5.0 + 5.0
+        assert not manager.is_alive()
+        assert manager.exitcode == -signal.SIGKILL
+
+        # It is not restarted after the stop
+        time.sleep(10*TEST_CHECK_INTERVAL_S + TEST_BACKOFF_S)
+        assert sup.manager is manager
+        assert sup.restart_times == []
+
+    finally:
+        stopReporterUploads(sup)

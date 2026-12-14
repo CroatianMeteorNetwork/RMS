@@ -2848,13 +2848,15 @@ class NightReporter(object):
         self.upload_manager = None
         if self.config.monitor_upload and self.config.upload_enabled:
 
-            from RMS.UploadManager import UploadManager
+            from RMS.UploadManager import SupervisedUploadManager
 
             upload_config = copy.deepcopy(self.config)
             upload_config.data_dir = output_dir
 
-            # The upload manager stops itself if the monitor is gone (e.g. killed), like the other processes
-            self.upload_manager = UploadManager(upload_config, watch_parent=True)
+            # The upload manager stops itself if the monitor is gone (e.g. killed), like the other processes.
+            #   If its process dies while the monitor runs (e.g. killed by the OOM killer), it is started again
+            #   with its queue, so the uploads don't stop until the monitor is restarted
+            self.upload_manager = SupervisedUploadManager(upload_config, watch_parent=True)
             self.upload_manager.start()
 
 
@@ -3165,14 +3167,16 @@ class NightReporter(object):
             else:
                 self._finishReport(RmsDateTime.utcnow())
 
-        # The upload queue is kept on disk, so an interrupted upload continues after a restart. The upload
-        #   manager is stopped here instead of with its stop method, whose final wait is not bounded
+        # The upload queue is kept on disk, so an interrupted upload continues after a restart. The stop ends
+        #   the restarts first, so the stopped upload manager is not started again, and every wait in it is
+        #   bounded: an upload manager which does not stop within the timeout is terminated, then killed
         if self.upload_manager is not None:
-            self.upload_manager.exit.set()
-            self.upload_manager.join(timeout)
-            if self.upload_manager.is_alive():
-                log.warning(self.log_prefix + "The upload manager did not stop in time, terminating it")
-                stopProcess(self.upload_manager, self.log_prefix + "Upload manager")
+            log.info(self.log_prefix + "Stopping the upload manager")
+            try:
+                self.upload_manager.stop(timeout=timeout)
+
+            except Exception:
+                log.warning(self.log_prefix + "The upload manager could not be stopped", exc_info=True)
 
             self.upload_manager = None
 

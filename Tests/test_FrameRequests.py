@@ -28,6 +28,7 @@ import pytest
 import RMS.ConfigReader as cr
 import RMS.FrameRequests as fr
 import RMS.StartCapture as sc
+import RMS.UploadManager as um
 from RMS.Misc import UTCFromTimestamp
 
 import Tests.test_PolarCapture as polar
@@ -799,6 +800,222 @@ def test_upload_through_upload_manager(tmp_path):
     assert umgr.urgent == [manager.files[0]]
     assert umgr.normal == []
 
+
+
+
+### Files waiting for the upload ###
+
+def handedOverWindow(tmp_path, t0=None):
+    """ A state with one window whose frames were packed and handed over to the upload, in its own directory.
+
+    Keyword arguments:
+        t0: [float] Start of the window (unix time). None by default, 2026-12-08 04:10:00.
+
+    Return:
+        (state, frames_dir, outbox, path, window): [tuple] The state, the frames and outbox directories, the path
+            of the packed file and the window.
+    """
+
+    frames_dir = str(tmp_path/"FramesFiles")
+    outbox = str(tmp_path/"outbox")
+    if t0 is None:
+        t0 = unix("2026-12-08 04:10:00")
+    writeFrames(frames_dir, t0, t0 + 180)
+
+    # Pack the window and hand it over
+    state = fr.State(str(tmp_path/"state.json"))
+    fr.updateWindows(state, schedule([(t0, t0 + 120)]), t0 - 60)
+    taken = []
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", t0 + 180,
+        upload=lambda p: taken.append(p) or True)
+
+    window = list(state.data["windows"].values())[0]
+    assert window["status"] == "handed_over" and len(taken) == 1
+
+    return state, frames_dir, outbox, taken[0], window
+
+
+def test_queued_file_kept_until_uploaded(tmp_path, caplog):
+    """ A file still waiting in the upload queue when its window is due to be forgotten (the station could not
+        upload for days) is kept with its window, logged once, and deleted with the window as soon as it has been
+        uploaded. """
+
+    state, frames_dir, outbox, path, w = handedOverWindow(tmp_path)
+
+    # The file stays in the queue
+    queue = set([path])
+    due = w["end"] + fr.FORGET_S + 60
+
+    # Still queued two days after the window: the window and its file are kept
+    with caplog.at_level(logging.INFO, logger="rmslogger"):
+        for now in (due, due + 3600, due + 5*86400):
+            fr.processWindows(state, STATION, frames_dir, outbox, "upload", now, queued=lambda: queue,
+                reread_s=0)
+
+    assert list(state.data["windows"].values()) == [w] and os.path.isfile(path)
+    assert w["kept_for_upload"] == due and w["status"] == "handed_over"
+    assert len([r for r in caplog.records if "still waits for the upload" in r.getMessage()]) == 1
+
+    # Uploaded: forgotten with its file at the next check
+    queue.clear()
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", due + 5*86400 + 10, queued=lambda: queue,
+        reread_s=0)
+    assert state.data["windows"] == {} and os.listdir(outbox) == []
+
+
+def test_uploaded_file_deleted_at_normal_time(tmp_path):
+    """ A file which has been uploaded (not in the queue) is deleted with its window FORGET_S after the window end,
+        as before, after the queue was read twice; before that time nothing is deleted. """
+
+    state, frames_dir, outbox, path, w = handedOverWindow(tmp_path)
+
+    # A queue which holds only another file, counting its reads
+    reads = []
+
+    def queued():
+        reads.append(1)
+        return set([os.path.join(outbox, "other_frame_request.tar")])
+
+    # Not yet due: kept, and the queue is not read
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", w["end"] + fr.FORGET_S - 60, queued=queued,
+        reread_s=0)
+    assert os.path.isfile(path) and len(state.data["windows"]) == 1 and reads == []
+
+    # Due: deleted, the queue read twice before
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", w["end"] + fr.FORGET_S + 60, queued=queued,
+        reread_s=0)
+    assert state.data["windows"] == {} and os.listdir(outbox) == [] and len(reads) == 2
+
+
+def test_queued_file_kept_on_bad_queue_read(tmp_path):
+    """ A read of the queue file while it is rewritten (the file missing from the first read only) and a queue
+        which cannot be read never delete a file still waiting. """
+
+    state, frames_dir, outbox, path, w = handedOverWindow(tmp_path)
+    due = w["end"] + fr.FORGET_S + 60
+
+    # The first read misses the file, the second finds it
+    reads = [set(), set([path])]
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", due, queued=lambda: reads.pop(0), reread_s=0)
+    assert os.path.isfile(path) and len(state.data["windows"]) == 1 and reads == []
+
+    # An unreadable queue keeps the file
+    def broken():
+        raise OSError("unreadable")
+
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", due + 60, queued=broken, reread_s=0)
+    assert os.path.isfile(path) and len(state.data["windows"]) == 1
+
+    # A file which is no longer in the outbox does not keep its window
+    os.remove(path)
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", due + 120, queued=lambda: set([path]),
+        reread_s=0)
+    assert state.data["windows"] == {}
+
+
+def test_queued_file_hard_cap(tmp_path, caplog):
+    """ A file which waits in the upload queue for KEEP_QUEUED_S after its window is deleted with its window and a
+        warning which names the window and says it was never uploaded. """
+
+    state, frames_dir, outbox, path, w = handedOverWindow(tmp_path)
+    queue = set([path])
+
+    # Kept up to KEEP_QUEUED_S after the window
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", w["end"] + fr.KEEP_QUEUED_S - 60,
+        queued=lambda: queue, reread_s=0)
+    assert os.path.isfile(path) and len(state.data["windows"]) == 1
+
+    # Deleted after that, with one warning
+    with caplog.at_level(logging.WARNING, logger="rmslogger"):
+        fr.processWindows(state, STATION, frames_dir, outbox, "upload", w["end"] + fr.KEEP_QUEUED_S + 60,
+            queued=lambda: queue, reread_s=0)
+
+    assert state.data["windows"] == {} and os.listdir(outbox) == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert ("20261208_041000-20261208_041200" in warnings[0]) and ("never uploaded" in warnings[0]) \
+        and (os.path.basename(path) in warnings[0])
+
+
+def test_queued_file_daily_limit_unchanged(tmp_path):
+    """ A window kept because its file still waits for the upload no longer counts towards the daily limit once
+        LIMIT_PERIOD_S has gone by since it was handed over, as a forgotten window, and a window handed over
+        recently still counts. """
+
+    # A kept window of 900 frames whose file stays in the queue
+    state, frames_dir, outbox, path, w = handedOverWindow(tmp_path)
+    w["n_frames"] = 900
+    queue = set([path])
+
+    # A new window of 200 frames three days later: the kept window (900 frames) is outside the limit period
+    t1 = w["end"] + 3*86400
+    writeFrames(frames_dir, t1, t1 + 1005)
+    fr.updateWindows(state, schedule([(t1, t1 + 995)]), t1 - 60)
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", t1 + 1060, upload=lambda p: True,
+        queued=lambda: queue, reread_s=0)
+
+    windows = sorted(state.data["windows"].values(), key=lambda v: v["start"])
+    assert [v["status"] for v in windows] == ["handed_over", "handed_over"]
+    assert windows[0] is w and "kept_for_upload" in w and windows[1]["n_frames"] == 200
+
+    # A window of 900 more frames handed over within a day of the new one goes over the limit, as before
+    t2 = t1 + 3600
+    writeFrames(frames_dir, t2, t2 + 4505)
+    fr.updateWindows(state, schedule([(t2, t2 + 4495)]), t2 - 60)
+    fr.processWindows(state, STATION, frames_dir, outbox, "upload", t2 + 4560, upload=lambda p: True,
+        queued=lambda: queue, reread_s=0)
+    assert sorted(v["status"] for v in state.data["windows"].values()) \
+        == ["handed_over", "handed_over", "over_limit"]
+
+
+def test_queued_file_through_upload_manager(tmp_path, monkeypatch):
+    """ Through the supervised upload manager of the capture: a file in its urgent queue, then moved to its
+        regular queue by a failed upload, is kept; once uploaded it is deleted with its window. """
+
+    monkeypatch.setattr(fr, "QUEUE_REREAD_S", 0)
+
+    # A window and its frames, with the upload settings of the station
+    frames_dir = os.path.join(str(tmp_path), "FramesFiles")
+    t0, t1 = unix("2026-12-08 04:10:00"), unix("2026-12-08 04:12:00")
+    writeFrames(frames_dir, t0, t1 + 60)
+    config = makeConfig(tmp_path, upload_queue_file="FILES_TO_UPLOAD.inf", hostname="example.invalid",
+        remote_dir="files", rsa_private_key=None, host_port=22)
+
+    state = fr.State(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    fr.updateWindows(state, schedule([(t0, t1)]), t0 - 60)
+    state.save()
+
+    # The capture's upload manager, not started: the uploads are run by hand below
+    sup = um.SupervisedUploadManager(config)
+    try:
+
+        # Packed and put into the urgent queue
+        fr.handleWindows(config, upload_manager=sup, now=t1 + 60)
+        w = list(fr.State(state.path).data["windows"].values())[0]
+        path = os.path.join(fr.requestsDir(config), fr.OUTBOX_DIR, w["file"])
+        assert w["status"] == "handed_over" and sup.getUrgentFileList() == [path]
+
+        # Waiting in the urgent queue two days later: kept
+        due = t1 + fr.FORGET_S + 60
+        fr.handleWindows(config, upload_manager=sup, now=due)
+        assert os.path.isfile(path) and len(fr.State(state.path).data["windows"]) == 1
+
+        # The urgent upload fails, the file goes to the regular queue: still kept
+        monkeypatch.setattr(um, "uploadSFTP", lambda *args, **kwargs: False)
+        sup.manager.uploadUrgentData(jitter_s=0)
+        assert sup.getUrgentFileList() == [] and sup.getFileList() == [path]
+        fr.handleWindows(config, upload_manager=sup, now=due + 3600)
+        assert os.path.isfile(path) and len(fr.State(state.path).data["windows"]) == 1
+
+        # The regular upload succeeds: deleted with its window
+        monkeypatch.setattr(um, "uploadSFTP", lambda *args, **kwargs: True)
+        sup.manager.uploadData()
+        assert sup.getFileList() == []
+        fr.handleWindows(config, upload_manager=sup, now=due + 7200)
+        assert fr.State(state.path).data["windows"] == {} and not os.path.exists(path)
+
+    finally:
+        sup.manager._shutdownManager()
 
 
 ### The frame cleanup guard ###
