@@ -493,7 +493,7 @@ def test_meteor_on_the_first_image_with_a_degenerate_fit(tmp_path, monkeypatch):
     applied = {}
 
     # The measurement only records that offset
-    def apply(ff_name, fps, meteor_meas, platepar, add_calstatus=False):
+    def apply(ff_name, fps, meteor_meas, platepar, add_calstatus=False, **kwargs):
         applied[ff_name] = platepar.mag_lev
         return meteor_meas
 
@@ -503,8 +503,13 @@ def test_meteor_on_the_first_image_with_a_degenerate_fit(tmp_path, monkeypatch):
     # The catalog, the FTPdetectinfo reading and writing, the star matching and the measurement are replaced
     monkeypatch.setattr(ApplyRecalibrate.StarCatalog, 'readStarCatalog',
                         lambda *args, **kwargs: (np.zeros((0, 3)), None, config.star_catalog_band_ratios))
-    monkeypatch.setattr(ApplyRecalibrate.FTPdetectinfo, 'readFTPdetectinfo',
-                        lambda *args, **kwargs: ('XX0001', config.fps, meteor_list))
+    # The input format, and the full format read for the frame rate of every meteor
+    def readFTPdetectinfo(*args, **kwargs):
+        if kwargs.get('ret_input_format', False):
+            return 'XX0001', config.fps, meteor_list
+        return [[m[0], 'XX0001', m[1], 0, config.fps, 0, 0, 1, 0, m[2], m[3], m[4]] for m in meteor_list]
+
+    monkeypatch.setattr(ApplyRecalibrate.FTPdetectinfo, 'readFTPdetectinfo', readFTPdetectinfo)
     monkeypatch.setattr(ApplyRecalibrate.FTPdetectinfo, 'writeFTPdetectinfo', lambda *args, **kwargs: None)
     monkeypatch.setattr(ApplyRecalibrate, 'recalibratePlateparsForFF', recalibrate)
     monkeypatch.setattr(ApplyRecalibrate, 'applyPlateparToCentroids', apply)

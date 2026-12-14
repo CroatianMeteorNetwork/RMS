@@ -202,7 +202,7 @@ def testPlotStarsMarksFittedPositions(monkeypatch):
 def testPooledJobsCarryOnlyFileNames(monkeypatch, tmp_path):
     pools = []
 
-    config = SimpleNamespace(stationID='XX0001', height=32, width=32, num_cores=2)
+    config = SimpleNamespace(stationID='XX0001', height=32, width=32, num_cores=2, fps=25.0)
     calibration = ('mask', 'dark', 'flat')
 
     monkeypatch.setattr(ExtractStars, 'loadImageCalibration', lambda *args: calibration)

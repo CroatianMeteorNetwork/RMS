@@ -65,7 +65,7 @@ def starConfig(bit_depth):
     return SimpleNamespace(
         max_global_intensity=150, border=10, neighborhood_size=10, intensity_threshold=18,
         segment_radius=4, roundness_threshold=0.5, max_feature_ratio=0.8, bit_depth=bit_depth,
-        gamma=1.0, max_stars=1000, stationID='XX0001'
+        gamma=1.0, max_stars=1000, stationID='XX0001', detection_binning_method='avg', detection_binning_factor=1
     )
 
 
@@ -176,6 +176,8 @@ def test_extract_stars_img_handle_uses_data_bit_depth():
 
         total_fr_chunks = 1
         chunk_frames = 256
+        input_type = 'ff'
+        current_frame_chunk = 0
 
         def setFrame(self, frame):
             """ Go to the given frame (there is only one chunk). """
@@ -187,6 +189,11 @@ def test_extract_stars_img_handle_uses_data_bit_depth():
 
         def currentTime(self, dt_obj=False, beginning=False):
             """ Return the time of the beginning of the chunk. """
+
+            return datetime.datetime(2026, 11, 23, 0, 0, 0)
+
+        def currentFrameTime(self, frame_no=None, dt_obj=False):
+            """ Return the time of the given frame (the beginning of the only chunk). """
 
             return datetime.datetime(2026, 11, 23, 0, 0, 0)
 
