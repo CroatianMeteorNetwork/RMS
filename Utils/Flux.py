@@ -725,7 +725,11 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
     # Make fixed subdivisions of the solar longitude (so the time range doesn't matter, and it's fixed every
     #   year)
     sol_bins_all = np.arange(0, 2*np.pi, sol_delta)
-    sol_bins = sol_bins_all[(sol_bins_all >= min_sol) & (sol_bins_all <= max_sol)]
+
+    # Start at the fixed edge at or before the earliest solar longitude, so that the bin the observations
+    #   begin in is there. Starting at the first edge after it left the beginning of the first interval
+    #   before every bin: computeFlux found no bin for it, and saved empty flux tables for the night
+    sol_bins = sol_bins_all[(sol_bins_all > min_sol - sol_delta) & (sol_bins_all <= max_sol)]
     sol_bins = np.append(sol_bins, sol_bins[-1] + sol_delta)  # all events should be within the bins
 
     # Make sure that fixed bins fit with already existing bins saved
