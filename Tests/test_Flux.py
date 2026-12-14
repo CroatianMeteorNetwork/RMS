@@ -52,3 +52,52 @@ def test_moon_gain_applied_warmup(tmp_path):
     applied = moonGainApplied(Cfg())
     assert 0.0 < applied <= MOON_GAIN_MAX
     assert applied == 0.7    # median, and the 5.0 outlier neither wins nor breaks the bound
+
+
+def _lm_offset_platepars(n_frames, mag_lev, depth, n_stars=41, auto_recalibrated=True):
+    # Recalibrated platepar stand-ins whose matched stars reach `depth` at the 90th percentile
+    import types
+    import numpy as np
+
+    mags = np.linspace(depth - 3.6, depth + 0.4, n_stars)
+    assert abs(np.percentile(mags, 90) - depth) < 1e-9
+    star_list = [[0, 0, 0, 100.0, 0, 0, float(m)] for m in mags]
+
+    return {"FF_{:03d}".format(i): types.SimpleNamespace(star_list=star_list, mag_lev=mag_lev,
+        auto_recalibrated=auto_recalibrated) for i in range(n_frames)}
+
+
+def test_zero_point_lm_offset_linear_camera_unchanged():
+    # A gamma 1.0 camera without a response table: the model is left exactly as it is
+    import types
+    from Utils.Flux import zeroPointLMOffset, zeroPointInModelUnits
+
+    config = types.SimpleNamespace(gamma=1.0, response=None)
+    assert zeroPointInModelUnits(config)
+    assert zeroPointLMOffset(config, _lm_offset_platepars(30, 6.6, 5.0)) == 0.0
+
+
+def test_zero_point_lm_offset_anchors_to_measured_depth():
+    # A gamma 0.5 camera: zero point 6.6, detector depth +5.0 -> the model, which alone gives
+    # +2.9, must read the stellar LM that goes with the measured depth (+6.2)
+    import types
+    import pytest
+    from Utils.Flux import (zeroPointLMOffset, zeroPointInModelUnits, stellarLMModel,
+        STAR_DET_MAG_CORR, LM_DEPTH_MIN_FRAMES)
+
+    config = types.SimpleNamespace(gamma=0.5, response=None)
+    assert not zeroPointInModelUnits(config)
+
+    pps = _lm_offset_platepars(30, 6.6, 5.0)
+    offset = zeroPointLMOffset(config, pps)
+    assert stellarLMModel(6.6) + offset == pytest.approx(5.0 - STAR_DET_MAG_CORR)
+
+    # A camera table is not the model's units either, whatever the nominal gamma
+    assert not zeroPointInModelUnits(types.SimpleNamespace(gamma=1.0, response=object()))
+
+    # Frames that did not recalibrate measure nothing; too few frames leave the model alone,
+    # and the next dictionary is used when the first cannot measure
+    assert zeroPointLMOffset(config, _lm_offset_platepars(30, 6.6, 5.0, auto_recalibrated=False)) == 0.0
+    assert zeroPointLMOffset(config, _lm_offset_platepars(LM_DEPTH_MIN_FRAMES - 1, 6.6, 5.0)) == 0.0
+    assert zeroPointLMOffset(config, {}, pps) == pytest.approx(offset)
+    assert zeroPointLMOffset(config, None, pps) == pytest.approx(offset)

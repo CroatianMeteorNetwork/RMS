@@ -27,7 +27,7 @@ import types
 import numpy as np
 
 import RMS.ConfigReader as cr
-from Utils.Flux import (measureNightMatchedDepth, empiricalLMCorrection, stellarLMModel,
+from Utils.Flux import (measureNightMatchedDepth, empiricalLMCorrection, stellarLMModel, zeroPointLMOffset,
                         LM_HISTORY_FILE)
 
 
@@ -78,11 +78,13 @@ def primeFluxLMHistory(config, archive_dir):
             continue
 
         # Lightweight platepar stand-ins - measureNightMatchedDepth only reads star_list
-        pps = {ff: types.SimpleNamespace(star_list=d.get("star_list"))
+        pps = {ff: types.SimpleNamespace(star_list=d.get("star_list"), mag_lev=d.get("mag_lev"),
+                                         auto_recalibrated=d.get("auto_recalibrated"))
                for ff, d in pp_dicts.items()}
 
         depth = measureNightMatchedDepth(pps)
-        model_lms = [stellarLMModel(d["mag_lev"]) + star_det_mag_corr
+        zp_lm_offset = zeroPointLMOffset(config, pps)
+        model_lms = [stellarLMModel(d["mag_lev"]) + zp_lm_offset + star_det_mag_corr
                      for d in pp_dicts.values()
                      if d.get("auto_recalibrated") and ("mag_lev" in d)]
 
