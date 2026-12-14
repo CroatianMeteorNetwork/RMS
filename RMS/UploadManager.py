@@ -2045,8 +2045,14 @@ class SupervisedUploadManager(object):
         new.urgent_cooldown_until.value = old.urgent_cooldown_until.value
         new.urgent_backoff_s.value = old.urgent_backoff_s.value
 
-        # Queue the files of the dead upload manager in the new one. The queue files loaded when it starts add
-        #   no duplicates (each file is queued once)
+        # Load the queue files first: queueing an urgent file rewrites the urgent queue file from the queue in
+        #   memory, which would drop the files found only on disk (e.g. drained from the urgent queue by the dead
+        #   process just before it died)
+        new.loadQueue()
+        new.loadUrgentQueue()
+
+        # Then queue the files of the dead upload manager which are missing on disk. Each file is queued once,
+        #   also when the new process loads the queue files again as it starts
         if normal_files:
             new._enqueueNormal(normal_files, wake=False)
         if urgent_files:

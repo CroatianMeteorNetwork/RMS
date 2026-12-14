@@ -258,6 +258,37 @@ def testFilesQueuedWhileDeadAreKept(tmp_path, start_method):
         stopSupervisor(sup)
 
 
+def testUrgentFilesOnlyOnDiskAreKept(tmp_path):
+    """ Urgent files which are only in the urgent queue file (drained from the queue in memory by the process just
+        before it died) are kept next to the urgent files still in memory.
+    """
+
+    sup = makeSupervisor(tmp_path, backoff=1.0)
+    sup.manager.upload_in_progress.set()
+
+    sup.start()
+    try:
+        assert waitFor(lambda: sup.manager.is_alive())
+
+        old_manager = sup.manager
+        old_pid = killManager(sup)
+
+        # One urgent file is only in the urgent queue file, another one only in the queue in memory
+        file_x = makeFile(tmp_path, "x_frames.tar")
+        file_y = makeFile(tmp_path, "y_frames.tar")
+        with open(old_manager.urgent_queue_file_path, "w") as f:
+            f.write(file_x + "\n")
+        old_manager.urgent_queue.put(file_y)
+
+        # After the restart both are queued once
+        assert waitForRestart(sup, old_pid)
+        assert waitFor(lambda: urgentMoved(sup.manager, file_x) and urgentMoved(sup.manager, file_y))
+        assert sorted(allQueued(sup.manager)) == sorted([file_x, file_y])
+
+    finally:
+        stopSupervisor(sup)
+
+
 def testRestartsAreCapped(tmp_path):
     """ An upload manager which keeps dying is restarted at most max_restarts times within the window, then left
         dead; files queued after that stay in the queue file and stop() still works.
