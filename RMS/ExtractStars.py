@@ -844,8 +844,11 @@ def chunkSkySNR(avepixel, config, settings, status, dark=None, flat_struct=None,
     if flat_struct is not None:
         img = Image.applyFlat(img, flat_struct)
 
-    # The bit depth of the image data (capped at the data type size), which sets the gamma white point
-    bit_depth = Image.effectiveBitDepth(img, settings['bit_depth'])
+    # Measure on a float copy, as chunkStars extracts the stars from one: the bit depth of the settings is then not
+    #   capped at the data type (see Image.effectiveBitDepth), so the S/N against the sky is on the same gamma scale
+    #   (white point) as the intensities of the stars
+    img = img.astype(np.float32)
+    bit_depth = int(settings['bit_depth'])
 
     # The S/N of every star against the sky with a noise factor of 1
     snr_sky = [float(value) for value in SkyNoise.backgroundLimitedSNR(img, x_arr, y_arr, intensity, fwhm,
