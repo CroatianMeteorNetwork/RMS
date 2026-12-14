@@ -81,6 +81,30 @@ class ResponseCurve(object):
         self._derive()
 
 
+    def __eq__(self, other):
+        # Equal when they decode the same: same kind, same gamma, same table. Without this two
+        # copies of one curve (a pickled config in a detection worker, the table reloaded from
+        # camera_response.json) compare by identity, and QueuedPool, which keys its result
+        # backups on the whole config, never finds a backed up result again. The tolerance
+        # covers the 9 decimals the table is saved with; info is provenance and does not count.
+        if not isinstance(other, ResponseCurve):
+            return NotImplemented
+        if (self.source != other.source) or (self.gamma != other.gamma):
+            return False
+        return bool(np.max(np.abs(self.linear - other.linear)) <= 1e-8)
+
+
+    def __ne__(self, other):
+        # Python 2 does not derive this from __eq__
+        res = self.__eq__(other)
+        return res if res is NotImplemented else not res
+
+
+    def __hash__(self):
+        # consistent with __eq__ (equal curves share source and gamma), and keeps curves hashable
+        return hash((self.source, self.gamma))
+
+
     @classmethod
     def power(cls, gamma):
         """ The classic RMS assumption: linear = (code/255)**(1/gamma). Cached: callers ask for it

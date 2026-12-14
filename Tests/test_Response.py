@@ -137,6 +137,58 @@ def testNightSidecarDecides():
         shutil.rmtree(d)
 
 
+def testCurveEqualityIsByContent():
+    """ Copies of one curve are equal (pickled into a worker, reloaded from the night sidecar),
+    so a QueuedPool result backup keyed on a config carrying the curve is found again. """
+    import pickle
+    from RMS.Misc import checkListEquality, isListKeyInDict
+
+    class C(object):
+        def __init__(self, response):
+            self.gamma = 0.5
+            self.response = response
+
+    t = table()
+    copy = pickle.loads(pickle.dumps(t))
+    assert copy is not t and copy == t and not (copy != t) and hash(copy) == hash(t)
+
+    d = tempfile.mkdtemp()
+    try:
+        t.save(os.path.join(d, RESPONSE_FILE))
+        saved = ResponseCurve.load(os.path.join(d, RESPONSE_FILE))
+    finally:
+        shutil.rmtree(d)
+    assert saved == t
+
+    # A different table, kind or gamma is a different curve; other types never compare equal
+    assert t != ResponseCurve.power(0.5)
+    assert ResponseCurve.power(0.5) != ResponseCurve.power(0.45)
+    assert ResponseCurve(t.linear, "camera", gamma=0.45) != t
+    bent = t.linear.copy()
+    bent[100] += 1e-6
+    assert ResponseCurve(bent, "camera", gamma=t.gamma) != t
+    assert t != None and t != "camera"
+
+    # The backup lookup itself: the key written by one process matches the same job in another
+    key = ("night_dir", "FF_x.fits", C(t))
+    assert checkListEquality(("night_dir", "FF_x.fits", C(copy)), key)
+    assert checkListEquality(("night_dir", "FF_x.fits", C(saved)), key)
+    assert isListKeyInDict(("night_dir", "FF_x.fits", C(copy)), {key: 1})[0]
+    assert not checkListEquality(("night_dir", "FF_x.fits", C(ResponseCurve.power(0.5))), key)
+
+    # The number of cores does not change a result, so the pool leaves it out of the lookup;
+    #   any other setting still makes it a different job
+    from RMS.QueuedPool import QueuedPool
+    ignore = QueuedPool(len, cores=1, backup_dir=None, print_state=False).bkup_key_ignore_attrs
+    a, b = C(t), C(copy)
+    a.num_cores, b.num_cores = -1, 2
+    assert not checkListEquality(("d", "f", a), ("d", "f", b))
+    assert checkListEquality(("d", "f", a), ("d", "f", b), ignore_attrs=ignore)
+    assert isListKeyInDict(("d", "f", a), {("d", "f", b): 1}, ignore_attrs=ignore)[0]
+    b.gamma = 0.45
+    assert not checkListEquality(("d", "f", a), ("d", "f", b), ignore_attrs=ignore)
+
+
 def testFitsCarriesTableId():
     from RMS.Formats import FFfits
     from Tests.TestFFAvepixel16 import makeFF

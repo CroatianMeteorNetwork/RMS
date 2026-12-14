@@ -378,6 +378,19 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
     # If the detection should be run
     if (not nodetect):
 
+        # Get the platepar file
+        platepar, platepar_path, platepar_fmt = getPlatepar(config, night_data_dir)
+
+        # If the platepar is not none, set the FOV from it, as the capture does at its start. The
+        #   detection reads the image scale from these, so a night reprocessed after a restart is
+        #   detected at the scale it was captured with, and the detection results backed up
+        #   during the capture (QueuedPool keys them on the whole config) are found again
+        #   instead of being computed a second time
+        if platepar is not None:
+            config.fov_w = platepar.fov_h
+            config.fov_h = platepar.fov_v
+
+
         # If no detection was performed, run it
         if detection_results is None:
 
@@ -410,9 +423,6 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
 
         addObsParam(obs_dict,"detections_after_ml", len(readFTPdetectinfo(night_data_dir,ftpdetectinfo_name)))
         saveObservationSummaryDict(obs_dict, night_data_dir)
-
-        # Get the platepar file
-        platepar, platepar_path, platepar_fmt = getPlatepar(config, night_data_dir)
 
 
         # Run calibration check and auto astrometry refinement
