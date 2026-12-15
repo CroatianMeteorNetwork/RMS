@@ -910,8 +910,10 @@ def recalibrateAtomic(ftp_path, config, keep_temp=False, **kwargs):
 def publishRecalibrated(results_dir, config):
     """ Rename the recalibrated platepars of a results directory from their temporary file (see recalibrateAtomic
         with keep_temp) into place. The readers of the results (e.g. a real-time processor watching the results
-        directories) take a results directory as complete once its recalibrated platepars appear, so they are put
-        in place by a rename within the directory, once its other results are written.
+        directories) can take a results directory as complete when its recalibrated platepars are renamed into place
+        from this temporary file next to them: it is done only once the other results of the directory are written
+        and final. Everywhere else they are put in place otherwise (e.g. from the subdirectory where they are
+        recalibrated, see recalibrateAtomic).
 
     Arguments:
         results_dir: [str] Results directory.
@@ -1418,6 +1420,12 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
                 if os.path.isfile(os.path.join(results_dir, name)):
                     os.remove(os.path.join(results_dir, name))
 
+        # Recalibrated platepars left in their temporary file by an earlier processing which stopped or failed are
+        #   removed, so only those of this processing are put in place at its end (see publishRecalibrated)
+        stale_recalibrated = os.path.join(results_dir, config.platepars_recalibrated_name + '.tmp')
+        if os.path.isfile(stale_recalibrated):
+            os.remove(stale_recalibrated)
+
         # A file processed live before (processed whole again, e.g. with --force) is not done until its whole
         #   results are: its pieces stay the results of the file until then (see removeLiveResults)
         processed_live = os.path.isfile(os.path.join(results_dir, LIVE_STATE_NAME))
@@ -1463,10 +1471,8 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
         else:
 
             # Without a platepar, the platepar and the recalibrated platepars of an earlier processing are removed
-            #   (also those left in their temporary file by a processing which stopped)
             for stale_path in [results_platepar_path,
-                               os.path.join(results_dir, config.platepars_recalibrated_name),
-                               os.path.join(results_dir, config.platepars_recalibrated_name + '.tmp')]:
+                               os.path.join(results_dir, config.platepars_recalibrated_name)]:
                 if os.path.isfile(stale_path):
                     os.remove(stale_path)
             results_platepar_path = None
@@ -1699,14 +1705,21 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
         # Find the FTPdetectinfo file in the results directory
         ftpdetect_files = glob.glob(os.path.join(results_dir, 'FTPdetectinfo_*.txt'))
 
+        # The recalibrated platepars are put in place last, once the results are complete (see below). With
+        #   continuous detection the results are not complete then: the join with the next file of the recording
+        #   rewrites them later (see RMS.ContinuousResults), so they are put in place as soon as they are written,
+        #   as before, from the subdirectory where they are recalibrated (see recalibrateAtomic)
+        publish_last = not config.monitor_continuous
+
         if ftpdetect_files and (results_platepar_path is None):
             proc_log.info("No platepar, skipping recalibration for: {}".format(file_name))
 
         elif ftpdetect_files:
 
-            # The recalibrated platepars stay in their temporary file until all results are written (see below)
+            # The recalibrated platepars stay in their temporary file until all results are written (see above)
             recalibrateResults(results_dir, config, proc_log=proc_log,
-                               snr_definition='background_limited' if mf_only else 'ccd_equation', keep_temp=True)
+                               snr_definition='background_limited' if mf_only else 'ccd_equation',
+                               keep_temp=publish_last)
             proc_log.info("Recalibration complete for: {}".format(file_name))
 
         else:
@@ -1719,9 +1732,10 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
         if config.monitor_auto_calibration:
 
             # A file recalibrated with a new platepar also keeps its recalibrated platepars in their temporary file
+            #   (without continuous detection, see above)
             def recalibrate(new_platepar_path):
                 recalibrateResults(results_dir, config, platepar_path=new_platepar_path, proc_log=proc_log,
-                                   matched_filter=True, keep_temp=True)
+                                   matched_filter=True, keep_temp=publish_last)
 
             calibrated, platepar_path, platepar_mtime = autoCalibrationStep(
                 results_dir, config, output_dir, given_platepar_path, platepar_path, platepar_mtime, calibrated,
@@ -1746,7 +1760,8 @@ def processFile(file_path, config_path, platepar_path, output_dir, chunk_frames,
 
         # The recalibrated platepars are renamed into place last, once all other results of the file are written,
         #   so a reader which waits for them (e.g. a real-time processor) can take the results as soon as they
-        #   appear. A file which changed while it was processed never gets them (its partial results are not final)
+        #   appear. A file which changed while it was processed never gets them (its partial results are not final).
+        #   With continuous detection they are in place already (see publish_last above)
         publishRecalibrated(results_dir, config)
 
         # Create the done.flag file, with the info needed for the night report

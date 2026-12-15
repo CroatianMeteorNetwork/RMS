@@ -720,6 +720,47 @@ def test_recalibrated_platepars_not_renamed_for_a_file_changed_while_processed(w
     assert not os.path.isfile(os.path.join(results_dir, mon.DONE_FLAG_NAME))
 
 
+def test_temporary_recalibrated_platepars_of_an_earlier_processing_never_published(whole_results, monkeypatch):
+    """ Recalibrated platepars left in their temporary file by an earlier processing which stopped are removed when
+        the file is processed again, so a processing whose recalibration writes none never puts them in place. """
+
+    run, config, results_dir, record = whole_results
+    name = config.platepars_recalibrated_name
+
+    # The temporary file of an earlier processing, and a recalibration which writes nothing (e.g. no stars)
+    os.makedirs(results_dir)
+    with open(os.path.join(results_dir, name + '.tmp'), 'w') as f:
+        f.write('{"earlier": 1}')
+    monkeypatch.setattr(mon, 'applyRecalibrate', lambda *args, **kwargs: None)
+
+    assert run()
+    assert record['renames'] == []
+    assert not os.path.isfile(os.path.join(results_dir, name))
+    assert not os.path.isfile(os.path.join(results_dir, name + '.tmp'))
+    assert os.path.isfile(os.path.join(results_dir, mon.DONE_FLAG_NAME))
+
+
+def test_recalibrated_platepars_not_renamed_from_their_temporary_file_with_continuous_detection(whole_results):
+    """ With continuous detection the results of a file are rewritten by the join with the next file after they are
+        done, so the recalibrated platepars are never put in place by the rename from their temporary file next to
+        them, which says that the results are complete: they are put in place from the subdirectory where they are
+        recalibrated, as soon as they are written. """
+
+    run, config, results_dir, record = whole_results
+    config.monitor_continuous = True
+    name = config.platepars_recalibrated_name
+
+    assert run()
+
+    # Put in place at the recalibration and at the recalibration with the new platepar, never from the temporary
+    #   file next to them
+    sources = [src for src, dst, _ in record['renames']]
+    assert sources == [os.path.join(results_dir, mon.RECALIBRATION_WORK_DIR, name + '.tmp')]*2
+    with open(os.path.join(results_dir, name)) as f:
+        assert json.load(f) == {'platepar': 'new'}
+    assert not os.path.isfile(os.path.join(results_dir, name + '.tmp'))
+
+
 def test_stale_temporary_recalibrated_platepars_removed_without_a_platepar(whole_results, monkeypatch):
     """ Without a platepar, the recalibrated platepars of an earlier processing are removed, also those left in their
         temporary file by a processing which stopped. """
