@@ -29,7 +29,7 @@ import copy
 import os.path
 from multiprocessing import Process, Value, Array
 from RMS.SEIBlockMeta import SEIBlockAccumulator, publishSeiMeta, SEI_META_FIELDS
-from RMS.SEITimebase import SEITimebase
+from RMS.SEITimebase import SEITimebase, _DRIFT_ALERT_S, _DRIFT_CLEAR_S
 from RMS.RMSPSei import rmspCapUtc as _rmspCapUtc, ClockPairFilter as _ClockPairFilter, \
     K_READOUT_S as _K_READOUT_S
 import threading
@@ -2614,6 +2614,24 @@ class BufferedCapture(Process):
             self._sei_ts_active = _sei_now
             self._sei_off_samples = []
             self._sei_interp_n = 0
+
+            # Camera clock alert (monitoring only): warn when the camera's clock runs away from
+            # the host, again every 30 min while it lasts (keeps it visible to log monitors), and
+            # once when it clears. The timing source is not changed.
+            if self._sei_tb is not None:
+                _alert, _med = self._sei_tb.clockDrift()
+                _was = getattr(self, '_clock_alert_on', False)
+                _now = time.time()
+                if _alert and ((not _was) or (_now - getattr(self, '_clock_alert_warned', 0.0) >= 1800)):
+                    log.warning('Camera clock is %+.0f ms from the host (SEI minus legacy, sustained '
+                                '> %.0f ms): the camera chrony is likely running away; frame times '
+                                'are off by that much (%s)', _med*1000.0, 1000.0*_DRIFT_ALERT_S,
+                                self._sei_tb.health())
+                    self._clock_alert_warned = _now
+                elif _was and (not _alert):
+                    log.info('Camera clock back within %.0f ms of the host (%s)',
+                             1000.0*_DRIFT_CLEAR_S, self._sei_tb.health())
+                self._clock_alert_on = _alert
 
             # running totals for mean calculations
             sum_frame_interval_norm = 0.0

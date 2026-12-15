@@ -38,6 +38,15 @@ _MAX_OFFSET_S = 10.0         # |median(SEI - legacy)| beyond this -> the camera 
                              # coarse bound the SEI is the ground truth and is ALWAYS trusted;
                              # legacy is not accurate enough to arbitrate anything finer.
 _MIN_OFFSET_SAMPLES = 10     # need this many SEI-vs-legacy samples before trusting the gate
+# Camera clock ALERT (monitoring only, never changes the timing source): a sustained
+# |median(SEI - legacy)| beyond _DRIFT_ALERT_S means the camera's chrony is running away, which
+# legacy (good to ~30 ms) can see. Healthy cameras never exceeded 30 ms over ~28k blocks (US005,
+# Dec 2026); a camera chrony runaway swung +-0.8 s for three nights unnoticed (US005E, 2026-12-13).
+# The alert clears once the offset has held within _DRIFT_CLEAR_S for _DRIFT_CLEAR_HOLD_S (a
+# runaway oscillation crosses zero every few minutes).
+_DRIFT_ALERT_S = 0.100
+_DRIFT_CLEAR_S = 0.040
+_DRIFT_CLEAR_HOLD_S = 300.0
 
 
 class SEITimebase(object):
@@ -60,6 +69,8 @@ class SEITimebase(object):
         self._anom = deque(maxlen=200)            # recent residual-anomaly flags (1/0)
         self._last_resid_s = 0.0
         self._off = deque(maxlen=200)             # recent SEI-minus-legacy offsets [s] (from the caller)
+        self._drift_alert = False                 # camera clock runaway alert raised
+        self._drift_clear_since = None            # wall time the offset came back within bounds
 
     def __getstate__(self):
         # A lock cannot be pickled, and BufferedCapture is pickled into its process under the
@@ -173,6 +184,29 @@ class SEITimebase(object):
                 return False
             return True
 
+    def clockDrift(self):
+        """ Update and return the camera clock alert state: (alert, median SEI-minus-legacy [s]
+            or None). Monitoring only -- ready() and the timing source are not affected. Call once
+            per block. """
+        with self._lock:
+            if len(self._off) < _MIN_OFFSET_SAMPLES:
+                return self._drift_alert, None
+            med = self._median_off()
+            if abs(med) > _DRIFT_ALERT_S:
+                self._drift_alert = True
+                self._drift_clear_since = None
+            elif self._drift_alert:
+                if abs(med) > _DRIFT_CLEAR_S:
+                    self._drift_clear_since = None
+                else:
+                    now = time.time()
+                    if self._drift_clear_since is None:
+                        self._drift_clear_since = now
+                    if (now - self._drift_clear_since) >= _DRIFT_CLEAR_HOLD_S:
+                        self._drift_alert = False
+                        self._drift_clear_since = None
+            return self._drift_alert, med
+
     def health(self):
         with self._lock:
             span = (self._pts[-1] - self._pts[0]) if len(self._pts) >= 2 else 0.0
@@ -182,5 +216,44 @@ class SEITimebase(object):
             return {'n_fed': self._n_fed, 'span_s': round(span, 2),
                     'anom_rate': round(rate, 3), 'last_resid_us': round(self._last_resid_s*1e6, 1),
                     'off_med_ms': None if med is None else round(med*1e3, 1),
-                    'n_off': len(self._off),
+                    'n_off': len(self._off), 'clock_alert': self._drift_alert,
                     'stale_s': None if stale is None else round(stale, 2)}
+
+
+def cameraClockSummary(night_dir, step=5):
+    """ Night summary of the camera clock against the host, from the per-block TIMEOFFS (SEI minus
+        legacy, block median, ms) in the FF headers.
+
+    Arguments:
+        night_dir: [str] Night directory with the FF files.
+        step: [int] Read every step-th FF header (one disk seek per file; every block of a full
+            night takes ~100 s on a busy HDD, every 5th ~20 s and still resolves the runaway share).
+
+    Return:
+        (max_ms, bad_pct): [tuple] Largest |TIMEOFFS| in ms and the percentage of blocks beyond
+            _DRIFT_ALERT_S, or (None, None) when no FF file carries TIMEOFFS.
+    """
+    import glob
+    import os
+
+    offs = []
+    for path in sorted(glob.glob(os.path.join(night_dir, "FF_*.fits")))[::max(1, int(step))]:
+        try:
+            # The primary header is plain 80-char ASCII cards at the start of the file
+            with open(path, "rb") as f:
+                head = f.read(2880*2)
+        except OSError:
+            continue
+        i = head.find(b"TIMEOFFS=")
+        if i < 0 or (i % 80):
+            continue
+        try:
+            offs.append(abs(float(head[i + 10:i + 80].split(b"/")[0])))
+        except ValueError:
+            continue
+
+    if not offs:
+        return None, None
+
+    bad = sum(1 for o in offs if o > 1000.0*_DRIFT_ALERT_S)
+    return max(offs), 100.0*bad/len(offs)
