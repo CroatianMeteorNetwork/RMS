@@ -2382,9 +2382,14 @@ def computeFluxCorrectionsOnBins(
                     if np.degrees(ang_vel) < flux_config.ang_vel_min:
                         area = 0.0
 
-                    # Compute the range correction (capped to an order of magnitude, as
-                    # blocks are excluded below 20 deg elevation anyway)
-                    range_correction = max((1e5/r)**2, 0.1)
+                    # Compute the range correction relative to the middle of the FOV. The
+                    # meteor LM above already includes the range loss to r_mid (d_m_range),
+                    # so the area correction must be relative to r_mid as well, like the
+                    # angular velocity correction below. It used to be relative to 100 km,
+                    # which applied the r_mid range loss a second time and biased the flux
+                    # by (r_mid/100 km)^(2(s - 1)), ~2x for cameras pointing at 30 deg
+                    # elevation. Capped to an order of magnitude either way.
+                    range_correction = min(max((r_mid/r)**2, 0.1), 10)
 
                     # Compute the angular velocity correction relative to the middle of
                     # the FOV. Meteors in blocks slower than the FOV middle are seen to a
