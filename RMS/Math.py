@@ -127,6 +127,125 @@ def vectMag(vect):
     return np.linalg.norm(vect)
 
 
+
+def vectorIntersectsPyramid(start_point, end_point, pyramid_apex, pyramid_corners, tolerance=1e-9):
+
+    """ Check whether a line segment intersects an arbitrary infinite convex polygonal pyramid,
+
+    Arguments:
+        start_point: [ndarray] Start point of the segment in 3D space.
+        end_point: [ndarray] End point of the segment in 3D space.
+        pyramid_apex: [ndarray] Apex of the pyramid in 3D space.
+        pyramid_corners: [ndarray] At least three points defining the pyramid cross-section, in cyclic order.
+            The points must describe a convex polygon around the forward direction.
+
+    Keyword arguments:
+        tolerance: [float] Signed-distance tolerance for points on a plane.
+
+    Return:
+        [bool] True if the segment intersects or lies within the pyramid, false otherwise.
+
+    """
+
+    # Convert inputs once, and reject malformed or non-finite geometry
+    start_point = np.asarray(start_point, dtype=np.float64)
+    end_point = np.asarray(end_point, dtype=np.float64)
+    pyramid_apex = np.asarray(pyramid_apex, dtype=np.float64)
+    pyramid_corners = np.asarray(pyramid_corners, dtype=np.float64)
+
+
+    # Check that the vector start point and end point are defined in 3 dimensions
+    if start_point.shape != (3,) or end_point.shape != (3,):
+        return False
+
+    # Check that the origin of the pyramid (i.e. the station) is defined in 3 dimensions
+    if  pyramid_apex.shape != (3,):
+        return False
+
+    # Require at least three 3D corners to define a polygonal cross-section
+    if pyramid_corners.ndim != 2 or pyramid_corners.shape[1] != 3 or len(pyramid_corners) < 3:
+        return False
+
+    # Check that all points are finite, otherwise the intersection test will fail
+    if (not np.all(np.isfinite(start_point)) or not np.all(np.isfinite(end_point))
+            or not np.all(np.isfinite(pyramid_apex))
+            or not np.all(np.isfinite(pyramid_corners))):
+        return False
+
+    # Start with the complete segment, then clip it against every plane of the pyramid
+    t_enter = 0.0
+    t_exit = 1.0
+
+    start_relative = start_point - pyramid_apex
+    end_relative = end_point - pyramid_apex
+
+    # The average corner direction excludes the apex and gives an inward, forward direction
+    forward = np.mean(pyramid_corners - pyramid_apex, axis=0)
+    forward_mag = np.linalg.norm(forward)
+
+    # Check that the vector has some length, so that a direction must exist
+    if forward_mag == 0.0:
+        return False
+
+    # Normalise
+    forward = vectNorm(forward)
+
+    plane_normals = []
+
+    # Construct one side plane for each pair of adjacent corners
+    for i in range(len(pyramid_corners)):
+
+        # Pick corners, wrapping around
+        corner_a = pyramid_corners[i] - pyramid_apex
+        corner_b = pyramid_corners[(i + 1)%len(pyramid_corners)] - pyramid_apex
+
+        # Compute the perpendicular vector to the plane defined by the two corners and the apex
+        normal = np.cross(corner_a, corner_b)
+        normal_mag = np.linalg.norm(normal)
+
+        if normal_mag == 0.0:
+            return False
+
+        normal = vectNorm(normal)
+
+        # Corners need not be supplied in a particular winding, but the pyramid centre
+        # must lie on the inward side of every plane
+        if np.dot(normal, forward) < 0.0:
+            normal = -normal
+
+        # Add this vector to the list of plane normals
+        plane_normals.append(normal)
+
+
+    # If the segment's parameter interval remains non-empty after clipping against all planes, and
+    # the forward facing half-space, then the segment intersects the pyramid (which includes being
+    # wholly within the pyramid).
+
+    for normal in plane_normals + [forward]:
+        # Compute the signed perpendicular distances from the plane associated with this normal
+        start_distance, end_distance = np.dot(normal, start_relative), np.dot(normal, end_relative)
+        distance_delta = end_distance - start_distance
+
+        if abs(distance_delta) <= tolerance:
+            if start_distance < -tolerance:
+                return False
+            continue
+
+        plane_boundary = (-tolerance - start_distance)/distance_delta
+
+        # Carry out the clipping by adjusting the segment's parameter interval [t_enter, t_exit]
+        if distance_delta > 0.0:
+            t_enter = max(t_enter, plane_boundary)
+        else:
+            t_exit = min(t_exit, plane_boundary)
+
+        # Test to see if the interval is non-empty
+        if t_enter > t_exit:
+            return False
+
+    # Vector intersects the pyramid
+    return True
+
 ##############################################################################################################
 
 
