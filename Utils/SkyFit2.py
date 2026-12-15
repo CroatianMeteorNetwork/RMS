@@ -8336,16 +8336,21 @@ class PlateTool(QtWidgets.QMainWindow):
             str(self.platepar.station_code), int(round(self.platepar.az_centre))%360,
             int(round(self.platepar.alt_centre)), distance)
 
-        # Save next to the occluder mask file if there is one, in the station directory otherwise
+        # Save to the station folder: the plate belongs to the camera, not to the night that was open
+        #   when it was drawn. Without a station folder, save next to the occluder mask file if there is
+        #   one, next to the config otherwise.
         if self.mask_edit_mode == 'occluder':
             occluder_mask_path = self.mask_source_path
         else:
             occluder_mask_path = self.mask_stashed.get('occluder', {}).get('source_path')
 
-        if occluder_mask_path:
-            default_dir = os.path.dirname(occluder_mask_path)
-        else:
-            default_dir = self.config.config_file_path
+        default_dir = self.findStationFolder()
+
+        if default_dir is None:
+            if occluder_mask_path:
+                default_dir = os.path.dirname(occluder_mask_path)
+            else:
+                default_dir = self.config.config_file_path
 
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Export Occluder DXF", os.path.join(default_dir, file_name),
