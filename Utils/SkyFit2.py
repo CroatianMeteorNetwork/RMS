@@ -199,6 +199,7 @@ from RMS import HotPixels
 import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.Platepar import Platepar, getCatalogStarsImagePositions
 from RMS.Formats.FFfile import convertFRNameToFF, constructFFName, validFFName
+from RMS.Formats.FFfile import read as readFF
 from RMS.Formats.FrameInterface import detectInputTypeFolder, detectInputTypeFile
 from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo
 from RMS.Formats import StarCatalog
@@ -1265,7 +1266,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
             "When a loaded folder has no CALSTARS file, automatically detect stars on all\n"
             "frames and write one. Uncheck to load the folder without star data instead\n"
             "(stars can still be detected later from the Star Detection tab).")
-        self.extract_stars_checkbox.setChecked(getattr(self.plate_tool, 'auto_extract_calstars', True))
+        self.extract_stars_checkbox.setChecked(getattr(self.plate_tool, 'auto_extract_calstars', False))
         self.extract_stars_checkbox.toggled.connect(self._onExtractStarsToggled)
         station_vlayout.addWidget(self.extract_stars_checkbox)
 
@@ -2375,6 +2376,13 @@ class GeoPoints(object):
 # CatalogStar, GeoPoint, and PairedStars are now imported from RMS.Astrometry.StarClasses
 
 
+class ImageReadSignal(QtCore.QObject):
+    """ Carries an FF file read on a background thread back to the GUI thread. """
+
+    # img_handle the file belongs to, file name, loaded FF struct (None if the read failed)
+    loaded = QtCore.Signal(object, object, object)
+
+
 class OperationCancelled(Exception):
     """ Raised inside a cancellable long-running operation when the user presses Stop. """
     pass
@@ -2633,9 +2641,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self.show_constellations = False
         self.selected_stars_visible = True
 
-        # Extract stars automatically when a loaded folder has no CALSTARS file
+        # Whether to extract stars automatically when a loaded folder has no CALSTARS file. Off unless asked
         # (toggled from the File Manager)
-        self.auto_extract_calstars = True
+        self.auto_extract_calstars = False
 
         # Last runInBackground worker thread - checked on window close so an abandoned
         # operation doesn't keep the process alive
@@ -2960,7 +2968,31 @@ class PlateTool(QtWidgets.QMainWindow):
         self.image_navigation_slider.setStyleSheet(
             "QSlider::handle:horizontal { width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; "
             "background: palette(button); border: 1px solid palette(dark); }")
-        self.image_navigation_slider.valueChanged.connect(self.jumpToImage)
+        self.image_navigation_slider.valueChanged.connect(self.onNavigationSliderChanged)
+
+        # Dragging the slider emits a value for every position the handle passes, and showing an image
+        #   takes a good fraction of a second. Showing each one in turn freezes the window for the length
+        #   of the backlog, so only the latest position is shown (see onNavigationSliderChanged).
+        self._nav_target = None  # Slider value waiting to be shown
+        self._nav_loading = None  # Name of the FF file being read in the background
+        self._nav_busy = False  # An image change started from the slider is in progress
+        self._nav_interactive = False  # The image is being changed from the slider
+        self._nav_settle_pending = False  # Overlays skipped while sliding still have to be computed
+
+        # Runs after the events already waiting were handled, so a burst of slider values is shown once
+        self._nav_timer = QtCore.QTimer(self)
+        self._nav_timer.setSingleShot(True)
+        self._nav_timer.setInterval(0)
+        self._nav_timer.timeout.connect(self.navigateToSliderTarget)
+
+        # Computes the slow overlays once the slider stops moving
+        self._nav_settle_timer = QtCore.QTimer(self)
+        self._nav_settle_timer.setSingleShot(True)
+        self._nav_settle_timer.setInterval(250)
+        self._nav_settle_timer.timeout.connect(self.finishSliderNavigation)
+
+        self._nav_read_signal = ImageReadSignal(self)
+        self._nav_read_signal.loaded.connect(self.onNavigationImageRead)
         self.status_bar.addPermanentWidget(self.image_navigation_slider)
 
         self.image_navigation_label = QtWidgets.QLabel('Image: 1 / 1')
@@ -4866,7 +4898,12 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Check if we need to recompute ephemerides (expensive astropy calls)
         # Only recompute when the observation time changes
-        if self._planet_cache_time != obs_time[:6]:
+        #   While the navigation slider is moving, the ephemerides at hand are kept: the bodies hardly
+        #   move among the stars from one image to the next, and they are computed for the image the
+        #   slider settles on (finishSliderNavigation).
+        keep_ephemerides = self._nav_interactive and (self._planet_cache_time is not None)
+
+        if (self._planet_cache_time != obs_time[:6]) and (not keep_ephemerides):
             # Convert to astropy Time
             dt = datetime.datetime(*obs_time[:6])
             t = Time(dt)
@@ -7266,7 +7303,17 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.setMaskMode('detection')
         self.mask_overlay.setLookupTable(self._maskOverlayLUT('detection'))
 
+        # The mask is taken from the data folder. Only archived nights carry a copy of it, so for a
+        #   CapturedFiles folder (or any other without one) it is taken from the station folder.
         mask_path = os.path.join(self.dir_path, "mask.bmp")
+        if not os.path.exists(mask_path):
+            station_dir = self.findStationFolder()
+            if station_dir is not None:
+                station_mask_path = os.path.join(station_dir, self.config.mask_file)
+                if os.path.isfile(station_mask_path):
+                    print("No mask in the data folder, using the station mask:", station_mask_path)
+                    mask_path = station_mask_path
+
         if os.path.exists(mask_path):
             self.loadMaskFromFile(mask_path)
         else:
@@ -10272,7 +10319,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
 
-    def nextImg(self, n=1):
+    def nextImg(self, n=1, interactive=False):
         """
         Increments the image index by value n. n=1 will go to next image and n=-1
         will go to the previous. In manualreduction, nextImg will not change chunks
@@ -10282,8 +10329,30 @@ class PlateTool(QtWidgets.QMainWindow):
         Arguments:
             n [int]: The number of images to go forward or backward
 
+        Keyword arguments:
+            interactive [bool]: The image is being changed from the navigation slider, and more changes
+                are likely to follow right away. The slow overlays (solar system ephemerides, satellite
+                tracks) are left for finishSliderNavigation, which runs when the slider settles.
+
         """
-        
+
+        self._nav_interactive = interactive
+
+        try:
+            self._nextImg(n)
+
+        finally:
+            self._nav_interactive = False
+
+        # Compute what was skipped once the slider stops moving
+        if interactive and (self.mode == 'skyfit'):
+            self._nav_settle_pending = True
+            self._nav_settle_timer.start()
+
+
+    def _nextImg(self, n):
+        """ Does the work of nextImg. """
+
         if self.mode == 'skyfit':
 
             # Don't allow image change while in star picking mode
@@ -10332,21 +10401,11 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Clear satellite tracks when image changes (they're time-specific)
             self.clearSatelliteTracks()
-            
-            # Automatically recompute if both auto-compute and satellite display are enabled
-            if self.show_sattracks and self.auto_compute_sattracks and SKYFIELD_AVAILABLE:
-                # Show computing status text (centered on image)
-                self.sat_computing_text.setPos(self.platepar.X_res / 2, self.platepar.Y_res / 2)
-                self.sat_computing_text.show()
-                
-                # Force GUI update to show the text before blocking computation
-                QtWidgets.QApplication.processEvents()
-                
-                # Load satellite tracks (this takes time)
-                self.loadSatelliteTracks()
-                
-                # Hide computing status text
-                self.sat_computing_text.hide()
+
+            # Automatically recompute if both auto-compute and satellite display are enabled. Left for
+            #   when the slider settles while it is being dragged.
+            if not self._nav_interactive:
+                self.autoComputeSatelliteTracks()
 
             self.drawPhotometryColoring()
 
@@ -10440,16 +10499,223 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.fr_box.hide()
 
 
-    def jumpToImage(self, image_num):
+    def autoComputeSatelliteTracks(self):
+        """ Recompute the satellite tracks for the shown image, if they are shown and set to follow it. """
+
+        if self.show_sattracks and self.auto_compute_sattracks and SKYFIELD_AVAILABLE:
+
+            # Show computing status text (centered on image)
+            self.sat_computing_text.setPos(self.platepar.X_res/2, self.platepar.Y_res/2)
+            self.sat_computing_text.show()
+
+            # Force GUI update to show the text before blocking computation
+            QtWidgets.QApplication.processEvents()
+
+            # Load satellite tracks (this takes time)
+            self.loadSatelliteTracks()
+
+            # Hide computing status text
+            self.sat_computing_text.hide()
+
+
+    def onNavigationSliderChanged(self, value):
+        """ Take note of the position the navigation slider was moved to, and show it once the events
+            already waiting were handled.
+
+        A drag emits a value for every position the handle passes. Showing an image takes much longer
+        than the mouse takes to move on, so showing every value would leave the window frozen until the
+        whole backlog was worked through. Only the latest value is kept instead: the positions that
+        were passed in the meantime are skipped.
+
+        Arguments:
+            value: [int] Slider value: image number (1-indexed), or the frame number in manual reduction.
+        """
+
+        self._nav_target = value
+
+        if not self._nav_timer.isActive():
+            self._nav_timer.start()
+
+
+    def navigateToSliderTarget(self):
+        """ Show the image the navigation slider was last moved to. """
+
+        # An image change is already under way: it comes back here when it is done
+        if self._nav_busy or (self._nav_loading is not None) or (self._nav_target is None):
+            return
+
+        if not self.hasData():
+            self._nav_target = None
+            return
+
+        target = self._nav_target
+        img_handle = self.img_handle
+
+        # Read FF files that are not in the cache on a background thread, so the window keeps responding
+        #   (and the slider keeps following the mouse) while the disk is being read. The image cannot be
+        #   changed while picking stars, so there is nothing to read then: nextImg says so instead.
+        if (self.mode == 'skyfit') and (not self.star_pick_mode) and hasattr(img_handle, 'ff_list') \
+            and hasattr(img_handle, '_cacheStore') and (1 <= target <= len(img_handle.ff_list)):
+
+            file_name = img_handle.ff_list[target - 1]
+
+            if validFFName(file_name) and (img_handle.cache.get(file_name) is None):
+
+                self._nav_loading = file_name
+                dir_path = img_handle.dir_path
+                read_signal = self._nav_read_signal
+
+                def readImage():
+
+                    try:
+                        ff = readFF(dir_path, file_name)
+
+                    except Exception:
+                        ff = None
+
+                    read_signal.loaded.emit(img_handle, file_name, ff)
+
+                threading.Thread(target=readImage, daemon=True).start()
+
+                return
+
+        self.showSliderTarget(target)
+
+
+    def onNavigationImageRead(self, img_handle, file_name, ff):
+        """ Show an FF file that was read in the background for the navigation slider.
+
+        Arguments:
+            img_handle: [InputType] Image handle the file was read for.
+            file_name: [str] Name of the FF file.
+            ff: [FFStruct] The loaded file, None if it could not be read.
+        """
+
+        if file_name != self._nav_loading:
+            return
+
+        self._nav_loading = None
+
+        # Another data set was opened in the meantime
+        if (img_handle is not self.img_handle) or (file_name not in img_handle.ff_list):
+            self._nav_target = None
+            return
+
+        if ff is not None:
+            img_handle._cacheStore(file_name, ff)
+
+        # The file is shown even if the slider has moved on since the read began, or nothing would be
+        #   shown for as long as the slider keeps moving. showSliderTarget then goes on to the position
+        #   the slider is at by now.
+        self.showSliderTarget(img_handle.ff_list.index(file_name) + 1)
+
+
+    def showSliderTarget(self, target):
+        """ Show the image at the given navigation slider value, then go on to the value the slider was
+            moved to in the meantime, if any.
+
+        Arguments:
+            target: [int] Slider value: image number (1-indexed), or the frame number in manual reduction.
+        """
+
+        self._nav_busy = True
+
+        try:
+            self.jumpToImage(target, interactive=True)
+
+        finally:
+            self._nav_busy = False
+
+            # The slider moved on while the image was being shown
+            if (self._nav_target is not None) and (self._nav_target != target):
+                self._nav_timer.start()
+
+            # The slider is where the image is, or the image could not be changed: put the handle on
+            #   the image that is shown
+            else:
+                self._nav_target = None
+                self.updateImageNavigationDisplay()
+
+
+    def stepImage(self, n, auto_repeat=False):
+        """ Step n images forward or back from the keyboard. FF files are changed the way the navigation
+            slider changes them: read in the background, with the slow overlays computed once the
+            stepping stops. Everything else goes straight to nextImg.
+
+        Arguments:
+            n: [int] Number of images (frames in manual reduction) to step by, negative to step back.
+
+        Keyword arguments:
+            auto_repeat: [bool] The step comes from a key that is being held down. Such a step is dropped
+                while the previous one is still being shown, so that holding the key goes through the
+                images as fast as they can be shown, shows each of them, and stops where the key is
+                released. Separate key presses are never dropped: they add up.
+        """
+
+        img_handle = self.img_handle
+
+        if (self.mode != 'skyfit') or self.star_pick_mode or (not hasattr(img_handle, 'ff_list')) \
+            or (not hasattr(img_handle, '_cacheStore')):
+
+            self.nextImg(n=n)
+            return
+
+        pending = self._nav_busy or (self._nav_loading is not None) or (self._nav_target is not None)
+
+        if auto_repeat and pending:
+            return
+
+        # Step from where the previous steps are headed, if they were not shown yet
+        if self._nav_target is not None:
+            position = self._nav_target
+        else:
+            position = img_handle.current_ff_index + 1
+
+        # Wrap around the ends, as nextImg does
+        target = (position - 1 + n)%len(img_handle.ff_list) + 1
+
+        self.image_navigation_slider.blockSignals(True)
+        self.image_navigation_slider.setValue(target)
+        self.image_navigation_slider.blockSignals(False)
+
+        self.onNavigationSliderChanged(target)
+
+
+    def finishSliderNavigation(self):
+        """ Compute the overlays which were skipped while the navigation slider was moving. """
+
+        if not self._nav_settle_pending:
+            return
+
+        # Still moving
+        if self._nav_busy or (self._nav_loading is not None) or (self._nav_target is not None):
+            self._nav_settle_timer.start()
+            return
+
+        self._nav_settle_pending = False
+
+        if (not self.hasData()) or (self.mode != 'skyfit'):
+            return
+
+        self.updatePlanets()
+        self.autoComputeSatelliteTracks()
+
+
+    def jumpToImage(self, image_num, interactive=False):
         """ Jump directly to a specific image number (1-indexed), or to a frame in manual reduction.
 
         Arguments:
             image_num: [int] Target image number (1-indexed, 1 to total_images), or the frame number in
                 manual reduction.
+
+        Keyword arguments:
+            interactive: [bool] The jump comes from the navigation slider (see nextImg).
         """
         # In manual reduction the slider moves through the frames
         if self.mode == 'manualreduction':
-            self.nextImg(n=image_num - self.img.getFrame())
+            delta = image_num - self.img.getFrame()
+            if delta != 0:
+                self.nextImg(n=delta, interactive=interactive)
             return
 
         # Only works in skyfit mode with multiple images
@@ -10467,10 +10733,7 @@ class PlateTool(QtWidgets.QMainWindow):
         # Calculate delta and navigate
         delta = target_index - current_index
         if delta != 0:
-            # Block signals to prevent recursive calls
-            self.image_navigation_slider.blockSignals(True)
-            self.nextImg(n=delta)
-            self.image_navigation_slider.blockSignals(False)
+            self.nextImg(n=delta, interactive=interactive)
 
 
     def updateImageNavigationDisplay(self):
@@ -10495,7 +10758,8 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 self.image_navigation_slider.blockSignals(True)
                 self.image_navigation_slider.setRange(0, last_frame)
-                self.image_navigation_slider.setValue(self.img.getFrame())
+                if self._nav_target is None:
+                    self.image_navigation_slider.setValue(self.img.getFrame())
                 self.image_navigation_slider.blockSignals(False)
 
             return
@@ -10514,9 +10778,12 @@ class PlateTool(QtWidgets.QMainWindow):
         total_images = len(self.img_handle.ff_list)
         current_index = self.img_handle.current_ff_index
 
+        # The handle is left alone while the slider is ahead of the image that is shown, or it would be
+        #   pulled back from under the mouse
         self.image_navigation_slider.blockSignals(True)
         self.image_navigation_slider.setRange(1, total_images)
-        self.image_navigation_slider.setValue(current_index + 1)  # 1-indexed display
+        if self._nav_target is None:
+            self.image_navigation_slider.setValue(current_index + 1)  # 1-indexed display
         self.image_navigation_slider.blockSignals(False)
 
         # Update label text
@@ -11844,7 +12111,7 @@ class PlateTool(QtWidgets.QMainWindow):
             if modifiers == QtCore.Qt.KeyboardModifier.ControlModifier:
                 n = -10
 
-            self.nextImg(n=n)
+            self.stepImage(n, auto_repeat=event.isAutoRepeat())
 
 
         # Next image/frame
@@ -11856,7 +12123,7 @@ class PlateTool(QtWidgets.QMainWindow):
             if modifiers == QtCore.Qt.KeyboardModifier.ControlModifier:
                 n = 10
 
-            self.nextImg(n=n)
+            self.stepImage(n, auto_repeat=event.isAutoRepeat())
 
 
         # Switch between maxpixel and avepixel
@@ -16027,7 +16294,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
             # Skip the automatic extraction if disabled in the File Manager
-            elif not getattr(self, 'auto_extract_calstars', True):
+            elif not getattr(self, 'auto_extract_calstars', False):
 
                 print("The CALSTARS file is missing - automatic star extraction is disabled "
                       "in the File Manager, loading without star data.")
@@ -16392,6 +16659,36 @@ class PlateTool(QtWidgets.QMainWindow):
                 self._star_label_html_name[i] = f'<a href="https://simbad.cds.unistra.fr/simbad/sim-id?Ident={url_name}" style="color: #dddddd; text-decoration: none;">{display_name}</a>'
 
 
+    def findStationFolder(self):
+        """ Find the folder holding the config, mask and platepar the station of the loaded data runs
+            with: ~/source/Stations/<stationID>, or the RMS root directory on a single-station install.
+            A folder only counts if the .config in it is of the same station.
+
+        Return:
+            [str or None] Path to the station folder, None if there is none (or it is the data folder).
+        """
+
+        station_id = getattr(self.config, 'stationID', None)
+        if not station_id:
+            return None
+
+        candidates = [os.path.join(os.path.expanduser("~"), "source", "Stations", station_id),
+                      self.config.rms_root_dir]
+
+        for candidate in candidates:
+
+            if (not candidate) or (not os.path.isdir(candidate)):
+                continue
+
+            if os.path.realpath(candidate) == os.path.realpath(self.dir_path):
+                continue
+
+            if CalibrationFilesDialog._readStationId(candidate) == station_id:
+                return candidate
+
+        return None
+
+
     def _findPlatepar(self, dir_path=None):
         """Search for a platepar file in the given directory.
 
@@ -16443,7 +16740,21 @@ class PlateTool(QtWidgets.QMainWindow):
 
             return os.path.join(dir_path, item)
 
-        # No .cal files at all — offer to browse or create blank
+        # No .cal files at all - use the platepar of the station, if this is the data folder (a night
+        #   that is still being captured has none yet). It is loaded as the starting point for this
+        #   folder: loadPlatepar points saving to the data folder, so the station's file is not overwritten.
+        self._station_platepar_path = None
+        if os.path.realpath(dir_path) == os.path.realpath(self.dir_path):
+            station_dir = self.findStationFolder()
+            if station_dir is not None:
+                station_platepar_path = os.path.join(station_dir, self.config.platepar_name)
+                if os.path.isfile(station_platepar_path):
+                    print("No platepar in the data folder, using the station platepar:",
+                          station_platepar_path)
+                    self._station_platepar_path = station_platepar_path
+                    return station_platepar_path
+
+        # Offer to browse or create blank
         msg = QtWidgets.QMessageBox(self)
         msg.setWindowTitle("No platepar found")
         msg.setText("No platepar files were found in the folder.")
@@ -16557,6 +16868,11 @@ class PlateTool(QtWidgets.QMainWindow):
             self.first_platepar_fit = False
 
             self.platepar_file, self.platepar = platepar_file, platepar
+
+            # The station platepar stood in for a data folder that has none: save to the data folder
+            if platepar_file == getattr(self, '_station_platepar_path', None):
+                self.platepar_file = os.path.join(self.dir_path, self.config.platepar_name)
+                self._station_platepar_path = None
 
 
         if update:
