@@ -85,11 +85,11 @@ def testWatchlistDownloadEndsOnSilentServer(em, monkeypatch):
 
 
 
-@pytest.mark.parametrize('slow_part', ['body', 'headers'])
+@pytest.mark.parametrize('slow_part', ['body', 'headers', 'trailer'])
 def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
-    """ A watchlist server which keeps sending a byte before every read timeout (of the body or of the response
-        headers) ends the download at the deadline of the whole download, instead of holding the check for as
-        long as it keeps sending.
+    """ A watchlist server which keeps sending a byte before every read timeout (of the body, of the response
+        headers or of the trailer of a chunked response) ends the download at the deadline of the whole download,
+        instead of holding the check for as long as it keeps sending, and the download thread ends with it.
     """
 
     monkeypatch.setattr(em, 'EVENT_MONITOR_URL_TIMEOUT', 1, raising=False)
@@ -103,7 +103,7 @@ def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
     stop = threading.Event()
 
     def drip():
-        """ Answer with a long body or long headers, one byte every half second. """
+        """ Answer with a long body, long headers or a long chunked trailer, one byte every half second. """
 
         conn, _ = server.accept()
         try:
@@ -111,8 +111,11 @@ def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
             if slow_part == 'body':
                 conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 100000\r\n\r\n")
                 byte = b"#"
-            else:
+            elif slow_part == 'headers':
                 conn.sendall(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                byte = b"a"
+            else:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n#test\r\n0\r\nX-Slow: ")
                 byte = b"a"
             while not stop.wait(0.5):
                 conn.sendall(byte)

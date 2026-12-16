@@ -187,11 +187,11 @@ def downloadWatchlist(url, timeout=None, deadline=None):
         raise IOError("An earlier download of the watchlist is still running, skipping this one")
 
     result = {}
-    connections = []
+    sockets = []
 
     def download():
         try:
-            result['lines'] = _downloadWatchlistBody(url, timeout, time.monotonic() + deadline, connections)
+            result['lines'] = _downloadWatchlistBody(url, timeout, time.monotonic() + deadline, sockets)
         except Exception as e:
             result['error'] = e
 
@@ -201,16 +201,15 @@ def downloadWatchlist(url, timeout=None, deadline=None):
     worker.start()
     worker.join(deadline)
 
-    # Close the connection of a download which is still running, so its thread ends and the next check can
-    #   connect again
+    # Shut down the socket of a download which is still running, so its blocked read ends, its thread exits and
+    #   the next check can connect again. Only shut down (the reading thread closes it), as a close could wait for
+    #   the reader. The plain socket method is used also for an SSL socket, to leave its SSL state to the reader
     if worker.is_alive():
-        for conn in list(connections):
+        for sock in list(sockets):
             try:
-                if getattr(conn, 'sock', None) is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
-                conn.close()
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
             except Exception:
-                log.debug("The connection of the watchlist download could not be closed", exc_info=True)
+                log.debug("The socket of the watchlist download could not be shut down", exc_info=True)
 
         worker.join(5)
 
@@ -222,15 +221,15 @@ def downloadWatchlist(url, timeout=None, deadline=None):
     return result['lines']
 
 
-def _downloadWatchlistBody(url, timeout, t_end, connections):
+def _downloadWatchlistBody(url, timeout, t_end, sockets):
     """ Open the watchlist and read it, giving up at the given time (see downloadWatchlist()).
 
     Arguments:
         url: [str] Address of the watchlist.
         timeout: [float] Longest wait for the connection and for every read (s).
         t_end: [float] Monotonic time (s) at which the download is given up.
-        connections: [list] The HTTP connections of the download are added to it, so another thread can close
-            them (Python 3).
+        sockets: [list] The sockets of the download are added to it when they connect, so another thread can shut
+            them down (Python 3).
 
     Return:
         [list of str] Lines of the watchlist.
@@ -241,17 +240,24 @@ def _downloadWatchlistBody(url, timeout, t_end, connections):
 
     else:
 
-        # HTTP(S) handlers which record the connections they open
+        # HTTP(S) handlers which record the socket of every connection they open. The socket itself is kept, as
+        #   the response goes on reading from it after the connection has let it go
         class _Recorder(object):
             def do_open(self, http_class, req, **kwargs):
                 def factory(host, **conn_kwargs):
                     conn = http_class(host, **conn_kwargs)
-                    connections.append(conn)
+                    connect = conn.connect
+
+                    def recordingConnect():
+                        connect()
+                        sockets.append(conn.sock)
+
+                    conn.connect = recordingConnect
                     return conn
                 return super(_Recorder, self).do_open(factory, req, **kwargs)
 
         class _HTTPHandler(_Recorder, urllib.request.HTTPHandler):
-            """ HTTP handler which records its connections. """
+            """ HTTP handler which records the sockets of its connections. """
 
         handlers = [_HTTPHandler()]
 
@@ -259,7 +265,7 @@ def _downloadWatchlistBody(url, timeout, t_end, connections):
         if hasattr(urllib.request, 'HTTPSHandler'):
 
             class _HTTPSHandler(_Recorder, urllib.request.HTTPSHandler):
-                """ HTTPS handler which records its connections. """
+                """ HTTPS handler which records the sockets of its connections. """
 
             handlers.append(_HTTPSHandler())
 
@@ -5353,8 +5359,12 @@ if __name__ == "__main__":
         em.getEventsAndCheck()
 
         # The upload attempts of one check are capped, so a single run checks again while events wait for their
-        #   upload and the last check uploaded something (it stops when the uploads fail)
-        while em.uploads_deferred and (em.uploads_done > 0):
+        #   upload and the last check uploaded something or left an event untried (untried events go first). Every
+        #   check uploads an event or tries a new one, so the run ends; the count of checks is bounded too
+        for _ in range(1000):
+            untried = [uuid for uuid in em.uploads_deferred if uuid not in em.upload_tried_at]
+            if em.no_upload or (not em.uploads_deferred) or ((em.uploads_done == 0) and (not untried)):
+                break
             em.checkEvents(em.config)
 
     else:
