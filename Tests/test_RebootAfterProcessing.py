@@ -292,24 +292,26 @@ def testStandardModeStopsTryingAtTheCaptureStart(station, monkeypatch):
 
 
 def testDroppedFramesRecordedOnlyBeforeTheNightIsFinalized(monkeypatch, tmp_path):
-    """ Stopping the capture records its dropped frames in the working observation summary of the night, but
-        not once the night was finalized: the final summary is archived already, and the write would only leave
-        an orphaned working summary behind. """
+    """ Stopping the capture records its dropped (and late) frames in the working observation summary of the
+        night, but not once the night was finalized: the final summary is archived already, and the write would
+        only leave an orphaned working summary behind. """
 
     class Capture(object):
-        late_frames = multiprocessing.Value('i', -1, lock=False)
+        late_frames = multiprocessing.Value('i', 4, lock=False)
 
         def stopCapture(self):
             return 7
 
-    # Night still being processed: the dropped frames go into the working summary
+    # Night still being processed: the dropped and late frames go into the working summary
     night_dir = str(tmp_path/'night_open')
     os.makedirs(night_dir)
     monkeypatch.setattr(sc, 'REBOOT_PENDING_CAPTURE', (Capture(), night_dir))
     sc.stopPendingCapture()
 
     with open(getRMSStyleFileName(night_dir, OBSERVATION_SUMMARY_WORKING_NAME_JSON)) as f:
-        assert json.load(f)['dropped_frames'] == '7'
+        summary = json.load(f)
+        assert summary['dropped_frames'] == '7'
+        assert summary['late_frames'] == '4'
 
     # Finalized night: nothing is written
     night_dir = str(tmp_path/'night_final')

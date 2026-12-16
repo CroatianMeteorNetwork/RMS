@@ -153,11 +153,11 @@ def _runCaptureLoop(monkeypatch, read_times, media_backend='cv2', media_backend_
     attempts = [0]
 
     def read():
+        if on_read is not None:
+            on_read(bc, len(read_times) - len(times))
         attempts[0] += 1
         if attempts[0] - 1 == failed_read:
             return False, None, None
-        if on_read is not None:
-            on_read(bc, len(read_times) - len(times))
         n = len(read_times) - len(times)
         t = times.pop(0)
         if not times:
@@ -222,6 +222,25 @@ def testCaptureLoopLateFramesIgnoreClockSteps(monkeypatch):
     dropped, late = _runCaptureLoop(monkeypatch, read, clock_step=(400, 30.0))
 
     assert late == 0
+
+
+def testCaptureLoopPublishesLateFramesOfAnInterruptedBlock(monkeypatch):
+    """ A capture stopped in the middle of a block by a failed read keeps the late frames up to its last read. """
+
+    rng = np.random.default_rng(8)
+
+    # 10 skipped frames, a full block and 100 frames of the next one with 7 frames lost among them
+    n = 10 + 256 + 100
+    read = _lateReads(n + 7, rng, lost=range(10 + 256 + 50, 10 + 256 + 57))
+
+    # The stop is requested and the read after the last frame fails
+    def onRead(bc, i):
+        if i == n:
+            bc.exit.set()
+
+    dropped, late = _runCaptureLoop(monkeypatch, read, on_read=onRead, failed_read=n)
+
+    assert late == 7
 
 
 def testCaptureLoopFailedWarmUpReadIsNotAFrame(monkeypatch):
