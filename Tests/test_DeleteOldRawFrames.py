@@ -420,3 +420,18 @@ def test_listing_failure_does_not_raise(tmp_path, monkeypatch):
     dob.deleteOldDirs(config.data_dir, config)
 
     assert os.listdir(archived_dir) == ["XX0001_20261102_010203_123456_detected.tar.bz2"]
+
+
+def test_shared_storage_not_purged(tmp_path):
+    """ When the frames share their directory with the videos or the FT files (same day directory names), the whole
+        days are not deleted, so no videos or FT files are lost. """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=2)
+    config.video_dir = config.frame_dir
+    config.video_days_to_keep = 0
+    frame_dir = frameDir(config)
+    writeRawDay(frame_dir, datetime.datetime(2026, 11, 1))
+
+    dob.deleteOldDirs(config.data_dir, config)
+
+    assert rawDays(frame_dir) == [datetime.datetime(2026, 11, 1)]

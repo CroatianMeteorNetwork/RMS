@@ -641,8 +641,15 @@ def getRawFrameDays(frame_dir):
     # The formats of the year and the day directories, as RMS.RawFrameSave makes them
     year_format, day_format = FRAME_DIR_FORMAT.split('/')[:2]
 
-    # A directory which cannot be listed (e.g. removed meanwhile by the timelapse) has no days
     def listDir(dir_path):
+        """ The names in a directory, none if it cannot be listed (e.g. removed meanwhile by the timelapse).
+
+        Arguments:
+            dir_path: [str] Path to the directory.
+
+        Return:
+            [list] The names, empty for an empty directory or one which could not be listed (logged).
+        """
         try:
             return os.listdir(dir_path)
         except OSError as e:
@@ -682,6 +689,24 @@ def getRawFrameDays(frame_dir):
     return sorted(day_list)
 
 
+def sharesStorage(path_a, path_b):
+    """ Whether two directories are the same, or one is inside the other (after resolving links).
+
+    Arguments:
+        path_a: [str] Path to a directory.
+        path_b: [str] Path to a directory.
+
+    Return:
+        [bool] True if they overlap.
+    """
+
+    real_a = os.path.realpath(path_a)
+    real_b = os.path.realpath(path_b)
+
+    return (real_a == real_b) or real_a.startswith(real_b.rstrip(os.sep) + os.sep) \
+        or real_b.startswith(real_a.rstrip(os.sep) + os.sep)
+
+
 def removeTree(dir_path):
     """ Deletes a directory with everything in it, without following links or Windows junctions inside it (only
         the link itself is removed), also on the Python versions whose shutil.rmtree follows junctions.
@@ -695,6 +720,10 @@ def removeTree(dir_path):
     Raises:
         OSError: An entry could not be deleted.
     """
+
+    # The directory is checked again just before it is entered, in case it was replaced by a link meanwhile
+    if isLinkOrJunction(dir_path):
+        raise OSError("{} became a link, not entered".format(dir_path))
 
     n_bytes = 0
 
@@ -1361,7 +1390,17 @@ def deleteOldDirs(data_dir, config, keep=None):
     # Deleting old raw frames: the day directories older than frame_days_to_keep, but at least the last
     #   RAW_FRAME_DAYS_MIN days are kept for the timelapse, and the frames of the requested windows not packed yet.
     #   This also deletes the frames which were never made into a timelapse, so they cannot fill the disk
-    if config.frame_days_to_keep > 0:
+    # The day directories of the videos and the FT files have the same names, so the whole days are deleted only
+    #   if the frame directory does not share its storage with them (or is the data directory itself)
+    shared_dirs = [path for path in (os.path.join(data_dir, config.video_dir), os.path.join(data_dir,
+        config.times_dir)) if sharesStorage(frame_dir, path)]
+    if os.path.realpath(frame_dir) == os.path.realpath(data_dir):
+        shared_dirs.append(data_dir)
+    if (config.frame_days_to_keep > 0) and shared_dirs:
+        log.warning("Old raw frames not purged: FrameFiles shares its storage with {}".format(
+            ", ".join(shared_dirs)))
+
+    elif config.frame_days_to_keep > 0:
 
         # One clock for the age of the frames and for the frame requests
         now = RmsDateTime.utcnow()
