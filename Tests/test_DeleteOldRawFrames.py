@@ -66,8 +66,18 @@ def symlinkOrSkip(target, link):
 
 
 def writeRawDay(frame_dir, date, hours=(2, 3), n_frames=3, frame_bytes=FRAME_BYTES):
-    """ Fake raw frames of one UTC day, in hour directories named as RMS.RawFrameSave names them. The frames are
-        sparse files of frame_bytes bytes, so large ones take no space on the disk. """
+    """ Fake raw frames of one UTC day, in hour directories and with names as RMS.RawFrameSave makes them. The
+        frames are sparse files, so large ones take no space on the disk.
+
+    Arguments:
+        frame_dir: [str] Path to the frame directory.
+        date: [datetime] UTC midnight of the day.
+
+    Keyword arguments:
+        hours: [tuple] Hours of the day (offsets from date) with frames. (2, 3) by default.
+        n_frames: [int] Number of frames in each hour. 3 by default.
+        frame_bytes: [int] Size of each frame in bytes. FRAME_BYTES by default.
+    """
 
     for hour in hours:
         t = date + datetime.timedelta(hours=hour)
@@ -298,19 +308,41 @@ def test_only_rms_day_paths(tmp_path):
     assert os.path.isdir(os.path.join(elsewhere, "20241101-306"))
 
 
-def test_size_failure_does_not_stop_deletion(tmp_path):
-    """ A day whose size cannot be measured (a broken link in it) is still deleted. """
+def test_failed_file_does_not_stop_the_day(tmp_path, monkeypatch):
+    """ A frame which cannot be deleted (e.g. open on Windows) is skipped, the other frames of its day are deleted
+        and counted; other files (not frames) and broken links stay, with their directory. """
 
     frame_dir = os.path.join(str(tmp_path), "FramesFiles")
     old = datetime.datetime(2026, 11, 1)
     writeRawDay(frame_dir, old)
-    symlinkOrSkip(os.path.join(str(tmp_path), "missing.jpg"), os.path.join(frame_dir, "2026", "20261101-305",
-        "broken.jpg"))
+    day_dir = os.path.join(frame_dir, "2026", "20261101-305")
+    with open(os.path.join(day_dir, "XX0001_notes.txt"), "wb") as f:
+        f.write(b"\0")
 
-    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+    remove = os.remove
+    locked = os.path.join(day_dir, "20261101-305_02", "XX0001_20261101_020001_000.jpg")
+
+    def lockedRemove(path):
+        """ os.remove, but one frame is locked (PermissionError). """
+        if os.path.abspath(path) == locked:
+            raise PermissionError(path)
+        remove(path)
+
+    monkeypatch.setattr(dob.os, "remove", lockedRemove)
+    n_deleted, gb_deleted = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+    monkeypatch.setattr(dob.os, "remove", remove)
 
     assert n_deleted == 1
-    assert rawDays(frame_dir) == []
+    assert abs(gb_deleted*1024**3 - 5*FRAME_BYTES) < 1e-3
+    assert sorted(name for _, _, files in os.walk(frame_dir) for name in files) == [os.path.basename(locked),
+        "XX0001_notes.txt"]
+
+    # A broken link is never deleted (nor followed), the frames next to it are
+    writeRawDay(frame_dir, old)
+    symlinkOrSkip(os.path.join(str(tmp_path), "missing.jpg"), os.path.join(day_dir, "XX0001_20261101_050000_000.jpg"))
+    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+    assert n_deleted == 1
+    assert os.path.islink(os.path.join(day_dir, "XX0001_20261101_050000_000.jpg"))
 
 
 def test_very_long_retention(tmp_path):
@@ -366,7 +398,7 @@ def test_junction_year_not_entered(tmp_path, monkeypatch):
 
 
 def test_nested_link_target_kept(tmp_path):
-    """ A link inside an old day directory is removed itself, what it leads to is left alone. """
+    """ A link inside an old day directory is neither entered nor deleted, what it leads to is left alone. """
 
     frame_dir = os.path.join(str(tmp_path), "FramesFiles")
     writeRawDay(frame_dir, datetime.datetime(2026, 11, 1))
@@ -380,8 +412,8 @@ def test_nested_link_target_kept(tmp_path):
     n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
 
     assert n_deleted == 1
-    assert rawDays(frame_dir) == []
     assert os.path.isfile(os.path.join(archive, "keep.jpg"))
+    assert [name for _, _, files in os.walk(frame_dir) for name in files] == []
 
 
 def test_listing_failure_does_not_raise(tmp_path, monkeypatch):

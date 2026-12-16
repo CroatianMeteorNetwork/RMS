@@ -1105,9 +1105,9 @@ def keepFramesFrom(config, now=None, unreadable=None):
                 stuck = False
 
             if stuck:
+                window_str = windowString({"start": float(w["start"]), "end": end})
                 log.warning("Frame requests: window {:s} was never handled, its frames are not kept any more "
-                    "({:.0f} days after the window)".format(windowString({"start": float(w["start"]), "end": float(w["end"])}),
-                    KEEP_QUEUED_S/86400))
+                    "({:.0f} days after the window)".format(window_str, KEEP_QUEUED_S/86400))
                 continue
 
             starts.append(w["start"])
