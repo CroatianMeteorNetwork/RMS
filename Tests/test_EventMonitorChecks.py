@@ -211,6 +211,7 @@ def makeUploadMonitor(em, tmp_path, event, more_events=()):
             self.upload_attempts_left = UPLOAD_ATTEMPTS_PER_CHECK
             self.uploads_deferred = set()
             self.uploads_failed = set()
+            self.uploads_matched = {}
             self.processed = set()
             self.uploaded = set()
 
@@ -422,6 +423,46 @@ def testOnlyArchiveOfEventIsUploaded(em, tmp_path, monkeypatch, requested_event,
 
 
 
+def testDeferredMatchIsUploadedWithoutResampling(em, tmp_path, monkeypatch, no_products):
+    """ A trajectory which matched the camera, but whose upload was left to the next check, is uploaded at the
+        next check even if the trajectories sampled then would not match, instead of being marked processed
+        without an upload.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+
+    # An event matched by the distance check (not named in stations_required)
+    event = makeRequestedEvent(em, "20261201_030000", "match-uuid")
+    event.stations_required = ""
+    event.close_radius = 10
+    event.far_radius = 20
+
+    # The first check finds the trajectory close to the camera, later checks far from it
+    distances = {'km': 1.0}
+    monkeypatch.setattr(em, 'calculateClosestPoint', lambda *args: (distances['km']*1000, ) * 3)
+    monkeypatch.setattr(em.EventMonitor, 'trajectoryThroughFOV', lambda self, ev: (0, 0, 0, 0, 0, 0, 0),
+                        raising=False)
+
+    uploader = _Uploader(failures=UPLOAD_ATTEMPTS_PER_CHECK)
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
+
+    monitor = makeUploadMonitor(em, tmp_path, event)
+    monitor.trajectoryThroughFOV = lambda ev: (0, 0, 0, 0, 0, 0, 0)
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None, latitude=45.0,
+                             longitude=-80.0, elevation=100.0)
+
+    # First check: matched, every upload attempt fails
+    em.EventMonitor.checkEvents(monitor, ev_con)
+    assert event.uuid not in monitor.processed
+
+    # Second check: the trajectory no longer matches, but the earlier match is uploaded
+    distances['km'] = 1000.0
+    em.EventMonitor.checkEvents(monitor, ev_con)
+    assert event.uuid in monitor.uploaded
+    assert event.uuid in monitor.processed
+
+
+
 # ---------------------------------------------------------------------------
 # Test runs and the -k/-n settings
 
@@ -475,8 +516,8 @@ def testNoUploadSettingSkipsUpload(em, tmp_path, monkeypatch, requested_event, n
     # The event stays unprocessed for the station's own monitor
     assert requested_event.uuid in monitor.uploads_deferred
 
-    # The archive and the working directory are kept
-    event_dir = os.path.join(str(tmp_path), "EventMonitor")
+    # The archive and the working directory are kept, apart from the directory of the station's uploads
+    event_dir = os.path.join(str(tmp_path), "EventMonitorNoUpload")
     assert os.path.isdir(event_dir)
     assert any(name.endswith(".tar.bz2") for name in os.listdir(event_dir))
 

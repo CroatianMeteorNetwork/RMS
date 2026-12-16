@@ -852,6 +852,11 @@ class EventMonitor(multiprocessing.Process):
         #   upload which keeps failing does not use up the attempts of the other events
         self.uploads_failed = set()
 
+        # Events whose trajectory matched the camera but whose upload was left to a later check, keyed by the UUID,
+        #   with the matching version of the trajectory. A later check uploads them without sampling the
+        #   trajectories again, so the match does not depend on another random draw
+        self.uploads_matched = {}
+
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
@@ -1966,7 +1971,12 @@ class EventMonitor(multiprocessing.Process):
             self.uploads_deferred.add(event.uuid)
             return False
 
-        event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitor"))
+        # A run without uploads works in its own directory, so the files it keeps are not removed by the uploads
+        #   of the station's monitor
+        if no_upload:
+            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitorNoUpload"))
+        else:
+            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitor"))
         upload_filename = "{}_{}_{}".format(evcon.stationID, event.dt, sanitise(event.suffix))
         # Try and bake the camera network name and group name into the path structure of the archive
         if evcon.network_name is not None and evcon.camera_group_name is not None:
@@ -2264,6 +2274,20 @@ class EventMonitor(multiprocessing.Process):
                     "Upload failed for event at {}. Event retained in database for retry.".format(observed_event.dt))
             return future_events, in_future
 
+        # A trajectory which matched at an earlier check is uploaded again without sampling the trajectories
+        uploads_matched = getattr(self, 'uploads_matched', {})
+        if observed_event.uuid in uploads_matched:
+            if self.doUpload(uploads_matched[observed_event.uuid], ev_con, file_list, test_mode=test_mode):
+                log.info("Matched at an earlier check - marking {} as processed".format(observed_event.dt))
+                self.markEventAsProcessed(observed_event)
+                if len(file_list) > 0:
+                    self.markEventAsUploaded(observed_event, file_list)
+                del uploads_matched[observed_event.uuid]
+            else:
+                log.error(
+                    "Upload failed for event at {}. Event retained in database for retry.".format(observed_event.dt))
+            return future_events, in_future
+
         # Initialise the population of trajectories
         event_population = []
         # If we have any standard deviation definitions then create a population of 1000, else create a population of 1
@@ -2328,8 +2352,9 @@ class EventMonitor(multiprocessing.Process):
                 else:
                     log.error("Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
 
-                    # The next check tries the upload again, no other version of the trajectory is needed
+                    # The next check uploads this version of the trajectory again, no other version is needed
                     if observed_event.uuid in self.uploads_deferred:
+                        self.uploads_matched[observed_event.uuid] = event
                         break
 
             # If trajectory inside the farradius, then check if the trajectory went through the FoV
@@ -2356,8 +2381,9 @@ class EventMonitor(multiprocessing.Process):
                         log.error(
                             "Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
 
-                        # The next check tries the upload again, no other version of the trajectory is needed
+                        # The next check uploads the event again, no other version of the trajectory is needed
                         if observed_event.uuid in self.uploads_deferred:
+                            self.uploads_matched[observed_event.uuid] = observed_event
                             break
 
                     if test_mode:
@@ -2544,6 +2570,11 @@ class EventMonitor(multiprocessing.Process):
         failed_before = getattr(self, 'uploads_failed', set())
         self.uploads_failed = set()
         unprocessed = sorted(unprocessed, key=lambda ev: ev.uuid in failed_before)
+
+        # Forget the matches of events which are no longer waiting (processed or purged)
+        unprocessed_uuids = set(ev.uuid for ev in unprocessed)
+        self.uploads_matched = {uuid: ev for uuid, ev in getattr(self, 'uploads_matched', {}).items()
+                                if uuid in unprocessed_uuids}
 
         future_events = 0
         for observed_event in unprocessed:
