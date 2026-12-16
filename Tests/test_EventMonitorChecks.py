@@ -155,6 +155,59 @@ def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
 
 
 
+def testWatchlistDownloadEndsOnSlowProxy(em, monkeypatch):
+    """ An HTTPS watchlist fetched through a proxy which sends its CONNECT answer slowly ends at the deadline, and
+        the download thread ends with it (the socket is known before the tunnel is set up).
+    """
+
+    monkeypatch.setattr(em, 'EVENT_MONITOR_URL_TIMEOUT', 1, raising=False)
+    monkeypatch.setattr(em, 'EVENT_MONITOR_DOWNLOAD_DEADLINE', 2, raising=False)
+    monkeypatch.setattr(em, '_watchlist_download', None, raising=False)
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    # The proxy for the download (the watchlist host is never contacted, it only names the tunnel)
+    for name in ('no_proxy', 'NO_PROXY', 'all_proxy', 'ALL_PROXY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('https_proxy', "http://127.0.0.1:{:d}".format(port))
+    monkeypatch.setenv('HTTPS_PROXY', "http://127.0.0.1:{:d}".format(port))
+
+    def drip():
+        """ Answer the CONNECT request with an endless header, one byte every half second. """
+
+        conn, _ = server.accept()
+        try:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\nX-Slow: ")
+            while not stop.wait(0.5):
+                conn.sendall(b"a")
+        except OSError:
+            return
+        finally:
+            conn.close()
+
+    dripper = threading.Thread(target=drip)
+    dripper.daemon = True
+    dripper.start()
+
+    try:
+        with pytest.raises(IOError):
+            em.downloadWatchlist("https://watchlist.invalid/event_watchlist.txt")
+
+        download = em._watchlist_download
+        download.join(10)
+        assert not download.is_alive()
+
+    finally:
+        stop.set()
+        server.close()
+
+
+
 # ---------------------------------------------------------------------------
 # Uploads: attempts capped per check, failed uploads tried again at the next check
 
@@ -233,6 +286,7 @@ def makeUploadMonitor(em, tmp_path, event, more_events=()):
             self.upload_tried_at = {}
             self.check_number = 0
             self.uploads_matched = {}
+            self.previews_done = set()
             self.processed = set()
             self.uploaded = set()
 
@@ -599,6 +653,12 @@ def testNoUploadSettingSkipsUpload(em, tmp_path, monkeypatch, requested_event, n
     event_dir = os.path.join(str(tmp_path), "EventMonitorNoUpload")
     assert os.path.isdir(event_dir)
     assert any(name.endswith(".tar.bz2") for name in os.listdir(event_dir))
+
+    # A later check of the same run does not assemble the files again
+    made = []
+    monkeypatch.setattr(em, 'stackFFs', lambda *args, **kwargs: made.append(True))
+    assert not em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
+    assert not made
 
 
 

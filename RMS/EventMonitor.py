@@ -246,6 +246,19 @@ def _downloadWatchlistBody(url, timeout, t_end, sockets):
             def do_open(self, http_class, req, **kwargs):
                 def factory(host, **conn_kwargs):
                     conn = http_class(host, **conn_kwargs)
+
+                    # Record the plain socket as soon as it is made, before a proxy tunnel or the SSL handshake
+                    #   reads from it
+                    create = getattr(conn, '_create_connection', None)
+                    if create is not None:
+                        def recordingCreate(*args, **create_kwargs):
+                            sock = create(*args, **create_kwargs)
+                            sockets.append(sock)
+                            return sock
+
+                        conn._create_connection = recordingCreate
+
+                    # Record the socket the connection ends up with (the SSL socket for HTTPS)
                     connect = conn.connect
 
                     def recordingConnect():
@@ -944,6 +957,10 @@ class EventMonitor(multiprocessing.Process):
 
         # Number of successful uploads in the current check
         self.uploads_done = 0
+
+        # Events whose files a run without uploads (-n) has already assembled, so its later checks do not make
+        #   them again
+        self.previews_done = set()
 
         # Number of the check in which the upload of each event (keyed by the UUID) was last tried, and the
         #   number of the current check. A check takes the events which waited longest for an upload attempt
@@ -2063,9 +2080,19 @@ class EventMonitor(multiprocessing.Process):
         if self.eventProcessed(event.uuid):
             log.warning("Call to doUpload for already processed event {}".format(event.dt))
 
-        # A run without uploads (-n) leaves the event unprocessed, so the station's own monitor still uploads it
+        # A run without uploads (-n) leaves the event unprocessed, so the station's own monitor still uploads it,
+        #   and assembles its files only once
         if no_upload and (not test_mode):
             self.uploads_deferred.add(event.uuid)
+
+            previews_done = getattr(self, 'previews_done', None)
+            if previews_done is not None:
+                if event.uuid in previews_done:
+                    log.info("Run without uploads - the files of the event at {} were already assembled".format(
+                        event.dt))
+                    return False
+
+                previews_done.add(event.uuid)
 
         # Leave the upload to the next check if this check has used up its upload attempts, before the files
         #   are assembled
