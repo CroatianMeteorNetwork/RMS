@@ -765,3 +765,42 @@ def test_altaz_radec_zenith_poles_and_beyond_zenith():
     assert abs(el_back[1] - math.pi/2.0) < 1e-7
     assert abs(el_back[3] - el_arr[3]) < 1e-12
     assert abs(((az_back[3] - az_arr[3] + math.pi)%(2*math.pi)) - math.pi) < 1e-12
+
+
+def test_altaz_radec_precise_near_the_zenith_and_the_poles():
+    """ cyraDec2AltAz and cyaltAz2RADec keep the full precision of the direction near the zenith and near the
+        celestial poles: a direction taken to alt/az and back moves by no more than the rounding (1e-14 rad)
+        at any distance from them, where the arcsine of the sine of the elevation or declination alone loses
+        1e-16/cos rad (1e-10 rad at 1e-6 rad from them). """
+
+    from RMS.Astrometry.CyFunctions import cyaltAz2RADec, cyraDec2AltAz
+
+    jd = 2459000.5
+    lon = math.radians(-80.0)
+
+    def _unitVector(lon_angle, lat_angle):
+        return np.array([math.cos(lat_angle)*math.cos(lon_angle), math.cos(lat_angle)*math.sin(lon_angle),
+            math.sin(lat_angle)])
+
+    def _separation(a, b):
+        return math.atan2(np.linalg.norm(np.cross(a, b)), np.dot(a, b))
+
+    rng = np.random.default_rng(11)
+    for lat_deg in (45.0, -35.0, 0.0):
+        lat = math.radians(lat_deg)
+
+        for dist in (1e-9, 1e-7, 1e-6, 1e-5, 1e-3):
+            for az in rng.uniform(0, 2*math.pi, 5):
+
+                # Directions near the zenith, to RA/Dec and back to alt/az
+                elev = math.pi/2 - dist
+                ra, dec = cyaltAz2RADec(az, elev, jd, lat, lon)
+                az_back, elev_back = cyraDec2AltAz(ra, dec, jd, lat, lon)
+                assert _separation(_unitVector(az, elev), _unitVector(az_back, elev_back)) < 1e-14
+
+                # Directions near the celestial poles, to alt/az and back to RA/Dec
+                for pole in (1.0, -1.0):
+                    dec = pole*(math.pi/2 - dist)
+                    az_p, elev_p = cyraDec2AltAz(az, dec, jd, lat, lon)
+                    ra_back, dec_back = cyaltAz2RADec(az_p, elev_p, jd, lat, lon)
+                    assert _separation(_unitVector(az, dec), _unitVector(ra_back, dec_back)) < 1e-14
