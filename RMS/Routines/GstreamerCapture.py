@@ -6,7 +6,10 @@ import time
 import numpy as np
 import multiprocessing
 
+from RMS.Logger import getLogger
 from RMS.Misc import AtomicFlag, runWithTimeout
+
+log = getLogger("rmslogger")
 
 GST_IMPORTED = False
 try:
@@ -239,7 +242,17 @@ class GstVideoFile():
         # The first frame, pulled by initStream to get the frame shape, is kept for the first read
         self.first_frame = None
 
-        self.initStream()
+        self.pipeline = None
+
+        # Stop the pipeline if the stream can't be initialized, so the caller can read the file in another way. The
+        #   wait for the stop is bounded, as it can wait forever for a stuck decoder thread
+        try:
+            self.initStream()
+
+        except Exception:
+            if self.pipeline is not None:
+                runWithTimeout(self.pipeline.set_state, args=(Gst.State.NULL,), timeout=10)
+            raise
 
 
     def createGSTDevice(self):
@@ -338,10 +351,7 @@ class GstVideoFile():
         #   failed, e.g. when no decoder for the file is installed
         sample = self.pullFirstSample()
 
-        # Stop the failed pipeline, so the caller can read the file in another way. The wait for the stop is
-        #   bounded, as it can wait forever for a stuck decoder thread
         if not sample:
-            runWithTimeout(self.pipeline.set_state, args=(Gst.State.NULL,), timeout=10)
             raise ValueError("Could not obtain sample.")
 
         buffer = sample.get_buffer()
@@ -407,7 +417,13 @@ class GstVideoFile():
         # detect true EOS (pipeline sends EOS event which unblocks try-pull-sample immediately).
         sample = self.device.emit("try-pull-sample", 5000 * Gst.MSECOND)
 
+        # No frame before the end of the stream: the decoder stalled or failed, which is reported, as the rest of the
+        #   file is not read
         if not sample:
+            if not self.device.get_property("eos"):
+                log.error("No frame from {} for 5 s before the end of the file (decoder stalled or failed)".format(
+                    self.file_path))
+
             return False, None
 
         buffer = sample.get_buffer()
