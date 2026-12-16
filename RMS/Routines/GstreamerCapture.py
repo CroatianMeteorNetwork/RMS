@@ -236,6 +236,9 @@ class GstVideoFile():
 
         self.current_frame = 0
 
+        # The first frame, pulled by initStream to get the frame shape, is kept for the first read
+        self.first_frame = None
+
         self.initStream()
 
 
@@ -307,8 +310,8 @@ class GstVideoFile():
 
         bus = self.pipeline.get_bus()
 
-        t_end = time.time() + timeout
-        while time.time() < t_end:
+        t_end = time.monotonic() + timeout
+        while time.monotonic() < t_end:
 
             sample = self.device.emit("try-pull-sample", 100*Gst.MSECOND)
             if sample:
@@ -375,6 +378,10 @@ class GstVideoFile():
         # Calculate total frames
         self.total_frames = int(self.duration*self.fps)
 
+        # Keep the first frame for the first read (copied while the buffer is mapped, see read), so no frame
+        #   of the file is skipped
+        self.first_frame = np.ndarray(shape=self.frame_shape, buffer=map_info.data, dtype=np.uint8).copy()
+
         # Unmap the buffer
         buffer.unmap(map_info)
 
@@ -383,6 +390,16 @@ class GstVideoFile():
     
     def read(self):
         """ Read a frame from the video file. """
+
+        # Return the first frame, which was pulled when the stream was initialized
+        if self.first_frame is not None:
+
+            frame = self.first_frame
+            self.first_frame = None
+
+            self.current_frame += 1
+
+            return True, frame
 
         sample = self.device.emit("pull-sample")
 
@@ -412,6 +429,7 @@ class GstVideoFile():
         # Set the cursor to the beginning of the video
         self.pipeline.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, 0)
 
+        self.first_frame = None
         self.current_frame = 0
 
     
@@ -442,6 +460,7 @@ class GstVideoFile():
         if num == 1:
 
             self.pipeline.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, int(value*self.fps*Gst.SECOND))
+            self.first_frame = None
             self.current_frame = value
             
     

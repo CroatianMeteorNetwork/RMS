@@ -5,6 +5,8 @@
 from __future__ import print_function, division, absolute_import
 
 import os
+import subprocess
+import sys
 import time
 import types
 
@@ -132,27 +134,47 @@ def testGStreamerFailureFallsBackToOpenCV(tmp_path, monkeypatch):
     bc.device.release()
 
 
+def _openUnreadableFile(path):
+    """ Open the given file with GStreamer as the capture does and print the outcome (run in a subprocess by
+        testUnreadableFileWithGStreamerStopsCapture).
+    """
+
+    bc = _makeVideoFileCapture(path, media_backend='gst')
+    ret = bc.initVideoDevice()
+
+    print("RESULT", ret, bc.device is None, bc.exit.is_set())
+
+
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
 def testUnreadableFileWithGStreamerStopsCapture(tmp_path):
     """ GStreamer must report a file it can't decode instead of blocking on the first frame, and the capture
-        stops when OpenCV can't read the file either.
+        stops when OpenCV can't read the file either. The file is opened in a subprocess, so a blocking read
+        fails the test instead of hanging the test run.
     """
 
     path = os.path.join(str(tmp_path), "XX0001_20240713_052714_473898.mkv")
     with open(path, 'wb') as f:
-        f.write(os.urandom(4096))
+        f.write(b"This is not a video file.\n"*200)
 
-    bc = _makeVideoFileCapture(path, media_backend='gst')
+    # Run from the repository root, so the subprocess imports the same RMS and Tests packages
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = "import Tests.test_BufferedCapture as t; t._openUnreadableFile({!r})".format(path)
 
-    assert bc.initVideoDevice() is False
-    assert bc.device is None
-    assert bc.exit.is_set()
+    try:
+        out = subprocess.run([sys.executable, "-c", code], cwd=repo_root, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
+
+    except subprocess.TimeoutExpired:
+        pytest.fail("Opening an undecodable file with GStreamer blocked")
+
+    assert "RESULT False True True" in out, out
 
 
 def _writeGstTestVideo(dir_path, n_frames):
     """ Encode a short noise video to H.264 in a Matroska file, as the capture saves raw video. """
 
     from gi.repository import Gst
+    Gst.init(None)
 
     path = os.path.join(str(dir_path), "XX0001_20240713_052714_473898.mkv")
     try:
@@ -182,7 +204,6 @@ def testVideoFileOpensWithGStreamer(tmp_path):
     assert bc.video_device_type == "gst"
     assert bc.deviceIsOpened()
 
-    # The first frame was pulled when the file was opened
     frames = []
     for i in range(n_frames):
 
@@ -198,8 +219,9 @@ def testVideoFileOpensWithGStreamer(tmp_path):
 
     bc.device.release()
 
+    # Every frame is read, the first one too (it was pulled when the file was opened)
     assert frames[0].shape == (48, 64)
-    assert len(frames) == n_frames - 1
+    assert len(frames) == n_frames
 
     # The kept frames are not overwritten by the later ones (every noise frame is different)
     assert len(set(frame.tobytes() for frame in frames)) == len(frames)
