@@ -1,9 +1,10 @@
 """ Tests of the contents of the night archives with the split upload (issue #952).
 
     With upload_split the night goes up in two archives: _imgdata with the images and _metadata with the data
-    derived from them. The calibration files (config, platepar, mask, flat, recalibrated platepars) go into both, so
-    each archive can be calibrated on its own, but the products derived from the night (timelapse, FT archive, flux,
-    KML, summaries, plots, reports) only into _metadata, so they are not uploaded twice. Without the split, the one
+    derived from them. The calibration files (config, platepar, mask, flat, recalibrated platepars) and the frame
+    times (FT archive, read by SkyFit2 from the folder of the images) go into both, so the images can be calibrated
+    and timed on their own, but the products derived from the night (timelapse, flux, KML, summaries, plots,
+    reports) only into _metadata, so they are not uploaded twice. Without the split, the one
     _detected archive keeps everything.
 
     The night is processed by RMS.Reprocess.processNight on a synthetic night directory, with the detection,
@@ -30,12 +31,12 @@ NIGHT = "XX0001_20261215_013355_478445"
 FF_NAMES = ["FF_XX0001_20261215_020000_000_0000000.fits", "FF_XX0001_20261215_030000_000_0010240.fits"]
 FR_NAME = "FR_XX0001_20261215_020000_000_0000000.bin"
 
-# The calibration files, in both archives
+# The calibration files and the frame times, in both archives
 CALIBRATION = [".config", "mask.bmp", "platepar_cmn2010.cal", "platepars_all_recalibrated.json",
-    "platepars_flux_recalibrated.json", "flat.bmp"]
+    "platepars_flux_recalibrated.json", "flat.bmp", "XX0001_20261214-348_FT.tar.bz2"]
 
 # The products derived from the night, only in _metadata (and _detected)
-DERIVED = [NIGHT + "_timelapse.mp4", "XX0001_20261214-348_FT.tar.bz2", "flux_XX0001_20261215.json",
+DERIVED = [NIGHT + "_timelapse.mp4", "flux_XX0001_20261215.json",
     "flux_XX0001_20261215.ecsv", "XX0001-100km.kml", "XX0001-70km.kml", "XX0001-25km.kml",
     NIGHT + "_observation_summary.txt", NIGHT + "_observation_summary.json", NIGHT + "_config_audit_report.txt",
     NIGHT + "_ff_intervals.png"]
@@ -193,7 +194,7 @@ def test_split_archives(tmp_path, stubs):
         assert name in imgdata
         assert name not in metadata
 
-    # The calibration files in both
+    # The calibration files and the frame times in both
     for name in CALIBRATION:
         assert name in imgdata, name
         assert name in metadata, name

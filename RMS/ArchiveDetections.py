@@ -168,7 +168,7 @@ def archiveDetections(captured_path, archived_path, ff_detected, config, extra_f
     Keyword arguments:
         extra_files: [list] A list of extra files (with full paths) which will be saved to the night
             archive. With the split upload they go into both archives (calibration files: config, platepar,
-            mask, flat, recalibrated platepars, sample FF files).
+            mask, flat, recalibrated platepars, sample FF files, FT archive).
         metadata_extra_files: [list] A list of extra files (with full paths) derived from the night
             (timelapse, flux, summaries...). With the split upload they go only into the _metadata archive.
             None by default.

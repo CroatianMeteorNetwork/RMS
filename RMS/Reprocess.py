@@ -402,9 +402,10 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
 
     # Extra files which will be copied to the archive directories, full paths have to be given. With the
     #   split upload the calibration files (config, platepar, mask, flat, recalibrated platepars, sample FF
-    #   files) go into both archives, so each one can be calibrated on its own; the products derived from the
-    #   night (timelapse, FT archive, flux, KML, summaries, plots, reports) only into the _metadata archive,
-    #   as they are not needed with the images and would be uploaded twice
+    #   files) and the FT archive (the measured frame times of the images, found next to them by SkyFit2) go
+    #   into both archives, so the images can be calibrated and timed on their own; the products derived from
+    #   the night (timelapse, flux, KML, summaries, plots, reports) only into the _metadata archive, as they
+    #   are not needed with the images and would be uploaded twice
     extra_files = []
     metadata_files = []
 
@@ -448,8 +449,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                         
                         if archive_success:
                             log.info("Successfully created tar archive at: {}".format(tar_path))
-                            # Add to the derived files for upload
-                            metadata_files.append(tar_path)
+                            # Add to the extra files for upload, the frame times go with the images
+                            extra_files.append(tar_path)
                         else:
                             log.warning("Archive creation failed, keeping original directory: {}".format(
                                 day_dir))
