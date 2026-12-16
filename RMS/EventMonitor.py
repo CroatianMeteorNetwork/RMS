@@ -2232,18 +2232,17 @@ class EventMonitor(multiprocessing.Process):
             log.warning("Call to doUpload for already processed event {}".format(event.dt))
 
         # A run without uploads (-n) leaves the event unprocessed, so the station's own monitor still uploads it,
-        #   and assembles its files only once
+        #   and assembles its files only once. The event counts as assembled only once its archive is made, so
+        #   an assembly which fails is tried again at the next check
+        previews_done = None
         if no_upload and (not test_mode):
             self.uploads_deferred.add(event.uuid)
 
             previews_done = getattr(self, 'previews_done', None)
-            if previews_done is not None:
-                if event.uuid in previews_done:
-                    log.info("Run without uploads - the files of the event at {} were already assembled".format(
-                        event.dt))
-                    return False
-
-                previews_done.add(event.uuid)
+            if (previews_done is not None) and (event.uuid in previews_done):
+                log.info("Run without uploads - the files of the event at {} were already assembled".format(
+                    event.dt))
+                return False
 
         # Leave the upload to the next check if this check has used up its upload attempts, before the files
         #   are assembled
@@ -2300,9 +2299,12 @@ class EventMonitor(multiprocessing.Process):
         if write_log:
             log.info("File pack ({:.0f}MB) assembly started".format(pack_size/1024/1024))
 
-        # Don't upload things which are too large
+        # Don't upload things which are too large. The size won't change, so a run without uploads doesn't try
+        #   to assemble them again
         if pack_size > 1000*1024*1024:
             log.warning("File pack too large")
+            if previews_done is not None:
+                previews_done.add(event.uuid)
             return False
 
         for file in file_list:
@@ -2378,6 +2380,10 @@ class EventMonitor(multiprocessing.Process):
         if not keep_files:
             if os.path.exists(this_event_directory) and this_event_directory != "":
                 shutil.rmtree(this_event_directory)
+
+        # The files of a run without uploads are now assembled, and are not assembled again in this run
+        if previews_done is not None:
+            previews_done.add(event.uuid)
 
         # Set the upload status to false - every path through the code will set this.
         upload_status = False
