@@ -15,16 +15,27 @@ import logging
 import datetime
 import calendar
 
+import pytest
+
 import RMS.ConfigReader as cr
 import RMS.FrameRequests as fr
 import RMS.DeleteOldObservations as dob
-from RMS.Misc import RmsDateTime
 
 
 STATION = "XX0001"
 
 # Size of each fake frame in bytes
 FRAME_BYTES = 1000
+
+# The UTC clock of the cleanup, frozen so that the days cannot change during a test
+NOW = datetime.datetime(2026, 12, 16, 8, 0, 0)
+
+
+@pytest.fixture(autouse=True)
+def frozenClock(monkeypatch):
+    """ The cleanup reads the time from the frozen clock. """
+
+    monkeypatch.setattr(dob, "RmsDateTime", type("FrozenClock", (object,), {"utcnow": staticmethod(lambda: NOW)}))
 
 
 def makeConfig(tmp_path, frame_days_to_keep=4, frame_requests=False):
@@ -84,11 +95,9 @@ def rawDays(frame_dir):
 
 
 def today():
-    """ Start of the current UTC day. """
+    """ Start of the UTC day of the frozen clock. """
 
-    now = RmsDateTime.utcnow()
-
-    return datetime.datetime(now.year, now.month, now.day)
+    return datetime.datetime(NOW.year, NOW.month, NOW.day)
 
 
 def test_never_processed_raw_frames_are_deleted(tmp_path, caplog):
@@ -255,3 +264,42 @@ def test_frame_request_window_keeps_frames(tmp_path):
 
     dob.deleteOldDirs(config.data_dir, config)
     assert rawDays(frame_dir) == days[-3:]
+
+
+def test_only_rms_day_paths(tmp_path):
+    """ Only the day directories exactly as RMS names them, in the directory of their year, are deleted; linked year
+        directories are never entered. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    old = datetime.datetime(2026, 11, 1)
+    writeRawDay(frame_dir, old)
+
+    # A wrong day of the year, a day in the wrong year directory, and a linked year with an old day in it
+    others = [os.path.join(frame_dir, "2026", "20260101-999"), os.path.join(frame_dir, "2025", "20261102-306")]
+    for path in others:
+        os.makedirs(path)
+
+    elsewhere = os.path.join(str(tmp_path), "elsewhere")
+    os.makedirs(os.path.join(elsewhere, "20241101-306"))
+    os.symlink(elsewhere, os.path.join(frame_dir, "2024"))
+
+    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+
+    assert n_deleted == 1
+    assert all(os.path.isdir(path) for path in others)
+    assert os.path.isdir(os.path.join(elsewhere, "20241101-306"))
+
+
+def test_size_failure_does_not_stop_deletion(tmp_path):
+    """ A day whose size cannot be measured (a broken link in it) is still deleted. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    old = datetime.datetime(2026, 11, 1)
+    writeRawDay(frame_dir, old)
+    os.symlink(os.path.join(str(tmp_path), "missing.jpg"), os.path.join(frame_dir, "2026", "20261101-305",
+        "broken.jpg"))
+
+    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+
+    assert n_deleted == 1
+    assert rawDays(frame_dir) == []

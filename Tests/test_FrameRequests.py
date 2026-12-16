@@ -1526,6 +1526,12 @@ def test_keep_frames_guard_stuck_window(tmp_path):
     state.save()
     assert fr.keepFramesFrom(config, now=now) == UTCFromTimestamp.utcfromtimestamp(recent[0])
 
+    # A window whose end cannot be read keeps its frames, and does not drop those of the others
+    state = fr.State(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    state.data["windows"]["broken"] = {"start": now - 2*86400, "end": None, "status": "waiting"}
+    state.save()
+    assert fr.keepFramesFrom(config, now=now) == UTCFromTimestamp.utcfromtimestamp(now - 2*86400)
+
 
 ### The worker after the night capture ###
 

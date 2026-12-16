@@ -2,6 +2,7 @@
 
 
 import sys
+import calendar
 import ctypes
 import os
 import platform
@@ -617,8 +618,10 @@ def getRawFrameDays(frame_dir):
     # Only the year and day directories with the names RMS gives them, anything else is left alone
     for year_name in os.listdir(frame_dir):
 
+        # A linked year directory may lead to an archive elsewhere, it is never entered
         year_path = os.path.join(frame_dir, year_name)
-        if not (len(year_name) == 4 and year_name.isdigit() and os.path.isdir(year_path)):
+        if not (len(year_name) == 4 and year_name.isdigit() and os.path.isdir(year_path)) \
+                or os.path.islink(year_path):
             continue
 
         for day_name in os.listdir(year_path):
@@ -627,14 +630,13 @@ def getRawFrameDays(frame_dir):
             if not os.path.isdir(day_path) or os.path.islink(day_path):
                 continue
 
-            # The directory name is YYYYMMDD-DDD
-            date_str, _, doy_str = day_name.partition('-')
-            if not (len(date_str) == 8 and len(doy_str) == 3 and doy_str.isdigit()):
+            # The directory name is YYYYMMDD-DDD, in the directory of its year, exactly as RMS makes it
+            try:
+                date = datetime.datetime.strptime(day_name[:8], "%Y%m%d")
+            except ValueError:
                 continue
 
-            try:
-                date = datetime.datetime.strptime(date_str, "%Y%m%d")
-            except ValueError:
+            if (date.strftime("%Y") != year_name) or (date.strftime("%Y%m%d-%j") != day_name):
                 continue
 
             day_list.append((date, day_path))
@@ -677,9 +679,15 @@ def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
         if date + datetime.timedelta(days=1) > cutoff:
             break
 
-        # Measure the size before deleting, a directory which cannot be deleted is skipped
+        # Measure the size before deleting, only for the log: a size which cannot be measured (e.g. a broken
+        #   link) does not stop the deletion
         try:
             size_gb = usedSpace(day_path)
+        except OSError:
+            size_gb = 0.0
+
+        # A directory which cannot be deleted is skipped
+        try:
             shutil.rmtree(day_path)
 
         except OSError as e:
@@ -1279,8 +1287,13 @@ def deleteOldDirs(data_dir, config, keep=None):
     #   RAW_FRAME_DAYS_MIN days are kept for the timelapse, and the frames of the requested windows not packed yet.
     #   This also deletes the frames which were never made into a timelapse, so they cannot fill the disk
     if config.frame_days_to_keep > 0:
+
+        # One clock for the age of the frames and for the frame requests
+        now = RmsDateTime.utcnow()
+        now_unix = calendar.timegm(now.timetuple()) + now.microsecond/1e6
+
         n_days, gb_deleted = deleteOldRawFrameDays(frame_dir, max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
-            keep_from=keepFramesFrom(config))
+            keep_from=keepFramesFrom(config, now=now_unix), now=now)
         log.info('Purged raw frames of {} days from FrameFiles ({:.2f} GB)'.format(n_days, gb_deleted))
 
 

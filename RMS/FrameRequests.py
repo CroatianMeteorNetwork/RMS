@@ -1060,13 +1060,22 @@ def keepFramesFrom(config, now=None):
         begun = [w for w in state.data["windows"].values()
             if (w.get("status") == "waiting") and (w.get("start", now + 1) <= now)]
 
-        # Windows stuck for longer than KEEP_QUEUED_S after their end keep no frames any more
-        stuck = [w for w in begun if ("end" in w) and (now > w["end"] + KEEP_QUEUED_S)]
-        for w in stuck:
-            log.warning("Frame requests: window {:s} was never handled, its frames are not kept any more "
-                "({:.0f} days after the window)".format(windowString(w), KEEP_QUEUED_S/86400))
+        # Windows stuck for longer than KEEP_QUEUED_S after their end keep no frames any more. A window whose
+        #   end cannot be read keeps its frames, so a broken entry never drops the frames of the others
+        starts = []
+        for w in begun:
 
-        starts = [w["start"] for w in begun if w not in stuck]
+            try:
+                stuck = now > float(w["end"]) + KEEP_QUEUED_S
+            except (KeyError, TypeError, ValueError):
+                stuck = False
+
+            if stuck:
+                log.warning("Frame requests: window {:s} was never handled, its frames are not kept any more "
+                    "({:.0f} days after the window)".format(windowString(w), KEEP_QUEUED_S/86400))
+                continue
+
+            starts.append(w["start"])
 
         if not starts:
             return None
