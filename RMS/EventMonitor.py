@@ -3259,6 +3259,11 @@ class SupervisedEventMonitor(object):
             if monitor.pid is not None:
                 monitor.stop()
 
+            # End the processes the monitor started which outlived it (e.g. a conversion left by a monitor which
+            #   died and whose restart this stop cancelled)
+            killProcesses(self._descendants)
+            self._descendants = {}
+
         finally:
 
             # End the watchdog thread only after the monitor has stopped (see _watch())

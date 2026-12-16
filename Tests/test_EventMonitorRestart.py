@@ -536,6 +536,41 @@ def testDirectoriesMadeAbsoluteAtStart(em, tmp_path, monkeypatch):
     assert config.data_dir == "RMS_data"
 
 
+def testChildProcessesEndedWhenStopCancelsRestart(em):
+    """ The processes of a monitor which died are ended by a stop which comes during the wait before the
+        restart.
+    """
+
+    if not os.path.isdir("/proc"):
+        pytest.skip("needs /proc")
+
+    sup = makeSupervisor(em, backoff=5.0)
+    sup.start()
+    child_pid = 0
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+
+        monitor = sup.monitor
+        monitor.spawn.set()
+        assert waitFor(lambda: monitor.child_pid.value != 0)
+        child_pid = monitor.child_pid.value
+        assert waitFor(lambda: child_pid in sup._descendants)
+
+        # The monitor dies, and the station stops during the wait before the restart
+        killMonitor(sup)
+        time.sleep(5*TEST_CHECK_INTERVAL_S)
+        sup.stop()
+
+        assert len(sup.restart_times) == 0
+        assert waitFor(lambda: processGone(child_pid))
+
+    finally:
+        stopSupervisor(sup)
+        if child_pid and not processGone(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+
+
 def testOldRestartsLeaveTheWindow(em):
     """ Restarts older than the window do not count, so rare deaths are always restarted. """
 
