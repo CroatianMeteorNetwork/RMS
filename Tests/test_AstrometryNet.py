@@ -135,3 +135,22 @@ def testRandomStarSubsampleIsReproducibleAndLeavesGlobalRNGAlone(monkeypatch):
 
     assert np.array_equal(r1['stars'], r2['stars'])
     assert np.array_equal(before_state, after_state)
+
+
+def testVerboseSolveLeavesTheLogLevelAlone(monkeypatch):
+    """ A verbose solve must not change the level of the shared RMS logger: the processes forked after it
+        inherit the level, and their debug records would be dropped.
+    """
+
+    import logging
+
+    # The shared logger at the debug level of a station, and its own level put back afterwards
+    log = logging.getLogger('rmslogger')
+    level = log.level
+    log.setLevel(logging.DEBUG)
+    try:
+        _solveStarList(monkeypatch, [45.0, 90.0], 60.0, with_centre=True, verbose=True)
+        assert log.level == logging.DEBUG
+
+    finally:
+        log.setLevel(level)

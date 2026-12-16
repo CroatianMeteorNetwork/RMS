@@ -688,6 +688,41 @@ def testNoUploadSettingSkipsUpload(em, tmp_path, monkeypatch, requested_event, n
 
 
 
+def testNoUploadAssemblyRetriedAfterFailure(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ A run without uploads (-n) whose assembly of an event's files fails assembles them again at the next
+        check, and only once it succeeded counts them as assembled.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    uploader = _Uploader(failures=0)
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
+
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    monitor.no_upload = True
+    monitor.keep_files = True
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    # The image products fail in the first check
+    def failingStack(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(em, 'stackFFs', failingStack)
+    with pytest.raises(OSError):
+        em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
+    assert requested_event.uuid not in monitor.previews_done
+
+    # The next check assembles the files, and the one after it doesn't assemble them again
+    made = []
+    monkeypatch.setattr(em, 'stackFFs', lambda *args, **kwargs: made.append(True))
+    assert not em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
+    assert len(made) == 1
+    assert requested_event.uuid in monitor.previews_done
+
+    assert not em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
+    assert len(made) == 1
+    assert uploader.calls == 0
+
+
 def testNoUploadRunLeavesEventsUnprocessed(em):
     """ A run without uploads (-n) never marks an event processed in the station's database, also when no
         trajectory matched, so the station's own monitor still checks it.
