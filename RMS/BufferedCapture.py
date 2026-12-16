@@ -2013,10 +2013,10 @@ class BufferedCapture(Process):
         # Keep track of the total number of frames
         total_frames = 0
 
-        # Timestamp of the very first good frame - becomes the run's origin - and the number of frames read
-        #   before it, and the late frames since then
+        # Read time of the very first good frame - becomes the run's origin of the late frames - the frames read
+        #   since then and the late frames. Monotonic times, so a step of the system clock is not counted
         run_start_ts = None
-        run_start_frame = 0
+        run_frames_read = 0
         run_late_frames = 0
 
         # For video devices only (not files), throw away the first 10 frames
@@ -2024,10 +2024,13 @@ class BufferedCapture(Process):
 
             first_skipped_frames = 10
             for i in range(first_skipped_frames):
-                _, _, ts = self.read()
-                if run_start_ts is None:
-                    run_start_ts = ts
-                    run_start_frame = i
+                ret, _, _ = self.read()
+
+                # Count the late frames from the first frame read, failed reads left out
+                if ret:
+                    if run_start_ts is None:
+                        run_start_ts = time.monotonic()
+                    run_frames_read += 1
 
             total_frames = first_skipped_frames
 
@@ -2158,6 +2161,7 @@ class BufferedCapture(Process):
                 # Read the frame (keep track how long it took to grab it), and check for color if saving raw frame
                 t1_frame = time.time()
                 ret, frame, frame_timestamp = self.read()
+                t_read = time.monotonic()
                 t_frame = time.time() - t1_frame
 
                 # If the video device was disconnected, wait for reconnection
@@ -2200,11 +2204,11 @@ class BufferedCapture(Process):
                 if (self.video_file is None) and ((self.config.media_backend != 'gst') or self.media_backend_override):
 
                     if run_start_ts is None:
-                        run_start_ts = frame_timestamp
-                        run_start_frame = total_frames
+                        run_start_ts = t_read
+                        run_frames_read = 0
 
-                    run_late_frames = lateFrameCount(frame_timestamp - run_start_ts, self.config.fps,
-                                                     total_frames + 1 - run_start_frame)
+                    run_frames_read += 1
+                    run_late_frames = lateFrameCount(t_read - run_start_ts, self.config.fps, run_frames_read)
 
                     self.late_frames.value = run_late_frames
 
