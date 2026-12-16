@@ -6,7 +6,10 @@ import time
 import numpy as np
 import multiprocessing
 
-from RMS.Misc import AtomicFlag
+from RMS.Logger import getLogger
+from RMS.Misc import AtomicFlag, runWithTimeout
+
+log = getLogger("rmslogger")
 
 GST_IMPORTED = False
 try:
@@ -238,7 +241,20 @@ class GstVideoFile():
 
         self.current_frame = 0
 
-        self.initStream()
+        # The first frame, pulled by initStream to get the frame shape, is kept for the first read
+        self.first_frame = None
+
+        self.pipeline = None
+
+        # Stop the pipeline if the stream can't be initialized, so the caller can read the file in another way. The
+        #   wait for the stop is bounded, as it can wait forever for a stuck decoder thread
+        try:
+            self.initStream()
+
+        except Exception:
+            if self.pipeline is not None:
+                runWithTimeout(self.pipeline.set_state, args=(Gst.State.NULL,), timeout=10)
+            raise
 
 
     def createGSTDevice(self):
@@ -246,7 +262,9 @@ class GstVideoFile():
         # Initialize GStreamer
         Gst.init(None)
 
-        # Unless nvdec is specified, use decodebin
+        # Unless nvdec is specified, use decodebin. The appsink doesn't drop frames and the file source waits for
+        #   it, so no frame of the file is lost (a leaky queue in front of the appsink dropped frames whenever the
+        #   reader was slower than the decoder). The path is quoted, as it may contain spaces
         if self.decoder == 'nvh264dec':
 
             if self.segment_writer is None:
@@ -255,7 +273,7 @@ class GstVideoFile():
                 # Demux the MKV, parse H.264 NALs, decode with nvh264dec, convert to the
                 # desired raw format, and deliver frames to appsink for processing.
                 pipeline_str = (
-                    "filesrc location={} ! matroskademux ! h264parse ! {} ! "
+                    "filesrc location=\"{}\" ! matroskademux ! h264parse ! {} ! "
                     "videoconvert ! video/x-raw,format={} ! "
                     "appsink emit-signals=True max-buffers=100 drop=False sync=0 name=appsink"
                     "".format(self.file_path, self.decoder, self.video_format)
@@ -268,7 +286,7 @@ class GstVideoFile():
                 #   Branch 2: re-mux the still-encoded H.264 into time-segmented MKV files via 
                 #             splitmuxsink (no re-encoding needed).
                 pipeline_str = (
-                    "filesrc location={} ! matroskademux name=d "
+                    "filesrc location=\"{}\" ! matroskademux name=d "
                     "d.video_0 ! h264parse ! tee name=t "
                     "t. ! queue ! avdec_h264 thread-type=slice ! videoconvert ! video/x-raw,format={} ! appsink emit-signals=True max-buffers=100 drop=False sync=0 name=appsink "
                     "t. ! queue ! splitmuxsink  name=splitmuxsink0 async-finalize=true max-size-time={} muxer-factory=matroskamux"
@@ -282,7 +300,7 @@ class GstVideoFile():
             # H.264 parser is needed. Frames are converted to the desired raw format and
             # delivered to appsink.
             pipeline_str = (
-                "filesrc location={} ! decodebin name=dec ! "
+                "filesrc location=\"{}\" ! decodebin name=dec ! "
                 "videoconvert ! video/x-raw,format={} ! "
                 "appsink emit-signals=True max-buffers=100 drop=False sync=0 name=appsink"
             "".format(self.file_path, self.video_format)
@@ -291,7 +309,7 @@ class GstVideoFile():
         print("Gstreamer video pipeline:")
         print(pipeline_str)
         sys.stdout.flush()
- 
+
         self.pipeline = Gst.parse_launch(pipeline_str)
 
         # Configure the decoders which decodebin adds
@@ -335,8 +353,8 @@ class GstVideoFile():
 
         bus = self.pipeline.get_bus()
 
-        t_end = time.time() + timeout
-        while time.time() < t_end:
+        t_end = time.monotonic() + timeout
+        while time.monotonic() < t_end:
 
             sample = self.device.emit("try-pull-sample", 100*Gst.MSECOND)
             if sample:
@@ -359,7 +377,8 @@ class GstVideoFile():
         
         self.device = self.createGSTDevice()
 
-        # Get the first sample to determine the frame shape
+        # Get the first sample to determine the frame shape. A blocking pull would wait forever if the pipeline
+        #   failed, e.g. when no decoder for the file is installed
         sample = self.pullFirstSample()
 
         # If no sample was obtained, check if we can fall back to decodebin
@@ -371,12 +390,9 @@ class GstVideoFile():
                       "falling back to 'decodebin'...".format(self.decoder))
                 sys.stdout.flush()
 
-                # Clean up the failed pipeline
-                try:
-                    self.pipeline.set_state(Gst.State.NULL)
-                    self.pipeline.get_state(2 * Gst.SECOND)
-                except Exception:
-                    pass
+                # Clean up the failed pipeline. The wait for the stop is bounded, as it can wait forever for a stuck
+                #   decoder thread
+                runWithTimeout(self.pipeline.set_state, args=(Gst.State.NULL,), timeout=10)
                 self.pipeline = None
 
                 # Retry with decodebin
@@ -422,6 +438,10 @@ class GstVideoFile():
         # Calculate total frames
         self.total_frames = int(self.duration*self.fps)
 
+        # Keep the first frame for the first read (copied while the buffer is mapped, see read), so no frame
+        #   of the file is skipped
+        self.first_frame = np.ndarray(shape=self.frame_shape, buffer=map_info.data, dtype=np.uint8).copy()
+
         # Unmap the buffer
         buffer.unmap(map_info)
 
@@ -431,12 +451,28 @@ class GstVideoFile():
     def read(self):
         """ Read a frame from the video file. """
 
+        # Return the first frame, which was pulled when the stream was initialized
+        if self.first_frame is not None:
+
+            frame = self.first_frame
+            self.first_frame = None
+
+            self.current_frame += 1
+
+            return True, frame
+
         # Use timed try-pull to prevent indefinite blocking at end-of-stream or pipeline stalls.
         # 5-second timeout: long enough for I-frame decode after a flush seek, short enough to
         # detect true EOS (pipeline sends EOS event which unblocks try-pull-sample immediately).
         sample = self.device.emit("try-pull-sample", 5000 * Gst.MSECOND)
 
+        # No frame before the end of the stream: the decoder stalled or failed, which is reported, as the rest of the
+        #   file is not read
         if not sample:
+            if not self.device.get_property("eos"):
+                log.error("No frame from {} for 5 s before the end of the file (decoder stalled or failed)".format(
+                    self.file_path))
+
             return False, None
 
         buffer = sample.get_buffer()
@@ -462,6 +498,7 @@ class GstVideoFile():
         # Set the cursor to the beginning of the video
         self.pipeline.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, 0)
 
+        self.first_frame = None
         self.current_frame = 0
 
     
@@ -491,7 +528,8 @@ class GstVideoFile():
         # Set the frame cursor to the given frame number
         if num == 1:
 
-            self.pipeline.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, int((value / self.fps) * Gst.SECOND))
+            self.pipeline.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, int((value/self.fps)*Gst.SECOND))
+            self.first_frame = None
             self.current_frame = value
             
     

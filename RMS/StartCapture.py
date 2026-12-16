@@ -206,7 +206,7 @@ from RMS.FrameRequests import startFrameRequests, stopFrameRequests, finishFrame
     captureStoppedFrameRequests, flushEndedWindows, keepFramesFrom, frameRequestsActive, \
     frameRequestsUploadEnabled
 from RMS.UploadManager import SupervisedUploadManager
-from RMS.EventMonitor import EventMonitor
+from RMS.EventMonitor import SupervisedEventMonitor
 from RMS.DownloadMask import downloadNewMask
 from RMS.Formats.ObservationSummary import startObservationSummaryReport
 from Utils.AuditConfig import compareConfigs
@@ -836,6 +836,25 @@ def stopStartedNight(next_night):
 
 
 
+def addCaptureFrameCounts(obs_dict, bc, dropped_frames):
+    """ Record the frame counts of the stopped capture in the observation summary: the dropped frames, and the
+        late frames if the capture measured them (OpenCV backend only, whose frame times are the read times).
+
+    Arguments:
+        obs_dict: [dict] Observation summary dictionary.
+        bc: [BufferedCapture] The stopped capture.
+        dropped_frames: [int] Number of dropped frames, as returned by bc.stopCapture().
+    """
+
+    addObsParam(obs_dict, "dropped_frames", dropped_frames)
+
+    # The late frames are measured only with the OpenCV backend (-1 otherwise)
+    late_frames = bc.late_frames.value
+    if late_frames >= 0:
+        log.info('Total number of late frames: ' + str(late_frames))
+        addObsParam(obs_dict, "late_frames", late_frames)
+
+
 def stopPendingCapture():
     """ Stop the capture which runCapture left running for the reboot after the processing (continuous
         mode), if there is one, and record its dropped frame count in the observation summary. Calling it
@@ -855,7 +874,7 @@ def stopPendingCapture():
 
     try:
         dropped_frames = bc.stopCapture()
-        log.info('Total number of late or dropped frames: ' + str(dropped_frames))
+        log.info('Total number of dropped frames: ' + str(dropped_frames))
 
         # Record the dropped frame count in the observation summary, same as the normal stop path. Not once
         #   the night was finalized (final summary written, working one removed): the summary is archived
@@ -865,7 +884,7 @@ def stopPendingCapture():
 
         if not finalized:
             obs_dict = getObservationSummaryDict(night_data_dir)
-            addObsParam(obs_dict, "dropped_frames", dropped_frames)
+            addCaptureFrameCounts(obs_dict, bc, dropped_frames)
 
     except Exception:
         log.exception('Stopping the capture before the reboot failed')
@@ -1433,10 +1452,10 @@ def runCapture(config, duration=None, video_file=None, video_file_source_dir=Non
             #   are packed at once with the frames there are
             captureStoppedFrameRequests(frame_worker)
 
-            log.info('Total number of late or dropped frames: ' + str(dropped_frames))
+            log.info('Total number of dropped frames: ' + str(dropped_frames))
             log.info(f"Starting an observation summary in {night_data_dir}")
             obs_dict = getObservationSummaryDict(night_data_dir)
-            addObsParam(obs_dict, "dropped_frames", dropped_frames)
+            addCaptureFrameCounts(obs_dict, bc, dropped_frames)
 
 
             # Free shared memory after the compressor is done
@@ -2254,7 +2273,8 @@ if __name__ == "__main__":
     if config.event_monitor_enabled:
         # Init the event monitor
         log.info('Starting the event monitor...')
-        eventmonitor = EventMonitor(config)
+        # The event monitor is restarted if its process dies or hangs
+        eventmonitor = SupervisedEventMonitor(config)
         eventmonitor.start()
 
     # Automatic running and stopping the capture at sunrise and sunset

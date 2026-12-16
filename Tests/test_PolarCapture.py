@@ -363,6 +363,7 @@ class FakeProcess(object):
     def __init__(self, *args, **kwargs):
         self.exit = multiprocessing.Event()
         self.pid = 0
+        self.late_frames = multiprocessing.Value('i', -1, lock=False)
 
     def startCapture(self):
         pass

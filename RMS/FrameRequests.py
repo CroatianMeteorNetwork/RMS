@@ -1027,15 +1027,44 @@ def flushEndedWindows(config, upload_manager=None, now=None, force=True):
         return 0
 
 
-def keepFramesFrom(config, now=None):
+def stateReadable(path):
+    """ Whether the state file can be read: it is missing (no windows), or holds a dictionary.
+
+    Arguments:
+        path: [str] Path to the state file.
+
+    Return:
+        [bool] False if the file exists but cannot be read or is broken.
+    """
+
+    if not os.path.exists(path):
+        return True
+
+    try:
+        with open(path) as f:
+            data = json.load(f)
+
+    except (OSError, IOError, ValueError):
+        return False
+
+    return isinstance(data, dict) and isinstance(data.get("windows", {}), dict)
+
+
+def keepFramesFrom(config, now=None, unreadable=None):
     """ Time from which the frames must be kept by the frame cleanup: the start of the earliest window which has
         begun and is not handled yet (its frames are not packed). Never raises.
+
+    A window still not handled KEEP_QUEUED_S after its end (the worker could not run or pack it, e.g. a broken
+    state) no longer keeps its frames, with the same bound as a file waiting for the upload, so that a stuck
+    window cannot keep the frames of all later nights on the disk for good.
 
     Arguments:
         config: [Config] Configuration.
 
     Keyword arguments:
         now: [float] Unix time. None by default, the current time.
+        unreadable: [datetime] Returned when the state file exists but cannot be read (or on any error), as the
+            windows waiting are not known: e.g. datetime.min to keep all frames. None by default.
 
     Return:
         [datetime] Naive UTC time, or None if no frames have to be kept.
@@ -1049,11 +1078,39 @@ def keepFramesFrom(config, now=None):
 
     try:
 
-        # The state file is replaced atomically, so it can be read while the worker writes it
-        state = State(os.path.join(requestsDir(config), STATE_FILE))
+        # The state file is replaced atomically, so it can be read while the worker writes it. A file which
+        #   cannot be read gives no windows, so the caller decides what is kept then
+        path = os.path.join(requestsDir(config), STATE_FILE)
+        if not stateReadable(path):
+            log.warning("Frame requests: the state file {:s} cannot be read, the windows waiting are not "
+                "known".format(path))
+            return unreadable
 
-        starts = [w["start"] for w in state.data["windows"].values()
+        state = State(path)
+
+        # The windows which have begun and still wait for their frames
+        begun = [w for w in state.data["windows"].values()
             if (w.get("status") == "waiting") and (w.get("start", now + 1) <= now)]
+
+        # Windows stuck for longer than KEEP_QUEUED_S after their end keep no frames any more. A window whose
+        #   end cannot be read, or is not after its start, keeps its frames, so a broken entry never drops the
+        #   frames of the others or its own
+        starts = []
+        for w in begun:
+
+            try:
+                end = float(w["end"])
+                stuck = (end > float(w["start"])) and (now > end + KEEP_QUEUED_S)
+            except (KeyError, TypeError, ValueError):
+                stuck = False
+
+            if stuck:
+                window_str = windowString({"start": float(w["start"]), "end": end})
+                log.warning("Frame requests: window {:s} was never handled, its frames are not kept any more "
+                    "({:.0f} days after the window)".format(window_str, KEEP_QUEUED_S/86400))
+                continue
+
+            starts.append(w["start"])
 
         if not starts:
             return None
@@ -1066,7 +1123,7 @@ def keepFramesFrom(config, now=None):
 
     except Exception:
         log.exception("Frame requests: the windows not handled yet could not be read")
-        return None
+        return unreadable
 
 
 def frameRequestsActive(worker):

@@ -1504,6 +1504,41 @@ def test_keep_frames_guard(tmp_path):
     assert fr.keepFramesFrom(config, now=now) is None
 
 
+def test_keep_frames_guard_stuck_window(tmp_path):
+    """ A window never handled (stuck in its state) keeps its frames up to KEEP_QUEUED_S after its end, not for good,
+        while a later window still keeps its own. """
+
+    config = makeConfig(tmp_path)
+    now = 1e9
+    stuck = (now - fr.KEEP_QUEUED_S - 700, now - fr.KEEP_QUEUED_S - 600)
+    recent = (now - 86400, now - 86300)
+
+    # Only the stuck window: kept until KEEP_QUEUED_S after its end, then not any more
+    state = fr.State(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    fr.updateWindows(state, schedule([stuck]), stuck[0] - 3600)
+    state.save()
+    assert fr.keepFramesFrom(config, now=stuck[1] + fr.KEEP_QUEUED_S) == UTCFromTimestamp.utcfromtimestamp(stuck[0])
+    assert fr.keepFramesFrom(config, now=now) is None
+
+    # With a recent window also waiting, the frames are kept from the recent one
+    state = fr.State(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    fr.updateWindows(state, schedule([stuck, recent]), stuck[0] - 3600)
+    state.save()
+    assert fr.keepFramesFrom(config, now=now) == UTCFromTimestamp.utcfromtimestamp(recent[0])
+
+    # A window whose end cannot be read keeps its frames, and does not drop those of the others
+    state = fr.State(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    state.data["windows"]["broken"] = {"start": now - 2*86400, "end": None, "status": "waiting"}
+    state.save()
+    assert fr.keepFramesFrom(config, now=now) == UTCFromTimestamp.utcfromtimestamp(now - 2*86400)
+
+    # A window whose end is not after its start (a broken entry, e.g. an end of 0) keeps its frames too
+    state = fr.State(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    state.data["windows"]["broken"] = {"start": now - 5*86400, "end": 0, "status": "waiting"}
+    state.save()
+    assert fr.keepFramesFrom(config, now=now) == UTCFromTimestamp.utcfromtimestamp(now - 5*86400)
+
+
 ### The worker after the night capture ###
 
 def finishingSetup(tmp_path, monkeypatch, windows):
