@@ -118,6 +118,10 @@ EVENT_MONITOR_RESTART_WINDOW = 3600.0
 EVENT_MONITOR_RESTART_BACKOFF = 30.0
 EVENT_MONITOR_WATCHDOG_INTERVAL = 60.0
 
+# Longest wait (s) of stop() for a restart in progress (ending the old process, opening the database and starting
+#   the new one). A stop which waited longer goes on, and the restart stops the new monitor when it is done
+EVENT_MONITOR_RESTART_LOCK_TIMEOUT = 60.0
+
 """
 
 # Reference event
@@ -3127,10 +3131,14 @@ class SupervisedEventMonitor(object):
         # Stop the restarts first, so the monitor stopped below is not taken for dead and restarted
         self._stopping.set()
 
-        # Wait for a restart in progress, so the monitor which it starts is the one which is stopped
-        self._lock.acquire()
+        # Wait for a restart in progress (bounded), so the monitor which it starts is the one which is stopped
+        acquired = self._lock.acquire(timeout=EVENT_MONITOR_RESTART_LOCK_TIMEOUT)
+        if not acquired:
+            log.warning("The event monitor restart did not finish within {:.0f} s, stopping without waiting "
+                "for it".format(EVENT_MONITOR_RESTART_LOCK_TIMEOUT))
         monitor = self.monitor
-        self._lock.release()
+        if acquired:
+            self._lock.release()
 
         try:
             if monitor.pid is not None:
@@ -3226,6 +3234,11 @@ class SupervisedEventMonitor(object):
             return
 
         log.info("The event monitor was restarted (PID {}).".format(self.monitor.pid))
+
+        # A stop which did not wait for this restart to finish stopped the old monitor, so the new one is stopped
+        #   here
+        if self._stopping.is_set():
+            self.monitor.stop()
 
 
     def _restart(self, old):
