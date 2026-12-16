@@ -262,11 +262,11 @@ class GstVideoFile():
 
         # Unless nvdec is specified, use decodebin. The appsink doesn't drop frames and the file source waits for
         #   it, so no frame of the file is lost (a leaky queue in front of the appsink dropped frames whenever the
-        #   reader was slower than the decoder)
+        #   reader was slower than the decoder). The path is quoted, as it may contain spaces
         if self.decoder == 'nvh264dec':
 
             pipeline_str = (
-                "filesrc location={} ! matroskademux ! h264parse ! {} ! "
+                "filesrc location=\"{}\" ! matroskademux ! h264parse ! {} ! "
                 "videoconvert ! video/x-raw,format={} ! "
                 "appsink emit-signals=True max-buffers=100 drop=False sync=0 name=appsink"
                 "".format(self.file_path, self.decoder, self.video_format)
@@ -275,7 +275,7 @@ class GstVideoFile():
         else:
 
             pipeline_str = (
-                "filesrc location={} ! decodebin name=dec ! "
+                "filesrc location=\"{}\" ! decodebin name=dec ! "
                 "videoconvert ! video/x-raw,format={} ! "
                 "appsink emit-signals=True max-buffers=100 drop=False sync=0 name=appsink"
             "".format(self.file_path, self.video_format)

@@ -180,7 +180,7 @@ def _writeGstTestVideo(dir_path, n_frames):
     try:
         pipeline = Gst.parse_launch("videotestsrc num-buffers={} pattern=snow ! "
             "video/x-raw,width=64,height=48,framerate=25/1 ! x264enc ! h264parse ! matroskamux ! "
-            "filesink location={}".format(n_frames, path))
+            "filesink location=\"{}\"".format(n_frames, path))
     except Exception as e:
         pytest.skip("GStreamer can't encode the test video: {}".format(e))
 
@@ -248,8 +248,12 @@ def testVideoFileOpensWithGStreamer(tmp_path):
     if not _gstH264DecoderAvailable():
         pytest.skip("GStreamer has no H.264 decoder")
 
+    # A directory with a space in its name, as a video file given with -i can have
+    video_dir = tmp_path/"video files"
+    video_dir.mkdir()
+
     n_frames = 300
-    path = _writeGstTestVideo(tmp_path, n_frames)
+    path = _writeGstTestVideo(video_dir, n_frames)
 
     # Run from the repository root, so the subprocess imports the same RMS and Tests packages
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
