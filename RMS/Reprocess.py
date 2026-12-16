@@ -586,15 +586,14 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
         metadata_files += kml_files
 
 
-    # Add all flux related files. The platepars recalibrated for the flux are calibration files, the rest
-    #   are derived
+    # Add all flux related files. The platepars recalibrated for the flux are calibration files (under their
+    #   configured name, which may not contain "flux"), the rest are derived
     if (not nodetect):
         for file_name in sorted(os.listdir(night_data_dir)):
-            if ("flux" in file_name) and (file_name.endswith(".json") or file_name.endswith(".ecsv")):
-                if file_name == config.platepars_flux_recalibrated_name:
-                    extra_files.append(os.path.join(night_data_dir, file_name))
-                else:
-                    metadata_files.append(os.path.join(night_data_dir, file_name))
+            if file_name == config.platepars_flux_recalibrated_name:
+                extra_files.append(os.path.join(night_data_dir, file_name))
+            elif ("flux" in file_name) and (file_name.endswith(".json") or file_name.endswith(".ecsv")):
+                metadata_files.append(os.path.join(night_data_dir, file_name))
 
 
     # If FFs are not uploaded, choose two to upload
