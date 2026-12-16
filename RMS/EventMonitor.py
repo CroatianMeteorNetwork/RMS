@@ -28,6 +28,7 @@ import glob
 import sqlite3
 import multiprocessing
 import threading
+import socket
 import copy
 import uuid
 import random
@@ -176,9 +177,8 @@ def downloadWatchlist(url, timeout=None, deadline=None):
     if deadline is None:
         deadline = EVENT_MONITOR_DOWNLOAD_DEADLINE
 
-    # Download in a thread which the caller leaves behind at the deadline, as urlopen() reads the response
-    #   headers before it returns and a server which sends them slowly is not caught by the read timeout. The
-    #   thread ends on its own at the next read timeout or at the deadline check of its reads
+    # Download in a thread, as urlopen() reads the response headers before it returns and a server which sends
+    #   them slowly is not caught by the read timeout. At the deadline its connection is closed, which ends it
     global _watchlist_download
 
     # Start no new download while one which was left behind still runs, so slow servers can not pile up threads
@@ -187,10 +187,11 @@ def downloadWatchlist(url, timeout=None, deadline=None):
         raise IOError("An earlier download of the watchlist is still running, skipping this one")
 
     result = {}
+    connections = []
 
     def download():
         try:
-            result['lines'] = _downloadWatchlistBody(url, timeout, time.monotonic() + deadline)
+            result['lines'] = _downloadWatchlistBody(url, timeout, time.monotonic() + deadline, connections)
         except Exception as e:
             result['error'] = e
 
@@ -200,7 +201,19 @@ def downloadWatchlist(url, timeout=None, deadline=None):
     worker.start()
     worker.join(deadline)
 
+    # Close the connection of a download which is still running, so its thread ends and the next check can
+    #   connect again
     if worker.is_alive():
+        for conn in list(connections):
+            try:
+                if getattr(conn, 'sock', None) is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+                conn.close()
+            except Exception:
+                log.debug("The connection of the watchlist download could not be closed", exc_info=True)
+
+        worker.join(5)
+
         raise IOError("The download of {} took longer than {:.0f} s".format(url, deadline))
 
     if 'error' in result:
@@ -209,13 +222,15 @@ def downloadWatchlist(url, timeout=None, deadline=None):
     return result['lines']
 
 
-def _downloadWatchlistBody(url, timeout, t_end):
+def _downloadWatchlistBody(url, timeout, t_end, connections):
     """ Open the watchlist and read it, giving up at the given time (see downloadWatchlist()).
 
     Arguments:
         url: [str] Address of the watchlist.
         timeout: [float] Longest wait for the connection and for every read (s).
         t_end: [float] Monotonic time (s) at which the download is given up.
+        connections: [list] The HTTP connections of the download are added to it, so another thread can close
+            them (Python 3).
 
     Return:
         [list of str] Lines of the watchlist.
@@ -223,8 +238,33 @@ def _downloadWatchlistBody(url, timeout, t_end):
 
     if sys.version_info[0] < 3:
         response = urllib2.urlopen(url, timeout=timeout)
+
     else:
-        response = urllib.request.urlopen(url, timeout=timeout)
+
+        # HTTP(S) handlers which record the connections they open
+        class _Recorder(object):
+            def do_open(self, http_class, req, **kwargs):
+                def factory(host, **conn_kwargs):
+                    conn = http_class(host, **conn_kwargs)
+                    connections.append(conn)
+                    return conn
+                return super(_Recorder, self).do_open(factory, req, **kwargs)
+
+        class _HTTPHandler(_Recorder, urllib.request.HTTPHandler):
+            """ HTTP handler which records its connections. """
+
+        handlers = [_HTTPHandler()]
+
+        # HTTPS only where Python has SSL support
+        if hasattr(urllib.request, 'HTTPSHandler'):
+
+            class _HTTPSHandler(_Recorder, urllib.request.HTTPSHandler):
+                """ HTTPS handler which records its connections. """
+
+            handlers.append(_HTTPSHandler())
+
+        opener = urllib.request.build_opener(*handlers)
+        response = opener.open(url, timeout=timeout)
 
     # Read in chunks and give up at the deadline. read1() returns what one read of the socket brings, so a slow
     #   server can not hold a single read for long
@@ -895,6 +935,9 @@ class EventMonitor(multiprocessing.Process):
         #   unprocessed, so the next check tries them again
         self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
         self.uploads_deferred = set()
+
+        # Number of successful uploads in the current check
+        self.uploads_done = 0
 
         # Number of the check in which the upload of each event (keyed by the UUID) was last tried, and the
         #   number of the current check. A check takes the events which waited longest for an upload attempt
@@ -2168,6 +2211,7 @@ class EventMonitor(multiprocessing.Process):
 
                 if upload_status:
                     log.info("Upload of {} - attempt no {} was successful".format(event_monitor_directory, retry))
+                    self.uploads_done = getattr(self, 'uploads_done', 0) + 1
                     # set to the fast check rate after an upload,
                     # unless already set to run faster than that, possibly for future event reporting
                     self.check_interval = self.syscon.event_monitor_check_interval_fast if self.check_interval > self.syscon.event_monitor_check_interval_fast else self.check_interval
@@ -2628,6 +2672,7 @@ class EventMonitor(multiprocessing.Process):
         # Every check gets a fresh budget of upload attempts
         self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
         self.uploads_deferred = set()
+        self.uploads_done = 0
 
         # Forget the upload attempts and the matches of events which are no longer waiting (processed or purged)
         unprocessed_uuids = set(ev.uuid for ev in unprocessed)
@@ -5306,6 +5351,11 @@ if __name__ == "__main__":
     if cml_args.one_shot:
 
         em.getEventsAndCheck()
+
+        # The upload attempts of one check are capped, so a single run checks again while events wait for their
+        #   upload and the last check uploaded something (it stops when the uploads fail)
+        while em.uploads_deferred and (em.uploads_done > 0):
+            em.checkEvents(em.config)
 
     else:
 

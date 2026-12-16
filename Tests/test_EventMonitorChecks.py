@@ -139,12 +139,12 @@ def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
         assert not check.is_alive(), 'the download did not end on a slow server'
         assert result == [[]]
 
-        # While the download left behind still runs, the next check starts no other one
-        if slow_part == 'headers':
-            left_behind = getattr(em, '_watchlist_download', None)
-            assert (left_behind is not None) and left_behind.is_alive()
-            assert em.EventMonitor.getEventsfromWebPage(stand_in) == []
-            assert em._watchlist_download is left_behind
+        # The connection of the download is closed at the deadline, so its thread ends and the next check can
+        #   connect again
+        download = getattr(em, '_watchlist_download', None)
+        assert download is not None
+        download.join(10)
+        assert not download.is_alive()
 
     finally:
         stop.set()
