@@ -2011,10 +2011,11 @@ def testNightArchiveExtraFilesSplit(tmp_path):
     """
 
     config = _config()
+    config.platepar_name = 'camera_platepar.json'
     night_dir = str(tmp_path)
 
-    calibration = ['CAWE01.config', 'platepar_cmn2010.cal', config.mask_file, config.platepars_recalibrated_name,
-                   config.platepars_flux_recalibrated_name]
+    calibration = ['CAWE01.config', 'platepar_cmn2010.cal', config.platepar_name, config.mask_file,
+                   config.platepars_recalibrated_name, config.platepars_flux_recalibrated_name]
     derived = ['night_timelapse.mp4', 'fov_100km.kml', 'night_flux.json', 'night_flux.ecsv',
                'observation_summary.json']
     not_extra = ['FTPdetectinfo_CAWE01_night.txt', 'CALSTARS_CAWE01_night.txt']

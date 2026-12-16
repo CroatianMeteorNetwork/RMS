@@ -1980,9 +1980,9 @@ def periodicRefit(output_dir, night_name, config, now=None):
 def nightArchiveExtraFiles(night_dir, config):
     """ The files of the night directory which the archive selection doesn't take (see
         RMS.ArchiveDetections.selectFiles), split as processNight splits them: with the split upload the
-        calibration files (config, platepar, CAL file, mask, recalibrated platepars) go into both archives, the
-        products derived from the night (timelapse, KML, flux, summaries, ECSV files) only into the _metadata
-        archive.
+        calibration files (config, platepar under its configured name, CAL file, mask, recalibrated platepars) go
+        into both archives, the products derived from the night (timelapse, KML, flux, summaries, ECSV files)
+        only into the _metadata archive.
 
     Arguments:
         night_dir: [str] Path to the night directory.
@@ -1992,7 +1992,7 @@ def nightArchiveExtraFiles(night_dir, config):
         (extra_files, metadata_files): [tuple] Lists of full paths, the calibration files and the derived files.
     """
 
-    calibration_names = (config.mask_file, config.platepars_recalibrated_name,
+    calibration_names = (config.platepar_name, config.mask_file, config.platepars_recalibrated_name,
                          config.platepars_flux_recalibrated_name)
 
     extra_files = []
