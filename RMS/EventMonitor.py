@@ -376,48 +376,89 @@ def waitWithHeartbeat(exit_flag, heartbeat, duration):
     return exit_flag.is_set()
 
 
-def descendantPids(pid):
-    """ Return the PIDs of all processes descended from a process (Linux, from /proc; empty elsewhere).
+def _readProcStat(pid):
+    """ Return the parent PID and the start time of a process from /proc (Linux).
+
+    Arguments:
+        pid: [int or str] PID of the process.
+
+    Return:
+        [tuple] (parent PID, start time in clock ticks since boot), or None if the process can not be read.
+    """
+
+    try:
+        with open(os.path.join('/proc', str(pid), 'stat')) as f:
+            stat = f.read()
+
+        # The command name is in parentheses and can contain spaces. The fields after it start with the state
+        #   (field 3); the parent PID is field 4 and the start time field 22
+        fields = stat.rsplit(')', 1)[1].split()
+        return int(fields[1]), int(fields[19])
+
+    except (OSError, IOError, IndexError, ValueError):
+        return None
+
+
+def descendantProcesses(pid):
+    """ Return all processes descended from a process (Linux, from /proc; none elsewhere).
 
     Arguments:
         pid: [int] PID of the process.
 
     Return:
-        [list of int] PIDs of its children, their children and so on.
+        [dict] Start time (clock ticks since boot) of every descendant, keyed by its PID. The start time tells a
+            process from a later one which reuses its PID.
     """
 
     try:
         names = os.listdir('/proc')
     except OSError:
-        return []
+        return {}
 
     # Map every process to its parent
     children = {}
+    start_times = {}
     for name in names:
         if not name.isdigit():
             continue
 
-        try:
-            with open(os.path.join('/proc', name, 'stat')) as f:
-                stat = f.read()
-
-            # The command name is in parentheses and can contain spaces, the state and the parent PID follow it
-            ppid = int(stat.rsplit(')', 1)[1].split()[1])
-
-        except (OSError, IOError, IndexError, ValueError):
+        stat = _readProcStat(name)
+        if stat is None:
             continue
 
+        ppid, start_time = stat
         children.setdefault(ppid, []).append(int(name))
+        start_times[int(name)] = start_time
 
     # Walk down from the process
-    descendants = []
+    descendants = {}
     stack = [pid]
     while stack:
         for child in children.get(stack.pop(), []):
-            descendants.append(child)
+            descendants[child] = start_times[child]
             stack.append(child)
 
     return descendants
+
+
+def killProcesses(processes):
+    """ SIGKILL processes which still run, skipping any whose PID now belongs to a later process.
+
+    Arguments:
+        processes: [dict] Start time of every process to kill, keyed by its PID (see descendantProcesses()).
+    """
+
+    for pid, start_time in processes.items():
+
+        # Only the same process (same start time) is killed
+        stat = _readProcStat(pid)
+        if (stat is None) or (stat[1] != start_time):
+            continue
+
+        try:
+            os.kill(pid, getattr(signal, 'SIGKILL', 9))
+        except OSError:
+            log.debug("Process {} could not be killed".format(pid))
 
 
 
@@ -3140,6 +3181,10 @@ class SupervisedEventMonitor(object):
         #   it lives, so two monitors never work on the same database
         self._unended_pid = None
 
+        # Processes started by the monitor (e.g. a video conversion), noted at every check while it lives, so
+        #   they can be ended also after it died (they are no longer its children then)
+        self._descendants = {}
+
 
     def __getattr__(self, name):
         """ Return the attributes which are not set here from the running event monitor. """
@@ -3244,10 +3289,11 @@ class SupervisedEventMonitor(object):
 
             self._unended_pid = None
 
-        # A live monitor with a recent heartbeat is working
+        # A live monitor with a recent heartbeat is working. Note the processes it started
         alive = monitor.is_alive()
         heartbeat_age = self.heartbeatAge()
         if alive and (heartbeat_age < self.stale_after):
+            self._descendants = descendantProcesses(monitor.pid)
             return
 
         if alive:
@@ -3273,6 +3319,11 @@ class SupervisedEventMonitor(object):
         log.info("Restarting the event monitor in {:.0f} s (restart {:d} of at most {:d} within {:.0f} "
             "min)...".format(delay, len(self.restart_times) + 1, self.max_restarts, self.restart_window/60))
         if self._stopping.wait(delay):
+            return
+
+        # A monitor which recovered during the wait (e.g. a slow file operation which finished) is left alone
+        if monitor.is_alive() and (self.heartbeatAge() < self.stale_after):
+            log.info("The event monitor recovered, it is not restarted")
             return
 
         # Restart under the lock, so a stop meanwhile waits and then stops the new monitor
@@ -3316,14 +3367,13 @@ class SupervisedEventMonitor(object):
             [bool] True if the process is gone, False if it could not be ended.
         """
 
-        # The processes started by the monitor (e.g. a video conversion) would outlive it, so they are noted
-        #   while they are still its children and killed first
-        descendants = descendantPids(old.pid) if old.is_alive() else []
-        for pid in descendants:
-            try:
-                os.kill(pid, getattr(signal, 'SIGKILL', 9))
-            except OSError:
-                log.debug("Process {} started by the event monitor could not be killed".format(pid))
+        # The processes started by the monitor (e.g. a video conversion) would outlive it, so they are killed
+        #   first: those noted at the last check, and those it has now (still its children while it lives)
+        descendants = dict(self._descendants)
+        if old.is_alive():
+            descendants.update(descendantProcesses(old.pid))
+        killProcesses(descendants)
+        self._descendants = {}
 
         # End the old process: ask it to exit, then terminate it, then kill it. Its database work is lost, the
         #   events it did not finish stay unprocessed in the database and the new monitor checks them again

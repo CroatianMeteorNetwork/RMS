@@ -81,6 +81,8 @@ class _MonitorStandIn(multiprocessing.Process):
 
         self.exit = AtomicFlag()
         self.hang = AtomicFlag()
+        self.pause = AtomicFlag()
+        self.spawn = AtomicFlag()
         self.heartbeat = multiprocessing.Value('l', int(time.monotonic()), lock=False)
         self.db_conn = None
 
@@ -106,6 +108,16 @@ class _MonitorStandIn(multiprocessing.Process):
                     self.child_pid.value = child.pid
                 while True:
                     time.sleep(0.05)
+
+            # A paused monitor does not beat until the pause ends (a slow operation)
+            if self.pause.is_set():
+                time.sleep(0.05)
+                continue
+
+            # Start a child process (like a video conversion) and go on beating
+            if self.spawn.is_set() and (self.child_pid.value == 0):
+                child = subprocess.Popen(["sleep", "600"])
+                self.child_pid.value = child.pid
 
             self.heartbeat.value = int(time.monotonic())
             time.sleep(0.05)
@@ -325,6 +337,65 @@ def testChildProcessesOfHungMonitorAreEnded(em):
         stopSupervisor(sup)
         if hung_monitor.child_pid.value and not processGone(hung_monitor.child_pid.value):
             os.kill(hung_monitor.child_pid.value, signal.SIGKILL)
+
+
+def testChildProcessesOfDeadMonitorAreEnded(em):
+    """ The processes a monitor started are ended also when the monitor itself was killed (they are no longer its
+        children then), before the new monitor starts.
+    """
+
+    if not os.path.isdir("/proc"):
+        pytest.skip("needs /proc")
+
+    sup = makeSupervisor(em)
+    sup.start()
+    child_pid = 0
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+
+        # The monitor starts a child and the watchdog notes it
+        monitor = sup.monitor
+        monitor.spawn.set()
+        assert waitFor(lambda: monitor.child_pid.value != 0)
+        child_pid = monitor.child_pid.value
+        assert waitFor(lambda: child_pid in sup._descendants)
+
+        # The monitor is killed, its child lives on until the watchdog ends it
+        old_pid = killMonitor(sup)
+        assert waitForRestart(sup, old_pid)
+        assert waitFor(lambda: processGone(child_pid))
+
+    finally:
+        stopSupervisor(sup)
+        if child_pid and not processGone(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+
+
+def testRecoveredMonitorIsNotRestarted(em):
+    """ A monitor which shows life again during the wait before its restart (e.g. a slow file operation which
+        finished) is left alone.
+    """
+
+    sup = makeSupervisor(em, backoff=3.0)
+    sup.start()
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+        monitor = sup.monitor
+
+        # No beats until the monitor is taken for hung, then the beats resume during the wait before the restart
+        monitor.pause.set()
+        assert waitFor(lambda: sup.heartbeatAge() > TEST_STALE_AFTER_S + 0.3)
+        monitor.pause.clear()
+
+        time.sleep(3.0 + 10*TEST_CHECK_INTERVAL_S)
+        assert sup.monitor is monitor
+        assert monitor.is_alive()
+        assert len(sup.restart_times) == 0
+
+    finally:
+        stopSupervisor(sup)
 
 
 def testNoNewMonitorWhileOldLives(em):
