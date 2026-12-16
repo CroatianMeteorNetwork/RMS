@@ -581,6 +581,205 @@ def test_matched_filter_pass(config_path, tmp_path, monkeypatch, mf_enable, mf_f
         assert calls == ['detect', os.path.join(results_dir, mfd.MATCHED_FILTER_DIR)]
 
 
+@pytest.fixture
+def whole_results(config_path, tmp_path, monkeypatch):
+    """ Run processFile to the end on a synthetic input: the detection saves an FTPdetectinfo and a CALSTARS file,
+        the recalibration (ApplyRecalibrate) writes the recalibrated platepars to the name it is given, a backup of
+        the FTPdetectinfo and an ECSV file, and the automatic calibration installs a new platepar on which the file
+        is recalibrated. Every rename and the results present at each of them are recorded. Return the run
+        function, the config, the results directory and the record.
+    """
+
+    config = cr.parse(config_path)
+    config.monitor_save_images = False
+    config.monitor_night_cutoff_hours = 0
+    config.monitor_continuous = False
+    config.mf_enable = False
+    config.monitor_auto_calibration = True
+    monkeypatch.setattr(cr, 'parse', lambda path: config)
+    monkeypatch.setattr(mon, 'detectInputType', lambda *args, **kwargs: _ProcessHandle(str(tmp_path)))
+    monkeypatch.setattr(mon, 'loadImageCalibration', lambda *args, **kwargs: (None, None, None))
+    monkeypatch.setattr(mon, 'detectStarsAndMeteorsFrameInterface', lambda *args, **kwargs: ([], []))
+
+    def _save(star_list, meteor_list, img_handle, config, output_dir=None, **kwargs):
+        for name in ('CALSTARS_XX0001_20251225_030000_000000.txt', 'FTPdetectinfo_XX0001_20251225_030000_000000.txt'):
+            with open(os.path.join(output_dir, name), 'w') as f:
+                f.write('results')
+
+    monkeypatch.setattr(mon, 'saveResultsFrameInterface', _save)
+
+    # The recalibration writes what ApplyRecalibrate writes, the recalibrated platepars with the platepar used
+    def _applyRecalibrate(ftp_path, recal_config, **kwargs):
+        work_dir = os.path.dirname(ftp_path)
+        with open(os.path.join(work_dir, config.platepar_name)) as f:
+            platepar = f.read()
+        with open(os.path.join(work_dir, recal_config.platepars_recalibrated_name), 'w') as f:
+            json.dump({'platepar': platepar}, f)
+        for name in (os.path.basename(ftp_path).replace('.txt', '_backup.txt'), 'XX0001_detection.ecsv'):
+            with open(os.path.join(work_dir, name), 'w') as f:
+                f.write(platepar)
+
+    monkeypatch.setattr(mon, 'applyRecalibrate', _applyRecalibrate)
+
+    # The automatic calibration finds the platepar failing and installs a new one, which the platepar selection
+    #   returns from then on
+    given_platepar = tmp_path/'given.cal'
+    given_platepar.write_text('given')
+    new_platepar = tmp_path/'new.cal'
+    new_platepar.write_text('new')
+    installed = []
+    monkeypatch.setattr(mon, 'selectPlatepar',
+                        lambda output_dir, config, path: str(new_platepar) if installed else path)
+
+    import RMS.Astrometry.AutoCalibration as auto_calibration
+
+    def _autoCalibrateFile(*args, **kwargs):
+        installed.append(True)
+        return {'current': {'ok': False}}
+
+    monkeypatch.setattr(auto_calibration, 'autoCalibrateFile', _autoCalibrateFile)
+
+    # The renames, with the results present at each, and the results present when the done flag is written
+    results_dir = os.path.join(str(tmp_path/'out'), '2025', '202512', '20251225', 'dummy')
+    record = {'renames': [], 'at_done': None}
+    replace = os.replace
+
+    def _replace(src, dst):
+        replace(src, dst)
+        if os.path.basename(str(dst)) == config.platepars_recalibrated_name:
+            record['renames'].append((str(src), str(dst), resultsState(results_dir)))
+
+    monkeypatch.setattr(os, 'replace', _replace)
+    write_done_flag = mon.writeDoneFlag
+
+    def _writeDoneFlag(path, info):
+        record['at_done'] = resultsState(path)
+        write_done_flag(path, info)
+
+    monkeypatch.setattr(mon, 'writeDoneFlag', _writeDoneFlag)
+
+    def _run():
+        return mon.processFile(str(tmp_path/'dummy.vid'), config_path, str(given_platepar), str(tmp_path/'out'),
+                               128)
+
+    return _run, config, results_dir, record
+
+
+def resultsState(results_dir):
+    """ The files of a results directory (not its subdirectories) with their contents. """
+
+    state = {}
+    for name in os.listdir(results_dir):
+        path = os.path.join(results_dir, name)
+        if os.path.isfile(path):
+            with open(path, 'rb') as f:
+                state[name] = f.read()
+
+    return state
+
+
+def test_recalibrated_platepars_are_renamed_into_place_last(whole_results):
+    """ The recalibrated platepars of a whole file (which a reader of the results waits for) appear once, by a rename
+        within the results directory, after all other results of the file are written (also those of its
+        recalibration with a new platepar), and before its done flag. """
+
+    run, config, results_dir, record = whole_results
+    name = config.platepars_recalibrated_name
+
+    assert run()
+
+    # Renamed into place once, from the temporary file next to them
+    assert [(src, dst) for src, dst, _ in record['renames']] \
+        == [(os.path.join(results_dir, name + '.tmp'), os.path.join(results_dir, name))]
+
+    # With the recalibration on the new platepar, and nothing of the results changed after them but the done flag
+    at_rename = record['renames'][0][2]
+    assert json.loads(at_rename[name]) == {'platepar': 'new'}
+    assert at_rename['XX0001_detection.ecsv'] == b'new'
+    assert record['at_done'] == at_rename
+    final = resultsState(results_dir)
+    assert set(final) == set(at_rename) | {mon.DONE_FLAG_NAME}
+    assert all(final[file_name] == at_rename[file_name] for file_name in at_rename)
+    assert not any(file_name.endswith('.tmp') for file_name in final)
+
+
+def test_recalibrated_platepars_not_renamed_for_a_file_changed_while_processed(whole_results, monkeypatch):
+    """ A file which changed while it was processed gets neither its recalibrated platepars nor a done flag: its
+        partial results are never taken as complete. """
+
+    run, config, results_dir, record = whole_results
+    states = iter([(100, 1.0), (200, 2.0)])
+    monkeypatch.setattr(mon, 'fileState', lambda path: next(states))
+
+    with pytest.raises(SystemExit) as exit_info:
+        run()
+    assert exit_info.value.code == mon.CHANGED_EXIT_CODE
+
+    assert record['renames'] == []
+    assert not os.path.isfile(os.path.join(results_dir, config.platepars_recalibrated_name))
+    assert not os.path.isfile(os.path.join(results_dir, mon.DONE_FLAG_NAME))
+
+
+def test_temporary_recalibrated_platepars_of_an_earlier_processing_never_published(whole_results, monkeypatch):
+    """ Recalibrated platepars left in their temporary file by an earlier processing which stopped are removed when
+        the file is processed again, so a processing whose recalibration writes none never puts them in place. """
+
+    run, config, results_dir, record = whole_results
+    name = config.platepars_recalibrated_name
+
+    # The temporary file of an earlier processing, and a recalibration which writes nothing (e.g. no stars)
+    os.makedirs(results_dir)
+    with open(os.path.join(results_dir, name + '.tmp'), 'w') as f:
+        f.write('{"earlier": 1}')
+    monkeypatch.setattr(mon, 'applyRecalibrate', lambda *args, **kwargs: None)
+
+    assert run()
+    assert record['renames'] == []
+    assert not os.path.isfile(os.path.join(results_dir, name))
+    assert not os.path.isfile(os.path.join(results_dir, name + '.tmp'))
+    assert os.path.isfile(os.path.join(results_dir, mon.DONE_FLAG_NAME))
+
+
+def test_recalibrated_platepars_not_renamed_from_their_temporary_file_with_continuous_detection(whole_results):
+    """ With continuous detection the results of a file are rewritten by the join with the next file after they are
+        done, so the recalibrated platepars are never put in place by the rename from their temporary file next to
+        them, which says that the results are complete: they are put in place from the subdirectory where they are
+        recalibrated, as soon as they are written. """
+
+    run, config, results_dir, record = whole_results
+    config.monitor_continuous = True
+    name = config.platepars_recalibrated_name
+
+    assert run()
+
+    # Put in place at the recalibration and at the recalibration with the new platepar, never from the temporary
+    #   file next to them
+    sources = [src for src, dst, _ in record['renames']]
+    assert sources == [os.path.join(results_dir, mon.RECALIBRATION_WORK_DIR, name + '.tmp')]*2
+    with open(os.path.join(results_dir, name)) as f:
+        assert json.load(f) == {'platepar': 'new'}
+    assert not os.path.isfile(os.path.join(results_dir, name + '.tmp'))
+
+
+def test_stale_temporary_recalibrated_platepars_removed_without_a_platepar(whole_results, monkeypatch):
+    """ Without a platepar, the recalibrated platepars of an earlier processing are removed, also those left in their
+        temporary file by a processing which stopped. """
+
+    run, config, results_dir, record = whole_results
+    config.monitor_auto_calibration = False
+    monkeypatch.setattr(mon, 'selectPlatepar', lambda output_dir, config, path: None)
+
+    name = config.platepars_recalibrated_name
+    os.makedirs(results_dir)
+    for file_name in (name, name + '.tmp'):
+        with open(os.path.join(results_dir, file_name), 'w') as f:
+            f.write('{}')
+
+    assert run()
+    assert not os.path.isfile(os.path.join(results_dir, name))
+    assert not os.path.isfile(os.path.join(results_dir, name + '.tmp'))
+
+
 def test_walkInput_skips_monitor_output(tmp_path):
 
     config = cr.Config()
