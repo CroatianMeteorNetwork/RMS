@@ -490,6 +490,52 @@ def testRestartsAreCapped(em):
         stopSupervisor(sup)
 
 
+def testChildProcessesEndedWhenRestartsGivenUp(em):
+    """ The processes of a monitor which died are ended also when its restarts were given up. """
+
+    if not os.path.isdir("/proc"):
+        pytest.skip("needs /proc")
+
+    sup = makeSupervisor(em, max_restarts=0)
+    sup.start()
+    child_pid = 0
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+
+        monitor = sup.monitor
+        monitor.spawn.set()
+        assert waitFor(lambda: monitor.child_pid.value != 0)
+        child_pid = monitor.child_pid.value
+        assert waitFor(lambda: child_pid in sup._descendants)
+
+        killMonitor(sup)
+        assert waitFor(lambda: sup.gave_up)
+        assert waitFor(lambda: processGone(child_pid))
+
+    finally:
+        stopSupervisor(sup)
+        if child_pid and not processGone(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+
+
+def testDirectoriesMadeAbsoluteAtStart(em, tmp_path, monkeypatch):
+    """ The data directory of the monitor is resolved when the supervisor is made, so a restart while the working
+        directory is changed opens the same database.
+    """
+
+    monkeypatch.chdir(tmp_path)
+    config = SimpleNamespace(event_monitor_check_interval=30, data_dir="RMS_data", config_file_path=".")
+
+    sup = em.SupervisedEventMonitor(config, monitor_class=_UnstartedMonitorStandIn)
+
+    assert sup.config.data_dir == os.path.join(str(tmp_path), "RMS_data")
+    assert sup.config.config_file_path == str(tmp_path)
+
+    # The station's config is left as it is
+    assert config.data_dir == "RMS_data"
+
+
 def testOldRestartsLeaveTheWindow(em):
     """ Restarts older than the window do not count, so rare deaths are always restarted. """
 

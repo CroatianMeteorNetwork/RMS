@@ -3146,6 +3146,15 @@ class SupervisedEventMonitor(object):
             monitor_class: [class] Class of the monitor process, EventMonitor if None (default).
         """
 
+        # Restarts run in the watchdog thread, maybe while other code has changed the working directory (e.g.
+        #   making an archive on old Python versions), so the directories of the monitor are made absolute here,
+        #   once
+        config = copy.copy(config)
+        for name in ('data_dir', 'config_file_path'):
+            path = getattr(config, name, None)
+            if isinstance(path, str):
+                setattr(config, name, os.path.abspath(os.path.expanduser(path)))
+
         self.config = config
         self.max_restarts = max_restarts
         self.restart_window = restart_window
@@ -3317,9 +3326,13 @@ class SupervisedEventMonitor(object):
         now = time.monotonic()
         self.restart_times = [t for t in self.restart_times if (now - t) < self.restart_window]
 
-        # Give up after too many restarts, leaving the monitor as it is
+        # Give up after too many restarts, leaving the monitor as it is. The processes a dead monitor started are
+        #   still ended
         if len(self.restart_times) >= self.max_restarts:
             self.gave_up = True
+            if not alive:
+                killProcesses(self._descendants)
+                self._descendants = {}
             log.error("The event monitor was restarted {:d} times within {:.0f} min, it is not restarted again. "
                 "No events are checked until RMS is restarted.".format(len(self.restart_times),
                     self.restart_window/60))
