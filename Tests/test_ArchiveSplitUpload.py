@@ -16,6 +16,7 @@ from __future__ import print_function, division, absolute_import
 
 import os
 import tarfile
+import datetime
 
 import numpy as np
 import pytest
@@ -97,41 +98,66 @@ def makeNight(tmp_path, upload_split):
     return config, str(night_dir)
 
 
+# The UTC clock of the processing, frozen after the day of the FT files so that they are always archived
+NOW = datetime.datetime(2026, 12, 16, 8, 0, 0)
+
+
 @pytest.fixture
 def stubs(monkeypatch):
-    """ Detection, calibration and products stubbed to write small files with their RMS names. """
-
-    night = {}
+    """ Detection, calibration and products stubbed to write small files with their RMS names, and the clock
+        frozen at NOW. """
 
     def saveDetections(detection_results, night_dir, config):
-        night["dir"] = night_dir
+        """ Write an empty CALSTARS and FTPdetectinfo into the night directory.
+
+        Return:
+            (calstars_name, ftpdetectinfo_name, ff_detected): [tuple] Their names, and all FF files as detected.
+        """
         touch(os.path.join(night_dir, "CALSTARS_" + NIGHT + ".txt"))
         touch(os.path.join(night_dir, "FTPdetectinfo_" + NIGHT + ".txt"))
         return "CALSTARS_" + NIGHT + ".txt", "FTPdetectinfo_" + NIGHT + ".txt", list(FF_NAMES)
 
     def getPlatepar(config, night_dir):
+        """ A platepar stand-in, with the path of the platepar in the config directory and its format. """
         return FakePlatepar(), os.path.join(config.config_file_path, "platepar_cmn2010.cal"), "txt"
 
     def recalibrate(night_dir, ftp_path, calstars_data, config, platepar):
+        """ Write the recalibrated platepars file into the night directory.
+
+        Return:
+            (recalibrated_platepars, _): [tuple] No recalibrated platepars.
+        """
         touch(os.path.join(night_dir, config.platepars_recalibrated_name))
         return {}, None
 
     def fovKML(night_dir, platepar, mask=None, plot_station=False, area_ht=100000):
+        """ Write a KML file for the height into the night directory and return its path. """
         return touch(os.path.join(night_dir, "XX0001-{:d}km.kml".format(int(area_ht/1000))))
 
     def prepareFluxFiles(config, night_dir, ftp_path, mask=None, platepar=None):
+        """ Write the flux files and the platepars recalibrated for the flux into the night directory. """
         for name in ("flux_XX0001_20261215.json", "flux_XX0001_20261215.ecsv", config.platepars_flux_recalibrated_name):
             touch(os.path.join(night_dir, name))
 
     def generateTimelapse(night_dir, output_file=None):
+        """ Write the timelapse with the given name into the night directory. """
         touch(os.path.join(night_dir, output_file), size=5000)
 
     def plotFFTimeIntervals(night_dir, fps=None):
+        """ Write the plot of the intervals into the night directory.
+
+        Return:
+            (jitter_quality, dropped_frame_rate, plot_path): [tuple] Fixed values and the path of the plot.
+        """
         return 99.0, 0.1, touch(os.path.join(night_dir, NIGHT + "_ff_intervals.png"))
 
     def finalizeObservationSummary(config, night_dir):
+        """ Write the observation summaries into the night directory and return their paths (txt, json). """
         return (touch(os.path.join(night_dir, NIGHT + "_observation_summary.txt")),
             touch(os.path.join(night_dir, NIGHT + "_observation_summary.json")))
+
+    # The clock of the processing
+    monkeypatch.setattr(rp, "RmsDateTime", type("FrozenClock", (object,), {"utcnow": staticmethod(lambda: NOW)}))
 
     # Detection and calibration
     monkeypatch.setattr(rp, "saveDetections", saveDetections)
@@ -166,8 +192,6 @@ def stubs(monkeypatch):
     monkeypatch.setattr(ad, "stackFFs", lambda *args, **kwargs: (None, None))
     monkeypatch.setattr(ad, "makeLogArchives", lambda config, night_dir: touch(os.path.join(night_dir,
         NIGHT + "_logs.tar.bz2")))
-
-    return night
 
 
 def members(archive_path):
@@ -256,3 +280,17 @@ def test_sample_ffs_in_both(tmp_path, stubs):
         assert name in imgdata
         assert name in metadata
     assert not any(name in imgdata for name in DERIVED)
+
+
+def test_stale_staging_not_archived(tmp_path, stubs):
+    """ A file left in the _imgdata staging directory by an interrupted earlier run does not go into the archive. """
+
+    config, night_dir = makeNight(tmp_path, upload_split=True)
+
+    stale_dir = os.path.join(config.data_dir, config.archived_dir, NIGHT + "_imgdata")
+    os.makedirs(stale_dir)
+    touch(os.path.join(stale_dir, NIGHT + "_timelapse.mp4"))
+
+    _, _, imgdata_name, _, _ = rp.processNight(night_dir, config, detection_results=[])
+
+    assert NIGHT + "_timelapse.mp4" not in members(imgdata_name)

@@ -3,6 +3,7 @@
 
 import os
 import sys
+import shutil
 import traceback
 
 
@@ -315,6 +316,13 @@ def archiveDetections(captured_path, archived_path, ff_detected, config, extra_f
                                   extra_files=all_extra_files, create_archive=create_detected_tar_bz2)
 
         if config.upload_split:
+
+            # The split directories are only staging for the archives: the ones left by an interrupted earlier
+            #   run are removed, so that only the files selected now go into the archives
+            for staging_path in (metadata_archived_path, imgdata_archived_path):
+                if os.path.isdir(staging_path) and not os.path.islink(staging_path):
+                    shutil.rmtree(staging_path, ignore_errors=True)
+
             # Create a directory to hold the metadata files, archive, then remove the directory
             metadata_archive_name = archiveDir(captured_path, metadata_set, metadata_archived_path,
                                                metadata_archive_name, extra_files=all_extra_files,
