@@ -83,6 +83,58 @@ def testWatchlistDownloadEndsOnSilentServer(em, monkeypatch):
 
 
 
+def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch):
+    """ A watchlist server which keeps sending a byte before every read timeout ends the download at the
+        deadline of the whole download, instead of holding the check for as long as it keeps sending.
+    """
+
+    monkeypatch.setattr(em, 'EVENT_MONITOR_URL_TIMEOUT', 1, raising=False)
+    monkeypatch.setattr(em, 'EVENT_MONITOR_DOWNLOAD_DEADLINE', 2, raising=False)
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def drip():
+        """ Answer with a long body, one byte every half second. """
+
+        conn, _ = server.accept()
+        try:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            while not stop.wait(0.5):
+                conn.sendall(b"#")
+        except OSError:
+            return
+        finally:
+            conn.close()
+
+    dripper = threading.Thread(target=drip)
+    dripper.daemon = True
+    dripper.start()
+
+    stand_in = SimpleNamespace(syscon=SimpleNamespace(
+        event_monitor_webpage="http://127.0.0.1:{:d}/event_watchlist.txt".format(port)))
+
+    result = []
+    check = threading.Thread(target=lambda: result.append(em.EventMonitor.getEventsfromWebPage(stand_in)))
+    check.daemon = True
+
+    try:
+        check.start()
+        check.join(TEST_WAIT_S)
+
+        assert not check.is_alive(), 'the download did not end on a slow server'
+        assert result == [[]]
+
+    finally:
+        stop.set()
+        server.close()
+
+
+
 # ---------------------------------------------------------------------------
 # Uploads: attempts capped per check, failed uploads tried again at the next check
 
@@ -127,14 +179,17 @@ class _RecordingExit(AtomicFlag):
 
 
 
-def makeUploadMonitor(em, tmp_path, event):
+def makeUploadMonitor(em, tmp_path, event, more_events=()):
     """ An EventMonitor with the database replaced by a set of processed events and the files of the event found
         in the captured data, for running real checks (checkEvents, processLatLonEvent, doUpload) on one event.
 
     Arguments:
         em: [module] RMS.EventMonitor.
         tmp_path: [Path] Data directory.
-        event: [EventContainer] The only unprocessed event.
+        event: [EventContainer] An unprocessed event.
+
+    Keyword arguments:
+        more_events: [list] Further unprocessed events, after event in the database.
 
     Return:
         [EventMonitor] The monitor, not started.
@@ -155,11 +210,12 @@ def makeUploadMonitor(em, tmp_path, event):
             self.no_upload = False
             self.upload_attempts_left = UPLOAD_ATTEMPTS_PER_CHECK
             self.uploads_deferred = set()
+            self.uploads_failed = set()
             self.processed = set()
             self.uploaded = set()
 
         def getUnprocessedEventsfromDB(self, reprocess=False):
-            return [event] if (event.uuid not in self.processed) else []
+            return [ev for ev in [event] + list(more_events) if ev.uuid not in self.processed]
 
         def eventProcessed(self, uuid):
             return uuid in self.processed
@@ -185,19 +241,25 @@ def makeUploadMonitor(em, tmp_path, event):
     return _Monitor()
 
 
-@pytest.fixture
-def requested_event(em):
+def makeRequestedEvent(em, dt, uuid):
     """ An event which names the station in stations_required, so its files are uploaded without a trajectory
         check.
     """
 
-    event = em.EventContainer("20261201_030000", 45.0, -80.0, 100.0)
-    event.uuid = "test-uuid"
+    event = em.EventContainer(dt, 45.0, -80.0, 100.0)
+    event.uuid = uuid
     event.stations_required = "XX0001"
     event.require_FR = 0
     event.latLonAzElToLatLonLatLon = lambda *args, **kwargs: None
 
     return event
+
+
+@pytest.fixture
+def requested_event(em):
+    """ An event whose files are uploaded without a trajectory check. """
+
+    return makeRequestedEvent(em, "20261201_030000", "test-uuid")
 
 
 @pytest.fixture
@@ -289,6 +351,77 @@ def testUploadBudgetSharedByEventsOfCheck(em, tmp_path, monkeypatch, requested_e
 
 
 
+class _ArchiveUploader(object):
+    """ Stand-in for uploadSFTP which fails for the archives of one event and records the archives it gets. """
+
+    def __init__(self, failing_name):
+        """
+        Arguments:
+            failing_name: [str] Part of the archive name of the event whose uploads fail.
+        """
+
+        self.failing_name = failing_name
+        self.archives = []
+
+
+    def __call__(self, hostname, username, dir_local, dir_remote, file_list, **kwargs):
+        """ Record the archives and fail for the failing event. """
+
+        names = [os.path.basename(f) for f in file_list]
+        self.archives.append(names)
+
+        return not any(self.failing_name in name for name in names)
+
+
+def testFailingUploadDoesNotStarveOthers(em, tmp_path, monkeypatch, no_products):
+    """ An event whose upload keeps failing goes last at the next check, so a later event still gets its upload
+        attempts instead of finding the budget used up at every check.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+
+    bad = makeRequestedEvent(em, "20261201_030000", "bad-uuid")
+    good = makeRequestedEvent(em, "20261201_040000", "good-uuid")
+    uploader = _ArchiveUploader("20261201_030000")
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
+
+    monitor = makeUploadMonitor(em, tmp_path, bad, more_events=[good])
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    # First check: the failing event uses up the attempts, the other one waits
+    em.EventMonitor.checkEvents(monitor, ev_con)
+    assert good.uuid not in monitor.processed
+    assert bad.uuid not in monitor.processed
+
+    # Second check: the other event goes first and is uploaded, the failing one is still kept
+    em.EventMonitor.checkEvents(monitor, ev_con)
+    assert good.uuid in monitor.uploaded
+    assert good.uuid in monitor.processed
+    assert bad.uuid not in monitor.processed
+
+
+def testOnlyArchiveOfEventIsUploaded(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ An archive left in the upload directory (e.g. by a run with -n -k) is not uploaded with the archive of
+        another event.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    uploader = _ArchiveUploader("never")
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
+
+    # An archive left behind by an earlier run
+    event_dir = tmp_path/"EventMonitor"
+    event_dir.mkdir()
+    (event_dir/"XX0001_20261130_010000_event.tar.bz2").write_bytes(b"old")
+
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    assert em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
+    assert uploader.archives == [["XX0001_20261201_030000_event.tar.bz2"]]
+
+
+
 # ---------------------------------------------------------------------------
 # Test runs and the -k/-n settings
 
@@ -324,7 +457,7 @@ def testTestModeNeverUploads(em):
 
 def testNoUploadSettingSkipsUpload(em, tmp_path, monkeypatch, requested_event, no_products):
     """ The no_upload setting of the monitor (-n on the command line) assembles the files but never uploads
-        them, and keep_files (-k) keeps the working files.
+        them and leaves the event unprocessed, and keep_files (-k) keeps the working files.
     """
 
     monkeypatch.setattr(em, 'time', _FastTime())
@@ -338,6 +471,9 @@ def testNoUploadSettingSkipsUpload(em, tmp_path, monkeypatch, requested_event, n
 
     assert not em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
     assert uploader.calls == 0
+
+    # The event stays unprocessed for the station's own monitor
+    assert requested_event.uuid in monitor.uploads_deferred
 
     # The archive and the working directory are kept
     event_dir = os.path.join(str(tmp_path), "EventMonitor")

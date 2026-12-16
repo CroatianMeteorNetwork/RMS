@@ -92,6 +92,10 @@ EVENT_MONITOR_STOP_TIMEOUT = 120
 #   would otherwise hold up the monitor forever
 EVENT_MONITOR_URL_TIMEOUT = 60
 
+# Seconds the whole download of the event watchlist may take, so a server which keeps sending a few bytes before
+#   every timeout can not hold up the monitor either
+EVENT_MONITOR_DOWNLOAD_DEADLINE = 120
+
 # Upload attempts made within one check. Uploads which still fail are tried again at the next check, so a failing
 #   server never keeps the monitor asleep for hours
 EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK = 3
@@ -147,6 +151,62 @@ END						                    #Event delimiter - everything after this is associa
 """
 
 """ Automatically uploads data files based on search specification information given on a website. """
+
+def downloadWatchlist(url, timeout=None, deadline=None):
+    """ Download the event watchlist, within a bounded time.
+
+    Arguments:
+        url: [str] Address of the watchlist.
+
+    Keyword arguments:
+        timeout: [float] Longest wait for the connection and for every read (s). EVENT_MONITOR_URL_TIMEOUT if None.
+        deadline: [float] Longest time of the whole download (s). EVENT_MONITOR_DOWNLOAD_DEADLINE if None.
+
+    Return:
+        [list of str] Lines of the watchlist.
+    """
+
+    if timeout is None:
+        timeout = EVENT_MONITOR_URL_TIMEOUT
+    if deadline is None:
+        deadline = EVENT_MONITOR_DOWNLOAD_DEADLINE
+
+    t_end = time.monotonic() + deadline
+
+    if sys.version_info[0] < 3:
+        response = urllib2.urlopen(url, timeout=timeout)
+    else:
+        response = urllib.request.urlopen(url, timeout=timeout)
+
+    # Read in chunks and give up at the deadline. read1() returns what one read of the socket brings, so a slow
+    #   server can not hold a single read for long
+    chunks = []
+    try:
+        while True:
+
+            if time.monotonic() > t_end:
+                raise IOError("The download of {} took longer than {:.0f} s".format(url, deadline))
+
+            if hasattr(response, 'read1'):
+                chunk = response.read1(65536)
+            else:
+                chunk = response.read(65536)
+
+            if not chunk:
+                break
+
+            chunks.append(chunk)
+
+    finally:
+        response.close()
+
+    data = b"".join(chunks)
+    if sys.version_info[0] >= 3:
+        data = data.decode("utf-8")
+
+    return data.splitlines()
+
+
 
 class EventContainer(object):
 
@@ -788,6 +848,10 @@ class EventMonitor(multiprocessing.Process):
         self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
         self.uploads_deferred = set()
 
+        # Events whose upload was tried and failed in the last check. The next check takes them last, so one
+        #   upload which keeps failing does not use up the attempts of the other events
+        self.uploads_failed = set()
+
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
@@ -1401,13 +1465,8 @@ class EventMonitor(multiprocessing.Process):
 
         if not testmode:
             try:
-                # Bound the download, a stalled connection must not hang the monitor
-                if sys.version_info[0] < 3:
-                    web_page = urllib2.urlopen(self.syscon.event_monitor_webpage,
-                                               timeout=EVENT_MONITOR_URL_TIMEOUT).read().splitlines()
-                else:
-                    web_page = urllib.request.urlopen(self.syscon.event_monitor_webpage,
-                                                      timeout=EVENT_MONITOR_URL_TIMEOUT).read().decode("utf-8").splitlines()
+                # Bound the download, a stalled or slow connection must not hang the monitor
+                web_page = downloadWatchlist(self.syscon.event_monitor_webpage)
 
             except:
                 # Return an empty list
@@ -1895,6 +1954,10 @@ class EventMonitor(multiprocessing.Process):
         if self.eventProcessed(event.uuid):
             log.warning("Call to doUpload for already processed event {}".format(event.dt))
 
+        # A run without uploads (-n) leaves the event unprocessed, so the station's own monitor still uploads it
+        if no_upload and (not test_mode):
+            self.uploads_deferred.add(event.uuid)
+
         # Leave the upload to the next check if this check has used up its upload attempts, before the files
         #   are assembled
         if (not no_upload) and (not test_mode) and (self.upload_attempts_left <= 0):
@@ -2027,7 +2090,8 @@ class EventMonitor(multiprocessing.Process):
             while (self.upload_attempts_left > 0) and (not self.exit.is_set()):
                 retry += 1
                 self.upload_attempts_left -= 1
-                archives = glob.glob(os.path.join(event_monitor_directory,"*.bz2"))
+                # Upload only the archive of this event (archives of runs which kept their files stay behind)
+                archives = glob.glob(os.path.join(event_monitor_directory, "{}.tar.bz2".format(upload_filename)))
 
                 # Make the upload
                 upload_status = uploadSFTP(self.syscon.hostname, self.syscon.stationID.lower(),
@@ -2058,6 +2122,7 @@ class EventMonitor(multiprocessing.Process):
             if not upload_status:
                 log.info("The upload of the event at {} is left to the next check".format(event.dt))
                 self.uploads_deferred.add(event.uuid)
+                self.uploads_failed.add(event.uuid)
         else:
             upload_status = False
 
@@ -2474,6 +2539,11 @@ class EventMonitor(multiprocessing.Process):
         # Every check gets a fresh budget of upload attempts
         self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
         self.uploads_deferred = set()
+
+        # Events whose upload failed in the last check go last (stable sort), so the others get the attempts first
+        failed_before = getattr(self, 'uploads_failed', set())
+        self.uploads_failed = set()
+        unprocessed = sorted(unprocessed, key=lambda ev: ev.uuid in failed_before)
 
         future_events = 0
         for observed_event in unprocessed:
@@ -5111,13 +5181,8 @@ if __name__ == "__main__":
         # Add a random string after the URL to defeat caching
 
 
-        # Bound the download, a stalled connection must not hang the check
-        if sys.version_info[0] < 3:
-            web_page = urllib2.urlopen(syscon.event_monitor_webpage,
-                                       timeout=EVENT_MONITOR_URL_TIMEOUT).read().splitlines()
-        else:
-            web_page = urllib.request.urlopen(syscon.event_monitor_webpage,
-                                              timeout=EVENT_MONITOR_URL_TIMEOUT).read().decode("utf-8").splitlines()
+        # Bound the download, a stalled or slow connection must not hang the check
+        web_page = downloadWatchlist(syscon.event_monitor_webpage)
 
 
     except:
