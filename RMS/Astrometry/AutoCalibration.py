@@ -1820,6 +1820,10 @@ LATE_MINUTES = 60
 #   around its pointing
 HINT_RADIUS_FOV = 2.0
 
+# In a dry run the platepar in use is judged as well as the saved candidate: while the platepar in use fails, an
+#   error is logged when its state changes and again every this many minutes (see _dryRunAlarm)
+DRY_RUN_ALARM_LOG_MINUTES = 30
+
 # Number of star counts of chunks kept for the reference of the clear sky, and number of entries of the history
 MAX_STAR_COUNTS = 5000
 MAX_HISTORY = 200
@@ -2167,7 +2171,9 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
         [dict] The judgement of the file, also saved to its results directory: whether the sky was clear, the
             score of the platepar with its verdict and the measured sky ('current', see judgeSky), the
             candidate and what was done ('action'), and 'installed' with the path of a newly installed
-            platepar.
+            platepar. In a dry run 'current' may be the saved candidate, and 'in_use' is the judgement of the
+            platepar the workers use (see plateparVerdict); while it fails an alarm is kept in the state of the
+            camera ('dry_run_alarm', see _dryRunAlarm).
     """
 
     # The chunks of the file, without them there is nothing to judge
@@ -2184,6 +2190,12 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
     with _StateLock(output_dir):
 
         state = readState(output_dir)
+
+        # The alarm of a dry run whose platepar in use fails ends when the dry run is turned off: a failing
+        #   platepar is then replaced by the automatic calibration
+        if (not dry_run) and state.get('dry_run_alarm'):
+            log.info("Automatic calibration: the dry run is off, the alarm of the failing platepar in use is cleared")
+            state.pop('dry_run_alarm')
 
         # The reference of the clear sky: the clearest chunks seen by the camera
         state['star_counts'] = (state['star_counts'] + [len(stars) for _, _, stars in chunks])[-MAX_STAR_COUNTS:]
@@ -2240,11 +2252,15 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
 
         # The platepar in use is judged: one installed while this file was processed (e.g. by another worker) is
         #   newer than the one it was processed with. In a dry run the saved candidate stands for the installed
-        #   platepar, so the decisions are the ones which would be made
+        #   platepar, so the decisions are the ones which would be made, while the platepar which the workers
+        #   really use is judged as well (below)
+        used_path = _plateparInUse(output_dir, config, platepar_path, False)
         platepar_path = _plateparInUse(output_dir, config, platepar_path, dry_run)
         result['judged_platepar'] = platepar_path
+        candidate_judged = dry_run and (platepar_path != used_path)
 
-        # Judge the current platepar, its astrometry and its photometry separately
+        # Judge the current platepar, its astrometry and its photometry separately. In a dry run the log says
+        #   whether it is the platepar in use or the saved candidate, which is not used
         current = _platepar(platepar_path, use_flat)
         current_score = None
         if current is not None:
@@ -2252,8 +2268,12 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
                                           ff_frames=ff_frames, mask=mask_img)
             result['current'] = dict(judgeScoreSplit(current_score), score=current_score.toDict())
             current_ok, current_reasons = result['current']['ok'], result['current']['reasons']
-            log.info("Automatic calibration: the platepar {:s} on {:d} clear chunks{:s}".format(
-                'is good' if current_ok else 'FAILS', len(held_out),
+            judged_name = 'platepar'
+            if dry_run:
+                judged_name = ('saved candidate {:s}, which is not used,' if candidate_judged
+                               else 'platepar in use {:s}').format(platepar_path)
+            log.info("Automatic calibration{:s}: the {:s} {:s} on {:d} clear chunks{:s}".format(
+                ' (dry run)' if dry_run else '', judged_name, 'is good' if current_ok else 'FAILS', len(held_out),
                 '' if current_ok else ': ' + '; '.join(current_reasons)))
 
             # The sky of the judged chunks measured against the haze limits, saved with the verdict and added
@@ -2261,6 +2281,15 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
             result['current']['sky'] = judgeSky(current_score, current, config=config,
                                                 clear_share=clear_share)
             _addNightSky(state, result['current']['sky'], result['current']['photometry_ok'], end_jd, config)
+
+        # In a dry run the platepar which the workers really use is judged too, on the same chunks (it is the
+        #   judged one unless a candidate was saved), and an alarm is raised while it fails
+        if dry_run:
+            if candidate_judged:
+                result['in_use'] = _judgeInUse(used_path, held_out, catalog_stars, config, ff_frames, mask_img)
+            else:
+                result['in_use'] = _inUseVerdict(used_path, result.get('current'))
+            _dryRunAlarm(state, result, len(held_out))
 
         # A platepar on trial is tested on the chunks after the ones it was fitted on, once they span
         #   CONFIRM_MINUTES. No new candidate is fitted meanwhile. The trial ends if another platepar is in use
@@ -2568,6 +2597,131 @@ def _plateparInUse(output_dir, config, platepar_path, dry_run):
         return installed_path
 
     return platepar_path
+
+
+def _inUseVerdict(path, verdict):
+    """ The judgement of the platepar in use in a dry run, as saved with the judgement of a file ('in_use').
+
+    Arguments:
+        path: [str] Path of the platepar in use, None if there is none.
+        verdict: [dict] Its judgement (see judgeScoreSplit), None if there is no platepar.
+
+    Return:
+        [dict] The judgement with the path of the platepar; without a platepar it fails.
+    """
+
+    # Without a platepar the files are not calibrated, which fails
+    if verdict is None:
+        return {'path': None, 'ok': False, 'reasons': ['no platepar is in use'], 'astrometry_ok': False,
+                'astrometry_reasons': ['no platepar is in use'], 'photometry_ok': False, 'photometry_reasons': []}
+
+    return dict({key: value for key, value in verdict.items() if key not in ('score', 'sky')}, path=path)
+
+
+def _judgeInUse(path, chunks, catalog_stars, config, ff_frames, mask_img):
+    """ Judge the platepar which the workers use in a dry run, whose saved candidate is judged as if it were
+        installed (see _plateparInUse).
+
+    Arguments:
+        path: [str] Path of the platepar in use, None if there is none.
+        chunks: [list] The chunks it is judged on (the held-out chunks the candidate is judged on).
+        catalog_stars: [ndarray] Catalog stars.
+        config: [Config] Configuration.
+        ff_frames: [int] Frames of a chunk.
+        mask_img: [ndarray] Mask image, None without a mask.
+
+    Return:
+        [dict] Its judgement, see _inUseVerdict.
+    """
+
+    # A platepar which can't be read is as none
+    platepar = _platepar(path, config.use_flat)
+    if platepar is None:
+        return _inUseVerdict(None, None)
+
+    # Judged and logged as the platepar of the camera is
+    score = scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=ff_frames, mask=mask_img)
+    verdict = _inUseVerdict(path, judgeScoreSplit(score))
+    log.info("Automatic calibration (dry run): the platepar in use {:s} {:s} on {:d} clear chunks{:s}".format(
+        path, 'is good' if verdict['ok'] else 'FAILS', len(chunks),
+        '' if verdict['ok'] else ': ' + '; '.join(verdict['reasons'])))
+
+    return verdict
+
+
+def _dryRunAlarm(state, result, n_chunks):
+    """ Raise, keep or clear the alarm of a dry run whose platepar in use fails. A dry run never installs a
+        platepar, so a camera which moved keeps its failing platepar until the dry run is turned off: this is
+        logged as an error when the state of the alarm changes and every DRY_RUN_ALARM_LOG_MINUTES while it
+        lasts, and kept in the state of the camera for the status of the monitor. The astrometry is judged, as
+        a platepar whose astrometry fails is the one the automatic calibration replaces.
+
+    Arguments:
+        state: [dict] State of the automatic calibration, the alarm is kept in it ('dry_run_alarm').
+        result: [dict] The judgement of the file, with the platepar in use ('in_use').
+        n_chunks: [int] Number of the clear chunks the platepars were judged on.
+    """
+
+    import time
+
+    in_use = result['in_use']
+    alarm = state.get('dry_run_alarm')
+
+    # The platepar in use is good: the alarm ends
+    if in_use['astrometry_ok']:
+        if alarm:
+            log.info("Automatic calibration (dry run): the platepar in use {:s} is good again on {:d} clear "
+                     "chunks, the alarm is cleared".format(in_use['path'], n_chunks))
+        state.pop('dry_run_alarm', None)
+        return
+
+    # A saved candidate which is good where the platepar in use fails (it was judged on the same chunks)
+    candidate = result.get('judged_platepar')
+    if (candidate == in_use['path']) or (not result.get('current', {}).get('astrometry_ok')):
+        candidate = None
+
+    # What is wrong, and how to fix it
+    if in_use['path'] is None:
+        failing = 'no platepar is in use'
+    else:
+        failing = 'the platepar in use {:s} FAILS on {:d} clear chunks ({:s})'.format(
+            in_use['path'], n_chunks, '; '.join(in_use['astrometry_reasons']))
+    if candidate is not None:
+        fix = ('a candidate platepar which is good was saved to {:s}, set monitor_auto_calibration_dry_run: false '
+               'to install it'.format(candidate))
+    else:
+        fix = ('no candidate platepar which is good was saved yet, set monitor_auto_calibration_dry_run: false to '
+               'let the automatic calibration install one')
+    message = 'the dry run is on (monitor_auto_calibration_dry_run: true) and {:s}; {:s}'.format(failing, fix)
+
+    # Logged when the alarm starts or changes (another platepar in use, a candidate which is good), and again
+    #   after a while as long as it lasts
+    new = {'platepar': in_use['path'], 'platepar_mtime': _mtime(in_use['path']), 'candidate': candidate,
+           'reasons': in_use['astrometry_reasons'], 'message': message}
+    now = time.time()
+    changed = (alarm is None) or any(alarm.get(key) != new[key] for key in ['platepar', 'platepar_mtime',
+                                                                             'candidate'])
+    if changed or (now - alarm.get('logged_unix', 0) >= DRY_RUN_ALARM_LOG_MINUTES*60):
+        log.error("Automatic calibration: " + message)
+        new['logged_unix'] = now
+    else:
+        new['logged_unix'] = alarm['logged_unix']
+
+    state['dry_run_alarm'] = new
+
+
+def plateparVerdict(result):
+    """ The judgement of the platepar a file used, from the judgement of the file (see autoCalibrateFile): in a
+        dry run the platepar in use ('in_use'), as the judged one may be the saved candidate, which is not used.
+
+    Arguments:
+        result: [dict] The judgement of the file.
+
+    Return:
+        [dict] The judgement of the platepar (see judgeScoreSplit), empty if it was not judged.
+    """
+
+    return result.get('in_use') or result.get('current') or {}
 
 
 def _mtime(path):

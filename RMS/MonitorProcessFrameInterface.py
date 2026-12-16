@@ -1175,22 +1175,26 @@ def _needsCalibration(info, results_path, platepar_mtime, replaced_mtimes, resul
 
 
 def _plateparPassed(results_path, result_name):
-    """ Whether the platepar a file was judged with passed the judgement of the automatic calibration.
+    """ Whether the platepar a file was processed with was judged good by the automatic calibration (in a dry
+        run the platepar in use, not the saved candidate, see AutoCalibration.plateparVerdict).
 
     Return:
         [bool] True if it passed, False if it failed or the file was not judged.
     """
 
+    from RMS.Astrometry.AutoCalibration import plateparVerdict
+
     try:
         with open(os.path.join(results_path, result_name)) as f:
-            return (json.load(f).get('current') or {}).get('ok') is True
+            return plateparVerdict(json.load(f)).get('ok') is True
 
     except (OSError, ValueError):
         return False
 
 
 def _plateparFailed(results_path, result_name):
-    """ Whether the platepar a file was judged with failed the judgement of the automatic calibration.
+    """ Whether the platepar a file was processed with failed the judgement of the automatic calibration (in a dry
+        run the platepar in use, not the saved candidate, see AutoCalibration.plateparVerdict).
 
     Arguments:
         results_path: [str] Results directory of the file.
@@ -1200,9 +1204,11 @@ def _plateparFailed(results_path, result_name):
         [bool] True if the platepar failed, False if it passed or the file was not judged.
     """
 
+    from RMS.Astrometry.AutoCalibration import plateparVerdict
+
     try:
         with open(os.path.join(results_path, result_name)) as f:
-            return (json.load(f).get('current') or {}).get('ok') is False
+            return plateparVerdict(json.load(f)).get('ok') is False
 
     except (OSError, ValueError):
         return False
@@ -2968,7 +2974,7 @@ def autoCalibrationStep(results_dir, config, output_dir, given_platepar_path, pl
     """
 
     try:
-        from RMS.Astrometry.AutoCalibration import autoCalibrateFile
+        from RMS.Astrometry.AutoCalibration import autoCalibrateFile, plateparVerdict
         from RMS.MonitorNightReport import autoPlateparPath
 
         # Judge the calibration on the clear chunks of the file, and fit a new platepar if needed
@@ -2982,7 +2988,7 @@ def autoCalibrationStep(results_dir, config, output_dir, given_platepar_path, pl
         new_platepar_mtime = plateparTime(new_platepar_path)
         changed = (new_platepar_path is not None) and ((new_platepar_path != platepar_path)
                                                        or (new_platepar_mtime != platepar_mtime))
-        platepar_failed = judgement.get('current', {}).get('ok') is False
+        platepar_failed = plateparVerdict(judgement).get('ok') is False
         fitted = (new_platepar_path == autoPlateparPath(output_dir, config))
         if changed and ((not calibrated) or platepar_failed or fitted):
 

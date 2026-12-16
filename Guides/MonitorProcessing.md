@@ -385,6 +385,18 @@ waits while a platepar is on trial. The report of the fit is saved in the night 
 (`auto_calibration_refit_report.txt`), and the time and the verdict of the last refit are in
 `OUTPUT/auto_calibration_state.json` (`periodic_refit`).
 
+A dry run of the automatic calibration (`monitor_auto_calibration_dry_run: true`) never installs a platepar: the
+platepars it fits are saved as `OUTPUT/auto_candidate_<platepar name>` and judged as if they were installed, so
+its decisions are the ones it would make. The platepar which the files are really processed with is judged on
+the same chunks, and the log says which one is which ("the platepar in use ..." or "the saved candidate ..., which
+is not used, ..."). While the astrometry of the platepar in use fails (e.g. the camera was moved), the dry run logs
+an error ("the dry run is on (monitor_auto_calibration_dry_run: true) and the platepar in use ... FAILS ...; a
+candidate platepar which is good was saved to ..., set monitor_auto_calibration_dry_run: false to install it")
+when this starts or changes and every 30 minutes while it lasts, and the [status](#live-status-for-external-monitoring)
+has the warning `CALIBRATION_DRY_RUN_PLATEPAR_FAILING`. It ends when the platepar in use is good again, when another
+platepar is used, or when the dry run is turned off (the automatic calibration then replaces the failing
+platepar).
+
 If fewer than half of the chunks of a night could be recalibrated, the report logs a warning ("Only N of M
 chunks ... could be recalibrated"): the platepar doesn't fit the data, e.g. the platepar of another camera or
 a camera which moved. `.night_reports.json` records the numbers for every night (`recalibration`).
@@ -697,6 +709,7 @@ An example (shortened; the processing statistics and the calibration of the nigh
 | `NOT_KEEPING_UP` | warning | The oldest waiting file was recorded more than three file lengths ago. |
 | `CALIBRATION_FAILING` | error | Fewer than half of the latest chunks on clear sky could be recalibrated (which requires the stars to match within `dist_check_threshold`, 0.33 px, with at least `min_matched_stars` stars): the platepar doesn't fit. |
 | `CAMERA_MOVED` | warning | The pointing differs from the reference platepar by more than 2 px (it normally changes by a fraction of a pixel through the night). |
+| `CALIBRATION_DRY_RUN_PLATEPAR_FAILING` | warning | The automatic calibration runs as a dry run (`monitor_auto_calibration_dry_run: true`), which installs nothing, while the platepar in use fails on the latest clear sky (or there is none); the message says whether a candidate which is good was saved and where, see [Platepar](#platepar). |
 | `REPORT_FAILED` | error or warning | The latest night report failed, an error if an essential step failed (`merge`, `thumbnails_and_stacks`, `archive`). |
 | `GPU_NOT_USED` | warning (info with `mf_gpu: auto`) | The matched filter ran on the CPU. |
 | `CANDIDATES_DROPPED` | info | The last file had more candidates than `mf_max_tracks`, the weakest ones were not measured. |

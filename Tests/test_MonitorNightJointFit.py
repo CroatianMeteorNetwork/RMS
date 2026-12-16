@@ -309,3 +309,20 @@ def test_replaced_version_kept_until_no_file_has_it(monitor, monkeypatch):
 
     # No file has it any more: forgotten
     assert ac.readState(output_dir)['joint_fit_replaced'] == []
+
+
+def test_backfill_judges_the_platepar_in_use_of_a_dry_run(tmp_path):
+    """ A file judged in a dry run, whose saved candidate was good while the platepar it was processed with failed,
+        counts as processed with a failing platepar, so the backfill calibrates it once a platepar is installed. """
+
+    from RMS.MonitorProcessFrameInterface import _needsCalibration
+
+    results_path = str(tmp_path)
+    with open(os.path.join(results_path, ac.FILE_RESULT_NAME), 'w') as f:
+        json.dump({'judged_platepar': 'auto_candidate.cal', 'current': {'ok': True},
+                   'in_use': {'path': 'platepar.cal', 'ok': False}}, f)
+    info = {'calibrated': True, 'platepar_mtime': 100.0}
+
+    # With a replaced version, and with an older version
+    assert _needsCalibration(info, results_path, 200.0, [100.0], ac.FILE_RESULT_NAME)
+    assert _needsCalibration(info, results_path, 200.0, [], ac.FILE_RESULT_NAME)

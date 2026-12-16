@@ -302,13 +302,13 @@ def camera(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, 'fitCandidate', _fitCandidate)
     monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd: None)
 
-    def _process(name, platepar_path=None):
+    def _process(name, platepar_path=None, dry_run=False):
         """ Run the automatic calibration on the next file, return its judgement. """
 
         # The results of the file, and the time moves 10 minutes to the next file
         results_dir = str(tmp_path/name)
         os.makedirs(results_dir, exist_ok=True)
-        result = ac.autoCalibrateFile(results_dir, config, output_dir, platepar_path,
+        result = ac.autoCalibrateFile(results_dir, config, output_dir, platepar_path, dry_run=dry_run,
                                       fit_vignetting=config.auto_calibration_fit_vignetting)
         state['jd'] += 10/1440.0
         return result
@@ -463,6 +463,136 @@ def test_dry_run_judges_its_candidate_as_installed(camera):
     assert result['current']['ok'] is True
     assert state['fits'] == 1
     assert not os.path.isfile(autoPlateparPath(output_dir, config))
+
+
+@pytest.fixture
+def logged(monkeypatch):
+    """ The errors and the info lines logged by the automatic calibration. """
+
+    lines = {'error': [], 'info': []}
+    monkeypatch.setattr(ac.log, 'error', lambda message, *args, **kwargs: lines['error'].append(message))
+    monkeypatch.setattr(ac.log, 'info', lambda message, *args, **kwargs: lines['info'].append(message))
+
+    return lines
+
+
+def _setTime(path, t):
+    """ Set the modification time of a file (the version of a platepar). """
+
+    os.utime(path, (t, t))
+
+
+def test_dry_run_alarm_while_the_platepar_in_use_fails(camera, tmp_path, logged):
+    """ The camera was moved while the automatic calibration runs as a dry run: the dry run fits a candidate which
+        is good and only saves it, while the files are still processed with the platepar in use, which fails. The
+        platepar in use is judged as well as the candidate, an error says so (once per change of the alarm, and
+        again after a while), the alarm is kept for the status, and nothing is installed. Once the platepar in use
+        is good again, the alarm is cleared. """
+
+    from RMS.Astrometry.AutoCalibration import autoPlateparPath
+
+    config, output_dir, state, process = camera
+    candidate_path = os.path.join(output_dir, 'auto_candidate_' + config.platepar_name)
+
+    # The platepar in use no longer fits the stars (the camera was moved)
+    in_use = _writePlatepar(str(tmp_path/'in_use.cal'), 0.1)
+    _setTime(in_use, 1000.0)
+
+    # On the first file the candidate is fitted and saved; the platepar in use fails, the alarm starts
+    result = process('file1', in_use, dry_run=True)
+    assert result['action'] == 'dry run: installed the platepar on trial'
+    assert result['in_use']['path'] == in_use and result['in_use']['ok'] is False
+    assert os.path.isfile(candidate_path)
+    assert len(logged['error']) == 1
+    assert 'the platepar in use {:s} FAILS'.format(in_use) in logged['error'][0]
+    assert 'no candidate platepar which is good was saved yet' in logged['error'][0]
+
+    # On the next file the saved candidate is judged as if it were installed and is good, while the platepar in
+    #   use still fails on the same chunks: the error says where the candidate is and how to install it
+    result = process('file2', in_use, dry_run=True)
+    assert result['judged_platepar'] == candidate_path
+    assert result['current']['ok'] is True
+    assert result['in_use']['ok'] is False
+    assert ac.plateparVerdict(result)['ok'] is False
+    assert len(logged['error']) == 2
+    assert ('the dry run is on (monitor_auto_calibration_dry_run: true) and the platepar in use {:s} FAILS'.format(
+        in_use) in logged['error'][1])
+    assert ('a candidate platepar which is good was saved to {:s}, set monitor_auto_calibration_dry_run: false to '
+            'install it'.format(candidate_path) in logged['error'][1])
+
+    # The log of the judgement says which platepar is which
+    assert any(line.startswith('Automatic calibration (dry run): the platepar in use {:s} FAILS'.format(in_use))
+               for line in logged['info'])
+    assert any(line.startswith('Automatic calibration (dry run): the saved candidate {:s}, which is not used, is '
+                               'good'.format(candidate_path)) for line in logged['info'])
+
+    # The alarm is kept for the status, and nothing is installed
+    alarm = ac.readState(output_dir)['dry_run_alarm']
+    assert alarm['platepar'] == in_use and alarm['candidate'] == candidate_path
+    assert alarm['platepar_mtime'] == 1000.0
+    assert not os.path.isfile(autoPlateparPath(output_dir, config))
+    assert all(entry['dry_run'] for entry in ac.readState(output_dir)['installs'])
+
+    # The same alarm is not logged again on every file, only after DRY_RUN_ALARM_LOG_MINUTES
+    process('file3', in_use, dry_run=True)
+    assert len(logged['error']) == 2
+    saved = ac.readState(output_dir)
+    saved['dry_run_alarm']['logged_unix'] -= (ac.DRY_RUN_ALARM_LOG_MINUTES + 1)*60
+    ac.writeState(output_dir, saved)
+    process('file4', in_use, dry_run=True)
+    assert len(logged['error']) == 3
+
+    # The platepar in use is good again (e.g. it was fitted again manually): the alarm is cleared
+    _writePlatepar(in_use, 0.95)
+    _setTime(in_use, os.path.getmtime(candidate_path) + 10)
+    result = process('file5', in_use, dry_run=True)
+    assert result['in_use']['ok'] is True
+    assert 'dry_run_alarm' not in ac.readState(output_dir)
+    assert any('is good again' in line for line in logged['info'])
+    assert len(logged['error']) == 3
+
+
+def test_dry_run_without_alarm_while_the_platepar_in_use_passes(camera, tmp_path, logged):
+    """ A dry run whose platepar in use is good raises no alarm, and its judgement names the platepar in use. """
+
+    config, output_dir, state, process = camera
+    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+
+    result = process('file1', good, dry_run=True)
+    assert result['in_use']['path'] == good and result['in_use']['ok'] is True
+    assert ac.plateparVerdict(result)['ok'] is True
+    assert 'dry_run_alarm' not in ac.readState(output_dir)
+    assert logged['error'] == []
+    assert any(line.startswith('Automatic calibration (dry run): the platepar in use {:s} is good'.format(good))
+               for line in logged['info'])
+
+
+def test_without_dry_run_the_judgement_is_unchanged(camera, tmp_path, logged):
+    """ Without the dry run the failing platepar is replaced as before, the judgement has no separate platepar in
+        use and no alarm; an alarm of an earlier dry run is cleared once the dry run is turned off. """
+
+    from RMS.Astrometry.AutoCalibration import autoPlateparPath
+
+    config, output_dir, state, process = camera
+    bad = _writePlatepar(str(tmp_path/'bad.cal'), 0.1)
+
+    # An alarm left by a dry run
+    saved = ac.readState(output_dir)
+    saved['dry_run_alarm'] = {'platepar': bad, 'platepar_mtime': os.path.getmtime(bad), 'candidate': None,
+                              'reasons': [], 'message': 'failing', 'logged_unix': 0}
+    ac.writeState(output_dir, saved)
+
+    # The failing platepar is replaced on trial right away, as without the dry run before
+    result = process('file1', bad)
+    assert result['action'] == 'installed the platepar on trial'
+    assert result['installed'] == autoPlateparPath(output_dir, config)
+    assert 'in_use' not in result
+    assert ac.plateparVerdict(result) is result['current']
+
+    # The log of the judgement is as before, and the alarm is cleared without an error
+    assert any(line.startswith('Automatic calibration: the platepar FAILS on ') for line in logged['info'])
+    assert 'dry_run_alarm' not in ac.readState(output_dir)
+    assert logged['error'] == []
 
 
 def test_terrible_platepar_is_replaced_on_trial_and_kept(camera, tmp_path):
