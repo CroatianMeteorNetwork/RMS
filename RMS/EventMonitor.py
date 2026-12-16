@@ -153,6 +153,10 @@ END						                    #Event delimiter - everything after this is associa
 
 """ Automatically uploads data files based on search specification information given on a website. """
 
+# Thread of the last download of the watchlist (see downloadWatchlist())
+_watchlist_download = None
+
+
 def downloadWatchlist(url, timeout=None, deadline=None):
     """ Download the event watchlist, within a bounded time.
 
@@ -175,6 +179,13 @@ def downloadWatchlist(url, timeout=None, deadline=None):
     # Download in a thread which the caller leaves behind at the deadline, as urlopen() reads the response
     #   headers before it returns and a server which sends them slowly is not caught by the read timeout. The
     #   thread ends on its own at the next read timeout or at the deadline check of its reads
+    global _watchlist_download
+
+    # Start no new download while one which was left behind still runs, so slow servers can not pile up threads
+    #   and connections
+    if (_watchlist_download is not None) and _watchlist_download.is_alive():
+        raise IOError("An earlier download of the watchlist is still running, skipping this one")
+
     result = {}
 
     def download():
@@ -185,6 +196,7 @@ def downloadWatchlist(url, timeout=None, deadline=None):
 
     worker = threading.Thread(target=download, name='rms-watchlist-download')
     worker.daemon = True
+    _watchlist_download = worker
     worker.start()
     worker.join(deadline)
 
@@ -2471,6 +2483,14 @@ class EventMonitor(multiprocessing.Process):
         if in_future:
             return future_events, in_future
 
+        # Leave the event to the next check if this check has used up its upload attempts, before its products are
+        #   made
+        if (not test_mode) and (not getattr(self, 'no_upload', False)) and (self.upload_attempts_left <= 0):
+            log.info("No upload attempts left in this check, the event between JD {} and {} is left to the next "
+                     "check".format(e.jd_start, e.jd_end))
+            self.uploads_deferred.add(e.uuid)
+            return future_events, in_future
+
         log.info("Starting work on a RaDec specified event")
         log.info("JD_start  :   {} or {}".format(e.jd_start, jd2Date(e.jd_start, dt_obj=True)))
         log.info("JD_end    :   {} or {}".format(e.jd_end, jd2Date(e.jd_end, dt_obj=True)))
@@ -2626,16 +2646,24 @@ class EventMonitor(multiprocessing.Process):
 
             check_time_start = RmsDateTime.utcnow()
 
-            if observed_event.lat != 0 and observed_event.lon !=0:
-                log.info("Working on a lat, lon style event")
-                future_events, in_future = self.processLatLonEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
-                if in_future:
-                    continue
-            elif observed_event.jd_start != 0 and observed_event.jd_end !=0:
-                if observed_event.ra != 0 and observed_event.dec !=0:
-                    future_events, in_future = self.processRaDecEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
+            # A failure in one event is logged and the event stays unprocessed for the next check, so it does not
+            #   hold up the other events
+            try:
+                if observed_event.lat != 0 and observed_event.lon !=0:
+                    log.info("Working on a lat, lon style event")
+                    future_events, in_future = self.processLatLonEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
                     if in_future:
                         continue
+                elif observed_event.jd_start != 0 and observed_event.jd_end !=0:
+                    if observed_event.ra != 0 and observed_event.dec !=0:
+                        future_events, in_future = self.processRaDecEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
+                        if in_future:
+                            continue
+
+            except Exception:
+                log.exception("The check of the event at {} failed, it is tried again at the next check".format(
+                    observed_event.dt))
+                continue
 
             # End of the processing loop for this event
             if self.eventProcessed(observed_event.uuid):

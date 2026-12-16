@@ -49,8 +49,10 @@ def testWatchlistDownloadEndsOnSilentServer(em, monkeypatch):
         and the check goes on without events, instead of hanging the monitor forever.
     """
 
-    # A short timeout keeps the test fast (absent before the fix, when the download has no timeout)
+    # A short timeout keeps the test fast (absent before the fix, when the download has no timeout), and no
+    #   download of an earlier test is running
     monkeypatch.setattr(em, 'EVENT_MONITOR_URL_TIMEOUT', 1, raising=False)
+    monkeypatch.setattr(em, '_watchlist_download', None, raising=False)
 
     # A server which accepts the connection and stays silent
     server = socket.socket()
@@ -92,6 +94,7 @@ def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
 
     monkeypatch.setattr(em, 'EVENT_MONITOR_URL_TIMEOUT', 1, raising=False)
     monkeypatch.setattr(em, 'EVENT_MONITOR_DOWNLOAD_DEADLINE', 2, raising=False)
+    monkeypatch.setattr(em, '_watchlist_download', None, raising=False)
 
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
@@ -135,6 +138,13 @@ def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
 
         assert not check.is_alive(), 'the download did not end on a slow server'
         assert result == [[]]
+
+        # While the download left behind still runs, the next check starts no other one
+        if slow_part == 'headers':
+            left_behind = getattr(em, '_watchlist_download', None)
+            assert (left_behind is not None) and left_behind.is_alive()
+            assert em.EventMonitor.getEventsfromWebPage(stand_in) == []
+            assert em._watchlist_download is left_behind
 
     finally:
         stop.set()
@@ -475,6 +485,57 @@ def testDeferredMatchIsUploadedWithoutResampling(em, tmp_path, monkeypatch, no_p
     em.EventMonitor.checkEvents(monitor, ev_con)
     assert event.uuid in monitor.uploaded
     assert event.uuid in monitor.processed
+
+
+
+def testFailedEventDoesNotHoldUpOthers(em, tmp_path, monkeypatch, no_products):
+    """ An error in the check of one event is logged and that event stays unprocessed, while the other events of
+        the check go on.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    uploader = _Uploader(failures=0)
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
+
+    broken = makeRequestedEvent(em, "20261201_030000", "broken")
+    good = makeRequestedEvent(em, "20261201_040000", "good")
+
+    monitor = makeUploadMonitor(em, tmp_path, broken, more_events=[good])
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    # The files of the first event can not be read
+    def capturedFiles(ev):
+        if ev.uuid == broken.uuid:
+            raise RuntimeError("broken night")
+        return [str(tmp_path/"FF_XX0001_20261201_040000_000_000000.fits")]
+
+    monitor.getCapturedFileList = capturedFiles
+
+    em.EventMonitor.checkEvents(monitor, ev_con)
+
+    assert good.uuid in monitor.uploaded
+    assert broken.uuid not in monitor.processed
+
+
+def testRaDecEventDeferredBeforeProducts(em, monkeypatch):
+    """ An Ra/Dec event which finds no upload attempts left in the check is left to the next check before its
+        products (thumbnails, plots) are made.
+    """
+
+    def noProducts(*args, **kwargs):
+        raise AssertionError("products made")
+
+    monkeypatch.setattr(em, 'saveThumbnailsRaDec', noProducts)
+
+    stand_in = SimpleNamespace(handleFutureEvents=lambda ev, fe: (fe, False), upload_attempts_left=0,
+                               uploads_deferred=set(), no_upload=False)
+    event = SimpleNamespace(uuid="radec-uuid", jd_start=2461000.5, jd_end=2461000.6, ra=10.0, dec=20.0, dt=0,
+                            suffix="event")
+    sys_con = SimpleNamespace(stationID="XX0001")
+
+    em.EventMonitor.processRaDecEvent(stand_in, event, 0, sys_con, None)
+
+    assert event.uuid in stand_in.uploads_deferred
 
 
 
