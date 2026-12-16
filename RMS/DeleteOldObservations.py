@@ -4,6 +4,7 @@
 import sys
 import ctypes
 import os
+import stat
 import platform
 import shutil
 import datetime
@@ -599,6 +600,32 @@ def getRawItems(dir_path, in_video_dir=False, unique=False):
     return sorted(raw_list)
 
 
+def isLinkOrJunction(path):
+    """ Whether the path is a symbolic link or a Windows junction, which may lead to data elsewhere.
+
+    Arguments:
+        path: [str] Path.
+
+    Return:
+        [bool] True for a link or a junction (or a path which cannot be checked).
+    """
+
+    if os.path.islink(path):
+        return True
+
+    # Junctions (os.path.isjunction from Python 3.12, the reparse point attribute before)
+    isjunction = getattr(os.path, "isjunction", None)
+    if (isjunction is not None) and isjunction(path):
+        return True
+
+    try:
+        attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return True
+
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
 def getRawFrameDays(frame_dir):
     """ Returns the day directories of the raw frames (the first two levels of RMS.Misc.FRAME_DIR_FORMAT,
         frame_dir/YYYY/YYYYMMDD-DDD), oldest first. The processed frame files (timelapses, archives) are not in
@@ -622,15 +649,15 @@ def getRawFrameDays(frame_dir):
     # Only the year and day directories with the names RMS gives them, anything else is left alone
     for year_name in os.listdir(frame_dir):
 
-        # A linked year directory may lead to an archive elsewhere, it is never entered
+        # A linked year directory (link or junction) may lead to an archive elsewhere, it is never entered
         year_path = os.path.join(frame_dir, year_name)
-        if (not os.path.isdir(year_path)) or os.path.islink(year_path):
+        if (not os.path.isdir(year_path)) or isLinkOrJunction(year_path):
             continue
 
         for day_name in os.listdir(year_path):
 
             day_path = os.path.join(year_path, day_name)
-            if not os.path.isdir(day_path) or os.path.islink(day_path):
+            if (not os.path.isdir(day_path)) or isLinkOrJunction(day_path):
                 continue
 
             # The day directory in the directory of its year, exactly as RMS names them
@@ -1300,8 +1327,9 @@ def deleteOldDirs(data_dir, config, keep=None):
         now = RmsDateTime.utcnow()
         now_unix = datetime2UnixTime(now)
 
+        # When the windows of the frame requests cannot be read, all raw frames are kept this time
         n_days, gb_deleted = deleteOldRawFrameDays(frame_dir, max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
-            keep_from=keepFramesFrom(config, now=now_unix), now=now)
+            keep_from=keepFramesFrom(config, now=now_unix, unreadable=datetime.datetime.min), now=now)
         log.info('Purged raw frames of {} days from FrameFiles ({:.2f} GB)'.format(n_days, gb_deleted))
 
 

@@ -317,3 +317,44 @@ def test_very_long_retention(tmp_path):
     dob.deleteOldDirs(config.data_dir, config)
 
     assert rawDays(frame_dir) == [datetime.datetime(2026, 11, 1)]
+
+
+def test_unreadable_request_state_keeps_frames(tmp_path):
+    """ With the frame requests on and a state file which cannot be read, the windows waiting are not known, so no
+        raw frames are deleted; without the state file nothing waits. """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=2, frame_requests=True)
+    frame_dir = frameDir(config)
+    t0 = today()
+
+    days = [t0 - datetime.timedelta(days=k) for k in range(6, -1, -1)]
+    for date in days:
+        writeRawDay(frame_dir, date)
+
+    os.makedirs(fr.requestsDir(config))
+    state_path = os.path.join(fr.requestsDir(config), fr.STATE_FILE)
+    with open(state_path, "w") as f:
+        f.write('{"windows": {"1_2": {"start": 1')
+
+    dob.deleteOldDirs(config.data_dir, config)
+    assert rawDays(frame_dir) == days
+
+    os.remove(state_path)
+    dob.deleteOldDirs(config.data_dir, config)
+    assert rawDays(frame_dir) == days[-3:]
+
+
+def test_junction_year_not_entered(tmp_path, monkeypatch):
+    """ A year directory which is a Windows junction (simulated) is never entered. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    writeRawDay(frame_dir, datetime.datetime(2025, 11, 1))
+    writeRawDay(frame_dir, datetime.datetime(2026, 11, 1))
+
+    junction = os.path.join(frame_dir, "2025")
+    monkeypatch.setattr(os.path, "isjunction", lambda path: os.path.abspath(path) == junction, raising=False)
+
+    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+
+    assert n_deleted == 1
+    assert rawDays(frame_dir) == [datetime.datetime(2025, 11, 1)]
