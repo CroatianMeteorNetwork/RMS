@@ -4,6 +4,7 @@
 import sys
 import ctypes
 import os
+import errno
 import stat
 import platform
 import shutil
@@ -707,15 +708,21 @@ def sharesStorage(path_a, path_b):
         or real_b.startswith(real_a.rstrip(os.sep) + os.sep)
 
 
-def removeTree(dir_path):
-    """ Deletes a directory with everything in it, without following links or Windows junctions inside it (only
-        the link itself is removed), also on the Python versions whose shutil.rmtree follows junctions.
+def removeTree(dir_path, prefix=None):
+    """ Deletes the files in a directory and its subdirectories, without following links or Windows junctions
+        inside it (only the link itself is removed, also on the Python versions whose shutil.rmtree follows
+        junctions), then the directories left empty.
 
     Arguments:
         dir_path: [str] Path to the directory.
 
+    Keyword arguments:
+        prefix: [str] Only the files (and links) whose names start with it are deleted, e.g. the frames of one
+            station in a directory shared with other stations. None by default, all of them.
+
     Return:
-        n_bytes: [int] Size of the files deleted, in bytes. Links count as their own size.
+        (n_files, n_bytes): [tuple] Number of files deleted and their size in bytes (links count as their own
+            size).
 
     Raises:
         OSError: An entry could not be deleted.
@@ -725,32 +732,47 @@ def removeTree(dir_path):
     if isLinkOrJunction(dir_path):
         raise OSError("{} became a link, not entered".format(dir_path))
 
+    n_files = 0
     n_bytes = 0
 
     for entry in os.scandir(dir_path):
 
+        # Directories are emptied first, links and junctions are never entered
+        if (not isLinkOrJunction(entry.path)) and entry.is_dir(follow_symlinks=False):
+            files, size = removeTree(entry.path, prefix=prefix)
+            n_files += files
+            n_bytes += size
+            continue
+
+        # Files of other stations are kept
+        if (prefix is not None) and (not entry.name.startswith(prefix)):
+            continue
+
+        size = entry.stat(follow_symlinks=False).st_size
+
         # A link or a junction is removed itself, what it leads to is left alone (a junction or a directory link
         #   on Windows is removed with rmdir, which never touches its target)
-        if isLinkOrJunction(entry.path):
-            try:
-                os.unlink(entry.path)
-            except OSError:
-                os.rmdir(entry.path)
+        try:
+            os.unlink(entry.path)
+        except OSError:
+            if not isLinkOrJunction(entry.path):
+                raise
+            os.rmdir(entry.path)
 
-        # Directories are emptied first
-        elif entry.is_dir(follow_symlinks=False):
-            n_bytes += removeTree(entry.path)
+        n_files += 1
+        n_bytes += size
 
-        else:
-            n_bytes += entry.stat(follow_symlinks=False).st_size
-            os.remove(entry.path)
+    # The directory is removed if nothing is left in it
+    try:
+        os.rmdir(dir_path)
+    except OSError as e:
+        if e.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
 
-    os.rmdir(dir_path)
-
-    return n_bytes
+    return n_files, n_bytes
 
 
-def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
+def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None, station_id=None):
     """ Deletes the day directories of raw frames older than the given number of days, also the frames which
         were never made into a timelapse (the timelapse failed or is off, or frame_cleanup is none). A day is
         deleted only when all of it is older, and never when it holds frames from keep_from on.
@@ -763,9 +785,11 @@ def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
         keep_from: [datetime] Naive UTC time, the frames from it on are kept (frames of requested windows not
             packed yet, see RMS.FrameRequests.keepFramesFrom). None by default.
         now: [datetime] Naive UTC time. None by default, the current time.
+        station_id: [str] Only the frames of this station are deleted (named as RMS.RawFrameSave names them), the
+            frames of other stations sharing the directory are kept with their days. None by default, all files.
 
     Return:
-        (n_deleted, gb_deleted): [tuple] Number of day directories deleted, and their size in GB.
+        (n_deleted, gb_deleted): [tuple] Number of days whose frames were deleted, and their size in GB.
     """
 
     if now is None:
@@ -781,6 +805,9 @@ def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
     if (keep_from is not None) and (keep_from < cutoff):
         cutoff = keep_from
 
+    # The names of the frames of the station start with this prefix
+    prefix = None if station_id is None else str(station_id).zfill(3) + "_"
+
     n_deleted = 0
     gb_deleted = 0.0
 
@@ -792,13 +819,15 @@ def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
 
         # A directory which cannot be deleted is skipped
         try:
-            n_bytes = removeTree(day_path)
+            n_files, n_bytes = removeTree(day_path, prefix=prefix)
 
         except OSError as e:
             log.error("Failed to delete the raw frames in {}: {}".format(day_path, e))
             continue
 
-        n_deleted += 1
+        # Days with no frames of the station left to delete are not counted
+        if n_files or (not os.path.exists(day_path)):
+            n_deleted += 1
         gb_deleted += n_bytes/1024**3
 
     return n_deleted, gb_deleted
@@ -1411,7 +1440,8 @@ def deleteOldDirs(data_dir, config, keep=None):
         try:
             n_days, gb_deleted = deleteOldRawFrameDays(frame_dir,
                 max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
-                keep_from=keepFramesFrom(config, now=now_unix, unreadable=datetime.datetime.min), now=now)
+                keep_from=keepFramesFrom(config, now=now_unix, unreadable=datetime.datetime.min), now=now,
+                station_id=config.stationID)
             log.info('Purged raw frames of {} days from FrameFiles ({:.2f} GB)'.format(n_days, gb_deleted))
 
         except Exception:

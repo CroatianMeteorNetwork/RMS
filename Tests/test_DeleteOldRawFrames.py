@@ -317,12 +317,10 @@ def test_very_long_retention(tmp_path):
     """ A number of days to keep reaching back before the earliest date there is keeps everything and never raises
         (it used to only mean that all the frame files are kept). """
 
-    config = makeConfig(tmp_path, frame_days_to_keep=999999)
-    frame_dir = frameDir(config)
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
     writeRawDay(frame_dir, datetime.datetime(2026, 11, 1))
 
-    dob.deleteOldDirs(config.data_dir, config)
-
+    assert dob.deleteOldRawFrameDays(frame_dir, 999999, now=NOW) == (0, 0.0)
     assert rawDays(frame_dir) == [datetime.datetime(2026, 11, 1)]
 
 
@@ -396,6 +394,7 @@ def test_listing_failure_does_not_raise(tmp_path, monkeypatch):
     listdir = os.listdir
 
     def failingListdir(path):
+        """ os.listdir, but the 2026 year directory has disappeared (FileNotFoundError). """
         if os.path.basename(os.path.normpath(str(path))) == "2026":
             raise FileNotFoundError(path)
         return listdir(path)
@@ -414,6 +413,7 @@ def test_listing_failure_does_not_raise(tmp_path, monkeypatch):
             f.write(b"\0")
 
     def failingPurge(*args, **kwargs):
+        """ The whole raw frame purge fails (OSError), the rest of the cleanup has to go on. """
         raise OSError("disappeared")
 
     monkeypatch.setattr(dob, "deleteOldRawFrameDays", failingPurge)
@@ -435,3 +435,24 @@ def test_shared_storage_not_purged(tmp_path):
     dob.deleteOldDirs(config.data_dir, config)
 
     assert rawDays(frame_dir) == [datetime.datetime(2026, 11, 1)]
+
+
+def test_other_station_frames_kept(tmp_path):
+    """ In a frame directory shared by two stations, only the frames of this station are deleted; a day with the
+        frames of the other station stays. """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=2)
+    frame_dir = frameDir(config)
+    old = datetime.datetime(2026, 11, 1)
+    writeRawDay(frame_dir, old)
+    writeRawDay(frame_dir, old - datetime.timedelta(days=1))
+
+    other = os.path.join(frame_dir, old.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_02"), "XX0002_20261101_020000_000_n.jpg")
+    with open(other, "wb") as f:
+        f.write(b"\0")
+
+    dob.deleteOldDirs(config.data_dir, config)
+
+    assert rawDays(frame_dir) == [old]
+    assert os.path.isfile(other)
+    assert [name for _, _, files in os.walk(frame_dir) for name in files] == [os.path.basename(other)]
