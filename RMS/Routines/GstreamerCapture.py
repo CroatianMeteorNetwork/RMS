@@ -6,7 +6,7 @@ import time
 import numpy as np
 import multiprocessing
 
-from RMS.Misc import AtomicFlag
+from RMS.Misc import AtomicFlag, runWithTimeout
 
 GST_IMPORTED = False
 try:
@@ -338,9 +338,10 @@ class GstVideoFile():
         #   failed, e.g. when no decoder for the file is installed
         sample = self.pullFirstSample()
 
-        # Stop the failed pipeline, so the caller can read the file in another way
+        # Stop the failed pipeline, so the caller can read the file in another way. The wait for the stop is
+        #   bounded, as it can wait forever for a stuck decoder thread
         if not sample:
-            self.pipeline.set_state(Gst.State.NULL)
+            runWithTimeout(self.pipeline.set_state, args=(Gst.State.NULL,), timeout=10)
             raise ValueError("Could not obtain sample.")
 
         buffer = sample.get_buffer()
@@ -401,7 +402,10 @@ class GstVideoFile():
 
             return True, frame
 
-        sample = self.device.emit("pull-sample")
+        # Use timed try-pull to prevent indefinite blocking at end-of-stream or pipeline stalls.
+        # 5-second timeout: long enough for I-frame decode after a flush seek, short enough to
+        # detect true EOS (pipeline sends EOS event which unblocks try-pull-sample immediately).
+        sample = self.device.emit("try-pull-sample", 5000 * Gst.MSECOND)
 
         if not sample:
             return False, None

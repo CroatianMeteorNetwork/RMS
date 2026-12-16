@@ -1343,7 +1343,7 @@ class BufferedCapture(Process):
             #   waiting for it to be connected like a camera
             if not self.deviceIsOpened():
                 log.error("The video file could not be opened: {}".format(self.video_file))
-                self.device.release()
+                runWithTimeout(self.device.release, timeout=2)
                 self.device = None
                 self.exit.set()
                 return False

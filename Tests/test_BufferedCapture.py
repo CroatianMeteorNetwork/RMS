@@ -191,18 +191,29 @@ def _writeGstTestVideo(dir_path, n_frames):
     return path
 
 
-@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
-def testVideoFileOpensWithGStreamer(tmp_path):
-    """ A video file read by GStreamer is reported as opened, and all of its frames are read, also when the
-        reader pauses (as the capture does while it waits for the compression) and keeps the frames.
+def _gstH264DecoderAvailable():
+    """ Check if GStreamer has a decoder for H.264 video, independently of the capture code. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    decoders = Gst.ElementFactory.list_get_elements(
+        Gst.ELEMENT_FACTORY_TYPE_DECODER | Gst.ELEMENT_FACTORY_TYPE_MEDIA_VIDEO, Gst.Rank.MARGINAL)
+    h264 = Gst.ElementFactory.list_filter(decoders, Gst.Caps.from_string("video/x-h264"), Gst.PadDirection.SINK,
+        False)
+
+    return len(h264) > 0
+
+
+def _readGstVideoFile(path, n_frames):
+    """ Read the given video file with GStreamer as the capture does, pausing after the first frame (as the capture
+        does while it waits for the compression), and print the outcome (run in a subprocess by
+        testVideoFileOpensWithGStreamer).
     """
 
-    n_frames = 300
-    bc = _makeVideoFileCapture(_writeGstTestVideo(tmp_path, n_frames), media_backend='gst')
-
-    assert bc.initVideoDevice() is True
-    assert bc.video_device_type == "gst"
-    assert bc.deviceIsOpened()
+    bc = _makeVideoFileCapture(path, media_backend='gst')
+    opened = bc.initVideoDevice()
+    device_type = bc.video_device_type
 
     frames = []
     for i in range(n_frames):
@@ -217,11 +228,38 @@ def testVideoFileOpensWithGStreamer(tmp_path):
         if i == 0:
             time.sleep(1.0)
 
+    # The next read is the end of the file
+    ret_end, _ = bc.device.read()
+
     bc.device.release()
 
-    # Every frame is read, the first one too (it was pulled when the file was opened)
-    assert frames[0].shape == (48, 64)
-    assert len(frames) == n_frames
+    # Every noise frame is different, so frames overwritten by later ones show up as duplicates
+    print("RESULT", opened, device_type, frames[0].shape, len(frames), len(set(f.tobytes() for f in frames)),
+        ret_end)
 
-    # The kept frames are not overwritten by the later ones (every noise frame is different)
-    assert len(set(frame.tobytes() for frame in frames)) == len(frames)
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testVideoFileOpensWithGStreamer(tmp_path):
+    """ A video file read by GStreamer is reported as opened, and all of its frames are read, the first one too,
+        also when the reader pauses and keeps the frames, and the read after the last frame is the end of the file.
+        The file is read in a subprocess, so a decoder deadlock fails the test instead of hanging the test run.
+    """
+
+    if not _gstH264DecoderAvailable():
+        pytest.skip("GStreamer has no H.264 decoder")
+
+    n_frames = 300
+    path = _writeGstTestVideo(tmp_path, n_frames)
+
+    # Run from the repository root, so the subprocess imports the same RMS and Tests packages
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = "import Tests.test_BufferedCapture as t; t._readGstVideoFile({!r}, {:d})".format(path, n_frames)
+
+    try:
+        out = subprocess.run([sys.executable, "-c", code], cwd=repo_root, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
+
+    except subprocess.TimeoutExpired:
+        pytest.fail("Reading the video file with GStreamer blocked")
+
+    assert "RESULT True gst (48, 64) 300 300 False" in out, out
