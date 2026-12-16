@@ -2013,8 +2013,8 @@ class BufferedCapture(Process):
         # Keep track of the total number of frames
         total_frames = 0
 
-        # Read time of the very first good frame - becomes the run's origin of the late frames - the frames read
-        #   since then and the late frames. Monotonic times, so a step of the system clock is not counted
+        # Read time of the very first good frame (the origin of the late-frame count, on the monotonic clock so a
+        #   step of the system clock is not counted), the frames read since then, and the late frames
         run_start_ts = None
         run_frames_read = 0
         run_late_frames = 0
@@ -2334,7 +2334,7 @@ class BufferedCapture(Process):
                     
                     # Calculate the number of dropped frames: a gap of k + 1 frame intervals holds k missing
                     #   frames. With the OpenCV backend the frame times are the read times, so a late read is
-                    #   counted here too (the late frames below count only the frames which never arrive)
+                    #   counted here too (the late frames count only the frames which never arrive)
                     n_dropped = missingFrameCount(frame_timestamp - last_frame_timestamp, self.config.fps)
 
                     self.dropped_frames.value += n_dropped
