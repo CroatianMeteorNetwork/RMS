@@ -2184,12 +2184,13 @@ class BufferedCapture(Process):
 
             total_frames = first_skipped_frames
 
-        # If using video files, set the time of the first frame from the first file name
+        # If using video files, set the time of the first frame from the name of the file opened first (a file
+        #   of the list which could not be opened is skipped, see initVideoDevice)
         if self.video_files is not None:
-            time_stamp = "_".join(os.path.basename(self.video_files[0]).split("_")[1:4])
+            time_stamp = "_".join(os.path.basename(self.video_file).split("_")[1:4])
             time_stamp = time_stamp.split(".")[0]
             video_first_time = datetime.datetime.strptime(time_stamp, "%Y%m%d_%H%M%S_%f")
-            log.info("Using a video file: " + self.video_files[0])
+            log.info("Using a video file: " + self.video_file)
             log.info("Setting the time of the first frame to: " + str(video_first_time))
 
             # Convert the first time to a UNIX timestamp

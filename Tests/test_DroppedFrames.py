@@ -5,6 +5,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import datetime
 import json
 import logging
 import multiprocessing
@@ -106,12 +107,13 @@ def testLostFramesAreLate():
 
 
 def _runCaptureLoop(monkeypatch, read_times, media_backend='cv2', media_backend_override=False, skip_frames=True,
-                    on_read=None, clock_step=None, failed_read=None):
+                    on_read=None, clock_step=None, failed_read=None, video_files=None):
     """ Run BufferedCapture.captureFrames on a camera stand-in whose frames have the given read times (10 skipped
         frames, unless skip_frames is False, and whole blocks of 256 frames), and return the dropped and late frame
         counts it publishes. on_read(bc, n) is called before the read of the n-th frame (0 is the first).
         clock_step=(n, seconds) steps the system clock (not the monotonic one) by the given seconds from the n-th
-        frame on. failed_read=n makes the n-th read attempt fail.
+        frame on. failed_read=n makes the n-th read attempt fail. video_files=(list, opened) reads the frames from
+        the opened file of the given list of video files instead of a camera.
     """
 
     # The monotonic clock of the capture is the read time of the last frame, the other clocks are the real ones and
@@ -128,6 +130,8 @@ def _runCaptureLoop(monkeypatch, read_times, media_backend='cv2', media_backend_
 
     bc.video_file = None
     bc.video_files = None
+    if video_files is not None:
+        bc.video_files, bc.video_file = video_files
     # The first frames are skipped only when an OpenCV device is opened at the start
     bc.video_device_type = "cv2" if skip_frames else "gst"
     bc.media_backend_override = media_backend_override
@@ -330,3 +334,25 @@ def testNoLateFramesWithoutMeasurement(tmp_path):
 
     assert summary['dropped_frames'] == '3'
     assert 'late_frames' not in summary
+
+
+def testCaptureLoopVideoFileTimes(monkeypatch):
+    """ The frames of a list of video files are timed from the name of the file opened first, also when the first
+        file of the list could not be opened and was skipped.
+    """
+
+    files = ["XX0001_20240713_050000_000000.avi", "XX0001_20240713_053000_000000.avi"]
+
+    blocks = []
+    def onRead(bc, n):
+        """ Record the time of the first frame of each block, as published after the block. """
+        if (n > 0) and (n%256 == 0):
+            blocks.append(bc.start_time1.value if (n//256)%2 == 1 else bc.start_time2.value)
+
+    _runCaptureLoop(monkeypatch, np.arange(3*256)/FPS, skip_frames=False, on_read=onRead,
+        video_files=(files, files[1]))
+
+    t_open = (datetime.datetime(2024, 7, 13, 5, 30, 0) - datetime.datetime(1970, 1, 1)).total_seconds()
+
+    assert blocks
+    assert blocks[0] == pytest.approx(t_open)
