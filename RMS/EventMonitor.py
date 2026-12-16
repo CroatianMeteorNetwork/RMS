@@ -102,6 +102,22 @@ EVENT_MONITOR_DOWNLOAD_DEADLINE = 120
 #   server never keeps the monitor asleep for hours
 EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK = 3
 
+# Heartbeat of the monitor process: updated at every step of a check and every EVENT_MONITOR_HEARTBEAT_INTERVAL s
+#   of a wait. SupervisedEventMonitor restarts a monitor whose heartbeat is older than twice the check interval
+#   plus EVENT_MONITOR_STALE_MARGIN s, which covers the download timeout and the longest single step of a check
+#   (assembling and uploading the files of one event, up to 1000 MB)
+EVENT_MONITOR_HEARTBEAT_INTERVAL = 60
+EVENT_MONITOR_STALE_MARGIN = 3600
+
+# Restarts of a monitor which died or hung (SupervisedEventMonitor): at most EVENT_MONITOR_RESTART_MAX restarts
+#   within a rolling window of EVENT_MONITOR_RESTART_WINDOW s, each after a wait which starts at
+#   EVENT_MONITOR_RESTART_BACKOFF s and doubles with every restart in the window. The process is checked every
+#   EVENT_MONITOR_WATCHDOG_INTERVAL s
+EVENT_MONITOR_RESTART_MAX = 3
+EVENT_MONITOR_RESTART_WINDOW = 3600.0
+EVENT_MONITOR_RESTART_BACKOFF = 30.0
+EVENT_MONITOR_WATCHDOG_INTERVAL = 60.0
+
 """
 
 # Reference event
@@ -312,6 +328,47 @@ def _downloadWatchlistBody(url, timeout, t_end, sockets):
         data = data.decode("utf-8")
 
     return data.splitlines()
+
+
+
+def beatHeartbeat(heartbeat):
+    """ Record the current time in the heartbeat of a monitor.
+
+    Arguments:
+        heartbeat: [multiprocessing.Value] Monotonic time (s) of the last sign of life, None for no heartbeat.
+    """
+
+    if heartbeat is not None:
+        heartbeat.value = int(time.monotonic())
+
+
+def waitWithHeartbeat(exit_flag, heartbeat, duration):
+    """ Wait on the exit flag of a monitor, keeping its heartbeat current during the wait.
+
+    Arguments:
+        exit_flag: [AtomicFlag] Flag which ends the wait when it is set.
+        heartbeat: [multiprocessing.Value] Heartbeat of the monitor, None for no heartbeat.
+        duration: [float] Length of the wait (s).
+
+    Return:
+        [bool] True if the exit flag is set.
+    """
+
+    # Wait in steps no longer than the heartbeat interval, beating before each step
+    remaining = duration
+    while remaining > 0:
+
+        beatHeartbeat(heartbeat)
+
+        step = min(remaining, EVENT_MONITOR_HEARTBEAT_INTERVAL)
+        if exit_flag.wait(step):
+            return True
+
+        remaining -= step
+
+    beatHeartbeat(heartbeat)
+
+    return exit_flag.is_set()
 
 
 
@@ -944,6 +1001,10 @@ class EventMonitor(multiprocessing.Process):
         self.upgradeDB(self.db_conn)
         self.check_interval = self.syscon.event_monitor_check_interval
         self.exit = AtomicFlag()
+
+        # Monotonic time (s) of the last sign of life of the monitor process, read by SupervisedEventMonitor to
+        #   restart a monitor which hung. An integer without a lock: a plain shared value can not deadlock
+        self.heartbeat = multiprocessing.Value('l', int(time.monotonic()), lock=False)
 
         # Keep the working files of the uploads and skip the uploads (set by the -k and -n options of a run from
         #   the command line)
@@ -2169,6 +2230,9 @@ class EventMonitor(multiprocessing.Process):
         if write_log:
             log.info("File pack assembled")
 
+        # Show progress before the image products, which take a while on large file packs
+        beatHeartbeat(getattr(self, 'heartbeat', None))
+
         stackFFs(this_event_directory, "jpg", captured_stack=True, print_progress=False)
 
         # convert bins to MP4
@@ -2177,6 +2241,10 @@ class EventMonitor(multiprocessing.Process):
             if file is None:
                 continue
             if file.endswith(".bin") and sys.version_info[0] >= 3 and os.path.basename(file)[0:2] != "FS":
+
+                # Show progress at every video
+                beatHeartbeat(getattr(self, 'heartbeat', None))
+
                 fr_file = os.path.basename(file)
                 ff_file = convertFRNameToFF(fr_file)
 
@@ -2191,6 +2259,9 @@ class EventMonitor(multiprocessing.Process):
                     log.error("this_event_directory {}".format(this_event_directory))
                     log.error("convertFRNameToFF {}".format(ff_file))
                     log.error("fr_file {}".format(fr_file))
+
+        # Show progress before the images of the FF files
+        beatHeartbeat(getattr(self, 'heartbeat', None))
 
         batchFFtoImage(os.path.join(this_event_directory), "jpg", add_timestamp=True,
                         ff_component='maxpixel')
@@ -2232,6 +2303,7 @@ class EventMonitor(multiprocessing.Process):
                 retry += 1
                 self.upload_attempts_left -= 1
                 self.upload_tried_at[event.uuid] = self.check_number
+                beatHeartbeat(getattr(self, 'heartbeat', None))
                 # Upload only the archive of this event (archives of runs which kept their files stay behind)
                 archives = glob.glob(os.path.join(event_monitor_directory, "{}.tar.bz2".format(upload_filename)))
 
@@ -2255,7 +2327,7 @@ class EventMonitor(multiprocessing.Process):
                 elif self.upload_attempts_left > 0:
                     retry_delay = (retry*180*(1 + random.random()))
                     log.error("Upload failed on attempt {}. Retry after {:.1f} seconds.".format(retry, retry_delay))
-                    self.exit.wait(retry_delay)
+                    waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), retry_delay)
                     log.info("Retrying upload of {}. This is retry {}".format(event_monitor_directory, retry))
 
                 else:
@@ -2722,6 +2794,9 @@ class EventMonitor(multiprocessing.Process):
         future_events = 0
         for observed_event in unprocessed:
 
+            # Show progress at every event
+            beatHeartbeat(getattr(self, 'heartbeat', None))
+
             check_time_start = RmsDateTime.utcnow()
 
             # A failure in one event is logged and the event stays unprocessed for the next check, so it does not
@@ -2892,9 +2967,12 @@ class EventMonitor(multiprocessing.Process):
         #   so a stop requested during the delay ends it at once
 
 
-        self.exit.wait(60)
+        waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), 60)
         last_check_start_time = RmsDateTime.utcnow()
         while not self.exit.is_set():
+
+            # Show that the loop is alive at every check
+            beatHeartbeat(getattr(self, 'heartbeat', None))
 
             # A failed check is logged and the next one runs as scheduled, so one error never ends the monitor
             try:
@@ -2939,11 +3017,263 @@ class EventMonitor(multiprocessing.Process):
                 log.exception("EventMonitor check failed, trying again in {:.1f} minutes".format(
                     self.check_interval))
 
-            # Wait for the next check
-            self.exit.wait(60*self.check_interval)
+            # Wait for the next check, keeping the heartbeat current
+            waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), 60*self.check_interval)
             # Increase the check interval
             if self.check_interval < self.syscon.event_monitor_check_interval:
                 self.check_interval = self.check_interval*1.1
+
+
+
+class SupervisedEventMonitor(object):
+    """ An event monitor whose process is started again if it dies (killed by the OOM killer, a crash) or hangs
+        (its heartbeat stops), so the event checks do not stop until RMS is restarted. A monitor which keeps
+        dying (more than max_restarts times within restart_window) is not restarted again and an error is
+        logged. A hung monitor is restarted at most once per stale_after, so its restarts stay rare.
+
+    It is used like EventMonitor: start(), stop() and is_alive(). All other attributes are those of the event
+    monitor which currently runs. A stop() is never taken for a death.
+    """
+
+    def __init__(self, config, max_restarts=EVENT_MONITOR_RESTART_MAX, restart_window=EVENT_MONITOR_RESTART_WINDOW,
+            backoff=EVENT_MONITOR_RESTART_BACKOFF, check_interval=EVENT_MONITOR_WATCHDOG_INTERVAL,
+            stale_after=None, monitor_class=None):
+        """
+        Arguments:
+            config: [Config] Configuration.
+
+        Keyword arguments:
+            max_restarts: [int] Most restarts within restart_window. EVENT_MONITOR_RESTART_MAX by default.
+            restart_window: [float] Length of the rolling window of the restart count (s).
+                EVENT_MONITOR_RESTART_WINDOW by default.
+            backoff: [float] Wait before the first restart in the window (s), doubled with every further
+                restart in the window. EVENT_MONITOR_RESTART_BACKOFF by default.
+            check_interval: [float] Time between the checks of the monitor process (s).
+                EVENT_MONITOR_WATCHDOG_INTERVAL by default.
+            stale_after: [float] Age of the heartbeat (s) after which the monitor is taken for hung. None
+                (default) for twice the check interval of the config plus EVENT_MONITOR_STALE_MARGIN.
+            monitor_class: [class] Class of the monitor process, EventMonitor if None (default).
+        """
+
+        self.config = config
+        self.max_restarts = max_restarts
+        self.restart_window = restart_window
+        self.backoff = backoff
+        self.check_interval = check_interval
+        self.monitor_class = EventMonitor if (monitor_class is None) else monitor_class
+
+        if stale_after is None:
+            stale_after = 2*60*config.event_monitor_check_interval + EVENT_MONITOR_STALE_MARGIN
+        self.stale_after = stale_after
+
+        # The event monitor which does the checks, replaced by a new one when its process dies or hangs
+        self.monitor = self.monitor_class(config)
+
+        # Times of the restarts (monotonic, s), to count the restarts within the rolling window
+        self.restart_times = []
+
+        # Set when the restarts were given up after too many deaths
+        self.gave_up = False
+
+        # Serialises the swap of the monitor with stop(), so the monitor which is stopped is the one running
+        self._lock = threading.Lock()
+
+        # Set when stop() begins (no restarts from then on) and when the monitor has stopped (the watchdog
+        #   thread ends)
+        self._stopping = threading.Event()
+        self._stopped = threading.Event()
+
+        self._started = False
+        self._watchdog = None
+
+
+    def __getattr__(self, name):
+        """ Return the attributes which are not set here from the running event monitor. """
+
+        # The monitor itself is looked up here only before __init__ has set it
+        if name == 'monitor':
+            raise AttributeError(name)
+
+        return getattr(self.monitor, name)
+
+
+    def start(self):
+        """ Start the event monitor and the watchdog thread which restarts it if it dies or hangs. """
+
+        self.monitor.start()
+
+        # A monitor which failed its function test was not started, so there is nothing to watch
+        if self.monitor.pid is None:
+            return
+
+        self._started = True
+
+        self._watchdog = threading.Thread(target=self._watch, name='rms-eventmonitor-watchdog')
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+
+    def is_alive(self):
+        """ True from start() until stop(), also while a dead or hung monitor waits for its restart or after
+            the restarts were given up, so the callers always call stop(), which ends the monitor process.
+        """
+
+        return self._started and (not self._stopping.is_set())
+
+
+    def stop(self):
+        """ Stop the event monitor. It is not restarted after this. """
+
+        # Stop the restarts first, so the monitor stopped below is not taken for dead and restarted
+        self._stopping.set()
+
+        # Wait for a restart in progress, so the monitor which it starts is the one which is stopped
+        self._lock.acquire()
+        monitor = self.monitor
+        self._lock.release()
+
+        try:
+            if monitor.pid is not None:
+                monitor.stop()
+
+        finally:
+
+            # End the watchdog thread only after the monitor has stopped (see _watch())
+            self._stopped.set()
+            if self._watchdog is not None:
+                self._watchdog.join(10)
+
+
+    def heartbeatAge(self):
+        """ Return the time since the last heartbeat of the running monitor (s). """
+
+        return time.monotonic() - self.monitor.heartbeat.value
+
+
+    def _watch(self):
+        """ Watchdog thread: check the monitor process and restart it if it died or hung. """
+
+        # The thread runs until the monitor has stopped, not only until stop() begins: under 'fork' the death
+        #   signal of a monitor started by this thread fires when this thread ends (see setParentDeathSignal),
+        #   which would kill it in the middle of its stop
+        while not self._stopped.wait(self.check_interval):
+
+            # No restarts once the stop has begun
+            if self._stopping.is_set():
+                continue
+
+            # A failed check or restart is logged and tried again at the next check (the restarts stay capped)
+            try:
+                self._checkMonitor()
+            except Exception:
+                log.warning("The check of the event monitor failed", exc_info=True)
+
+
+    def _checkMonitor(self):
+        """ Restart the monitor if its process died or its heartbeat is stale, unless it was restarted too
+            often.
+        """
+
+        monitor = self.monitor
+        if self.gave_up:
+            return
+
+        # A live monitor with a recent heartbeat is working
+        alive = monitor.is_alive()
+        heartbeat_age = self.heartbeatAge()
+        if alive and (heartbeat_age < self.stale_after):
+            return
+
+        if alive:
+            log.error("The event monitor has shown no sign of life for {:.0f} min (limit {:.0f} min), it is "
+                "taken for hung".format(heartbeat_age/60, self.stale_after/60))
+        else:
+            log.error("The event monitor process died (exit code {}).".format(monitor.exitcode))
+
+        # Count the restarts within the rolling window
+        now = time.monotonic()
+        self.restart_times = [t for t in self.restart_times if (now - t) < self.restart_window]
+
+        # Give up after too many restarts, leaving the monitor as it is
+        if len(self.restart_times) >= self.max_restarts:
+            self.gave_up = True
+            log.error("The event monitor was restarted {:d} times within {:.0f} min, it is not restarted again. "
+                "No events are checked until RMS is restarted.".format(len(self.restart_times),
+                    self.restart_window/60))
+            return
+
+        # Wait before the restart, longer after every restart in the window (a stop ends the wait)
+        delay = self.backoff*2**len(self.restart_times)
+        log.info("Restarting the event monitor in {:.0f} s (restart {:d} of at most {:d} within {:.0f} "
+            "min)...".format(delay, len(self.restart_times) + 1, self.max_restarts, self.restart_window/60))
+        if self._stopping.wait(delay):
+            return
+
+        # Restart under the lock, so a stop meanwhile waits and then stops the new monitor. The restart counts
+        #   even if it fails, so a restart which keeps failing is capped too
+        with self._lock:
+            if self._stopping.is_set():
+                return
+
+            self.restart_times.append(time.monotonic())
+            self.monitor = self._restart(monitor)
+
+        # A monitor which failed its function test was not started, so there is nothing to watch any more
+        if self.monitor.pid is None:
+            self.gave_up = True
+            log.error("The restarted event monitor did not start, it is not restarted again. No events are "
+                "checked until RMS is restarted.")
+            return
+
+        log.info("The event monitor was restarted (PID {}).".format(self.monitor.pid))
+
+
+    def _restart(self, old):
+        """ End a dead or hung monitor and start a new one in its place.
+
+        Arguments:
+            old: [EventMonitor] The monitor whose process died or hung.
+
+        Return:
+            [EventMonitor] The new monitor, started.
+        """
+
+        # End the old process: ask it to exit, then terminate it, then kill it. Its database work is lost, the
+        #   events it did not finish stay unprocessed in the database and the new monitor checks them again
+        old.exit.set()
+        if old.is_alive():
+            old.terminate()
+            old.join(10)
+        if old.is_alive():
+            old.kill()
+            old.join(5)
+        if old.is_alive():
+            log.warning("The old event monitor process (PID {}) could not be ended, leaving it".format(old.pid))
+
+        # Close the database connection of the old monitor in this process (opened by another thread, so the
+        #   close can fail; the process does not use it)
+        try:
+            if getattr(old, 'db_conn', None) is not None:
+                old.db_conn.close()
+        except Exception:
+            log.debug("The database connection of the old event monitor could not be closed", exc_info=True)
+
+        new = self.monitor_class(self.config)
+
+        # The new monitor's database connection in this process was opened by this thread, which stop() does not
+        #   run in. The monitor process opens its own connection, so this one is closed here
+        for name in ('db_conn', 'conn'):
+            conn = getattr(new, name, None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    log.debug("A database connection of the new event monitor could not be closed", exc_info=True)
+                setattr(new, name, None)
+
+        new.start()
+
+        return new
 
 
 def dictToThumbnails(config, observations_dict, event, file_path=None):

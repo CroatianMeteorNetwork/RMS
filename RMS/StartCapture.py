@@ -206,7 +206,7 @@ from RMS.FrameRequests import startFrameRequests, stopFrameRequests, finishFrame
     captureStoppedFrameRequests, flushEndedWindows, keepFramesFrom, frameRequestsActive, \
     frameRequestsUploadEnabled
 from RMS.UploadManager import SupervisedUploadManager
-from RMS.EventMonitor import EventMonitor
+from RMS.EventMonitor import SupervisedEventMonitor
 from RMS.DownloadMask import downloadNewMask
 from RMS.Formats.ObservationSummary import startObservationSummaryReport
 from Utils.AuditConfig import compareConfigs
@@ -2244,7 +2244,8 @@ if __name__ == "__main__":
     if config.event_monitor_enabled:
         # Init the event monitor
         log.info('Starting the event monitor...')
-        eventmonitor = EventMonitor(config)
+        # The event monitor is restarted if its process dies or hangs
+        eventmonitor = SupervisedEventMonitor(config)
         eventmonitor.start()
 
     # Automatic running and stopping the capture at sunrise and sunset
