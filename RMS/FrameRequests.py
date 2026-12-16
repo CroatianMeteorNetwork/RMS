@@ -1031,6 +1031,10 @@ def keepFramesFrom(config, now=None):
     """ Time from which the frames must be kept by the frame cleanup: the start of the earliest window which has
         begun and is not handled yet (its frames are not packed). Never raises.
 
+    A window still not handled KEEP_QUEUED_S after its end (the worker could not run or pack it, e.g. a broken
+    state) no longer keeps its frames, with the same bound as a file waiting for the upload, so that a stuck
+    window cannot keep the frames of all later nights on the disk for good.
+
     Arguments:
         config: [Config] Configuration.
 
@@ -1052,8 +1056,17 @@ def keepFramesFrom(config, now=None):
         # The state file is replaced atomically, so it can be read while the worker writes it
         state = State(os.path.join(requestsDir(config), STATE_FILE))
 
-        starts = [w["start"] for w in state.data["windows"].values()
+        # The windows which have begun and still wait for their frames
+        begun = [w for w in state.data["windows"].values()
             if (w.get("status") == "waiting") and (w.get("start", now + 1) <= now)]
+
+        # Windows stuck for longer than KEEP_QUEUED_S after their end keep no frames any more
+        stuck = [w for w in begun if ("end" in w) and (now > w["end"] + KEEP_QUEUED_S)]
+        for w in stuck:
+            log.warning("Frame requests: window {:s} was never handled, its frames are not kept any more "
+                "({:.0f} days after the window)".format(windowString(w), KEEP_QUEUED_S/86400))
+
+        starts = [w["start"] for w in begun if w not in stuck]
 
         if not starts:
             return None

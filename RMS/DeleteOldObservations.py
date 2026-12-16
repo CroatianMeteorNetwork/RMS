@@ -16,11 +16,17 @@ import ephem
 
 from RMS.CaptureDuration import captureDuration
 from RMS.ConfigReader import loadConfigFromDirectory
+from RMS.FrameRequests import keepFramesFrom
 from RMS.Logger import LoggingManager, getLogger
 from RMS.Misc import RmsDateTime, UTCFromTimestamp
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
+
+
+# The raw frames of the last RAW_FRAME_DAYS_MIN days are never deleted by their age, whatever frame_days_to_keep is,
+#   as the frames of the last night may still wait for the timelapse
+RAW_FRAME_DAYS_MIN = 2
 
 
 # Python 2 doesn't have the timestamp function, so make one
@@ -590,6 +596,100 @@ def getRawItems(dir_path, in_video_dir=False, unique=False):
         raw_list = temp_path_list
 
     return sorted(raw_list)
+
+
+def getRawFrameDays(frame_dir):
+    """ Returns the day directories of the raw frames (frame_dir/YYYY/YYYYMMDD-DDD, see RMS.Misc.FRAME_DIR_FORMAT),
+        oldest first. The processed frame files (timelapses, archives) are not in them.
+
+    Arguments:
+        frame_dir: [str] Path to the frame directory.
+
+    Return:
+        day_list: [list] A list of (date, path) tuples, the date as a naive datetime of the start of the UTC day.
+    """
+
+    if not os.path.isdir(frame_dir):
+        return []
+
+    day_list = []
+
+    # Only the year and day directories with the names RMS gives them, anything else is left alone
+    for year_name in os.listdir(frame_dir):
+
+        year_path = os.path.join(frame_dir, year_name)
+        if not (len(year_name) == 4 and year_name.isdigit() and os.path.isdir(year_path)):
+            continue
+
+        for day_name in os.listdir(year_path):
+
+            day_path = os.path.join(year_path, day_name)
+            if not os.path.isdir(day_path) or os.path.islink(day_path):
+                continue
+
+            # The directory name is YYYYMMDD-DDD
+            date_str, _, doy_str = day_name.partition('-')
+            if not (len(date_str) == 8 and len(doy_str) == 3 and doy_str.isdigit()):
+                continue
+
+            try:
+                date = datetime.datetime.strptime(date_str, "%Y%m%d")
+            except ValueError:
+                continue
+
+            day_list.append((date, day_path))
+
+    return sorted(day_list)
+
+
+def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
+    """ Deletes the day directories of raw frames older than the given number of days, also the frames which
+        were never made into a timelapse (the timelapse failed or is off, or frame_cleanup is none). A day is
+        deleted only when all of it is older, and never when it holds frames from keep_from on.
+
+    Arguments:
+        frame_dir: [str] Path to the frame directory.
+        days_to_keep: [float] Days before now from which the raw frames are kept.
+
+    Keyword arguments:
+        keep_from: [datetime] Naive UTC time, the frames from it on are kept (frames of requested windows not
+            packed yet, see RMS.FrameRequests.keepFramesFrom). None by default.
+        now: [datetime] Naive UTC time. None by default, the current time.
+
+    Return:
+        (n_deleted, gb_deleted): [tuple] Number of day directories deleted, and their size in GB.
+    """
+
+    if now is None:
+        now = RmsDateTime.utcnow()
+
+    # Only the days which ended before the cutoff are deleted
+    cutoff = now - datetime.timedelta(days=days_to_keep)
+    if (keep_from is not None) and (keep_from < cutoff):
+        cutoff = keep_from
+
+    n_deleted = 0
+    gb_deleted = 0.0
+
+    for date, day_path in getRawFrameDays(frame_dir):
+
+        # Days are sorted, the first one ending after the cutoff ends the deletion
+        if date + datetime.timedelta(days=1) > cutoff:
+            break
+
+        # Measure the size before deleting, a directory which cannot be deleted is skipped
+        try:
+            size_gb = usedSpace(day_path)
+            shutil.rmtree(day_path)
+
+        except OSError as e:
+            log.error("Failed to delete the raw frames in {}: {}".format(day_path, e))
+            continue
+
+        n_deleted += 1
+        gb_deleted += size_gb
+
+    return n_deleted, gb_deleted
 
 
 def getBz2Files(dir_path, stationID):
@@ -1173,6 +1273,15 @@ def deleteOldDirs(data_dir, config, keep=None):
                 break
         final_count = len(framedir_list)
     log.info('Purged old files from {} days in FrameFiles'.format(orig_count - final_count))
+
+
+    # Deleting old raw frames: the day directories older than frame_days_to_keep, but at least the last
+    #   RAW_FRAME_DAYS_MIN days are kept for the timelapse, and the frames of the requested windows not packed yet.
+    #   This also deletes the frames which were never made into a timelapse, so they cannot fill the disk
+    if config.frame_days_to_keep > 0:
+        n_days, gb_deleted = deleteOldRawFrameDays(frame_dir, max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
+            keep_from=keepFramesFrom(config))
+        log.info('Purged raw frames of {} days from FrameFiles ({:.2f} GB)'.format(n_days, gb_deleted))
 
 
     # Deleting old video dirs

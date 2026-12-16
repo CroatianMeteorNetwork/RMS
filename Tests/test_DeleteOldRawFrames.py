@@ -1,0 +1,257 @@
+""" Tests of the deletion of old raw frames (RMS.DeleteOldObservations, issue #643).
+
+    frame_days_to_keep used to count and delete only the processed frame files (timelapse, frames archive, frame
+    times), so the raw frame directories which never went through the timelapse (it failed or is off, or
+    frame_cleanup is none) stayed on the disk for good. The raw frame days older than frame_days_to_keep (at least
+    the last two days kept) are now deleted too, but never the frames still needed for a frame request. All data are
+    synthetic, in temporary directories.
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import os
+import json
+import logging
+import datetime
+import calendar
+
+import RMS.ConfigReader as cr
+import RMS.FrameRequests as fr
+import RMS.DeleteOldObservations as dob
+from RMS.Misc import RmsDateTime
+
+
+STATION = "XX0001"
+
+# Size of each fake frame in bytes
+FRAME_BYTES = 1000
+
+
+def makeConfig(tmp_path, frame_days_to_keep=4, frame_requests=False):
+    """ Configuration with the data in a temporary directory. """
+
+    config = cr.Config()
+    config.data_dir = os.path.join(str(tmp_path), "RMS_data")
+    config.stationID = STATION
+    config.frame_days_to_keep = frame_days_to_keep
+    config.frame_requests = frame_requests
+
+    return config
+
+
+def frameDir(config):
+    """ Path to the frame directory. """
+
+    return os.path.join(config.data_dir, config.frame_dir)
+
+
+def writeRawDay(frame_dir, date, hours=(2, 3), n_frames=3):
+    """ Fake raw frames of one UTC day, in hour directories named as RMS.RawFrameSave names them. """
+
+    for hour in hours:
+        t = date + datetime.timedelta(hours=hour)
+        hour_dir = os.path.join(frame_dir, t.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H"))
+        os.makedirs(hour_dir, exist_ok=True)
+
+        for i in range(n_frames):
+            name = "{:s}_{:s}{:02d}_000.jpg".format(STATION, t.strftime("%Y%m%d_%H00"), i)
+            with open(os.path.join(hour_dir, name), "wb") as f:
+                f.write(b"\0"*FRAME_BYTES)
+
+
+def writeProducts(frame_dir, date):
+    """ The processed frame files of one day (timelapse, frame times, frames archive). """
+
+    year_dir = os.path.join(frame_dir, date.strftime("%Y"))
+    os.makedirs(year_dir, exist_ok=True)
+
+    for suffix in ("_frames_timelapse.mp4", "_frametimes.json", "_frames.tar"):
+        with open(os.path.join(year_dir, "{:s}_{:s}{:s}".format(STATION, date.strftime("%Y%m%d-%j"), suffix)),
+                "wb") as f:
+            f.write(b"\0")
+
+
+def rawDays(frame_dir):
+    """ The dates of the raw frame day directories left (YYYY/YYYYMMDD-DDD). """
+
+    days = []
+    for root, dirs, _ in os.walk(frame_dir):
+        if os.path.dirname(root) == frame_dir:
+            days += [datetime.datetime.strptime(name[:8], "%Y%m%d") for name in dirs
+                if (len(name) == 12) and (name[8] == "-")]
+
+    return sorted(days)
+
+
+def today():
+    """ Start of the current UTC day. """
+
+    now = RmsDateTime.utcnow()
+
+    return datetime.datetime(now.year, now.month, now.day)
+
+
+def test_never_processed_raw_frames_are_deleted(tmp_path, caplog):
+    """ Six days of raw frames never made into a timelapse: only the last two days are left with
+        frame_days_to_keep = 2, the processed files of the days kept, and the space freed is logged. """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=2)
+    frame_dir = frameDir(config)
+    t0 = today()
+
+    # Six days of raw frames up to today, and the processed files of the last three days
+    days = [t0 - datetime.timedelta(days=k) for k in range(5, -1, -1)]
+    for date in days:
+        writeRawDay(frame_dir, date)
+    for date in days[-3:]:
+        writeProducts(frame_dir, date)
+
+    with caplog.at_level(logging.INFO, logger="rmslogger"):
+        dob.deleteOldDirs(config.data_dir, config)
+
+    # The days which ended more than two days ago are deleted: today, yesterday and the day before are kept
+    assert rawDays(frame_dir) == days[-3:]
+
+    # The processed files are counted and deleted as before (two days kept)
+    timelapses = [name for _, _, files in os.walk(frame_dir) for name in files if name.endswith(".mp4")]
+    assert len(timelapses) == 2
+
+    # The number of days and the space freed are logged (3 days of 2 hours of 3 frames)
+    messages = [r.getMessage() for r in caplog.records if "Purged raw frames" in r.getMessage()]
+    assert len(messages) == 1
+    assert messages[0].startswith("Purged raw frames of 3 days from FrameFiles (")
+    assert messages[0].endswith(" GB)")
+
+
+def test_at_least_two_days_kept(tmp_path):
+    """ With frame_days_to_keep = 1 the raw frames of the last two days are still kept for the timelapse. """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=1)
+    frame_dir = frameDir(config)
+    t0 = today()
+
+    days = [t0 - datetime.timedelta(days=k) for k in range(4, -1, -1)]
+    for date in days:
+        writeRawDay(frame_dir, date)
+
+    dob.deleteOldDirs(config.data_dir, config)
+
+    assert rawDays(frame_dir) == days[-3:]
+
+
+def test_disabled_keeps_everything(tmp_path):
+    """ frame_days_to_keep = 0 keeps all frame files, as before. """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=0)
+    frame_dir = frameDir(config)
+    t0 = today()
+
+    days = [t0 - datetime.timedelta(days=k) for k in range(10, -1, -1)]
+    for date in days:
+        writeRawDay(frame_dir, date)
+        writeProducts(frame_dir, date)
+
+    dob.deleteOldDirs(config.data_dir, config)
+
+    assert rawDays(frame_dir) == days
+
+
+def test_whole_days_only(tmp_path):
+    """ A day is deleted only when all of it is older than the days to keep. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    for day in (10, 11, 12, 13):
+        writeRawDay(frame_dir, datetime.datetime(2026, 12, day))
+
+    # Two days before 14 Dec 12:00 is 12 Dec 12:00: 10 and 11 Dec have ended before it, 12 Dec has not
+    n_deleted, gb_deleted = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14, 12, 0, 0))
+
+    assert n_deleted == 2
+    assert rawDays(frame_dir) == [datetime.datetime(2026, 12, 12), datetime.datetime(2026, 12, 13)]
+
+    # The size of 2 days of 2 hours of 3 frames
+    assert abs(gb_deleted*1024**3 - 2*2*3*FRAME_BYTES) < 2*3*5000
+
+    # Exactly at the end of a day it is deleted
+    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 15, 0, 0, 0))
+    assert n_deleted == 1
+    assert rawDays(frame_dir) == [datetime.datetime(2026, 12, 13)]
+
+
+def test_other_entries_left_alone(tmp_path):
+    """ Only the directories named as raw frame days are deleted, not the processed files or other directories. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    old = datetime.datetime(2026, 11, 1)
+    writeRawDay(frame_dir, old)
+    writeProducts(frame_dir, old)
+
+    others = [os.path.join(frame_dir, "2026", "notes"), os.path.join(frame_dir, "2026", "20261101"),
+        os.path.join(frame_dir, "outbox")]
+    for path in others:
+        os.makedirs(path)
+
+    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+
+    assert n_deleted == 1
+    assert rawDays(frame_dir) == []
+    assert all(os.path.isdir(path) for path in others)
+    assert len([n for n in os.listdir(os.path.join(frame_dir, "2026")) if os.path.isfile(
+        os.path.join(frame_dir, "2026", n))]) == 3
+
+
+def test_keep_from_respected(tmp_path):
+    """ The frames from keep_from on are never deleted: the day holding it and the later days are kept. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    for day in range(1, 11):
+        writeRawDay(frame_dir, datetime.datetime(2026, 12, day))
+
+    dob.deleteOldRawFrameDays(frame_dir, 2, keep_from=datetime.datetime(2026, 12, 4, 3, 30),
+        now=datetime.datetime(2026, 12, 11, 8, 0))
+
+    assert rawDays(frame_dir) == [datetime.datetime(2026, 12, day) for day in range(4, 11)]
+
+
+def writeWindow(config, t0, t1):
+    """ A requested window (unix times) still waiting for its frames in the state of the frame requests. """
+
+    state = fr.State(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    state.data["windows"]["{:d}_{:d}".format(int(t0), int(t1))] = {"start": t0, "end": t1, "status": "waiting"}
+    state.save()
+
+
+def unix(date):
+    """ Unix time of a naive UTC datetime. """
+
+    return calendar.timegm(date.timetuple())
+
+
+def test_frame_request_window_keeps_frames(tmp_path):
+    """ The raw frames of a requested window not packed yet (and all later ones) are kept by deleteOldDirs; a window
+        stuck for longer than KEEP_QUEUED_S after its end no longer keeps them. """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=2, frame_requests=True)
+    frame_dir = frameDir(config)
+    t0 = today()
+
+    days = [t0 - datetime.timedelta(days=k) for k in range(20, -1, -1)]
+    for date in days:
+        writeRawDay(frame_dir, date)
+
+    # A window five days ago which still waits for its frames
+    window_day = t0 - datetime.timedelta(days=5)
+    writeWindow(config, unix(window_day) + 3*3600, unix(window_day) + 3*3600 + 120)
+
+    dob.deleteOldDirs(config.data_dir, config)
+    assert rawDays(frame_dir) == [date for date in days if date >= window_day]
+
+    # The same window stuck for longer than KEEP_QUEUED_S: the frames are deleted down to the two days kept
+    os.remove(os.path.join(fr.requestsDir(config), fr.STATE_FILE))
+    stuck_day = t0 - datetime.timedelta(days=16)
+    writeWindow(config, unix(stuck_day) + 3*3600, unix(stuck_day) + 3*3600 + 120)
+    with open(os.path.join(fr.requestsDir(config), fr.STATE_FILE)) as f:
+        assert len(json.load(f)["windows"]) == 1
+
+    dob.deleteOldDirs(config.data_dir, config)
+    assert rawDays(frame_dir) == days[-3:]
