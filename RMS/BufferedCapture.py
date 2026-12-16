@@ -147,9 +147,11 @@ def missingFrameCount(gap, fps):
 
 
 def lateFrameCount(elapsed, fps, frames_read):
-    """ Frame deficit since the start of the capture: the frames expected between the first and the last read
-        frame (both included) minus the frames read. With the OpenCV backend the frame times are the read times,
-        so a read which is late but loses no frame is not counted, only frames which never arrive.
+    """ Frame deficit since the start of the capture: the frames expected at the configured frame rate between
+        the first and the last read frame (both included) minus the frames read. With the OpenCV backend the frame
+        times are the read times, so a read which is late but loses no frame is not counted, only frames which
+        never arrive. A camera running slower than the configured frame rate adds up here too (e.g. 432 frames
+        in 12 h at 24.99 instead of 25 FPS), and a faster one hides as many lost frames.
 
     Arguments:
         elapsed: [float] Time from the first to the last read frame (seconds).
@@ -2011,8 +2013,10 @@ class BufferedCapture(Process):
         # Keep track of the total number of frames
         total_frames = 0
 
-        # Timestamp of the very first good frame - becomes the run's origin
+        # Timestamp of the very first good frame - becomes the run's origin - and the number of frames read
+        #   before it
         run_start_ts = None
+        run_start_frame = 0
 
         # For video devices only (not files), throw away the first 10 frames
         if (self.video_file is None) and (self.video_device_type == "cv2"):
@@ -2021,7 +2025,8 @@ class BufferedCapture(Process):
             for i in range(first_skipped_frames):
                 _, _, ts = self.read()
                 if run_start_ts is None:
-                    run_start_ts = ts  
+                    run_start_ts = ts
+                    run_start_frame = i
 
             total_frames = first_skipped_frames
 
@@ -2354,21 +2359,24 @@ class BufferedCapture(Process):
                 # On the last loop, report late or dropped frames
                 if i == block_frames - 1:
 
+                    # Running late-frame total since the start of capture, with the OpenCV backend (configured, or
+                    #   the fallback from GStreamer). The frame times are the read times, so a gap between two reads
+                    #   is often a late read and not a lost frame. Only the frames which never arrive add up (the
+                    #   current frame included), and they go into the observation summary
+                    if (self.config.media_backend != 'gst') or self.media_backend_override:
+
+                        if run_start_ts is None:
+                            run_start_ts = frame_timestamp
+                            run_start_frame = total_frames
+
+                        run_late_frames = lateFrameCount(frame_timestamp - run_start_ts, self.config.fps,
+                                                         total_frames + 1 - run_start_frame)
+
+                        self.late_frames.value = run_late_frames
+
                     # For cv2, show elapsed time since frame read to assess loop performance
                     if self.config.media_backend != 'gst' and not self.media_backend_override:
                         mean_interval_norm = sum_frame_interval_norm/block_frames
-
-                        # Running late-frame total since the start of capture. The frame times are the read
-                        #   times, so a gap between two reads is often a late read and not a lost frame. Only the
-                        #   frames which never arrive add up, and they go into the observation summary
-                        if run_start_ts is not None:
-                            run_late_frames = lateFrameCount(last_frame_timestamp - run_start_ts,
-                                                             self.config.fps, total_frames)
-                        else:
-                            run_start_ts = last_frame_timestamp
-                            run_late_frames = 0
-
-                        self.late_frames.value = run_late_frames
 
                         log.info("Block interval: mean %.3f, max %.3f (normalized). Late frames: %d",
                                  mean_interval_norm, max_frame_interval_normalized, run_late_frames)
@@ -2388,6 +2396,10 @@ class BufferedCapture(Process):
                             # Reset dropped frames counter for new session
                             self.dropped_frames.value = 0
                             self.dropped_frames_timestamps.clear()
+
+                            # Restart the late frames too, counted again only if the OpenCV fallback is used
+                            run_start_ts = None
+                            self.late_frames.value = -1
 
                             # Reset last_frame_timestamp so the reconnection gap after a
                             # planned transition is not counted as dropped frames. For

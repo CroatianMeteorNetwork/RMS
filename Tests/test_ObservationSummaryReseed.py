@@ -57,6 +57,10 @@ def testObservationSummaryReseededFromFinalJson(tmp_path):
     for key in OBSERVATION_SUMMARY_SESSION_KEYS:
         assert seeded[key] == final_data[key]
 
+    # The frame counts of the capture among them
+    assert seeded["dropped_frames"] == 3
+    assert seeded["late_frames"] == 2
+
     # Recomputed keys from the earlier run were dropped
     assert "photometry_good" not in seeded
     assert "astrometry_good" not in seeded
