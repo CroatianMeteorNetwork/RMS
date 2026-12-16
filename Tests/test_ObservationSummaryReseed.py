@@ -37,6 +37,7 @@ def testObservationSummaryReseededFromFinalJson(tmp_path):
         "camera_firmware_build_date": "2024-01-01",
         "media_backend": "gst",
         "dropped_frames": 3,
+        "late_frames": 2,
         # Recomputed keys that must NOT be carried over from the earlier run
         "photometry_good": True,
         "astrometry_good": True,

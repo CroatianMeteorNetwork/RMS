@@ -297,6 +297,8 @@ def testDroppedFramesRecordedOnlyBeforeTheNightIsFinalized(monkeypatch, tmp_path
         an orphaned working summary behind. """
 
     class Capture(object):
+        late_frames = multiprocessing.Value('i', -1, lock=False)
+
         def stopCapture(self):
             return 7
 
@@ -331,6 +333,7 @@ class CountingCapture(object):
 
     def __init__(self, *args, **kwargs):
         self.stops = 0
+        self.late_frames = multiprocessing.Value('i', -1, lock=False)
         CountingCapture.instances.append(self)
 
     def startCapture(self):
