@@ -2,7 +2,6 @@
 
 
 import sys
-import calendar
 import ctypes
 import os
 import platform
@@ -15,11 +14,12 @@ import subprocess
 
 import ephem
 
+from RMS.Astrometry.Conversions import datetime2UnixTime
 from RMS.CaptureDuration import captureDuration
 from RMS.ConfigReader import loadConfigFromDirectory
 from RMS.FrameRequests import keepFramesFrom
 from RMS.Logger import LoggingManager, getLogger
-from RMS.Misc import RmsDateTime, UTCFromTimestamp
+from RMS.Misc import FRAME_DIR_FORMAT, RmsDateTime, UTCFromTimestamp
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
@@ -600,8 +600,9 @@ def getRawItems(dir_path, in_video_dir=False, unique=False):
 
 
 def getRawFrameDays(frame_dir):
-    """ Returns the day directories of the raw frames (frame_dir/YYYY/YYYYMMDD-DDD, see RMS.Misc.FRAME_DIR_FORMAT),
-        oldest first. The processed frame files (timelapses, archives) are not in them.
+    """ Returns the day directories of the raw frames (the first two levels of RMS.Misc.FRAME_DIR_FORMAT,
+        frame_dir/YYYY/YYYYMMDD-DDD), oldest first. The processed frame files (timelapses, archives) are not in
+        them.
 
     Arguments:
         frame_dir: [str] Path to the frame directory.
@@ -613,6 +614,9 @@ def getRawFrameDays(frame_dir):
     if not os.path.isdir(frame_dir):
         return []
 
+    # The formats of the year and the day directories, as RMS.RawFrameSave makes them
+    year_format, day_format = FRAME_DIR_FORMAT.split('/')[:2]
+
     day_list = []
 
     # Only the year and day directories with the names RMS gives them, anything else is left alone
@@ -620,8 +624,7 @@ def getRawFrameDays(frame_dir):
 
         # A linked year directory may lead to an archive elsewhere, it is never entered
         year_path = os.path.join(frame_dir, year_name)
-        if not (len(year_name) == 4 and year_name.isdigit() and os.path.isdir(year_path)) \
-                or os.path.islink(year_path):
+        if (not os.path.isdir(year_path)) or os.path.islink(year_path):
             continue
 
         for day_name in os.listdir(year_path):
@@ -630,13 +633,13 @@ def getRawFrameDays(frame_dir):
             if not os.path.isdir(day_path) or os.path.islink(day_path):
                 continue
 
-            # The directory name is YYYYMMDD-DDD, in the directory of its year, exactly as RMS makes it
+            # The day directory in the directory of its year, exactly as RMS names them
             try:
-                date = datetime.datetime.strptime(day_name[:8], "%Y%m%d")
+                date = datetime.datetime.strptime(day_name, day_format)
             except ValueError:
                 continue
 
-            if (date.strftime("%Y") != year_name) or (date.strftime("%Y%m%d-%j") != day_name):
+            if (date.strftime(year_format) != year_name) or (date.strftime(day_format) != day_name):
                 continue
 
             day_list.append((date, day_path))
@@ -665,8 +668,13 @@ def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
     if now is None:
         now = RmsDateTime.utcnow()
 
-    # Only the days which ended before the cutoff are deleted
-    cutoff = now - datetime.timedelta(days=days_to_keep)
+    # Only the days which ended before the cutoff are deleted. Days to keep reaching back before the earliest
+    #   date there is keep everything
+    try:
+        cutoff = now - datetime.timedelta(days=days_to_keep)
+    except OverflowError:
+        return 0, 0.0
+
     if (keep_from is not None) and (keep_from < cutoff):
         cutoff = keep_from
 
@@ -1290,7 +1298,7 @@ def deleteOldDirs(data_dir, config, keep=None):
 
         # One clock for the age of the frames and for the frame requests
         now = RmsDateTime.utcnow()
-        now_unix = calendar.timegm(now.timetuple()) + now.microsecond/1e6
+        now_unix = datetime2UnixTime(now)
 
         n_days, gb_deleted = deleteOldRawFrameDays(frame_dir, max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
             keep_from=keepFramesFrom(config, now=now_unix), now=now)

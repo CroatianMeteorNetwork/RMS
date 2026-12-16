@@ -56,8 +56,9 @@ def frameDir(config):
     return os.path.join(config.data_dir, config.frame_dir)
 
 
-def writeRawDay(frame_dir, date, hours=(2, 3), n_frames=3):
-    """ Fake raw frames of one UTC day, in hour directories named as RMS.RawFrameSave names them. """
+def writeRawDay(frame_dir, date, hours=(2, 3), n_frames=3, frame_bytes=FRAME_BYTES):
+    """ Fake raw frames of one UTC day, in hour directories named as RMS.RawFrameSave names them. The frames are
+        sparse files of frame_bytes bytes, so large ones take no space on the disk. """
 
     for hour in hours:
         t = date + datetime.timedelta(hours=hour)
@@ -67,7 +68,7 @@ def writeRawDay(frame_dir, date, hours=(2, 3), n_frames=3):
         for i in range(n_frames):
             name = "{:s}_{:s}{:02d}_000.jpg".format(STATION, t.strftime("%Y%m%d_%H00"), i)
             with open(os.path.join(hour_dir, name), "wb") as f:
-                f.write(b"\0"*FRAME_BYTES)
+                f.truncate(frame_bytes)
 
 
 def writeProducts(frame_dir, date):
@@ -108,10 +109,10 @@ def test_never_processed_raw_frames_are_deleted(tmp_path, caplog):
     frame_dir = frameDir(config)
     t0 = today()
 
-    # Six days of raw frames up to today, and the processed files of the last three days
+    # Six days of raw frames of 1 MiB up to today, and the processed files of the last three days
     days = [t0 - datetime.timedelta(days=k) for k in range(5, -1, -1)]
     for date in days:
-        writeRawDay(frame_dir, date)
+        writeRawDay(frame_dir, date, frame_bytes=1024**2)
     for date in days[-3:]:
         writeProducts(frame_dir, date)
 
@@ -125,11 +126,9 @@ def test_never_processed_raw_frames_are_deleted(tmp_path, caplog):
     timelapses = [name for _, _, files in os.walk(frame_dir) for name in files if name.endswith(".mp4")]
     assert len(timelapses) == 2
 
-    # The number of days and the space freed are logged (3 days of 2 hours of 3 frames)
+    # The number of days and the space freed are logged (3 days of 2 hours of 3 frames of 1 MiB, 0.018 GB)
     messages = [r.getMessage() for r in caplog.records if "Purged raw frames" in r.getMessage()]
-    assert len(messages) == 1
-    assert messages[0].startswith("Purged raw frames of 3 days from FrameFiles (")
-    assert messages[0].endswith(" GB)")
+    assert messages == ["Purged raw frames of 3 days from FrameFiles (0.02 GB)"]
 
 
 def test_at_least_two_days_kept(tmp_path):
@@ -178,8 +177,10 @@ def test_whole_days_only(tmp_path):
     assert n_deleted == 2
     assert rawDays(frame_dir) == [datetime.datetime(2026, 12, 12), datetime.datetime(2026, 12, 13)]
 
-    # The size of 2 days of 2 hours of 3 frames
-    assert abs(gb_deleted*1024**3 - 2*2*3*FRAME_BYTES) < 2*3*5000
+    # The size of 2 days of 2 hours of 3 frames, with the allowance for the 2 hour directories of each day
+    #   (RMS.DeleteOldObservations.usedSpaceNoRecursion)
+    expected_bytes = 2*(2*3*FRAME_BYTES + 2*4.024*1024)
+    assert abs(gb_deleted*1024**3 - expected_bytes) < 1
 
     # Exactly at the end of a day it is deleted
     n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 15, 0, 0, 0))
@@ -303,3 +304,16 @@ def test_size_failure_does_not_stop_deletion(tmp_path):
 
     assert n_deleted == 1
     assert rawDays(frame_dir) == []
+
+
+def test_very_long_retention(tmp_path):
+    """ A number of days to keep reaching back before the earliest date there is keeps everything and never raises
+        (it used to only mean that all the frame files are kept). """
+
+    config = makeConfig(tmp_path, frame_days_to_keep=999999)
+    frame_dir = frameDir(config)
+    writeRawDay(frame_dir, datetime.datetime(2026, 11, 1))
+
+    dob.deleteOldDirs(config.data_dir, config)
+
+    assert rawDays(frame_dir) == [datetime.datetime(2026, 11, 1)]
