@@ -2003,3 +2003,32 @@ def test_conditions_until_the_end_of_the_input_at_the_beginning_of_the_night(tmp
     assert [row['time'] for row in rows] == [night_start - datetime.timedelta(seconds=6)]
     assert mnr.nightConditionRows(str(tmp_path), config, ['/data/a.vid'], {'/data/a.vid': 4.0}, night_start,
                                   night_end) == []
+
+
+def testNightArchiveExtraFilesSplit(tmp_path):
+    """ The calibration files of a night go into both archives of the split upload, the products derived from the
+        night only into the _metadata archive (as processNight splits them).
+    """
+
+    config = _config()
+    config.platepar_name = 'camera_platepar.json'
+    night_dir = str(tmp_path)
+
+    calibration = ['CAWE01.config', 'platepar_cmn2010.cal', config.platepar_name, config.mask_file,
+                   config.platepars_recalibrated_name, config.platepars_flux_recalibrated_name]
+    derived = ['night_timelapse.mp4', 'fov_100km.kml', 'night_flux.json', 'night_flux.ecsv',
+               'observation_summary.json']
+    not_extra = ['FTPdetectinfo_CAWE01_night.txt', 'CALSTARS_CAWE01_night.txt']
+
+    for file_name in calibration + derived + not_extra:
+        open(os.path.join(night_dir, file_name), 'w').close()
+
+    ecsv_dir = os.path.join(night_dir, mnr.ECSV_DIR_NAME)
+    os.makedirs(ecsv_dir)
+    open(os.path.join(ecsv_dir, 'track.ecsv'), 'w').close()
+
+    extra_files, metadata_files = mnr.nightArchiveExtraFiles(night_dir, config)
+
+    assert sorted(extra_files) == sorted(os.path.join(night_dir, name) for name in calibration)
+    assert sorted(metadata_files) == sorted([os.path.join(night_dir, name) for name in derived]
+                                            + [os.path.join(ecsv_dir, 'track.ecsv')])

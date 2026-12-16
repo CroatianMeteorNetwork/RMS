@@ -312,12 +312,21 @@ def test_failed_worker_process_exit_code(config_path, tmp_path):
     bad_file = tmp_path/'20251225_102000.mkv'
     bad_file.write_bytes(b'not a video')
 
-    proc = multiprocessing.Process(target=mon.processFileWorker,
+    # The worker is started in a new interpreter: a forked one can deadlock in GStreamer when an earlier test of
+    #   the session ran a GStreamer pipeline in this process (its threads don't survive the fork)
+    proc = multiprocessing.get_context('spawn').Process(target=mon.processFileWorker,
         args=(str(bad_file), config_path, None, str(tmp_path/'out'), 128))
     proc.start()
     proc.join(timeout=120)
 
-    assert proc.exitcode not in (0, mon.SKIP_EXIT_CODE, None)
+    # A worker which did not end fails the test, and is not left behind
+    hung = proc.is_alive()
+    if hung:
+        proc.kill()
+        proc.join(timeout=10)
+
+    assert not hung
+    assert proc.exitcode not in (0, mon.SKIP_EXIT_CODE)
 
 
 def test_stuck_worker_is_stopped():

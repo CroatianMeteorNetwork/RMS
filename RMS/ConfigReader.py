@@ -2031,9 +2031,11 @@ def parseUpload(config, parser):
         config.event_monitor_enabled = parser.getboolean(section, "event_monitor_enabled")
 
 
-    # Name to use for eventmonitor database
+    # Name to use for eventmonitor database (an empty value keeps the default or the name from [System])
     if parser.has_option(section, "event_monitor_db_name"):
-        config.event_monitor_webpage = parser.get(section, "event_monitor_db_name")
+        db_name = parser.get(section, "event_monitor_db_name").strip()
+        if db_name:
+            config.event_monitor_db_name = db_name
 
     # Address to look for watchlist
     if parser.has_option(section, "event_monitor_webpage"):
@@ -2547,7 +2549,7 @@ def parseCalibration(config, parser):
         config.platepar_name = os.path.basename(parser.get(section, "platepar_name"))
 
     if parser.has_option(section, "platepars_flux_recalibrated_name"):
-        config.platepar_flux_recalibrated_name = parser.get(section, "platepars_flux_recalibrated_name")
+        config.platepars_flux_recalibrated_name = parser.get(section, "platepars_flux_recalibrated_name")
 
     if parser.has_option(section, "platepars_recalibrated_name"):
         config.platepars_recalibrated_name = parser.get(section, "platepars_recalibrated_name")

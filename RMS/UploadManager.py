@@ -641,7 +641,8 @@ def uploadSFTP(hostname, username, dir_local, dir_remote, file_list, port=22,
                auth_timeout=300,
                keepalive_interval=30,
                resume_offsets=None,
-               error_info=None):
+               error_info=None,
+               progress_callback=None):
     """ Upload the given list of files using SFTP with progress reporting.
         The upload only supports uploading files from one local directory to one remote directory.
         The files are uploaded only if they do not already exist on the server, or if they are of
@@ -671,6 +672,8 @@ def uploadSFTP(hostname, username, dir_local, dir_remote, file_list, port=22,
         resume_offsets: [dict] If given, the byte from which the upload of each file started (0 for an
             upload from the beginning) is stored in it, keyed by the entry in file_list. It is stored before
             the file is written, so it is also there if the upload fails. None by default.
+        progress_callback: [function] Called with the number of bytes of the file on the server after every
+            write, e.g. to show that a long upload makes progress. None by default.
 
     Return:
         [bool] True if upload successful, false otherwise.
@@ -760,6 +763,10 @@ def uploadSFTP(hostname, username, dir_local, dir_remote, file_list, port=22,
 
                 tracker.uploaded_bytes = bytes_transferred
                 tracker.sent_bytes = bytes_sent
+
+                # Report the progress to the caller
+                if progress_callback is not None:
+                    progress_callback(bytes_transferred)
                 
                 # Calculate percentage
                 if tracker.total_bytes > 0:

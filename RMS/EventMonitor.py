@@ -27,6 +27,9 @@ import dateutil
 import glob
 import sqlite3
 import multiprocessing
+import threading
+import socket
+import signal
 import copy
 import uuid
 import random
@@ -88,6 +91,38 @@ EM_RAISE = False
 # Seconds EventMonitor.stop() waits for the process to finish its current check before terminating it
 EVENT_MONITOR_STOP_TIMEOUT = 120
 
+# Seconds a download of the event watchlist may take. A server which accepts the connection and never answers
+#   would otherwise hold up the monitor forever
+EVENT_MONITOR_URL_TIMEOUT = 60
+
+# Seconds the whole download of the event watchlist may take, so a server which keeps sending a few bytes before
+#   every timeout can not hold up the monitor either
+EVENT_MONITOR_DOWNLOAD_DEADLINE = 120
+
+# Upload attempts made within one check. Uploads which still fail are tried again at the next check, so a failing
+#   server never keeps the monitor asleep for hours
+EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK = 3
+
+# Heartbeat of the monitor process: updated at every step of a check and every EVENT_MONITOR_HEARTBEAT_INTERVAL s
+#   of a wait. SupervisedEventMonitor restarts a monitor whose heartbeat is older than twice the check interval
+#   plus EVENT_MONITOR_STALE_MARGIN s, which covers the download timeout and the longest single step of a check
+#   (assembling and uploading the files of one event, up to 1000 MB)
+EVENT_MONITOR_HEARTBEAT_INTERVAL = 60
+EVENT_MONITOR_STALE_MARGIN = 3600
+
+# Restarts of a monitor which died or hung (SupervisedEventMonitor): at most EVENT_MONITOR_RESTART_MAX restarts
+#   within a rolling window of EVENT_MONITOR_RESTART_WINDOW s, each after a wait which starts at
+#   EVENT_MONITOR_RESTART_BACKOFF s and doubles with every restart in the window. The process is checked every
+#   EVENT_MONITOR_WATCHDOG_INTERVAL s
+EVENT_MONITOR_RESTART_MAX = 3
+EVENT_MONITOR_RESTART_WINDOW = 3600.0
+EVENT_MONITOR_RESTART_BACKOFF = 30.0
+EVENT_MONITOR_WATCHDOG_INTERVAL = 60.0
+
+# Longest wait (s) of stop() for a restart in progress (ending the old process, opening the database and starting
+#   the new one). A stop which waited longer goes on, and the restart stops the new monitor when it is done
+EVENT_MONITOR_RESTART_LOCK_TIMEOUT = 60.0
+
 """
 
 # Reference event
@@ -139,6 +174,293 @@ END						                    #Event delimiter - everything after this is associa
 """
 
 """ Automatically uploads data files based on search specification information given on a website. """
+
+# Thread of the last download of the watchlist (see downloadWatchlist())
+_watchlist_download = None
+
+
+def downloadWatchlist(url, timeout=None, deadline=None):
+    """ Download the event watchlist, within a bounded time.
+
+    Arguments:
+        url: [str] Address of the watchlist.
+
+    Keyword arguments:
+        timeout: [float] Longest wait for the connection and for every read (s). EVENT_MONITOR_URL_TIMEOUT if None.
+        deadline: [float] Longest time of the whole download (s). EVENT_MONITOR_DOWNLOAD_DEADLINE if None.
+
+    Return:
+        [list of str] Lines of the watchlist.
+    """
+
+    if timeout is None:
+        timeout = EVENT_MONITOR_URL_TIMEOUT
+    if deadline is None:
+        deadline = EVENT_MONITOR_DOWNLOAD_DEADLINE
+
+    # Download in a thread, as urlopen() reads the response headers before it returns and a server which sends
+    #   them slowly is not caught by the read timeout. At the deadline its connection is closed, which ends it
+    global _watchlist_download
+
+    # Start no new download while one which was left behind still runs, so slow servers can not pile up threads
+    #   and connections
+    if (_watchlist_download is not None) and _watchlist_download.is_alive():
+        raise IOError("An earlier download of the watchlist is still running, skipping this one")
+
+    result = {}
+    sockets = []
+
+    def download():
+        try:
+            result['lines'] = _downloadWatchlistBody(url, timeout, time.monotonic() + deadline, sockets)
+        except Exception as e:
+            result['error'] = e
+
+    worker = threading.Thread(target=download, name='rms-watchlist-download')
+    worker.daemon = True
+    _watchlist_download = worker
+    worker.start()
+    worker.join(deadline)
+
+    # Shut down the socket of a download which is still running, so its blocked read ends, its thread exits and
+    #   the next check can connect again. Only shut down (the reading thread closes it), as a close could wait for
+    #   the reader. The plain socket method is used also for an SSL socket, to leave its SSL state to the reader
+    if worker.is_alive():
+        for sock in list(sockets):
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                log.debug("The socket of the watchlist download could not be shut down", exc_info=True)
+
+        worker.join(5)
+
+        raise IOError("The download of {} took longer than {:.0f} s".format(url, deadline))
+
+    if 'error' in result:
+        raise result['error']
+
+    return result['lines']
+
+
+def _downloadWatchlistBody(url, timeout, t_end, sockets):
+    """ Open the watchlist and read it, giving up at the given time (see downloadWatchlist()).
+
+    Arguments:
+        url: [str] Address of the watchlist.
+        timeout: [float] Longest wait for the connection and for every read (s).
+        t_end: [float] Monotonic time (s) at which the download is given up.
+        sockets: [list] The sockets of the download are added to it when they connect, so another thread can shut
+            them down (Python 3).
+
+    Return:
+        [list of str] Lines of the watchlist.
+    """
+
+    if sys.version_info[0] < 3:
+        response = urllib2.urlopen(url, timeout=timeout)
+
+    else:
+
+        # HTTP(S) handlers which record the socket of every connection they open. The socket itself is kept, as
+        #   the response goes on reading from it after the connection has let it go
+        class _Recorder(object):
+            def do_open(self, http_class, req, **kwargs):
+                def factory(host, **conn_kwargs):
+                    conn = http_class(host, **conn_kwargs)
+
+                    # Record the plain socket as soon as it is made, before a proxy tunnel or the SSL handshake
+                    #   reads from it
+                    create = getattr(conn, '_create_connection', None)
+                    if create is not None:
+                        def recordingCreate(*args, **create_kwargs):
+                            sock = create(*args, **create_kwargs)
+                            sockets.append(sock)
+                            return sock
+
+                        conn._create_connection = recordingCreate
+
+                    # Record the socket the connection ends up with (the SSL socket for HTTPS)
+                    connect = conn.connect
+
+                    def recordingConnect():
+                        connect()
+                        sockets.append(conn.sock)
+
+                    conn.connect = recordingConnect
+                    return conn
+                return super(_Recorder, self).do_open(factory, req, **kwargs)
+
+        class _HTTPHandler(_Recorder, urllib.request.HTTPHandler):
+            """ HTTP handler which records the sockets of its connections. """
+
+        handlers = [_HTTPHandler()]
+
+        # HTTPS only where Python has SSL support
+        if hasattr(urllib.request, 'HTTPSHandler'):
+
+            class _HTTPSHandler(_Recorder, urllib.request.HTTPSHandler):
+                """ HTTPS handler which records the sockets of its connections. """
+
+            handlers.append(_HTTPSHandler())
+
+        opener = urllib.request.build_opener(*handlers)
+        response = opener.open(url, timeout=timeout)
+
+    # Read in chunks and give up at the deadline. read1() returns what one read of the socket brings, so a slow
+    #   server can not hold a single read for long
+    chunks = []
+    try:
+        while True:
+
+            if time.monotonic() > t_end:
+                raise IOError("The download of {} was given up at its deadline".format(url))
+
+            if hasattr(response, 'read1'):
+                chunk = response.read1(65536)
+            else:
+                chunk = response.read(65536)
+
+            if not chunk:
+                break
+
+            chunks.append(chunk)
+
+    finally:
+        response.close()
+
+    data = b"".join(chunks)
+    if sys.version_info[0] >= 3:
+        data = data.decode("utf-8")
+
+    return data.splitlines()
+
+
+
+def beatHeartbeat(heartbeat):
+    """ Record the current time in the heartbeat of a monitor.
+
+    Arguments:
+        heartbeat: [multiprocessing.Value] Monotonic time (s) of the last sign of life, None for no heartbeat.
+    """
+
+    if heartbeat is not None:
+        heartbeat.value = int(time.monotonic())
+
+
+def waitWithHeartbeat(exit_flag, heartbeat, duration):
+    """ Wait on the exit flag of a monitor, keeping its heartbeat current during the wait.
+
+    Arguments:
+        exit_flag: [AtomicFlag] Flag which ends the wait when it is set.
+        heartbeat: [multiprocessing.Value] Heartbeat of the monitor, None for no heartbeat.
+        duration: [float] Length of the wait (s).
+
+    Return:
+        [bool] True if the exit flag is set.
+    """
+
+    # Wait in steps no longer than the heartbeat interval, beating before each step
+    remaining = duration
+    while remaining > 0:
+
+        beatHeartbeat(heartbeat)
+
+        step = min(remaining, EVENT_MONITOR_HEARTBEAT_INTERVAL)
+        if exit_flag.wait(step):
+            return True
+
+        remaining -= step
+
+    beatHeartbeat(heartbeat)
+
+    return exit_flag.is_set()
+
+
+def _readProcStat(pid):
+    """ Return the parent PID and the start time of a process from /proc (Linux).
+
+    Arguments:
+        pid: [int or str] PID of the process.
+
+    Return:
+        [tuple] (parent PID, start time in clock ticks since boot), or None if the process can not be read.
+    """
+
+    try:
+        with open(os.path.join('/proc', str(pid), 'stat')) as f:
+            stat = f.read()
+
+        # The command name is in parentheses and can contain spaces. The fields after it start with the state
+        #   (field 3); the parent PID is field 4 and the start time field 22
+        fields = stat.rsplit(')', 1)[1].split()
+        return int(fields[1]), int(fields[19])
+
+    except (OSError, IOError, IndexError, ValueError):
+        return None
+
+
+def descendantProcesses(pid):
+    """ Return all processes descended from a process (Linux, from /proc; none elsewhere).
+
+    Arguments:
+        pid: [int] PID of the process.
+
+    Return:
+        [dict] Start time (clock ticks since boot) of every descendant, keyed by its PID. The start time tells a
+            process from a later one which reuses its PID.
+    """
+
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return {}
+
+    # Map every process to its parent
+    children = {}
+    start_times = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+
+        stat = _readProcStat(name)
+        if stat is None:
+            continue
+
+        ppid, start_time = stat
+        children.setdefault(ppid, []).append(int(name))
+        start_times[int(name)] = start_time
+
+    # Walk down from the process
+    descendants = {}
+    stack = [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            descendants[child] = start_times[child]
+            stack.append(child)
+
+    return descendants
+
+
+def killProcesses(processes):
+    """ SIGKILL processes which still run, skipping any whose PID now belongs to a later process.
+
+    Arguments:
+        processes: [dict] Start time of every process to kill, keyed by its PID (see descendantProcesses()).
+    """
+
+    for pid, start_time in processes.items():
+
+        # Only the same process (same start time) is killed
+        stat = _readProcStat(pid)
+        if (stat is None) or (stat[1] != start_time):
+            continue
+
+        try:
+            os.kill(pid, getattr(signal, 'SIGKILL', 9))
+        except OSError:
+            log.debug("Process {} could not be killed".format(pid))
+
+
 
 class EventContainer(object):
 
@@ -770,6 +1092,38 @@ class EventMonitor(multiprocessing.Process):
         self.check_interval = self.syscon.event_monitor_check_interval
         self.exit = AtomicFlag()
 
+        # Monotonic time (s) of the last sign of life of the monitor process, read by SupervisedEventMonitor to
+        #   restart a monitor which hung. An integer without a lock: a plain shared value can not deadlock
+        self.heartbeat = multiprocessing.Value('l', int(time.monotonic()), lock=False)
+
+        # Keep the working files of the uploads and skip the uploads (set by the -k and -n options of a run from
+        #   the command line)
+        self.keep_files = False
+        self.no_upload = False
+
+        # Upload attempts left in the current check, and the events whose upload failed in it. These events stay
+        #   unprocessed, so the next check tries them again
+        self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
+        self.uploads_deferred = set()
+
+        # Number of successful uploads in the current check
+        self.uploads_done = 0
+
+        # Events whose files a run without uploads (-n) has already assembled, so its later checks do not make
+        #   them again
+        self.previews_done = set()
+
+        # Number of the check in which the upload of each event (keyed by the UUID) was last tried, and the
+        #   number of the current check. A check takes the events which waited longest for an upload attempt
+        #   first, so uploads which keep failing do not use up the attempts of the other events
+        self.upload_tried_at = {}
+        self.check_number = 0
+
+        # Events whose trajectory matched the camera but whose upload was left to a later check, keyed by the UUID,
+        #   with the matching version of the trajectory. A later check uploads them without sampling the
+        #   trajectories again, so the match does not depend on another random draw
+        self.uploads_matched = {}
+
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
@@ -1243,6 +1597,11 @@ class EventMonitor(multiprocessing.Process):
             None
         """
 
+        # A run without uploads (-n) leaves the database as it is, for the station's own monitor
+        if getattr(self, 'no_upload', False):
+            log.info("Run without uploads - event at {} not marked as processed".format(event.dt))
+            return
+
         sql_statement = ""
         sql_statement += "UPDATE event_monitor                 \n"
         sql_statement += "SET                                  \n"
@@ -1383,10 +1742,8 @@ class EventMonitor(multiprocessing.Process):
 
         if not testmode:
             try:
-                if sys.version_info[0] < 3:
-                    web_page = urllib2.urlopen(self.syscon.event_monitor_webpage).read().splitlines()
-                else:
-                    web_page = urllib.request.urlopen(self.syscon.event_monitor_webpage).read().decode("utf-8").splitlines()
+                # Bound the download, a stalled or slow connection must not hang the monitor
+                web_page = downloadWatchlist(self.syscon.event_monitor_webpage)
 
             except:
                 # Return an empty list
@@ -1843,7 +2200,7 @@ class EventMonitor(multiprocessing.Process):
         pts_in_FOV, sta_dist, sta_ang, end_dist, end_ang, fov_RA, fov_DEC = self.trajectoryVisible(rp, event)
         return pts_in_FOV, sta_dist, sta_ang, end_dist, end_ang, fov_RA, fov_DEC
 
-    def doUpload(self, event, evcon, file_list, keep_files=False, no_upload=False, test_mode=False, write_log=False):
+    def doUpload(self, event, evcon, file_list, keep_files=None, no_upload=None, test_mode=False, write_log=False):
 
         """Move all the files to a single directory. Make MP4s, stacks and jpgs
            Archive into a bz2 file and upload, using paramiko. Delete all working folders.
@@ -1852,8 +2209,9 @@ class EventMonitor(multiprocessing.Process):
             event: [event] the event to be uploaded.
             evcon: [path] path to the config file for the event.
             file_list: [list of paths] the files to be uploaded.
-            keep_files: [bool] keep the files after upload.
-            no_upload: [bool] if True do everything apart from uploading.
+            keep_files: [bool] keep the files after upload. None (default) uses the setting of the monitor.
+            no_upload: [bool] if True do everything apart from uploading. None (default) uses the setting of the
+                monitor.
             test_mode: [bool] if True prevents upload.
 
         Return:
@@ -1861,13 +2219,45 @@ class EventMonitor(multiprocessing.Process):
 
         """
 
+        # Use the settings of the monitor unless the caller sets them
+        if keep_files is None:
+            keep_files = getattr(self, 'keep_files', False)
+        if no_upload is None:
+            no_upload = getattr(self, 'no_upload', False)
+
         if self.eventUploaded(event.uuid):
             log.warning("Call to doUpload for already uploaded event {}".format(event.dt))
 
         if self.eventProcessed(event.uuid):
             log.warning("Call to doUpload for already processed event {}".format(event.dt))
 
-        event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitor"))
+        # A run without uploads (-n) leaves the event unprocessed, so the station's own monitor still uploads it,
+        #   and assembles its files only once. The event counts as assembled only once its archive is made, so
+        #   an assembly which fails is tried again at the next check
+        previews_done = None
+        if no_upload and (not test_mode):
+            self.uploads_deferred.add(event.uuid)
+
+            previews_done = getattr(self, 'previews_done', None)
+            if (previews_done is not None) and (event.uuid in previews_done):
+                log.info("Run without uploads - the files of the event at {} were already assembled".format(
+                    event.dt))
+                return False
+
+        # Leave the upload to the next check if this check has used up its upload attempts, before the files
+        #   are assembled
+        if (not no_upload) and (not test_mode) and (self.upload_attempts_left <= 0):
+            log.info("No upload attempts left in this check, the upload of the event at {} is left to the next "
+                     "check".format(event.dt))
+            self.uploads_deferred.add(event.uuid)
+            return False
+
+        # A run without uploads works in its own directory, so the files it keeps are not removed by the uploads
+        #   of the station's monitor
+        if no_upload:
+            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitorNoUpload"))
+        else:
+            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitor"))
         upload_filename = "{}_{}_{}".format(evcon.stationID, event.dt, sanitise(event.suffix))
         # Try and bake the camera network name and group name into the path structure of the archive
         if evcon.network_name is not None and evcon.camera_group_name is not None:
@@ -1909,9 +2299,12 @@ class EventMonitor(multiprocessing.Process):
         if write_log:
             log.info("File pack ({:.0f}MB) assembly started".format(pack_size/1024/1024))
 
-        # Don't upload things which are too large
+        # Don't upload things which are too large. The size won't change, so a run without uploads doesn't try
+        #   to assemble them again
         if pack_size > 1000*1024*1024:
             log.warning("File pack too large")
+            if previews_done is not None:
+                previews_done.add(event.uuid)
             return False
 
         for file in file_list:
@@ -1929,6 +2322,9 @@ class EventMonitor(multiprocessing.Process):
         if write_log:
             log.info("File pack assembled")
 
+        # Show progress before the image products, which take a while on large file packs
+        beatHeartbeat(getattr(self, 'heartbeat', None))
+
         stackFFs(this_event_directory, "jpg", captured_stack=True, print_progress=False)
 
         # convert bins to MP4
@@ -1937,6 +2333,10 @@ class EventMonitor(multiprocessing.Process):
             if file is None:
                 continue
             if file.endswith(".bin") and sys.version_info[0] >= 3 and os.path.basename(file)[0:2] != "FS":
+
+                # Show progress at every video
+                beatHeartbeat(getattr(self, 'heartbeat', None))
+
                 fr_file = os.path.basename(file)
                 ff_file = convertFRNameToFF(fr_file)
 
@@ -1951,6 +2351,9 @@ class EventMonitor(multiprocessing.Process):
                     log.error("this_event_directory {}".format(this_event_directory))
                     log.error("convertFRNameToFF {}".format(ff_file))
                     log.error("fr_file {}".format(fr_file))
+
+        # Show progress before the images of the FF files
+        beatHeartbeat(getattr(self, 'heartbeat', None))
 
         batchFFtoImage(os.path.join(this_event_directory), "jpg", add_timestamp=True,
                         ff_component='maxpixel')
@@ -1978,42 +2381,59 @@ class EventMonitor(multiprocessing.Process):
             if os.path.exists(this_event_directory) and this_event_directory != "":
                 shutil.rmtree(this_event_directory)
 
+        # The files of a run without uploads are now assembled, and are not assembled again in this run
+        if previews_done is not None:
+            previews_done.add(event.uuid)
+
         # Set the upload status to false - every path through the code will set this.
         upload_status = False
 
         if not no_upload and not test_mode:
-            # Loop round for a maximum of 30 tries to carry out the upload
-            # Progressively lengthen the delay time, with some random element
-            # Return the status of the upload
-            # Don't include a delay before uploading
+            # Make the upload attempts left in this check, without a delay before the first one and with a
+            #   longer delay (with some random element) after every failure. A stop ends the delay and the
+            #   attempts
             if write_log:
                 log.info("Upload of {} - first attempt".format(event_monitor_directory))
-            for retry in range(1,30):
-                archives = glob.glob(os.path.join(event_monitor_directory,"*.bz2"))
+            retry = 0
+            while (self.upload_attempts_left > 0) and (not self.exit.is_set()):
+                retry += 1
+                self.upload_attempts_left -= 1
+                self.upload_tried_at[event.uuid] = self.check_number
+                beatHeartbeat(getattr(self, 'heartbeat', None))
+                # Upload only the archive of this event (archives of runs which kept their files stay behind)
+                archives = glob.glob(os.path.join(event_monitor_directory, "{}.tar.bz2".format(upload_filename)))
 
                 # Make the upload
-
-
-
                 upload_status = uploadSFTP(self.syscon.hostname, self.syscon.stationID.lower(),
                                  event_monitor_directory,self.syscon.event_monitor_remote_dir,archives,
                                  rsa_private_key=self.config.rsa_private_key, allow_dir_creation=True, 
-                                 port=self.config.host_port)
+                                 port=self.config.host_port,
+                                 progress_callback=lambda *args: beatHeartbeat(getattr(self, 'heartbeat', None)))
 
 
                 if upload_status:
                     log.info("Upload of {} - attempt no {} was successful".format(event_monitor_directory, retry))
+                    self.uploads_done = getattr(self, 'uploads_done', 0) + 1
                     # set to the fast check rate after an upload,
                     # unless already set to run faster than that, possibly for future event reporting
                     self.check_interval = self.syscon.event_monitor_check_interval_fast if self.check_interval > self.syscon.event_monitor_check_interval_fast else self.check_interval
                     log.info("Now checking at {:.1f} minute intervals".format(self.check_interval))
                     # Exit loop if upload was successful
                     break
-                else:
+
+                elif self.upload_attempts_left > 0:
                     retry_delay = (retry*180*(1 + random.random()))
                     log.error("Upload failed on attempt {}. Retry after {:.1f} seconds.".format(retry, retry_delay))
-                    time.sleep(retry_delay)
+                    waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), retry_delay)
                     log.info("Retrying upload of {}. This is retry {}".format(event_monitor_directory, retry))
+
+                else:
+                    log.error("Upload failed on attempt {}. No upload attempts left in this check".format(retry))
+
+            # A failed upload is tried again at the next check, the event stays unprocessed until then
+            if not upload_status:
+                log.info("The upload of the event at {} is left to the next check".format(event.dt))
+                self.uploads_deferred.add(event.uuid)
         else:
             upload_status = False
 
@@ -2145,11 +2565,25 @@ class EventMonitor(multiprocessing.Process):
 
         # Look for the station code in the stations_required string
         if observed_event.stations_required.find(ev_con.stationID) != -1:
-            if self.doUpload(observed_event, ev_con, file_list, test_mode):
+            if self.doUpload(observed_event, ev_con, file_list, test_mode=test_mode):
                 log.info("In Stations_Required - marking {} as processed".format(observed_event.dt))
                 self.markEventAsProcessed(observed_event)
                 if len(file_list) > 0:
                     self.markEventAsUploaded(observed_event, file_list)
+            else:
+                log.error(
+                    "Upload failed for event at {}. Event retained in database for retry.".format(observed_event.dt))
+            return future_events, in_future
+
+        # A trajectory which matched at an earlier check is uploaded again without sampling the trajectories
+        uploads_matched = getattr(self, 'uploads_matched', {})
+        if observed_event.uuid in uploads_matched:
+            if self.doUpload(uploads_matched[observed_event.uuid], ev_con, file_list, test_mode=test_mode):
+                log.info("Matched at an earlier check - marking {} as processed".format(observed_event.dt))
+                self.markEventAsProcessed(observed_event)
+                if len(file_list) > 0:
+                    self.markEventAsUploaded(observed_event, file_list)
+                del uploads_matched[observed_event.uuid]
             else:
                 log.error(
                     "Upload failed for event at {}. Event retained in database for retry.".format(observed_event.dt))
@@ -2210,7 +2644,7 @@ class EventMonitor(multiprocessing.Process):
                 count, event.start_distance, event.start_angle, event.end_distance, event.end_angle, event.fovra, event.fovdec = self.trajectoryThroughFOV(
                     event)
                 # If doUpload returned True mark the event as processed and uploaded
-                if self.doUpload(event, ev_con, file_list, test_mode):
+                if self.doUpload(event, ev_con, file_list, test_mode=test_mode):
                     log.info("Inside close radius - marking {} as processed".format(observed_event.dt))
                     self.markEventAsProcessed(observed_event)
                     if len(file_list) > 0:
@@ -2218,6 +2652,11 @@ class EventMonitor(multiprocessing.Process):
                     break  # Do no more work on any version of this trajectory - break exits loop
                 else:
                     log.error("Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
+
+                    # The next check uploads this version of the trajectory again, no other version is needed
+                    if observed_event.uuid in self.uploads_deferred:
+                        self.uploads_matched[observed_event.uuid] = event
+                        break
 
             # If trajectory inside the farradius, then check if the trajectory went through the FoV
             # The returned count is the number of 100th parts of the trajectory observed through the FoV
@@ -2242,6 +2681,12 @@ class EventMonitor(multiprocessing.Process):
                     else:
                         log.error(
                             "Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
+
+                        # The next check uploads the event again, no other version of the trajectory is needed
+                        if observed_event.uuid in self.uploads_deferred:
+                            self.uploads_matched[observed_event.uuid] = observed_event
+                            break
+
                     if test_mode:
                         rp = Platepar()
                         rp.read(self.getPlateparFilePath(event))
@@ -2282,6 +2727,14 @@ class EventMonitor(multiprocessing.Process):
         future_events, in_future = self.handleFutureEvents(e, future_events)
         e.dt = jd2RMSStyle(e.jd_start)
         if in_future:
+            return future_events, in_future
+
+        # Leave the event to the next check if this check has used up its upload attempts, before its products are
+        #   made
+        if (not test_mode) and (not getattr(self, 'no_upload', False)) and (self.upload_attempts_left <= 0):
+            log.info("No upload attempts left in this check, the event between JD {} and {} is left to the next "
+                     "check".format(e.jd_start, e.jd_end))
+            self.uploads_deferred.add(e.uuid)
             return future_events, in_future
 
         log.info("Starting work on a RaDec specified event")
@@ -2418,21 +2871,49 @@ class EventMonitor(multiprocessing.Process):
 
         unprocessed = self.getUnprocessedEventsfromDB(reprocess=False)
 
+        # Every check gets a fresh budget of upload attempts
+        self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
+        self.uploads_deferred = set()
+        self.uploads_done = 0
+
+        # Forget the upload attempts and the matches of events which are no longer waiting (processed or purged)
+        unprocessed_uuids = set(ev.uuid for ev in unprocessed)
+        self.upload_tried_at = {uuid: n for uuid, n in getattr(self, 'upload_tried_at', {}).items()
+                                if uuid in unprocessed_uuids}
+        self.uploads_matched = {uuid: ev for uuid, ev in getattr(self, 'uploads_matched', {}).items()
+                                if uuid in unprocessed_uuids}
+
+        # Events never tried go first, then those whose last upload attempt is oldest (stable sort), so every
+        #   waiting event gets its turn
+        self.check_number = getattr(self, 'check_number', 0) + 1
+        unprocessed = sorted(unprocessed, key=lambda ev: self.upload_tried_at.get(ev.uuid, -1))
+
         future_events = 0
         for observed_event in unprocessed:
 
+            # Show progress at every event
+            beatHeartbeat(getattr(self, 'heartbeat', None))
+
             check_time_start = RmsDateTime.utcnow()
 
-            if observed_event.lat != 0 and observed_event.lon !=0:
-                log.info("Working on a lat, lon style event")
-                future_events, in_future = self.processLatLonEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
-                if in_future:
-                    continue
-            elif observed_event.jd_start != 0 and observed_event.jd_end !=0:
-                if observed_event.ra != 0 and observed_event.dec !=0:
-                    future_events, in_future = self.processRaDecEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
+            # A failure in one event is logged and the event stays unprocessed for the next check, so it does not
+            #   hold up the other events
+            try:
+                if observed_event.lat != 0 and observed_event.lon !=0:
+                    log.info("Working on a lat, lon style event")
+                    future_events, in_future = self.processLatLonEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
                     if in_future:
                         continue
+                elif observed_event.jd_start != 0 and observed_event.jd_end !=0:
+                    if observed_event.ra != 0 and observed_event.dec !=0:
+                        future_events, in_future = self.processRaDecEvent(observed_event, future_events, ev_con, check_time_start, test_mode)
+                        if in_future:
+                            continue
+
+            except Exception:
+                log.exception("The check of the event at {} failed, it is tried again at the next check".format(
+                    observed_event.dt))
+                continue
 
             # End of the processing loop for this event
             if self.eventProcessed(observed_event.uuid):
@@ -2440,6 +2921,11 @@ class EventMonitor(multiprocessing.Process):
                 check_time_end = RmsDateTime.utcnow()
                 check_time_seconds = (check_time_end - check_time_start).total_seconds()
                 log.info("Check of trajectories time elapsed {:.2f} seconds".format(check_time_seconds))
+
+            # An event whose upload failed stays unprocessed, so the next check tries it again
+            elif observed_event.uuid in self.uploads_deferred:
+                log.info("Reached end of checks - the upload of {} is tried again at the next check".format(
+                    observed_event.dt))
 
             else:
                 check_time_end = RmsDateTime.utcnow()
@@ -2578,50 +3064,402 @@ class EventMonitor(multiprocessing.Process):
         #   so a stop requested during the delay ends it at once
 
 
-        self.exit.wait(60)
+        waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), 60)
         last_check_start_time = RmsDateTime.utcnow()
         while not self.exit.is_set():
-            check_start_time = RmsDateTime.utcnow()
-            next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
-            next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
-            self.checkDBExists()
-            self.getEventsAndCheck(last_check_start_time,next_check_start_time)
-            last_check_start_time = check_start_time
 
-            start_time, duration = captureDuration(self.syscon.latitude,
-                                                   self.syscon.longitude,
-                                                   self.syscon.elevation,
-                                                   continuous_capture=self.syscon.continuous_capture)
+            # Show that the loop is alive at every check
+            beatHeartbeat(getattr(self, 'heartbeat', None))
 
-            if not isinstance(start_time, bool):
-
-                time_left_before_start = (start_time - RmsDateTime.utcnow())
-                time_left_before_start = time_left_before_start - datetime.timedelta(microseconds=time_left_before_start.microseconds)
-                time_left_before_start_minutes = time_left_before_start.total_seconds()/60
+            # A failed check is logged and the next one runs as scheduled, so one error never ends the monitor
+            try:
+                check_start_time = RmsDateTime.utcnow()
                 next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
                 next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
-                log.info('Next EventMonitor run     : {} UTC; {:05.1f} minutes from now'.format(next_check_start_time_str,
-                                                                                         self.check_interval))
-                if time_left_before_start_minutes < 120:
-                    log.info('Next night capture start  : {} UTC; {:05.1f} minutes from now'.format(str(start_time.strftime('%H:%M:%S')),
-                                                                                             time_left_before_start_minutes))
+                self.checkDBExists()
+                self.getEventsAndCheck(last_check_start_time,next_check_start_time)
+                last_check_start_time = check_start_time
+
+                start_time, duration = captureDuration(self.syscon.latitude,
+                                                       self.syscon.longitude,
+                                                       self.syscon.elevation,
+                                                       continuous_capture=self.syscon.continuous_capture)
+
+                if not isinstance(start_time, bool):
+
+                    time_left_before_start = (start_time - RmsDateTime.utcnow())
+                    time_left_before_start = time_left_before_start - datetime.timedelta(microseconds=time_left_before_start.microseconds)
+                    time_left_before_start_minutes = time_left_before_start.total_seconds()/60
+                    next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
+                    next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
+                    log.info('Next EventMonitor run     : {} UTC; {:05.1f} minutes from now'.format(next_check_start_time_str,
+                                                                                             self.check_interval))
+                    if time_left_before_start_minutes < 120:
+                        log.info('Next night capture start  : {} UTC; {:05.1f} minutes from now'.format(str(start_time.strftime('%H:%M:%S')),
+                                                                                                 time_left_before_start_minutes))
+                    else:
+                        log.info('Next night capture start  : {} UTC'.format(str(start_time.strftime('%H:%M:%S'))))
                 else:
-                    log.info('Next night capture start  : {} UTC'.format(str(start_time.strftime('%H:%M:%S'))))
-            else:
-                next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
-                next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
-                log.info('Next EventMonitor run         : {} UTC {:05.1f} minutes from now'.format(next_check_start_time_str,
-                                                                                           self.check_interval))
-                end_time = RmsDateTime.utcnow() + datetime.timedelta(seconds=duration)
-                time_left_before_end_minutes = duration / 60
-                if time_left_before_end_minutes < 120:
-                    log.info('Night capture end         : {} UTC; {:05.1f} minutes from now'.format(str(end_time.strftime('%H:%M:%S')),
-                                                                                             time_left_before_end_minutes))
-            # Wait for the next check
-            self.exit.wait(60*self.check_interval)
+                    next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
+                    next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
+                    log.info('Next EventMonitor run         : {} UTC {:05.1f} minutes from now'.format(next_check_start_time_str,
+                                                                                               self.check_interval))
+                    end_time = RmsDateTime.utcnow() + datetime.timedelta(seconds=duration)
+                    time_left_before_end_minutes = duration / 60
+                    if time_left_before_end_minutes < 120:
+                        log.info('Night capture end         : {} UTC; {:05.1f} minutes from now'.format(str(end_time.strftime('%H:%M:%S')),
+                                                                                                 time_left_before_end_minutes))
+
+            except Exception:
+                log.exception("EventMonitor check failed, trying again in {:.1f} minutes".format(
+                    self.check_interval))
+
+            # Wait for the next check, keeping the heartbeat current
+            waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), 60*self.check_interval)
             # Increase the check interval
             if self.check_interval < self.syscon.event_monitor_check_interval:
                 self.check_interval = self.check_interval*1.1
+
+
+
+class SupervisedEventMonitor(object):
+    """ An event monitor whose process is started again if it dies (killed by the OOM killer, a crash) or hangs
+        (its heartbeat stops), so the event checks do not stop until RMS is restarted. A monitor which keeps
+        dying (more than max_restarts times within restart_window) is not restarted again and an error is
+        logged. A hung monitor is restarted at most once per stale_after, so its restarts stay rare.
+
+    It is used like EventMonitor: start(), stop() and is_alive(). All other attributes are those of the event
+    monitor which currently runs. A stop() is never taken for a death.
+    """
+
+    def __init__(self, config, max_restarts=EVENT_MONITOR_RESTART_MAX, restart_window=EVENT_MONITOR_RESTART_WINDOW,
+            backoff=EVENT_MONITOR_RESTART_BACKOFF, check_interval=EVENT_MONITOR_WATCHDOG_INTERVAL,
+            stale_after=None, monitor_class=None):
+        """
+        Arguments:
+            config: [Config] Configuration.
+
+        Keyword arguments:
+            max_restarts: [int] Most restarts within restart_window. EVENT_MONITOR_RESTART_MAX by default.
+            restart_window: [float] Length of the rolling window of the restart count (s).
+                EVENT_MONITOR_RESTART_WINDOW by default.
+            backoff: [float] Wait before the first restart in the window (s), doubled with every further
+                restart in the window. EVENT_MONITOR_RESTART_BACKOFF by default.
+            check_interval: [float] Time between the checks of the monitor process (s).
+                EVENT_MONITOR_WATCHDOG_INTERVAL by default.
+            stale_after: [float] Age of the heartbeat (s) after which the monitor is taken for hung. None
+                (default) for twice the check interval of the config plus EVENT_MONITOR_STALE_MARGIN.
+            monitor_class: [class] Class of the monitor process, EventMonitor if None (default).
+        """
+
+        # Restarts run in the watchdog thread, maybe while other code has changed the working directory (e.g.
+        #   making an archive on old Python versions), so the directories of the monitor are made absolute here,
+        #   once
+        config = copy.copy(config)
+        for name in ('data_dir', 'config_file_path'):
+            path = getattr(config, name, None)
+            if isinstance(path, str):
+                setattr(config, name, os.path.abspath(os.path.expanduser(path)))
+
+        self.config = config
+        self.max_restarts = max_restarts
+        self.restart_window = restart_window
+        self.backoff = backoff
+        self.check_interval = check_interval
+        self.monitor_class = EventMonitor if (monitor_class is None) else monitor_class
+
+        if stale_after is None:
+            stale_after = 2*60*config.event_monitor_check_interval + EVENT_MONITOR_STALE_MARGIN
+        self.stale_after = stale_after
+
+        # The event monitor which does the checks, replaced by a new one when its process dies or hangs
+        self.monitor = self.monitor_class(config)
+
+        # Times of the restarts (monotonic, s), to count the restarts within the rolling window
+        self.restart_times = []
+
+        # Set when the restarts were given up after too many deaths
+        self.gave_up = False
+
+        # Serialises the swap of the monitor with stop(), so the monitor which is stopped is the one running
+        self._lock = threading.Lock()
+
+        # Hands the stop of a monitor started during stop() to exactly one thread: set by a stop() which did not
+        #   wait for the restart (the restart then stops its new monitor), both under the hand-over lock
+        self._handover_lock = threading.Lock()
+        self._stop_left_restart = False
+
+        # Set when stop() begins (no restarts from then on) and when the monitor has stopped (the watchdog
+        #   thread ends)
+        self._stopping = threading.Event()
+        self._stopped = threading.Event()
+
+        self._started = False
+        self._watchdog = None
+
+        # PID of a monitor process which could not be ended (uninterruptible I/O). No new monitor is started while
+        #   it lives, so two monitors never work on the same database
+        self._unended_pid = None
+
+        # Processes started by the monitor (e.g. a video conversion), noted at every check while it lives, so
+        #   they can be ended also after it died (they are no longer its children then)
+        self._descendants = {}
+
+
+    def __getattr__(self, name):
+        """ Return the attributes which are not set here from the running event monitor. """
+
+        # The monitor itself is looked up here only before __init__ has set it
+        if name == 'monitor':
+            raise AttributeError(name)
+
+        return getattr(self.monitor, name)
+
+
+    def start(self):
+        """ Start the event monitor and the watchdog thread which restarts it if it dies or hangs. """
+
+        self.monitor.start()
+
+        # A monitor which failed its function test was not started, so there is nothing to watch
+        if self.monitor.pid is None:
+            return
+
+        self._started = True
+
+        self._watchdog = threading.Thread(target=self._watch, name='rms-eventmonitor-watchdog')
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+
+    def is_alive(self):
+        """ True from start() until stop(), also while a dead or hung monitor waits for its restart or after
+            the restarts were given up, so the callers always call stop(), which ends the monitor process.
+        """
+
+        return self._started and (not self._stopping.is_set())
+
+
+    def stop(self):
+        """ Stop the event monitor. It is not restarted after this. """
+
+        # Stop the restarts first, so the monitor stopped below is not taken for dead and restarted
+        self._stopping.set()
+
+        # Wait for a restart in progress (bounded), so the monitor which it starts is the one which is stopped
+        acquired = self._lock.acquire(timeout=EVENT_MONITOR_RESTART_LOCK_TIMEOUT)
+        if not acquired:
+            log.warning("The event monitor restart did not finish within {:.0f} s, stopping without waiting "
+                "for it".format(EVENT_MONITOR_RESTART_LOCK_TIMEOUT))
+
+        # Take the running monitor. A restart still in progress stops the monitor it starts itself
+        with self._handover_lock:
+            if not acquired:
+                self._stop_left_restart = True
+            monitor = self.monitor
+
+        if acquired:
+            self._lock.release()
+
+        try:
+            if monitor.pid is not None:
+                monitor.stop()
+
+            # End the processes the monitor started which outlived it (e.g. a conversion left by a monitor which
+            #   died and whose restart this stop cancelled)
+            killProcesses(self._descendants)
+            self._descendants = {}
+
+        finally:
+
+            # End the watchdog thread only after the monitor has stopped (see _watch())
+            self._stopped.set()
+            if self._watchdog is not None:
+                self._watchdog.join(10)
+
+
+    def heartbeatAge(self):
+        """ Return the time since the last heartbeat of the running monitor (s). """
+
+        return time.monotonic() - self.monitor.heartbeat.value
+
+
+    def _watch(self):
+        """ Watchdog thread: check the monitor process and restart it if it died or hung. """
+
+        # The thread runs until the monitor has stopped, not only until stop() begins: under 'fork' the death
+        #   signal of a monitor started by this thread fires when this thread ends (see setParentDeathSignal),
+        #   which would kill it in the middle of its stop
+        while not self._stopped.wait(self.check_interval):
+
+            # No restarts once the stop has begun
+            if self._stopping.is_set():
+                continue
+
+            # A failed check or restart is logged and tried again at the next check (the restarts stay capped)
+            try:
+                self._checkMonitor()
+            except Exception:
+                log.warning("The check of the event monitor failed", exc_info=True)
+
+
+    def _checkMonitor(self):
+        """ Restart the monitor if its process died or its heartbeat is stale, unless it was restarted too
+            often.
+        """
+
+        monitor = self.monitor
+        if self.gave_up:
+            return
+
+        # A process which could not be ended is killed again (quietly) until it is gone, then restarted
+        if (self._unended_pid is not None) and (monitor.pid == self._unended_pid):
+            if monitor.is_alive():
+                monitor.kill()
+                return
+
+            self._unended_pid = None
+
+        # A live monitor with a recent heartbeat is working. Note the processes it started
+        alive = monitor.is_alive()
+        heartbeat_age = self.heartbeatAge()
+        if alive and (heartbeat_age < self.stale_after):
+            self._descendants = descendantProcesses(monitor.pid)
+            return
+
+        if alive:
+            log.error("The event monitor has shown no sign of life for {:.0f} min (limit {:.0f} min), it is "
+                "taken for hung".format(heartbeat_age/60, self.stale_after/60))
+        else:
+            log.error("The event monitor process died (exit code {}).".format(monitor.exitcode))
+
+        # Count the restarts within the rolling window
+        now = time.monotonic()
+        self.restart_times = [t for t in self.restart_times if (now - t) < self.restart_window]
+
+        # Give up after too many restarts, leaving the monitor as it is. The processes a dead monitor started are
+        #   still ended
+        if len(self.restart_times) >= self.max_restarts:
+            self.gave_up = True
+            if not alive:
+                killProcesses(self._descendants)
+                self._descendants = {}
+            log.error("The event monitor was restarted {:d} times within {:.0f} min, it is not restarted again. "
+                "No events are checked until RMS is restarted.".format(len(self.restart_times),
+                    self.restart_window/60))
+            return
+
+        # Wait before the restart, longer after every restart in the window (a stop ends the wait)
+        delay = self.backoff*2**len(self.restart_times)
+        log.info("Restarting the event monitor in {:.0f} s (restart {:d} of at most {:d} within {:.0f} "
+            "min)...".format(delay, len(self.restart_times) + 1, self.max_restarts, self.restart_window/60))
+        if self._stopping.wait(delay):
+            return
+
+        # A monitor which recovered during the wait (e.g. a slow file operation which finished) is left alone
+        if monitor.is_alive() and (self.heartbeatAge() < self.stale_after):
+            log.info("The event monitor recovered, it is not restarted")
+            return
+
+        # Restart under the lock, so a stop meanwhile waits and then stops the new monitor
+        with self._lock:
+            if self._stopping.is_set():
+                return
+
+            # The new monitor starts only once the old process is gone
+            if not self._endMonitor(monitor):
+                self._unended_pid = monitor.pid
+                log.warning("The event monitor process (PID {}) could not be ended, the new monitor is started "
+                    "once it is gone".format(monitor.pid))
+                return
+
+            # The restart counts even if it fails, so a restart which keeps failing is capped too
+            self.restart_times.append(time.monotonic())
+            new = self._startMonitor()
+
+            # Hand the new monitor over. If a stop() did not wait for this restart, it stopped the old monitor and
+            #   this thread stops the new one
+            with self._handover_lock:
+                self.monitor = new
+                stop_new = self._stop_left_restart
+
+        # A monitor which failed its function test was not started, so there is nothing to watch any more
+        if self.monitor.pid is None:
+            self.gave_up = True
+            log.error("The restarted event monitor did not start, it is not restarted again. No events are "
+                "checked until RMS is restarted.")
+            return
+
+        log.info("The event monitor was restarted (PID {}).".format(self.monitor.pid))
+
+        if stop_new:
+            new.stop()
+
+
+    def _endMonitor(self, old):
+        """ End a dead or hung monitor process and the processes it started.
+
+        Arguments:
+            old: [EventMonitor] The monitor whose process died or hung.
+
+        Return:
+            [bool] True if the process is gone, False if it could not be ended.
+        """
+
+        # The processes started by the monitor (e.g. a video conversion) would outlive it, so they are killed
+        #   first: those noted at the last check, and those it has now (still its children while it lives)
+        descendants = dict(self._descendants)
+        if old.is_alive():
+            descendants.update(descendantProcesses(old.pid))
+        killProcesses(descendants)
+        self._descendants = {}
+
+        # End the old process: ask it to exit, then terminate it, then kill it. Its database work is lost, the
+        #   events it did not finish stay unprocessed in the database and the new monitor checks them again
+        old.exit.set()
+        if old.is_alive():
+            old.terminate()
+            old.join(10)
+        if old.is_alive():
+            old.kill()
+            old.join(5)
+        if old.is_alive():
+            return False
+
+        # Close the database connection of the old monitor in this process (opened by another thread, so the
+        #   close can fail; the process does not use it)
+        try:
+            if getattr(old, 'db_conn', None) is not None:
+                old.db_conn.close()
+        except Exception:
+            log.debug("The database connection of the old event monitor could not be closed", exc_info=True)
+
+        return True
+
+
+    def _startMonitor(self):
+        """ Start a new monitor.
+
+        Return:
+            [EventMonitor] The new monitor, started (not started if it failed its function test).
+        """
+
+        new = self.monitor_class(self.config)
+
+        # The new monitor's database connection in this process was opened by this thread, which stop() does not
+        #   run in. The monitor process opens its own connection, so this one is closed here
+        for name in ('db_conn', 'conn'):
+            conn = getattr(new, name, None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    log.debug("A database connection of the new event monitor could not be closed", exc_info=True)
+                setattr(new, name, None)
+
+        new.start()
+
+        return new
 
 
 def dictToThumbnails(config, observations_dict, event, file_path=None):
@@ -5041,10 +5879,8 @@ if __name__ == "__main__":
         # Add a random string after the URL to defeat caching
 
 
-        if sys.version_info[0] < 3:
-            web_page = urllib2.urlopen(syscon.event_monitor_webpage).read().splitlines()
-        else:
-            web_page = urllib.request.urlopen(syscon.event_monitor_webpage).read().decode("utf-8").splitlines()
+        # Bound the download, a stalled or slow connection must not hang the check
+        web_page = downloadWatchlist(syscon.event_monitor_webpage)
 
 
     except:
@@ -5057,11 +5893,22 @@ if __name__ == "__main__":
 
     em = EventMonitor(syscon)
 
-
+    # Keep the working files and skip the uploads if asked
+    em.keep_files = cml_args.keepfiles
+    em.no_upload = cml_args.noupload
 
     if cml_args.one_shot:
 
         em.getEventsAndCheck()
+
+        # The upload attempts of one check are capped, so a single run checks again while events wait for their
+        #   upload and the last check uploaded something or left an event untried (untried events go first). Every
+        #   check uploads an event or tries a new one, so the run ends; the count of checks is bounded too
+        for _ in range(1000):
+            untried = [uuid for uuid in em.uploads_deferred if uuid not in em.upload_tried_at]
+            if em.no_upload or (not em.uploads_deferred) or ((em.uploads_done == 0) and (not untried)):
+                break
+            em.checkEvents(em.config)
 
     else:
 

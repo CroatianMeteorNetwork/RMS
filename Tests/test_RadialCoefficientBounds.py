@@ -17,8 +17,10 @@ import pytest
 CHILD = r'''
 import ctypes, itertools, mmap
 import numpy as np
-from RMS.Astrometry import CyFunctions as cy
+
+# Platepar first: it installs pyximport, which builds CyFunctions where it is not built in place
 from RMS.Formats.Platepar import Platepar
+from RMS.Astrometry import CyFunctions as cy
 
 page = mmap.PAGESIZE
 libc = ctypes.CDLL(None)
