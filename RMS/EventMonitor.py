@@ -3169,6 +3169,11 @@ class SupervisedEventMonitor(object):
         # Serialises the swap of the monitor with stop(), so the monitor which is stopped is the one running
         self._lock = threading.Lock()
 
+        # Hands the stop of a monitor started during stop() to exactly one thread: set by a stop() which did not
+        #   wait for the restart (the restart then stops its new monitor), both under the hand-over lock
+        self._handover_lock = threading.Lock()
+        self._stop_left_restart = False
+
         # Set when stop() begins (no restarts from then on) and when the monitor has stopped (the watchdog
         #   thread ends)
         self._stopping = threading.Event()
@@ -3231,7 +3236,13 @@ class SupervisedEventMonitor(object):
         if not acquired:
             log.warning("The event monitor restart did not finish within {:.0f} s, stopping without waiting "
                 "for it".format(EVENT_MONITOR_RESTART_LOCK_TIMEOUT))
-        monitor = self.monitor
+
+        # Take the running monitor. A restart still in progress stops the monitor it starts itself
+        with self._handover_lock:
+            if not acquired:
+                self._stop_left_restart = True
+            monitor = self.monitor
+
         if acquired:
             self._lock.release()
 
@@ -3340,7 +3351,13 @@ class SupervisedEventMonitor(object):
 
             # The restart counts even if it fails, so a restart which keeps failing is capped too
             self.restart_times.append(time.monotonic())
-            self.monitor = self._startMonitor()
+            new = self._startMonitor()
+
+            # Hand the new monitor over. If a stop() did not wait for this restart, it stopped the old monitor and
+            #   this thread stops the new one
+            with self._handover_lock:
+                self.monitor = new
+                stop_new = self._stop_left_restart
 
         # A monitor which failed its function test was not started, so there is nothing to watch any more
         if self.monitor.pid is None:
@@ -3351,10 +3368,8 @@ class SupervisedEventMonitor(object):
 
         log.info("The event monitor was restarted (PID {}).".format(self.monitor.pid))
 
-        # A stop which did not wait for this restart to finish stopped the old monitor, so the new one is stopped
-        #   here
-        if self._stopping.is_set():
-            self.monitor.stop()
+        if stop_new:
+            new.stop()
 
 
     def _endMonitor(self, old):

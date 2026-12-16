@@ -178,6 +178,27 @@ class _ChildMonitorStandIn(_MonitorStandIn):
 
 
 
+class _SlowStartMonitorStandIn(_MonitorStandIn):
+    """ Stand-in for a monitor whose restart takes a while (e.g. opening the database), which counts its stops
+        (in the parent process, where they are called). The first monitor starts at once.
+    """
+
+    started = 0
+
+    def start(self):
+        _SlowStartMonitorStandIn.started += 1
+        self.stops = 0
+        if _SlowStartMonitorStandIn.started > 1:
+            time.sleep(1.0)
+        super(_SlowStartMonitorStandIn, self).start()
+
+
+    def stop(self):
+        self.stops += 1
+        super(_SlowStartMonitorStandIn, self).stop()
+
+
+
 def processGone(pid):
     """ True if the process does not exist or is a zombie. """
 
@@ -530,6 +551,38 @@ def testStopIsNotADeath(em):
         assert sup.monitor is dead_monitor
         assert len(sup.restart_times) == 0
         assert not sup._watchdog.is_alive()
+
+    finally:
+        stopSupervisor(sup)
+
+
+@pytest.mark.parametrize('lock_timeout', [60.0, 0.2])
+def testStopDuringRestartStopsNewMonitorOnce(em, monkeypatch, start_method, lock_timeout):
+    """ A stop which comes while a restart starts the new monitor stops that monitor exactly once: by stop()
+        if it waited for the restart, by the restart if stop() did not wait for it.
+    """
+
+    monkeypatch.setattr(em, 'EVENT_MONITOR_RESTART_LOCK_TIMEOUT', lock_timeout)
+    _SlowStartMonitorStandIn.started = 0
+
+    sup = makeSupervisor(em, monitor_class=_SlowStartMonitorStandIn, backoff=0.0)
+    sup.start()
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+        old_monitor = sup.monitor
+
+        # Kill the monitor and stop while the new one is being started
+        killMonitor(sup)
+        assert waitFor(lambda: _SlowStartMonitorStandIn.started == 2)
+        sup.stop()
+
+        assert waitFor(lambda: sup.monitor is not old_monitor)
+        new_monitor = sup.monitor
+        assert waitFor(lambda: not new_monitor.is_alive())
+        time.sleep(10*TEST_CHECK_INTERVAL_S)
+        assert new_monitor.stops == 1
+        assert new_monitor.exitcode == 0
 
     finally:
         stopSupervisor(sup)
