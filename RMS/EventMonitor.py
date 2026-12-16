@@ -27,6 +27,7 @@ import dateutil
 import glob
 import sqlite3
 import multiprocessing
+import threading
 import copy
 import uuid
 import random
@@ -171,7 +172,42 @@ def downloadWatchlist(url, timeout=None, deadline=None):
     if deadline is None:
         deadline = EVENT_MONITOR_DOWNLOAD_DEADLINE
 
-    t_end = time.monotonic() + deadline
+    # Download in a thread which the caller leaves behind at the deadline, as urlopen() reads the response
+    #   headers before it returns and a server which sends them slowly is not caught by the read timeout. The
+    #   thread ends on its own at the next read timeout or at the deadline check of its reads
+    result = {}
+
+    def download():
+        try:
+            result['lines'] = _downloadWatchlistBody(url, timeout, time.monotonic() + deadline)
+        except Exception as e:
+            result['error'] = e
+
+    worker = threading.Thread(target=download, name='rms-watchlist-download')
+    worker.daemon = True
+    worker.start()
+    worker.join(deadline)
+
+    if worker.is_alive():
+        raise IOError("The download of {} took longer than {:.0f} s".format(url, deadline))
+
+    if 'error' in result:
+        raise result['error']
+
+    return result['lines']
+
+
+def _downloadWatchlistBody(url, timeout, t_end):
+    """ Open the watchlist and read it, giving up at the given time (see downloadWatchlist()).
+
+    Arguments:
+        url: [str] Address of the watchlist.
+        timeout: [float] Longest wait for the connection and for every read (s).
+        t_end: [float] Monotonic time (s) at which the download is given up.
+
+    Return:
+        [list of str] Lines of the watchlist.
+    """
 
     if sys.version_info[0] < 3:
         response = urllib2.urlopen(url, timeout=timeout)
@@ -185,7 +221,7 @@ def downloadWatchlist(url, timeout=None, deadline=None):
         while True:
 
             if time.monotonic() > t_end:
-                raise IOError("The download of {} took longer than {:.0f} s".format(url, deadline))
+                raise IOError("The download of {} was given up at its deadline".format(url))
 
             if hasattr(response, 'read1'):
                 chunk = response.read1(65536)
@@ -848,9 +884,11 @@ class EventMonitor(multiprocessing.Process):
         self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
         self.uploads_deferred = set()
 
-        # Events whose upload was tried and failed in the last check. The next check takes them last, so one
-        #   upload which keeps failing does not use up the attempts of the other events
-        self.uploads_failed = set()
+        # Number of the check in which the upload of each event (keyed by the UUID) was last tried, and the
+        #   number of the current check. A check takes the events which waited longest for an upload attempt
+        #   first, so uploads which keep failing do not use up the attempts of the other events
+        self.upload_tried_at = {}
+        self.check_number = 0
 
         # Events whose trajectory matched the camera but whose upload was left to a later check, keyed by the UUID,
         #   with the matching version of the trajectory. A later check uploads them without sampling the
@@ -1329,6 +1367,11 @@ class EventMonitor(multiprocessing.Process):
         Return:
             None
         """
+
+        # A run without uploads (-n) leaves the database as it is, for the station's own monitor
+        if getattr(self, 'no_upload', False):
+            log.info("Run without uploads - event at {} not marked as processed".format(event.dt))
+            return
 
         sql_statement = ""
         sql_statement += "UPDATE event_monitor                 \n"
@@ -2100,6 +2143,7 @@ class EventMonitor(multiprocessing.Process):
             while (self.upload_attempts_left > 0) and (not self.exit.is_set()):
                 retry += 1
                 self.upload_attempts_left -= 1
+                self.upload_tried_at[event.uuid] = self.check_number
                 # Upload only the archive of this event (archives of runs which kept their files stay behind)
                 archives = glob.glob(os.path.join(event_monitor_directory, "{}.tar.bz2".format(upload_filename)))
 
@@ -2132,7 +2176,6 @@ class EventMonitor(multiprocessing.Process):
             if not upload_status:
                 log.info("The upload of the event at {} is left to the next check".format(event.dt))
                 self.uploads_deferred.add(event.uuid)
-                self.uploads_failed.add(event.uuid)
         else:
             upload_status = False
 
@@ -2566,15 +2609,17 @@ class EventMonitor(multiprocessing.Process):
         self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
         self.uploads_deferred = set()
 
-        # Events whose upload failed in the last check go last (stable sort), so the others get the attempts first
-        failed_before = getattr(self, 'uploads_failed', set())
-        self.uploads_failed = set()
-        unprocessed = sorted(unprocessed, key=lambda ev: ev.uuid in failed_before)
-
-        # Forget the matches of events which are no longer waiting (processed or purged)
+        # Forget the upload attempts and the matches of events which are no longer waiting (processed or purged)
         unprocessed_uuids = set(ev.uuid for ev in unprocessed)
+        self.upload_tried_at = {uuid: n for uuid, n in getattr(self, 'upload_tried_at', {}).items()
+                                if uuid in unprocessed_uuids}
         self.uploads_matched = {uuid: ev for uuid, ev in getattr(self, 'uploads_matched', {}).items()
                                 if uuid in unprocessed_uuids}
+
+        # Events never tried go first, then those whose last upload attempt is oldest (stable sort), so every
+        #   waiting event gets its turn
+        self.check_number = getattr(self, 'check_number', 0) + 1
+        unprocessed = sorted(unprocessed, key=lambda ev: self.upload_tried_at.get(ev.uuid, -1))
 
         future_events = 0
         for observed_event in unprocessed:

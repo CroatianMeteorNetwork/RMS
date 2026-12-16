@@ -83,9 +83,11 @@ def testWatchlistDownloadEndsOnSilentServer(em, monkeypatch):
 
 
 
-def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch):
-    """ A watchlist server which keeps sending a byte before every read timeout ends the download at the
-        deadline of the whole download, instead of holding the check for as long as it keeps sending.
+@pytest.mark.parametrize('slow_part', ['body', 'headers'])
+def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch, slow_part):
+    """ A watchlist server which keeps sending a byte before every read timeout (of the body or of the response
+        headers) ends the download at the deadline of the whole download, instead of holding the check for as
+        long as it keeps sending.
     """
 
     monkeypatch.setattr(em, 'EVENT_MONITOR_URL_TIMEOUT', 1, raising=False)
@@ -98,14 +100,19 @@ def testWatchlistDownloadEndsOnSlowServer(em, monkeypatch):
     stop = threading.Event()
 
     def drip():
-        """ Answer with a long body, one byte every half second. """
+        """ Answer with a long body or long headers, one byte every half second. """
 
         conn, _ = server.accept()
         try:
             conn.recv(4096)
-            conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            if slow_part == 'body':
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                byte = b"#"
+            else:
+                conn.sendall(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                byte = b"a"
             while not stop.wait(0.5):
-                conn.sendall(b"#")
+                conn.sendall(byte)
         except OSError:
             return
         finally:
@@ -210,7 +217,8 @@ def makeUploadMonitor(em, tmp_path, event, more_events=()):
             self.no_upload = False
             self.upload_attempts_left = UPLOAD_ATTEMPTS_PER_CHECK
             self.uploads_deferred = set()
-            self.uploads_failed = set()
+            self.upload_tried_at = {}
+            self.check_number = 0
             self.uploads_matched = {}
             self.processed = set()
             self.uploaded = set()
@@ -374,31 +382,38 @@ class _ArchiveUploader(object):
         return not any(self.failing_name in name for name in names)
 
 
-def testFailingUploadDoesNotStarveOthers(em, tmp_path, monkeypatch, no_products):
-    """ An event whose upload keeps failing goes last at the next check, so a later event still gets its upload
-        attempts instead of finding the budget used up at every check.
+def testFailingUploadsDoNotStarveOthers(em, tmp_path, monkeypatch, no_products):
+    """ Events whose uploads keep failing do not use up the attempts of every check: the events which waited
+        longest for an attempt go first, so a later event is uploaded even behind two failing ones.
     """
 
     monkeypatch.setattr(em, 'time', _FastTime())
 
-    bad = makeRequestedEvent(em, "20261201_030000", "bad-uuid")
-    good = makeRequestedEvent(em, "20261201_040000", "good-uuid")
-    uploader = _ArchiveUploader("20261201_030000")
+    bad_1 = makeRequestedEvent(em, "20261201_030000", "bad-1")
+    bad_2 = makeRequestedEvent(em, "20261201_031000", "bad-2")
+    good = makeRequestedEvent(em, "20261201_040000", "good")
+
+    # Uploads of the two first events fail
+    class _Uploader2(_ArchiveUploader):
+        def __call__(self, hostname, username, dir_local, dir_remote, file_list, **kwargs):
+            names = [os.path.basename(f) for f in file_list]
+            self.archives.append(names)
+            return not any(("20261201_030000" in n) or ("20261201_031000" in n) for n in names)
+
+    uploader = _Uploader2("")
     monkeypatch.setattr(em, 'uploadSFTP', uploader)
 
-    monitor = makeUploadMonitor(em, tmp_path, bad, more_events=[good])
+    monitor = makeUploadMonitor(em, tmp_path, bad_1, more_events=[bad_2, good])
     ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
 
-    # First check: the failing event uses up the attempts, the other one waits
-    em.EventMonitor.checkEvents(monitor, ev_con)
-    assert good.uuid not in monitor.processed
-    assert bad.uuid not in monitor.processed
+    # The failing events take one check each, then the third event has its turn
+    for _ in range(3):
+        em.EventMonitor.checkEvents(monitor, ev_con)
 
-    # Second check: the other event goes first and is uploaded, the failing one is still kept
-    em.EventMonitor.checkEvents(monitor, ev_con)
     assert good.uuid in monitor.uploaded
     assert good.uuid in monitor.processed
-    assert bad.uuid not in monitor.processed
+    assert bad_1.uuid not in monitor.processed
+    assert bad_2.uuid not in monitor.processed
 
 
 def testOnlyArchiveOfEventIsUploaded(em, tmp_path, monkeypatch, requested_event, no_products):
@@ -523,6 +538,27 @@ def testNoUploadSettingSkipsUpload(em, tmp_path, monkeypatch, requested_event, n
 
 
 
+def testNoUploadRunLeavesEventsUnprocessed(em):
+    """ A run without uploads (-n) never marks an event processed in the station's database, also when no
+        trajectory matched, so the station's own monitor still checks it.
+    """
+
+    writes = []
+
+    class _Database(object):
+        def cursor(self):
+            writes.append(True)
+            raise RuntimeError("no database")
+
+    stand_in = SimpleNamespace(no_upload=True, db_conn=_Database(), recoverFromDatabaseError=lambda: None)
+    event = SimpleNamespace(dt="20261201_030000", uuid="test-uuid")
+
+    em.EventMonitor.markEventAsProcessed(stand_in, event)
+
+    assert not writes, 'the database was written'
+
+
+
 # ---------------------------------------------------------------------------
 # Config file
 
@@ -542,3 +578,11 @@ def testUploadSectionDatabaseName(em):
 
     assert config.event_monitor_db_name == "my_events.db"
     assert config.event_monitor_webpage == default_page
+
+    # An empty value keeps the default name
+    parser = configparser.RawConfigParser()
+    parser.read_string("[Upload]\nevent_monitor_db_name:\n")
+    config = cr.Config()
+    cr.parseUpload(config, parser)
+
+    assert config.event_monitor_db_name == "event_monitor.db"
