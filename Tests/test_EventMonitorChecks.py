@@ -596,6 +596,32 @@ def testRaDecEventDeferredBeforeProducts(em, monkeypatch):
 
 
 
+def testUploadProgressKeepsHeartbeatCurrent(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ A long upload which makes progress keeps the heartbeat of the monitor current, so a slow link is not
+        taken for a hung monitor.
+    """
+
+    import multiprocessing
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    monitor.heartbeat = multiprocessing.Value('l', 0, lock=False)
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    # The upload reports its progress, the heartbeat is reset before so only the progress can set it
+    def upload(*args, **kwargs):
+        monitor.heartbeat.value = 0
+        kwargs['progress_callback'](1024)
+        return True
+
+    monkeypatch.setattr(em, 'uploadSFTP', upload)
+
+    assert em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
+    assert monitor.heartbeat.value > 0
+
+
+
 # ---------------------------------------------------------------------------
 # Test runs and the -k/-n settings
 

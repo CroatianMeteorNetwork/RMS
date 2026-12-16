@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import os
 import sys
 import signal
+import subprocess
 import time
 import multiprocessing
 from types import SimpleNamespace
@@ -83,6 +84,10 @@ class _MonitorStandIn(multiprocessing.Process):
         self.heartbeat = multiprocessing.Value('l', int(time.monotonic()), lock=False)
         self.db_conn = None
 
+        # PID of a child process the stand-in starts when it hangs (0 for none)
+        self.child_pid = multiprocessing.Value('l', 0, lock=False)
+        self.start_child = False
+
 
     def run(self):
         """ Beat until the exit, or hang without beating. """
@@ -93,8 +98,12 @@ class _MonitorStandIn(multiprocessing.Process):
 
         while not self.exit.is_set():
 
-            # A hung monitor neither beats nor ends on the exit request
+            # A hung monitor neither beats nor ends on the exit request, optionally waiting on a child process
+            #   (like a video conversion)
             if self.hang.is_set():
+                if self.start_child:
+                    child = subprocess.Popen(["sleep", "600"])
+                    self.child_pid.value = child.pid
                 while True:
                     time.sleep(0.05)
 
@@ -121,6 +130,50 @@ class _UnstartedMonitorStandIn(_MonitorStandIn):
 
         return None
 
+
+
+class _UnkillableMonitorStandIn(_MonitorStandIn):
+    """ Stand-in for a monitor in uninterruptible I/O: terminate() and kill() do nothing while unkillable is
+        set (in the parent process, where they are called).
+    """
+
+    def __init__(self, config):
+
+        super(_UnkillableMonitorStandIn, self).__init__(config)
+
+        self.unkillable = True
+
+
+    def terminate(self):
+        if not self.unkillable:
+            super(_UnkillableMonitorStandIn, self).terminate()
+
+
+    def kill(self):
+        if not self.unkillable:
+            super(_UnkillableMonitorStandIn, self).kill()
+
+
+
+class _ChildMonitorStandIn(_MonitorStandIn):
+    """ Stand-in for a monitor which hangs while it waits on a child process. """
+
+    def __init__(self, config):
+
+        super(_ChildMonitorStandIn, self).__init__(config)
+
+        self.start_child = True
+
+
+
+def processGone(pid):
+    """ True if the process does not exist or is a zombie. """
+
+    try:
+        with open("/proc/{:d}/stat".format(pid)) as f:
+            return f.read().rsplit(')', 1)[1].split()[0] == 'Z'
+    except (OSError, IOError):
+        return True
 
 
 def waitFor(condition, timeout=TEST_WAIT_S):
@@ -244,6 +297,68 @@ def testRestartAfterHang(em, start_method):
 
     finally:
         stopSupervisor(sup)
+
+
+def testChildProcessesOfHungMonitorAreEnded(em):
+    """ The processes a hung monitor started (e.g. a video conversion) are ended with it, so they do not run on
+        next to the new monitor.
+    """
+
+    if not os.path.isdir("/proc"):
+        pytest.skip("needs /proc")
+
+    sup = makeSupervisor(em, monitor_class=_ChildMonitorStandIn)
+    sup.start()
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+
+        hung_monitor = sup.monitor
+        hung_monitor.hang.set()
+        assert waitFor(lambda: hung_monitor.child_pid.value != 0)
+        child_pid = hung_monitor.child_pid.value
+
+        assert waitForRestart(sup, hung_monitor.pid)
+        assert waitFor(lambda: processGone(child_pid))
+
+    finally:
+        stopSupervisor(sup)
+        if hung_monitor.child_pid.value and not processGone(hung_monitor.child_pid.value):
+            os.kill(hung_monitor.child_pid.value, signal.SIGKILL)
+
+
+def testNoNewMonitorWhileOldLives(em):
+    """ A hung monitor which can not be ended (uninterruptible I/O) is not replaced while it lives, so two
+        monitors never work on the same database; once it can be ended, the new monitor is started.
+    """
+
+    sup = makeSupervisor(em, monitor_class=_UnkillableMonitorStandIn)
+    sup.start()
+    hung_monitor = sup.monitor
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+
+        hung_monitor.hang.set()
+        assert waitFor(lambda: sup._unended_pid == hung_monitor.pid)
+
+        # No new monitor while the old one lives, and no restart counted
+        time.sleep(10*TEST_CHECK_INTERVAL_S + TEST_BACKOFF_S)
+        assert sup.monitor is hung_monitor
+        assert hung_monitor.is_alive()
+        assert len(sup.restart_times) == 0
+
+        # Once the old process can be ended, it is ended and replaced
+        hung_monitor.unkillable = False
+        assert waitForRestart(sup, hung_monitor.pid)
+        assert not hung_monitor.is_alive()
+        assert len(sup.restart_times) == 1
+
+    finally:
+        hung_monitor.unkillable = False
+        stopSupervisor(sup)
+        if hung_monitor.is_alive():
+            hung_monitor.kill()
 
 
 def testRestartsAreCapped(em):

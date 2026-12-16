@@ -29,6 +29,7 @@ import sqlite3
 import multiprocessing
 import threading
 import socket
+import signal
 import copy
 import uuid
 import random
@@ -373,6 +374,50 @@ def waitWithHeartbeat(exit_flag, heartbeat, duration):
     beatHeartbeat(heartbeat)
 
     return exit_flag.is_set()
+
+
+def descendantPids(pid):
+    """ Return the PIDs of all processes descended from a process (Linux, from /proc; empty elsewhere).
+
+    Arguments:
+        pid: [int] PID of the process.
+
+    Return:
+        [list of int] PIDs of its children, their children and so on.
+    """
+
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return []
+
+    # Map every process to its parent
+    children = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+
+        try:
+            with open(os.path.join('/proc', name, 'stat')) as f:
+                stat = f.read()
+
+            # The command name is in parentheses and can contain spaces, the state and the parent PID follow it
+            ppid = int(stat.rsplit(')', 1)[1].split()[1])
+
+        except (OSError, IOError, IndexError, ValueError):
+            continue
+
+        children.setdefault(ppid, []).append(int(name))
+
+    # Walk down from the process
+    descendants = []
+    stack = [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            descendants.append(child)
+            stack.append(child)
+
+    return descendants
 
 
 
@@ -2315,7 +2360,8 @@ class EventMonitor(multiprocessing.Process):
                 upload_status = uploadSFTP(self.syscon.hostname, self.syscon.stationID.lower(),
                                  event_monitor_directory,self.syscon.event_monitor_remote_dir,archives,
                                  rsa_private_key=self.config.rsa_private_key, allow_dir_creation=True, 
-                                 port=self.config.host_port)
+                                 port=self.config.host_port,
+                                 progress_callback=lambda *args: beatHeartbeat(getattr(self, 'heartbeat', None)))
 
 
                 if upload_status:
@@ -3090,6 +3136,10 @@ class SupervisedEventMonitor(object):
         self._started = False
         self._watchdog = None
 
+        # PID of a monitor process which could not be ended (uninterruptible I/O). No new monitor is started while
+        #   it lives, so two monitors never work on the same database
+        self._unended_pid = None
+
 
     def __getattr__(self, name):
         """ Return the attributes which are not set here from the running event monitor. """
@@ -3186,6 +3236,14 @@ class SupervisedEventMonitor(object):
         if self.gave_up:
             return
 
+        # A process which could not be ended is killed again (quietly) until it is gone, then restarted
+        if (self._unended_pid is not None) and (monitor.pid == self._unended_pid):
+            if monitor.is_alive():
+                monitor.kill()
+                return
+
+            self._unended_pid = None
+
         # A live monitor with a recent heartbeat is working
         alive = monitor.is_alive()
         heartbeat_age = self.heartbeatAge()
@@ -3217,14 +3275,21 @@ class SupervisedEventMonitor(object):
         if self._stopping.wait(delay):
             return
 
-        # Restart under the lock, so a stop meanwhile waits and then stops the new monitor. The restart counts
-        #   even if it fails, so a restart which keeps failing is capped too
+        # Restart under the lock, so a stop meanwhile waits and then stops the new monitor
         with self._lock:
             if self._stopping.is_set():
                 return
 
+            # The new monitor starts only once the old process is gone
+            if not self._endMonitor(monitor):
+                self._unended_pid = monitor.pid
+                log.warning("The event monitor process (PID {}) could not be ended, the new monitor is started "
+                    "once it is gone".format(monitor.pid))
+                return
+
+            # The restart counts even if it fails, so a restart which keeps failing is capped too
             self.restart_times.append(time.monotonic())
-            self.monitor = self._restart(monitor)
+            self.monitor = self._startMonitor()
 
         # A monitor which failed its function test was not started, so there is nothing to watch any more
         if self.monitor.pid is None:
@@ -3241,15 +3306,24 @@ class SupervisedEventMonitor(object):
             self.monitor.stop()
 
 
-    def _restart(self, old):
-        """ End a dead or hung monitor and start a new one in its place.
+    def _endMonitor(self, old):
+        """ End a dead or hung monitor process and the processes it started.
 
         Arguments:
             old: [EventMonitor] The monitor whose process died or hung.
 
         Return:
-            [EventMonitor] The new monitor, started.
+            [bool] True if the process is gone, False if it could not be ended.
         """
+
+        # The processes started by the monitor (e.g. a video conversion) would outlive it, so they are noted
+        #   while they are still its children and killed first
+        descendants = descendantPids(old.pid) if old.is_alive() else []
+        for pid in descendants:
+            try:
+                os.kill(pid, getattr(signal, 'SIGKILL', 9))
+            except OSError:
+                log.debug("Process {} started by the event monitor could not be killed".format(pid))
 
         # End the old process: ask it to exit, then terminate it, then kill it. Its database work is lost, the
         #   events it did not finish stay unprocessed in the database and the new monitor checks them again
@@ -3261,7 +3335,7 @@ class SupervisedEventMonitor(object):
             old.kill()
             old.join(5)
         if old.is_alive():
-            log.warning("The old event monitor process (PID {}) could not be ended, leaving it".format(old.pid))
+            return False
 
         # Close the database connection of the old monitor in this process (opened by another thread, so the
         #   close can fail; the process does not use it)
@@ -3270,6 +3344,16 @@ class SupervisedEventMonitor(object):
                 old.db_conn.close()
         except Exception:
             log.debug("The database connection of the old event monitor could not be closed", exc_info=True)
+
+        return True
+
+
+    def _startMonitor(self):
+        """ Start a new monitor.
+
+        Return:
+            [EventMonitor] The new monitor, started (not started if it failed its function test).
+        """
 
         new = self.monitor_class(self.config)
 
