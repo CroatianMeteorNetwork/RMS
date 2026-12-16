@@ -16,7 +16,6 @@ from RMS.Astrometry.AstrometryNetNova import (novaAstrometryNetSolve, rotationEq
     FALLBACK_API_URL)
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP
 from RMS.Astrometry.CyFunctions import cyTrueRaDec2ApparentAltAz
-from RMS.Logger import getLogger
 
 try:
     import astrometry
@@ -336,10 +335,6 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
             scales=scales,
         )
     )
-
-    # Print progress info
-    if verbose:
-        getLogger(level="INFO")
 
     # Init solution parameters
     solution_parameters = astrometry.SolutionParameters(
