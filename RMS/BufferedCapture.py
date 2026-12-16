@@ -2384,7 +2384,7 @@ class BufferedCapture(Process):
                 #   fallback from GStreamer) reading a camera. The frame times are the read times, so a gap between
                 #   two reads is often a late read and not a lost frame. Only the frames which never arrive add up,
                 #   counted from the first frame read, and they go into the observation summary
-                if (self.video_file is None) and ((self.config.media_backend != 'gst') or self.media_backend_override):
+                if (self.video_files is None) and ((self.config.media_backend != 'gst') or self.media_backend_override):
 
                     if run_start_ts is None:
                         run_start_ts = t_read

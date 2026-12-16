@@ -1977,6 +1977,49 @@ def periodicRefit(output_dir, night_name, config, now=None):
     return replaced_mtime
 
 
+def nightArchiveExtraFiles(night_dir, config):
+    """ The files of the night directory which the archive selection doesn't take (see
+        RMS.ArchiveDetections.selectFiles), split as processNight splits them: with the split upload the
+        calibration files (config, platepar, CAL file, mask, recalibrated platepars) go into both archives, the
+        products derived from the night (timelapse, KML, flux, summaries, ECSV files) only into the _metadata
+        archive.
+
+    Arguments:
+        night_dir: [str] Path to the night directory.
+        config: [Config] Configuration of the camera.
+
+    Return:
+        (extra_files, metadata_files): [tuple] Lists of full paths, the calibration files and the derived files.
+    """
+
+    calibration_names = (config.mask_file, config.platepars_recalibrated_name,
+                         config.platepars_flux_recalibrated_name)
+
+    extra_files = []
+    metadata_files = []
+
+    for file_name in sorted(os.listdir(night_dir)):
+
+        # Only the kinds of files which the archive selection leaves out
+        if not (file_name.endswith(('.config', '.kml', '.mp4', '.json', '.ecsv', '.cal'))
+                or (file_name == config.mask_file)):
+            continue
+
+        file_path = os.path.join(night_dir, file_name)
+
+        if file_name.endswith(('.config', '.cal')) or (file_name in calibration_names):
+            extra_files.append(file_path)
+        else:
+            metadata_files.append(file_path)
+
+    # The ECSV files of the joined tracks are derived from the night
+    ecsv_dir = os.path.join(night_dir, ECSV_DIR_NAME)
+    if os.path.isdir(ecsv_dir):
+        metadata_files += sorted(glob.glob(os.path.join(ecsv_dir, '*.ecsv')))
+
+    return extra_files, metadata_files
+
+
 def generateNightReport(output_dir, night_name, config, results=None, archive=True):
     """ Merge the results of a night and generate its report.
 
@@ -2231,18 +2274,13 @@ def generateNightReport(output_dir, night_name, config, results=None, archive=Tr
             shutil.rmtree(archived_dir, ignore_errors=True)
 
             # Add the files which are not selected from the night directory, as processNight does
-            extra_files = [os.path.join(night_dir, file_name) for file_name in os.listdir(night_dir)
-                           if file_name.endswith(('.config', '.kml', '.mp4', '.json', '.ecsv', '.cal'))
-                           or (file_name == config.mask_file)]
-
-            ecsv_dir = os.path.join(night_dir, ECSV_DIR_NAME)
-            if os.path.isdir(ecsv_dir):
-                extra_files += sorted(glob.glob(os.path.join(ecsv_dir, '*.ecsv')))
+            extra_files, metadata_files = nightArchiveExtraFiles(night_dir, config)
 
             # Archiving also generates the thumbnails and the stacks. A meteor longer than a chunk is on
             #   several images, so the stack is named with the number of meteors, not of images
             archives = _runStep('archive', lambda: archiveDetections(night_dir, archived_dir,
-                merged.ff_detected, config, extra_files=extra_files, n_meteors=merged.n_meteors))
+                merged.ff_detected, config, extra_files=extra_files, metadata_extra_files=metadata_files,
+                n_meteors=merged.n_meteors))
 
             if archives is not None:
                 upload_files = [os.path.abspath(path) for path in archives if path is not None]

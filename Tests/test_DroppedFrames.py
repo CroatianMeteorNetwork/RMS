@@ -127,6 +127,7 @@ def _runCaptureLoop(monkeypatch, read_times, media_backend='cv2', media_backend_
         roi_up=0, roi_down=4, roi_left=0, roi_right=4, uyvy_pixelformat=False, gst_queue_size=100)
 
     bc.video_file = None
+    bc.video_files = None
     # The first frames are skipped only when an OpenCV device is opened at the start
     bc.video_device_type = "cv2" if skip_frames else "gst"
     bc.media_backend_override = media_backend_override

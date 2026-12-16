@@ -63,17 +63,22 @@ def testReleaseRawArraysClearsShape():
 ### Video file as the video source ###
 
 def _makeVideoFileCapture(video_file, media_backend='cv2'):
-    """ A capture object reading the given video file, set up as BufferedCapture.__init__ leaves the attributes
-        initVideoDevice uses, without starting a process.
+    """ A capture object reading the given video file (or list of video files), set up as BufferedCapture.__init__
+        leaves the attributes initVideoDevice uses, without starting a process.
     """
 
+    if not isinstance(video_file, list):
+        video_file = [video_file]
+
     bc = BufferedCapture.__new__(BufferedCapture)
-    bc.video_file = video_file
+    bc.video_files = video_file
+    bc.video_file_index = 0
+    bc.video_file = None
     bc.device = None
     bc.video_device_type = None
     bc.exit = AtomicFlag()
     bc.config = types.SimpleNamespace(media_backend=media_backend, gst_decoder='avdec_h264',
-        gst_colorspace='GRAY8')
+        gst_colorspace='GRAY8', raw_video_save=False, raw_video_duration=30)
 
     return bc
 
@@ -113,6 +118,28 @@ def testMissingVideoFileStopsCapture(tmp_path):
 
     assert bc.initVideoDevice() is False
     assert bc.device is None
+    assert bc.exit.is_set()
+
+
+def testMissingVideoFileOfListSkipped(tmp_path):
+    """ A video file of a list which can't be opened is skipped, the next file of the list is opened, and the
+        capture stops once no file is left.
+    """
+
+    missing_path = os.path.join(str(tmp_path), "XX0001_20240713_050000_000000.avi")
+    bc = _makeVideoFileCapture([missing_path, _writeTestVideo(tmp_path)])
+
+    # The missing file is skipped and the next one opened
+    assert bc.initVideoDevice() is True
+    assert bc.video_file != missing_path
+    assert bc.device.isOpened()
+    assert not bc.exit.is_set()
+
+    bc.device.release()
+
+    # No file is left, so the capture stops
+    assert bc.initVideoDevice() is False
+    assert bc.video_file is None
     assert bc.exit.is_set()
 
 
