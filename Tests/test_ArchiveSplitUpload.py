@@ -15,6 +15,7 @@
 from __future__ import print_function, division, absolute_import
 
 import os
+import shutil
 import tarfile
 import datetime
 
@@ -282,15 +283,23 @@ def test_sample_ffs_in_both(tmp_path, stubs):
     assert not any(name in imgdata for name in DERIVED)
 
 
-def test_stale_staging_not_archived(tmp_path, stubs):
-    """ A file left in the _imgdata staging directory by an interrupted earlier run does not go into the archive. """
+def test_retry_after_interrupted_archive(tmp_path, stubs):
+    """ A retry after an interrupted earlier run (of an older version): a derived product left in the _imgdata
+        staging directory does not go into the archive, but the FT archive staged then (made only once, its FT
+        files are gone) still does. """
 
     config, night_dir = makeNight(tmp_path, upload_split=True)
 
-    stale_dir = os.path.join(config.data_dir, config.archived_dir, NIGHT + "_imgdata")
-    os.makedirs(stale_dir)
-    touch(os.path.join(stale_dir, NIGHT + "_timelapse.mp4"))
+    # The FT files were archived by the earlier run
+    shutil.rmtree(os.path.join(config.data_dir, config.times_dir))
+
+    staging_dir = os.path.join(config.data_dir, config.archived_dir, NIGHT + "_imgdata")
+    os.makedirs(staging_dir)
+    touch(os.path.join(staging_dir, NIGHT + "_timelapse.mp4"))
+    touch(os.path.join(staging_dir, "XX0001_20261214-348_FT.tar.bz2"))
 
     _, _, imgdata_name, _, _ = rp.processNight(night_dir, config, detection_results=[])
 
-    assert NIGHT + "_timelapse.mp4" not in members(imgdata_name)
+    imgdata = members(imgdata_name)
+    assert NIGHT + "_timelapse.mp4" not in imgdata
+    assert "XX0001_20261214-348_FT.tar.bz2" in imgdata
