@@ -1484,7 +1484,7 @@ def parseUpload(config, parser):
 
     # Name to use for eventmonitor database
     if parser.has_option(section, "event_monitor_db_name"):
-        config.event_monitor_webpage = parser.get(section, "event_monitor_db_name")
+        config.event_monitor_db_name = parser.get(section, "event_monitor_db_name")
 
     # Address to look for watchlist
     if parser.has_option(section, "event_monitor_webpage"):

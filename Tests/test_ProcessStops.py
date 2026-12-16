@@ -527,3 +527,74 @@ def testEventMonitorStartDelayEndsOnStop(monkeypatch):
 
     assert not loop.is_alive(), 'the delay did not end on the stop'
     assert (time.monotonic() - t_stop) < 5
+
+
+
+class _FailingCheckLoopStandIn(_EventLoopStandIn):
+    """ Stand-in for an EventMonitor whose first check raises an exception. The waits of its loop return at
+        once, and the loop is stopped after a given number of checks.
+    """
+
+    def __init__(self, checks):
+        """
+        Arguments:
+            checks: [int] Number of checks after which the loop is stopped.
+        """
+
+        super(_FailingCheckLoopStandIn, self).__init__()
+
+        self.checks_to_run = checks
+        self.checks = 0
+        self.check_interval = 30
+        self.syscon = type('SysCon', (object,), dict(latitude=45.0, longitude=-80.0, elevation=100.0,
+            continuous_capture=False, event_monitor_check_interval=30))()
+
+        # Waits of the loop return at once, and the flag is set after the last check
+        exit_flag = self.exit
+        stand_in = self
+
+        class _Exit(object):
+            def wait(self, timeout=None, poll_interval=1.0):
+                return exit_flag.is_set()
+
+            def is_set(self):
+                return exit_flag.is_set() or (stand_in.checks >= stand_in.checks_to_run)
+
+            def set(self):
+                exit_flag.set()
+
+        self.exit = _Exit()
+
+
+    def checkDBExists(self):
+        """ No database. """
+
+        return True
+
+
+    def getEventsAndCheck(self, start_time=None, end_time=None, testmode=False):
+        """ Count the check, the first one fails. """
+
+        self.checks += 1
+        if self.checks == 1:
+            raise RuntimeError("check failed")
+
+
+
+def testEventMonitorLoopSurvivesFailedCheck(monkeypatch):
+    """ An exception in one check of the event monitor is logged and the next check runs as scheduled, instead
+        of ending the monitor for good (until RMS is restarted).
+    """
+
+    pytest.importorskip("paramiko")
+    import RMS.EventMonitor as em
+
+    # Keep the logging set-up of a child process out of the test process
+    monkeypatch.setattr(em, 'initChildProcess', lambda *args, **kwargs: None)
+    monkeypatch.setattr(em, 'setParentDeathSignal', lambda *args, **kwargs: False)
+
+    stand_in = _FailingCheckLoopStandIn(checks=3)
+
+    em.EventMonitor.run(stand_in)
+
+    assert stand_in.checks == 3

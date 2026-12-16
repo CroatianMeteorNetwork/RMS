@@ -88,6 +88,14 @@ EM_RAISE = False
 # Seconds EventMonitor.stop() waits for the process to finish its current check before terminating it
 EVENT_MONITOR_STOP_TIMEOUT = 120
 
+# Seconds a download of the event watchlist may take. A server which accepts the connection and never answers
+#   would otherwise hold up the monitor forever
+EVENT_MONITOR_URL_TIMEOUT = 60
+
+# Upload attempts made within one check. Uploads which still fail are tried again at the next check, so a failing
+#   server never keeps the monitor asleep for hours
+EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK = 3
+
 """
 
 # Reference event
@@ -770,6 +778,16 @@ class EventMonitor(multiprocessing.Process):
         self.check_interval = self.syscon.event_monitor_check_interval
         self.exit = AtomicFlag()
 
+        # Keep the working files of the uploads and skip the uploads (set by the -k and -n options of a run from
+        #   the command line)
+        self.keep_files = False
+        self.no_upload = False
+
+        # Upload attempts left in the current check, and the events whose upload failed in it. These events stay
+        #   unprocessed, so the next check tries them again
+        self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
+        self.uploads_deferred = set()
+
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
@@ -1383,10 +1401,13 @@ class EventMonitor(multiprocessing.Process):
 
         if not testmode:
             try:
+                # Bound the download, a stalled connection must not hang the monitor
                 if sys.version_info[0] < 3:
-                    web_page = urllib2.urlopen(self.syscon.event_monitor_webpage).read().splitlines()
+                    web_page = urllib2.urlopen(self.syscon.event_monitor_webpage,
+                                               timeout=EVENT_MONITOR_URL_TIMEOUT).read().splitlines()
                 else:
-                    web_page = urllib.request.urlopen(self.syscon.event_monitor_webpage).read().decode("utf-8").splitlines()
+                    web_page = urllib.request.urlopen(self.syscon.event_monitor_webpage,
+                                                      timeout=EVENT_MONITOR_URL_TIMEOUT).read().decode("utf-8").splitlines()
 
             except:
                 # Return an empty list
@@ -1843,7 +1864,7 @@ class EventMonitor(multiprocessing.Process):
         pts_in_FOV, sta_dist, sta_ang, end_dist, end_ang, fov_RA, fov_DEC = self.trajectoryVisible(rp, event)
         return pts_in_FOV, sta_dist, sta_ang, end_dist, end_ang, fov_RA, fov_DEC
 
-    def doUpload(self, event, evcon, file_list, keep_files=False, no_upload=False, test_mode=False, write_log=False):
+    def doUpload(self, event, evcon, file_list, keep_files=None, no_upload=None, test_mode=False, write_log=False):
 
         """Move all the files to a single directory. Make MP4s, stacks and jpgs
            Archive into a bz2 file and upload, using paramiko. Delete all working folders.
@@ -1852,8 +1873,9 @@ class EventMonitor(multiprocessing.Process):
             event: [event] the event to be uploaded.
             evcon: [path] path to the config file for the event.
             file_list: [list of paths] the files to be uploaded.
-            keep_files: [bool] keep the files after upload.
-            no_upload: [bool] if True do everything apart from uploading.
+            keep_files: [bool] keep the files after upload. None (default) uses the setting of the monitor.
+            no_upload: [bool] if True do everything apart from uploading. None (default) uses the setting of the
+                monitor.
             test_mode: [bool] if True prevents upload.
 
         Return:
@@ -1861,11 +1883,25 @@ class EventMonitor(multiprocessing.Process):
 
         """
 
+        # Use the settings of the monitor unless the caller sets them
+        if keep_files is None:
+            keep_files = getattr(self, 'keep_files', False)
+        if no_upload is None:
+            no_upload = getattr(self, 'no_upload', False)
+
         if self.eventUploaded(event.uuid):
             log.warning("Call to doUpload for already uploaded event {}".format(event.dt))
 
         if self.eventProcessed(event.uuid):
             log.warning("Call to doUpload for already processed event {}".format(event.dt))
+
+        # Leave the upload to the next check if this check has used up its upload attempts, before the files
+        #   are assembled
+        if (not no_upload) and (not test_mode) and (self.upload_attempts_left <= 0):
+            log.info("No upload attempts left in this check, the upload of the event at {} is left to the next "
+                     "check".format(event.dt))
+            self.uploads_deferred.add(event.uuid)
+            return False
 
         event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitor"))
         upload_filename = "{}_{}_{}".format(evcon.stationID, event.dt, sanitise(event.suffix))
@@ -1982,19 +2018,18 @@ class EventMonitor(multiprocessing.Process):
         upload_status = False
 
         if not no_upload and not test_mode:
-            # Loop round for a maximum of 30 tries to carry out the upload
-            # Progressively lengthen the delay time, with some random element
-            # Return the status of the upload
-            # Don't include a delay before uploading
+            # Make the upload attempts left in this check, without a delay before the first one and with a
+            #   longer delay (with some random element) after every failure. A stop ends the delay and the
+            #   attempts
             if write_log:
                 log.info("Upload of {} - first attempt".format(event_monitor_directory))
-            for retry in range(1,30):
+            retry = 0
+            while (self.upload_attempts_left > 0) and (not self.exit.is_set()):
+                retry += 1
+                self.upload_attempts_left -= 1
                 archives = glob.glob(os.path.join(event_monitor_directory,"*.bz2"))
 
                 # Make the upload
-
-
-
                 upload_status = uploadSFTP(self.syscon.hostname, self.syscon.stationID.lower(),
                                  event_monitor_directory,self.syscon.event_monitor_remote_dir,archives,
                                  rsa_private_key=self.config.rsa_private_key, allow_dir_creation=True, 
@@ -2009,11 +2044,20 @@ class EventMonitor(multiprocessing.Process):
                     log.info("Now checking at {:.1f} minute intervals".format(self.check_interval))
                     # Exit loop if upload was successful
                     break
-                else:
+
+                elif self.upload_attempts_left > 0:
                     retry_delay = (retry*180*(1 + random.random()))
                     log.error("Upload failed on attempt {}. Retry after {:.1f} seconds.".format(retry, retry_delay))
-                    time.sleep(retry_delay)
+                    self.exit.wait(retry_delay)
                     log.info("Retrying upload of {}. This is retry {}".format(event_monitor_directory, retry))
+
+                else:
+                    log.error("Upload failed on attempt {}. No upload attempts left in this check".format(retry))
+
+            # A failed upload is tried again at the next check, the event stays unprocessed until then
+            if not upload_status:
+                log.info("The upload of the event at {} is left to the next check".format(event.dt))
+                self.uploads_deferred.add(event.uuid)
         else:
             upload_status = False
 
@@ -2145,7 +2189,7 @@ class EventMonitor(multiprocessing.Process):
 
         # Look for the station code in the stations_required string
         if observed_event.stations_required.find(ev_con.stationID) != -1:
-            if self.doUpload(observed_event, ev_con, file_list, test_mode):
+            if self.doUpload(observed_event, ev_con, file_list, test_mode=test_mode):
                 log.info("In Stations_Required - marking {} as processed".format(observed_event.dt))
                 self.markEventAsProcessed(observed_event)
                 if len(file_list) > 0:
@@ -2210,7 +2254,7 @@ class EventMonitor(multiprocessing.Process):
                 count, event.start_distance, event.start_angle, event.end_distance, event.end_angle, event.fovra, event.fovdec = self.trajectoryThroughFOV(
                     event)
                 # If doUpload returned True mark the event as processed and uploaded
-                if self.doUpload(event, ev_con, file_list, test_mode):
+                if self.doUpload(event, ev_con, file_list, test_mode=test_mode):
                     log.info("Inside close radius - marking {} as processed".format(observed_event.dt))
                     self.markEventAsProcessed(observed_event)
                     if len(file_list) > 0:
@@ -2218,6 +2262,10 @@ class EventMonitor(multiprocessing.Process):
                     break  # Do no more work on any version of this trajectory - break exits loop
                 else:
                     log.error("Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
+
+                    # The next check tries the upload again, no other version of the trajectory is needed
+                    if observed_event.uuid in self.uploads_deferred:
+                        break
 
             # If trajectory inside the farradius, then check if the trajectory went through the FoV
             # The returned count is the number of 100th parts of the trajectory observed through the FoV
@@ -2242,6 +2290,11 @@ class EventMonitor(multiprocessing.Process):
                     else:
                         log.error(
                             "Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
+
+                        # The next check tries the upload again, no other version of the trajectory is needed
+                        if observed_event.uuid in self.uploads_deferred:
+                            break
+
                     if test_mode:
                         rp = Platepar()
                         rp.read(self.getPlateparFilePath(event))
@@ -2418,6 +2471,10 @@ class EventMonitor(multiprocessing.Process):
 
         unprocessed = self.getUnprocessedEventsfromDB(reprocess=False)
 
+        # Every check gets a fresh budget of upload attempts
+        self.upload_attempts_left = EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK
+        self.uploads_deferred = set()
+
         future_events = 0
         for observed_event in unprocessed:
 
@@ -2440,6 +2497,11 @@ class EventMonitor(multiprocessing.Process):
                 check_time_end = RmsDateTime.utcnow()
                 check_time_seconds = (check_time_end - check_time_start).total_seconds()
                 log.info("Check of trajectories time elapsed {:.2f} seconds".format(check_time_seconds))
+
+            # An event whose upload failed stays unprocessed, so the next check tries it again
+            elif observed_event.uuid in self.uploads_deferred:
+                log.info("Reached end of checks - the upload of {} is tried again at the next check".format(
+                    observed_event.dt))
 
             else:
                 check_time_end = RmsDateTime.utcnow()
@@ -2581,42 +2643,50 @@ class EventMonitor(multiprocessing.Process):
         self.exit.wait(60)
         last_check_start_time = RmsDateTime.utcnow()
         while not self.exit.is_set():
-            check_start_time = RmsDateTime.utcnow()
-            next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
-            next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
-            self.checkDBExists()
-            self.getEventsAndCheck(last_check_start_time,next_check_start_time)
-            last_check_start_time = check_start_time
 
-            start_time, duration = captureDuration(self.syscon.latitude,
-                                                   self.syscon.longitude,
-                                                   self.syscon.elevation,
-                                                   continuous_capture=self.syscon.continuous_capture)
-
-            if not isinstance(start_time, bool):
-
-                time_left_before_start = (start_time - RmsDateTime.utcnow())
-                time_left_before_start = time_left_before_start - datetime.timedelta(microseconds=time_left_before_start.microseconds)
-                time_left_before_start_minutes = time_left_before_start.total_seconds()/60
+            # A failed check is logged and the next one runs as scheduled, so one error never ends the monitor
+            try:
+                check_start_time = RmsDateTime.utcnow()
                 next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
                 next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
-                log.info('Next EventMonitor run     : {} UTC; {:05.1f} minutes from now'.format(next_check_start_time_str,
-                                                                                         self.check_interval))
-                if time_left_before_start_minutes < 120:
-                    log.info('Next night capture start  : {} UTC; {:05.1f} minutes from now'.format(str(start_time.strftime('%H:%M:%S')),
-                                                                                             time_left_before_start_minutes))
+                self.checkDBExists()
+                self.getEventsAndCheck(last_check_start_time,next_check_start_time)
+                last_check_start_time = check_start_time
+
+                start_time, duration = captureDuration(self.syscon.latitude,
+                                                       self.syscon.longitude,
+                                                       self.syscon.elevation,
+                                                       continuous_capture=self.syscon.continuous_capture)
+
+                if not isinstance(start_time, bool):
+
+                    time_left_before_start = (start_time - RmsDateTime.utcnow())
+                    time_left_before_start = time_left_before_start - datetime.timedelta(microseconds=time_left_before_start.microseconds)
+                    time_left_before_start_minutes = time_left_before_start.total_seconds()/60
+                    next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
+                    next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
+                    log.info('Next EventMonitor run     : {} UTC; {:05.1f} minutes from now'.format(next_check_start_time_str,
+                                                                                             self.check_interval))
+                    if time_left_before_start_minutes < 120:
+                        log.info('Next night capture start  : {} UTC; {:05.1f} minutes from now'.format(str(start_time.strftime('%H:%M:%S')),
+                                                                                                 time_left_before_start_minutes))
+                    else:
+                        log.info('Next night capture start  : {} UTC'.format(str(start_time.strftime('%H:%M:%S'))))
                 else:
-                    log.info('Next night capture start  : {} UTC'.format(str(start_time.strftime('%H:%M:%S'))))
-            else:
-                next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
-                next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
-                log.info('Next EventMonitor run         : {} UTC {:05.1f} minutes from now'.format(next_check_start_time_str,
-                                                                                           self.check_interval))
-                end_time = RmsDateTime.utcnow() + datetime.timedelta(seconds=duration)
-                time_left_before_end_minutes = duration / 60
-                if time_left_before_end_minutes < 120:
-                    log.info('Night capture end         : {} UTC; {:05.1f} minutes from now'.format(str(end_time.strftime('%H:%M:%S')),
-                                                                                             time_left_before_end_minutes))
+                    next_check_start_time = (RmsDateTime.utcnow() + datetime.timedelta(minutes=self.check_interval))
+                    next_check_start_time_str = next_check_start_time.replace(microsecond=0).strftime('%H:%M:%S')
+                    log.info('Next EventMonitor run         : {} UTC {:05.1f} minutes from now'.format(next_check_start_time_str,
+                                                                                               self.check_interval))
+                    end_time = RmsDateTime.utcnow() + datetime.timedelta(seconds=duration)
+                    time_left_before_end_minutes = duration / 60
+                    if time_left_before_end_minutes < 120:
+                        log.info('Night capture end         : {} UTC; {:05.1f} minutes from now'.format(str(end_time.strftime('%H:%M:%S')),
+                                                                                                 time_left_before_end_minutes))
+
+            except Exception:
+                log.exception("EventMonitor check failed, trying again in {:.1f} minutes".format(
+                    self.check_interval))
+
             # Wait for the next check
             self.exit.wait(60*self.check_interval)
             # Increase the check interval
@@ -5041,10 +5111,13 @@ if __name__ == "__main__":
         # Add a random string after the URL to defeat caching
 
 
+        # Bound the download, a stalled connection must not hang the check
         if sys.version_info[0] < 3:
-            web_page = urllib2.urlopen(syscon.event_monitor_webpage).read().splitlines()
+            web_page = urllib2.urlopen(syscon.event_monitor_webpage,
+                                       timeout=EVENT_MONITOR_URL_TIMEOUT).read().splitlines()
         else:
-            web_page = urllib.request.urlopen(syscon.event_monitor_webpage).read().decode("utf-8").splitlines()
+            web_page = urllib.request.urlopen(syscon.event_monitor_webpage,
+                                              timeout=EVENT_MONITOR_URL_TIMEOUT).read().decode("utf-8").splitlines()
 
 
     except:
@@ -5057,7 +5130,9 @@ if __name__ == "__main__":
 
     em = EventMonitor(syscon)
 
-
+    # Keep the working files and skip the uploads if asked
+    em.keep_files = cml_args.keepfiles
+    em.no_upload = cml_args.noupload
 
     if cml_args.one_shot:
 
