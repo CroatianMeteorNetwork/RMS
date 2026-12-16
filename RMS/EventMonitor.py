@@ -36,6 +36,7 @@ from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, correctVignetting, extin
 from matplotlib import pyplot as plt
 from RMS.Routines.MaskImage import loadMask
 from Utils.FOVSkyMap import plotFOVSkyMap
+from RMS.Math import vectorIntersectsPyramid
 
 if sys.version_info[0] < 3:
 
@@ -52,6 +53,7 @@ if sys.version_info[0] < 3:
         print("Error: {}".format(sys.exc_info()[0]))
 
 else:
+    import urllib.parse
     import urllib.request
 
 
@@ -62,12 +64,13 @@ import json
 
 from RMS.Formats.CALSTARS import readCALSTARS
 from RMS.Astrometry.Conversions import datetime2JD, geo2Cartesian, altAz2RADec, vectNorm, raDec2Vector, raDec2AltAz
-from RMS.Astrometry.Conversions import latLonAlt2ECEF, AER2LatLonAlt, AEH2Range, ECEF2AltAz, ecef2LatLonAlt, jd2Date
+from RMS.Astrometry.Conversions import AER2LatLonAlt, AEH2Range, ECEF2AltAz, ecef2LatLonAlt, jd2Date
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
 from RMS.Math import angularSeparationVect, angularSeparationDeg
 from RMS.Formats.FFfile import convertFRNameToFF
 from RMS.Formats.Platepar import Platepar
+from RMS.Formats.RMSData import RMS_data
 from RMS.UploadManager import uploadSFTP
 from Utils.StackFFs import stackFFs
 from Utils.FRbinViewer import view
@@ -84,6 +87,10 @@ pyximport.install(setup_args={'include_dirs':[np.get_include()]})
 
 log = getLogger("rmslogger")
 EM_RAISE = False
+
+latLonAlt2ECEFDeg = RMS_data.latLonAlt2ECEFDeg
+ppToECEF = RMS_data.ppToECEF
+ppToPyramid = RMS_data.ppToPyramid
 
 # Seconds EventMonitor.stop() waits for the process to finish its current check before terminating it
 EVENT_MONITOR_STOP_TIMEOUT = 120
@@ -4198,22 +4205,6 @@ def filterDirectoriesByJD(path, earliest_jd, latest_jd = None, write_log=False):
 
     return filtered_by_jd
 
-def latLonAlt2ECEFDeg(lat, lon, h):
-    """ Convert geographical coordinates to Earth centered - Earth fixed coordinates.
-
-    Arguments:
-        lat: [float] latitude in degrees (+north)
-        lon: [float] longitude in degrees (+east)
-        h: [float] elevation in metres (WGS84)
-
-    Return:
-        (x, y, z): [tuple of floats] ECEF coordinates
-
-    """
-
-    # Call library function, after converting to radians
-    return latLonAlt2ECEF(np.radians(lat), np.radians(lon), h)
-
 def angularSeparationVectDeg(vect1, vect2):
     """ Calculates angle between vectors in radians.
         Uses library function, in radions , but converts return to degrees
@@ -4376,6 +4367,7 @@ def convertGMNTimeToPOSIX(timestring):
         # return a time which will be safe but cannot produce any output
         dt_object = datetime.datetime.strptime("20000101_000000".strip(), "%Y%m%d_%H%M%S")
     return dt_object
+
 
 def createATestEvent07():
 
@@ -4889,6 +4881,153 @@ def testTimeObjectCreator():
 
     return success
 
+def test_ppToPyramid():
+
+
+    pp = Platepar()
+    pp.read(os.path.expanduser("~/source/RMS/platepar_cmn2010.cal"))
+
+    pyramid_apex, pyramid_corners = ppToPyramid(pp)
+    test_lat_end = -32.782147
+    test_lon_end = 115.218232
+    test_alt_end = 71.7238
+
+    test_lat_start = -32.730542
+    test_lon_start = 115.219590
+    test_alt_start = 81.1075
+
+    start_ecef = latLonAlt2ECEFDeg(test_lat_start, test_lon_start, test_alt_start * 1000)
+    end_ecef = latLonAlt2ECEFDeg(test_lat_end, test_lon_end, test_alt_end * 1000)
+
+    answer = vectorIntersectsPyramid(start_ecef, end_ecef, pyramid_apex, pyramid_corners)
+
+    print(f"Vector intersects pyramid: {answer}")
+
+
+    return pyramid_apex
+
+
+
+def downloadTrajectorySummary(
+        url="https://globalmeteornetwork.org/data/traj_summary_data/daily/"
+            "traj_summary_20261213_solrange_261.0-262.0.txt"):
+    """ Download a daily trajectory summary and save its endpoints as JSON.
+
+    Keyword arguments:
+        url: [str] URL of the semicolon-delimited trajectory summary text file.
+
+    Return:
+        trajectories: [dict] Entries keyed by unique trajectory identifier, with LatBeg,
+            LonBeg, HtBeg, LatEnd, LonEnd, HtEnd and Participating Stations fields.
+            Heights are in metres; Participating Stations is a comma-separated string.
+            The JSON is saved under ~/RMS_data/Trajectories with the input file's basename.
+    """
+
+    with urllib.request.urlopen(url, timeout=30) as response:
+        lines = response.read().decode("utf-8-sig").splitlines()
+
+    numeric_fields = ("LatBeg", "LonBeg", "HtBeg", "LatEnd", "LonEnd", "HtEnd")
+    columns = None
+    trajectories = {}
+    for line_number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            header = [field.strip() for field in line.lstrip("#").split(";")]
+            if header[0] == "Unique trajectory":
+                columns = {field: header.index(field) for field in numeric_fields}
+                columns["Participating Stations"] = header.index("Participating")
+                column_count = len(header)
+            continue
+        if columns is None:
+            raise ValueError("Trajectory summary header missing before line {}".format(line_number))
+
+        values = [field.strip() for field in line.split(";")]
+        if len(values) != column_count:
+            raise ValueError("Unexpected trajectory column count on line {}".format(line_number))
+        identifier = values[0]
+        if not identifier or identifier in trajectories:
+            raise ValueError("Missing or duplicate trajectory identifier on line {}".format(line_number))
+        entry = {}
+        for field in numeric_fields:
+            value = float(values[columns[field]])
+            if not np.isfinite(value):
+                raise ValueError("Non-finite {} on line {}".format(field, line_number))
+            entry[field] = value*1000 if field in ("HtBeg", "HtEnd") else value
+        entry["Participating Stations"] = values[columns["Participating Stations"]]
+        trajectories[identifier] = entry
+
+    if columns is None:
+        raise ValueError("Trajectory summary header missing")
+
+    output_dir = os.path.expanduser("~/RMS_data/Trajectories")
+    mkdirP(output_dir)
+    filename = os.path.basename(urllib.parse.urlparse(url).path)
+    output_path = os.path.join(output_dir, os.path.splitext(filename)[0] + ".json")
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_dir,
+                                         delete=False) as output:
+            temporary_path = output.name
+            json.dump(trajectories, output, indent=2, allow_nan=False)
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path is not None and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+    log.info("Saved %d trajectories to %s", len(trajectories), output_path)
+    return trajectories
+
+
+def checkTrajectorySummaryFOV(
+        summary_path="~/RMS_data/Trajectories/traj_summary_20261213_solrange_261.0-262.0.json",
+        pp=None):
+    """ Compare trajectory intersections with the station's recorded participation.
+
+    Keyword arguments:
+        summary_path: [str] Trajectory JSON created by downloadTrajectorySummary.
+        pp: [Platepar or None] Station calibration. None loads ~/source/RMS/platepar_cmn2010.cal.
+
+    Return:
+        mismatches: [dict] Trajectory identifier lists under participating_without_intersection
+            and intersecting_without_participation. Both lists are also logged. An intersection
+            without participation does not necessarily imply a missed detection.
+    """
+
+    if pp is None:
+        pp = Platepar()
+        pp.read(os.path.expanduser("~/source/RMS/platepar_cmn2010.cal"))
+    station_code = pp.station_code.strip()
+    if not station_code:
+        raise ValueError("Platepar station_code is missing")
+    with open(os.path.expanduser(summary_path), encoding="utf-8") as summary:
+        trajectories = json.load(summary)
+    if not isinstance(trajectories, dict):
+        raise ValueError("Trajectory summary must be a dictionary keyed by identifier")
+
+    pyramid_apex, pyramid_corners = ppToPyramid(pp)
+    mismatches = {"participating_without_intersection": [], "intersecting_without_participation": []}
+    for identifier, trajectory in trajectories.items():
+        coordinates = np.array([trajectory[field] for field in
+                                ("LatBeg", "LonBeg", "HtBeg", "LatEnd", "LonEnd", "HtEnd")],
+                               dtype=np.float64)
+        if not np.all(np.isfinite(coordinates)):
+            raise ValueError("Non-finite coordinates for trajectory {}".format(identifier))
+        start_ecef = latLonAlt2ECEFDeg(*coordinates[:3])
+        end_ecef = latLonAlt2ECEFDeg(*coordinates[3:])
+        intersects = vectorIntersectsPyramid(start_ecef, end_ecef, pyramid_apex, pyramid_corners)
+        stations = {station.strip() for station in trajectory["Participating Stations"].split(",")}
+        participated = station_code in stations
+        if participated and not intersects:
+            mismatches["participating_without_intersection"].append(identifier)
+        elif intersects and not participated:
+            mismatches["intersecting_without_participation"].append(f"{identifier}, {stations}")
+
+    for category, identifiers in mismatches.items():
+        log.info("%s: %s (%d trajectories): %s", station_code, category, len(identifiers), identifiers)
+    return mismatches
+
+
 def testIndividuals(logging = True):
 
 
@@ -5027,6 +5166,8 @@ if __name__ == "__main__":
         syscon = cr.loadConfigFromDirectory(cml_args.config, os.getcwd())
     # Set the web page to monitor
 
+
+
     print(f"Loaded config for {syscon.stationID}")
 
     if testIndividuals():
@@ -5056,6 +5197,11 @@ if __name__ == "__main__":
         os.unlink(event_monitor_db_path)
 
     em = EventMonitor(syscon)
+
+    pp = Platepar()
+    pp.read(os.path.expanduser("~/source/RMS/platepar_cmn2010.cal"))
+
+    checkTrajectorySummaryFOV(pp=pp, summary_path="~/RMS_data/Trajectories/traj_summary_20261213_solrange_261.0-262.0.json")
 
 
 
