@@ -1093,12 +1093,14 @@ def keepFramesFrom(config, now=None, unreadable=None):
             if (w.get("status") == "waiting") and (w.get("start", now + 1) <= now)]
 
         # Windows stuck for longer than KEEP_QUEUED_S after their end keep no frames any more. A window whose
-        #   end cannot be read keeps its frames, so a broken entry never drops the frames of the others
+        #   end cannot be read, or is not after its start, keeps its frames, so a broken entry never drops the
+        #   frames of the others or its own
         starts = []
         for w in begun:
 
             try:
-                stuck = now > float(w["end"]) + KEEP_QUEUED_S
+                end = float(w["end"])
+                stuck = (end > float(w["start"])) and (now > end + KEEP_QUEUED_S)
             except (KeyError, TypeError, ValueError):
                 stuck = False
 

@@ -56,6 +56,15 @@ def frameDir(config):
     return os.path.join(config.data_dir, config.frame_dir)
 
 
+def symlinkOrSkip(target, link):
+    """ Make a symbolic link, or skip the test where links cannot be made (e.g. Windows without the privilege). """
+
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError, AttributeError) as e:
+        pytest.skip("Symbolic links cannot be made here: {}".format(e))
+
+
 def writeRawDay(frame_dir, date, hours=(2, 3), n_frames=3, frame_bytes=FRAME_BYTES):
     """ Fake raw frames of one UTC day, in hour directories named as RMS.RawFrameSave names them. The frames are
         sparse files of frame_bytes bytes, so large ones take no space on the disk. """
@@ -177,10 +186,8 @@ def test_whole_days_only(tmp_path):
     assert n_deleted == 2
     assert rawDays(frame_dir) == [datetime.datetime(2026, 12, 12), datetime.datetime(2026, 12, 13)]
 
-    # The size of 2 days of 2 hours of 3 frames, with the allowance for the 2 hour directories of each day
-    #   (RMS.DeleteOldObservations.usedSpaceNoRecursion)
-    expected_bytes = 2*(2*3*FRAME_BYTES + 2*4.024*1024)
-    assert abs(gb_deleted*1024**3 - expected_bytes) < 1
+    # The size of 2 days of 2 hours of 3 frames
+    assert abs(gb_deleted*1024**3 - 2*2*3*FRAME_BYTES) < 1e-3
 
     # Exactly at the end of a day it is deleted
     n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 15, 0, 0, 0))
@@ -282,7 +289,7 @@ def test_only_rms_day_paths(tmp_path):
 
     elsewhere = os.path.join(str(tmp_path), "elsewhere")
     os.makedirs(os.path.join(elsewhere, "20241101-306"))
-    os.symlink(elsewhere, os.path.join(frame_dir, "2024"))
+    symlinkOrSkip(elsewhere, os.path.join(frame_dir, "2024"))
 
     n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
 
@@ -297,7 +304,7 @@ def test_size_failure_does_not_stop_deletion(tmp_path):
     frame_dir = os.path.join(str(tmp_path), "FramesFiles")
     old = datetime.datetime(2026, 11, 1)
     writeRawDay(frame_dir, old)
-    os.symlink(os.path.join(str(tmp_path), "missing.jpg"), os.path.join(frame_dir, "2026", "20261101-305",
+    symlinkOrSkip(os.path.join(str(tmp_path), "missing.jpg"), os.path.join(frame_dir, "2026", "20261101-305",
         "broken.jpg"))
 
     n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
@@ -358,3 +365,58 @@ def test_junction_year_not_entered(tmp_path, monkeypatch):
 
     assert n_deleted == 1
     assert rawDays(frame_dir) == [datetime.datetime(2025, 11, 1)]
+
+
+def test_nested_link_target_kept(tmp_path):
+    """ A link inside an old day directory is removed itself, what it leads to is left alone. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    writeRawDay(frame_dir, datetime.datetime(2026, 11, 1))
+
+    archive = os.path.join(str(tmp_path), "archive")
+    os.makedirs(archive)
+    with open(os.path.join(archive, "keep.jpg"), "wb") as f:
+        f.write(b"\0")
+    symlinkOrSkip(archive, os.path.join(frame_dir, "2026", "20261101-305", "20261101-305_04"))
+
+    n_deleted, _ = dob.deleteOldRawFrameDays(frame_dir, 2, now=datetime.datetime(2026, 12, 14))
+
+    assert n_deleted == 1
+    assert rawDays(frame_dir) == []
+    assert os.path.isfile(os.path.join(archive, "keep.jpg"))
+
+
+def test_listing_failure_does_not_raise(tmp_path, monkeypatch):
+    """ A directory which disappears or cannot be listed during the scan has no days, and any failure of the raw
+        frame purge does not stop the rest of the cleanup. """
+
+    frame_dir = os.path.join(str(tmp_path), "FramesFiles")
+    writeRawDay(frame_dir, datetime.datetime(2026, 11, 1))
+
+    listdir = os.listdir
+
+    def failingListdir(path):
+        if os.path.basename(os.path.normpath(str(path))) == "2026":
+            raise FileNotFoundError(path)
+        return listdir(path)
+
+    monkeypatch.setattr(dob.os, "listdir", failingListdir)
+    assert dob.getRawFrameDays(frame_dir) == []
+    monkeypatch.setattr(dob.os, "listdir", listdir)
+
+    # A failing purge is logged, the old archives are still purged after it
+    config = makeConfig(tmp_path, frame_days_to_keep=2)
+    config.bz2_files_to_keep = 1
+    archived_dir = os.path.join(config.data_dir, config.archived_dir)
+    os.makedirs(archived_dir)
+    for name in ("XX0001_20261101_010203_123456_detected.tar.bz2", "XX0001_20261102_010203_123456_detected.tar.bz2"):
+        with open(os.path.join(archived_dir, name), "wb") as f:
+            f.write(b"\0")
+
+    def failingPurge(*args, **kwargs):
+        raise OSError("disappeared")
+
+    monkeypatch.setattr(dob, "deleteOldRawFrameDays", failingPurge)
+    dob.deleteOldDirs(config.data_dir, config)
+
+    assert os.listdir(archived_dir) == ["XX0001_20261102_010203_123456_detected.tar.bz2"]

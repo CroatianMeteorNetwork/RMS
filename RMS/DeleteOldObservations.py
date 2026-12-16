@@ -638,23 +638,31 @@ def getRawFrameDays(frame_dir):
         day_list: [list] A list of (date, path) tuples, the date as a naive datetime of the start of the UTC day.
     """
 
-    if not os.path.isdir(frame_dir):
-        return []
-
     # The formats of the year and the day directories, as RMS.RawFrameSave makes them
     year_format, day_format = FRAME_DIR_FORMAT.split('/')[:2]
+
+    # A directory which cannot be listed (e.g. removed meanwhile by the timelapse) has no days
+    def listDir(dir_path):
+        try:
+            return os.listdir(dir_path)
+        except OSError as e:
+            log.warning("Could not list {}: {}".format(dir_path, e))
+            return []
+
+    if not os.path.isdir(frame_dir):
+        return []
 
     day_list = []
 
     # Only the year and day directories with the names RMS gives them, anything else is left alone
-    for year_name in os.listdir(frame_dir):
+    for year_name in listDir(frame_dir):
 
         # A linked year directory (link or junction) may lead to an archive elsewhere, it is never entered
         year_path = os.path.join(frame_dir, year_name)
         if (not os.path.isdir(year_path)) or isLinkOrJunction(year_path):
             continue
 
-        for day_name in os.listdir(year_path):
+        for day_name in listDir(year_path):
 
             day_path = os.path.join(year_path, day_name)
             if (not os.path.isdir(day_path)) or isLinkOrJunction(day_path):
@@ -672,6 +680,45 @@ def getRawFrameDays(frame_dir):
             day_list.append((date, day_path))
 
     return sorted(day_list)
+
+
+def removeTree(dir_path):
+    """ Deletes a directory with everything in it, without following links or Windows junctions inside it (only
+        the link itself is removed), also on the Python versions whose shutil.rmtree follows junctions.
+
+    Arguments:
+        dir_path: [str] Path to the directory.
+
+    Return:
+        n_bytes: [int] Size of the files deleted, in bytes. Links count as their own size.
+
+    Raises:
+        OSError: An entry could not be deleted.
+    """
+
+    n_bytes = 0
+
+    for entry in os.scandir(dir_path):
+
+        # A link or a junction is removed itself, what it leads to is left alone (a junction or a directory link
+        #   on Windows is removed with rmdir, which never touches its target)
+        if isLinkOrJunction(entry.path):
+            try:
+                os.unlink(entry.path)
+            except OSError:
+                os.rmdir(entry.path)
+
+        # Directories are emptied first
+        elif entry.is_dir(follow_symlinks=False):
+            n_bytes += removeTree(entry.path)
+
+        else:
+            n_bytes += entry.stat(follow_symlinks=False).st_size
+            os.remove(entry.path)
+
+    os.rmdir(dir_path)
+
+    return n_bytes
 
 
 def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
@@ -714,23 +761,16 @@ def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None):
         if date + datetime.timedelta(days=1) > cutoff:
             break
 
-        # Measure the size before deleting, only for the log: a size which cannot be measured (e.g. a broken
-        #   link) does not stop the deletion
-        try:
-            size_gb = usedSpace(day_path)
-        except OSError:
-            size_gb = 0.0
-
         # A directory which cannot be deleted is skipped
         try:
-            shutil.rmtree(day_path)
+            n_bytes = removeTree(day_path)
 
         except OSError as e:
             log.error("Failed to delete the raw frames in {}: {}".format(day_path, e))
             continue
 
         n_deleted += 1
-        gb_deleted += size_gb
+        gb_deleted += n_bytes/1024**3
 
     return n_deleted, gb_deleted
 
@@ -1327,10 +1367,16 @@ def deleteOldDirs(data_dir, config, keep=None):
         now = RmsDateTime.utcnow()
         now_unix = datetime2UnixTime(now)
 
-        # When the windows of the frame requests cannot be read, all raw frames are kept this time
-        n_days, gb_deleted = deleteOldRawFrameDays(frame_dir, max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
-            keep_from=keepFramesFrom(config, now=now_unix, unreadable=datetime.datetime.min), now=now)
-        log.info('Purged raw frames of {} days from FrameFiles ({:.2f} GB)'.format(n_days, gb_deleted))
+        # When the windows of the frame requests cannot be read, all raw frames are kept this time. A failure
+        #   here never stops the rest of the cleanup or the capture
+        try:
+            n_days, gb_deleted = deleteOldRawFrameDays(frame_dir,
+                max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
+                keep_from=keepFramesFrom(config, now=now_unix, unreadable=datetime.datetime.min), now=now)
+            log.info('Purged raw frames of {} days from FrameFiles ({:.2f} GB)'.format(n_days, gb_deleted))
+
+        except Exception:
+            log.exception("Purging the old raw frames from FrameFiles failed")
 
 
     # Deleting old video dirs
