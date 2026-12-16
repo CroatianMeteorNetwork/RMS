@@ -303,3 +303,16 @@ def test_retry_after_interrupted_archive(tmp_path, stubs):
     imgdata = members(imgdata_name)
     assert NIGHT + "_timelapse.mp4" not in imgdata
     assert "XX0001_20261214-348_FT.tar.bz2" in imgdata
+
+
+def test_custom_flux_platepars_name(tmp_path, stubs):
+    """ The platepars recalibrated for the flux are archived under their configured name, also when the name does
+        not contain "flux", as a calibration file in both archives. """
+
+    config, night_dir = makeNight(tmp_path, upload_split=True)
+    config.platepars_flux_recalibrated_name = "custom_calibration.json"
+
+    _, _, imgdata_name, metadata_name, _ = rp.processNight(night_dir, config, detection_results=[])
+
+    assert "custom_calibration.json" in members(imgdata_name)
+    assert "custom_calibration.json" in members(metadata_name)
