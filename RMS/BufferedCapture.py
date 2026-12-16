@@ -1321,15 +1321,35 @@ class BufferedCapture(Process):
         # Use a file as the video source
         if self.video_file is not None:
 
-            # If the video file is a GStreamer file, use the GstVideoFile class
+            # Read the file with GStreamer if it is the configured backend. If GStreamer can't read it (e.g. no
+            #   decoder for it is installed), OpenCV reads it instead
+            self.device = None
             if GST_IMPORTED and (self.config.media_backend == 'gst'):
 
-                self.device = GstVideoFile(self.video_file, decoder=self.config.gst_decoder,
-                                           video_format=self.config.gst_colorspace)
+                try:
+                    self.device = GstVideoFile(self.video_file, decoder=self.config.gst_decoder,
+                                               video_format=self.config.gst_colorspace)
+                    self.video_device_type = "gst"
 
-            # Fall back to OpenCV if GStreamer is not available
-            else:
+                except Exception as e:
+                    log.warning("GStreamer could not read the video file ({}), falling back to OpenCV".format(e))
+                    self.device = None
+
+            # Fall back to OpenCV if GStreamer is not available or could not read the file
+            if self.device is None:
                 self.device = cv2.VideoCapture(self.video_file)
+
+            # A file which doesn't open now won't open on a later try either, so stop the capture instead of
+            #   waiting for it to be connected like a camera
+            if not self.deviceIsOpened():
+                log.error("The video file could not be opened: {}".format(self.video_file))
+                self.device.release()
+                self.device = None
+                self.exit.set()
+                return False
+
+            # Return success status
+            return True
 
         # Use a device as the video source
         else:

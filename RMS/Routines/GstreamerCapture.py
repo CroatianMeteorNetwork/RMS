@@ -244,13 +244,14 @@ class GstVideoFile():
         # Initialize GStreamer
         Gst.init(None)
 
-        # Unless nvdec is specified, use decodebin
+        # Unless nvdec is specified, use decodebin. The appsink doesn't drop frames and the file source waits for
+        #   it, so no frame of the file is lost (a leaky queue in front of the appsink dropped frames whenever the
+        #   reader was slower than the decoder)
         if self.decoder == 'nvh264dec':
 
             pipeline_str = (
                 "filesrc location={} ! matroskademux ! h264parse ! {} ! "
                 "videoconvert ! video/x-raw,format={} ! "
-                "queue leaky=downstream max-size-buffers=100 ! "
                 "appsink emit-signals=True max-buffers=100 drop=False sync=0 name=appsink"
                 "".format(self.file_path, self.decoder, self.video_format)
             )
@@ -259,16 +260,19 @@ class GstVideoFile():
 
             pipeline_str = (
                 "filesrc location={} ! decodebin name=dec ! "
-                "queue leaky=downstream max-size-buffers=100 ! "
                 "videoconvert ! video/x-raw,format={} ! "
                 "appsink emit-signals=True max-buffers=100 drop=False sync=0 name=appsink"
             "".format(self.file_path, self.video_format)
             )
 
-        self.pipeline = Gst.parse_launch(pipeline_str)
-
         print("Gstreamer video pipeline:")
         print(pipeline_str)
+        sys.stdout.flush()
+
+        self.pipeline = Gst.parse_launch(pipeline_str)
+
+        # Configure the decoders which decodebin adds
+        self.pipeline.connect("deep-element-added", self.configureDecoder)
 
         self.pipeline.set_state(Gst.State.PLAYING)
 
@@ -276,14 +280,64 @@ class GstVideoFile():
 
 
 
+    def configureDecoder(self, pipeline, sub_bin, element):
+        """ Use slice threading in the libav video decoders (e.g. avdec_h264 picked by decodebin). With frame
+            threading, the decoder can deadlock when it is drained at the end of the file while the appsink
+            is full: the last frames are never output, and stopping the pipeline blocks forever.
+        """
+
+        factory = element.get_factory()
+        if (factory is not None) and factory.get_name().startswith('avdec_') \
+                and (element.find_property('thread-type') is not None):
+
+            Gst.util_set_object_arg(element, 'thread-type', 'slice')
+
+
+    def pullFirstSample(self, timeout=10.0):
+        """ Pull the first sample from the appsink. Starting the decoder can take a few seconds (e.g. creating
+            the CUDA context of a hardware decoder on a busy machine), so the wait is long, but it ends early
+            if the pipeline reports an error or the end of the stream (e.g. a file without frames).
+
+        Keyword arguments:
+            timeout: [float] Maximum waiting time in seconds. 10 s by default.
+
+        Return:
+            [Gst.Sample] The first sample, or None if the pipeline failed or timed out.
+        """
+
+        bus = self.pipeline.get_bus()
+
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+
+            sample = self.device.emit("try-pull-sample", 100*Gst.MSECOND)
+            if sample:
+                return sample
+
+            message = bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            if message is not None:
+
+                # A sample which arrived just before the end of the stream can still be pulled
+                if message.type == Gst.MessageType.EOS:
+                    return self.device.emit("try-pull-sample", 0)
+
+                return None
+
+        return None
+
+
     def initStream(self):
         """ Initialize the video stream. """
         
         self.device = self.createGSTDevice()
 
-        # Attempt to get a sample and determine the frame shape
-        sample = self.device.emit("pull-sample")
+        # Get the first sample to determine the frame shape. A blocking pull would wait forever if the pipeline
+        #   failed, e.g. when no decoder for the file is installed
+        sample = self.pullFirstSample()
+
+        # Stop the failed pipeline, so the caller can read the file in another way
         if not sample:
+            self.pipeline.set_state(Gst.State.NULL)
             raise ValueError("Could not obtain sample.")
 
         buffer = sample.get_buffer()
@@ -341,9 +395,12 @@ class GstVideoFile():
         if not ret:
             return ret, None
 
-        frame = np.ndarray(shape=self.frame_shape, buffer=map_info.data, dtype=np.uint8)
-
-        buffer.unmap(map_info)
+        # Copy the frame while the buffer is mapped. With the gst-python overrides the mapped data is a view
+        #   of the buffer memory, which the pipeline reuses for the following frames after it is unmapped
+        try:
+            frame = np.ndarray(shape=self.frame_shape, buffer=map_info.data, dtype=np.uint8).copy()
+        finally:
+            buffer.unmap(map_info)
 
         self.current_frame += 1
 
