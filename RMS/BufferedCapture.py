@@ -2014,9 +2014,10 @@ class BufferedCapture(Process):
         total_frames = 0
 
         # Timestamp of the very first good frame - becomes the run's origin - and the number of frames read
-        #   before it
+        #   before it, and the late frames since then
         run_start_ts = None
         run_start_frame = 0
+        run_late_frames = 0
 
         # For video devices only (not files), throw away the first 10 frames
         if (self.video_file is None) and (self.video_device_type == "cv2"):
@@ -2191,6 +2192,22 @@ class BufferedCapture(Process):
 
                     # print("tot={:6d}, i={:3d}, fps={:.2f}, t={:.8f}".format(total_frames, i, self.config.fps, frame_timestamp))
 
+
+                # Running late-frame total since the start of capture, with the OpenCV backend (configured, or the
+                #   fallback from GStreamer) reading a camera. The frame times are the read times, so a gap between
+                #   two reads is often a late read and not a lost frame. Only the frames which never arrive add up,
+                #   counted from the first frame read, and they go into the observation summary
+                if (self.video_file is None) and ((self.config.media_backend != 'gst') or self.media_backend_override):
+
+                    if run_start_ts is None:
+                        run_start_ts = frame_timestamp
+                        run_start_frame = total_frames
+
+                    run_late_frames = lateFrameCount(frame_timestamp - run_start_ts, self.config.fps,
+                                                     total_frames + 1 - run_start_frame)
+
+                    self.late_frames.value = run_late_frames
+
                     
                 # Set the time of the first frame
                 if i == 0:
@@ -2358,21 +2375,6 @@ class BufferedCapture(Process):
 
                 # On the last loop, report late or dropped frames
                 if i == block_frames - 1:
-
-                    # Running late-frame total since the start of capture, with the OpenCV backend (configured, or
-                    #   the fallback from GStreamer). The frame times are the read times, so a gap between two reads
-                    #   is often a late read and not a lost frame. Only the frames which never arrive add up (the
-                    #   current frame included), and they go into the observation summary
-                    if (self.config.media_backend != 'gst') or self.media_backend_override:
-
-                        if run_start_ts is None:
-                            run_start_ts = frame_timestamp
-                            run_start_frame = total_frames
-
-                        run_late_frames = lateFrameCount(frame_timestamp - run_start_ts, self.config.fps,
-                                                         total_frames + 1 - run_start_frame)
-
-                        self.late_frames.value = run_late_frames
 
                     # For cv2, show elapsed time since frame read to assess loop performance
                     if self.config.media_backend != 'gst' and not self.media_backend_override:

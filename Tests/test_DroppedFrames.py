@@ -9,13 +9,15 @@ import json
 import logging
 import multiprocessing
 import os
+import types
+from collections import deque
 
 import numpy as np
 import pytest
 
-from RMS.BufferedCapture import missingFrameCount, lateFrameCount
+from RMS.BufferedCapture import BufferedCapture, missingFrameCount, lateFrameCount
 from RMS.Formats.ObservationSummary import OBSERVATION_SUMMARY_WORKING_NAME_JSON, getObservationSummaryDict
-from RMS.Misc import getRMSStyleFileName
+from RMS.Misc import AtomicFlag, getRMSStyleFileName
 import RMS.StartCapture as sc
 
 # StartCapture creates its logger only when run as a script
@@ -99,6 +101,101 @@ def testLostFramesAreLate():
     read = _lateReads(int(600*FPS), rng, lost=range(5000, 5007))
 
     assert lateFrameCount(read[-1] - read[0], FPS, len(read)) == 7
+
+
+def _runCaptureLoop(read_times, media_backend='cv2', media_backend_override=False, skip_frames=True):
+    """ Run BufferedCapture.captureFrames on a camera stand-in whose frames have the given read times (10 skipped
+        frames, unless skip_frames is False, and whole blocks of 256 frames), and return the dropped and late frame
+        counts it publishes.
+    """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+
+    bc.config = types.SimpleNamespace(media_backend=media_backend, fps=FPS, save_frames=False,
+        save_frame_times=False, report_dropped_frames=False, continuous_capture=False, switch_camera_modes=False,
+        roi_up=0, roi_down=4, roi_left=0, roi_right=4, uyvy_pixelformat=False, gst_queue_size=100)
+
+    bc.video_file = None
+    # The first frames are skipped only when an OpenCV device is opened at the start
+    bc.video_device_type = "cv2" if skip_frames else "gst"
+    bc.media_backend_override = media_backend_override
+    bc.convert_to_gray = False
+    bc.last_daytime_mode = None
+    bc.timestamp_buffer = []
+    bc.time_for_drop = TIME_FOR_DROP
+
+    bc.dropped_frames = multiprocessing.Value('i', 0, lock=False)
+    bc.dropped_frames_timestamps = deque()
+    bc.late_frames = multiprocessing.Value('i', -1, lock=False)
+    bc.daytime_mode = multiprocessing.Value('b', False, lock=False)
+    bc.heartbeat = multiprocessing.Value('d', 0.0, lock=False)
+    bc.start_time1 = multiprocessing.Value('d', 0.0, lock=False)
+    bc.start_time2 = multiprocessing.Value('d', 0.0, lock=False)
+    bc.array1 = np.zeros((256, 4, 4), dtype=np.uint8)
+    bc.array2 = np.zeros((256, 4, 4), dtype=np.uint8)
+    bc.exit = AtomicFlag()
+
+    # The camera: a frame with the next read time. The stop is requested with the last one, so the capture ends at
+    #   the end of that block
+    times = list(read_times)
+    frame = np.zeros((4, 4), dtype=np.uint8)
+
+    def read():
+        t = times.pop(0)
+        if not times:
+            bc.exit.set()
+        return True, frame, t
+
+    bc.read = read
+    bc.releaseResources = lambda: None
+
+    bc.captureFrames()
+
+    return bc.dropped_frames.value, bc.late_frames.value
+
+
+@pytest.mark.parametrize('media_backend, override', [('cv2', False), ('gst', True)])
+def testCaptureLoopPublishesLateFrames(media_backend, override):
+    """ The capture loop publishes the late frames of an OpenCV capture (also the fallback from GStreamer): 7 frames
+        lost in the last block of late reads count as 7 late frames, also when they are lost just before the last
+        read.
+    """
+
+    rng = np.random.default_rng(3)
+
+    # 10 skipped frames and 3 blocks of 256 frames, the 7 lost frames just before the last read
+    n = 10 + 3*256
+    read = _lateReads(n + 7, rng, lost=range(n - 1, n + 6))
+
+    dropped, late = _runCaptureLoop(read, media_backend=media_backend, media_backend_override=override)
+
+    assert late == 7
+    assert dropped >= 7
+
+
+def testCaptureLoopLateFramesFromTheFirstFallbackFrame():
+    """ After a fallback from GStreamer to OpenCV during the capture (no frames skipped at the start), the late
+        frames are counted from the first frame read: 7 frames lost in the first block count.
+    """
+
+    rng = np.random.default_rng(4)
+    read = _lateReads(3*256 + 7, rng, lost=range(100, 107))
+
+    dropped, late = _runCaptureLoop(read, media_backend='gst', media_backend_override=True, skip_frames=False)
+
+    assert late == 7
+
+
+def testCaptureLoopLeavesGStreamerUnmeasured():
+    """ A GStreamer capture has true frame times: no late frames are measured, only the dropped frames. """
+
+    timestamps = np.concatenate([np.arange(0, 400)*DT, np.arange(405, 405 + 378)*DT])
+    assert len(timestamps) == 10 + 3*256
+
+    dropped, late = _runCaptureLoop(timestamps, media_backend='gst')
+
+    assert late == -1
+    assert dropped == 5
 
 
 class _StoppedCapture(object):
