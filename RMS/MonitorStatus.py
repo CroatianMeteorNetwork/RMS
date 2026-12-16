@@ -164,6 +164,15 @@ def _cleanRecord(record):
     return record
 
 
+def _samePath(path_a, path_b):
+    """ Whether two paths (None if there is no file) name the same file. """
+
+    if (path_a is None) or (path_b is None):
+        return path_a == path_b
+
+    return os.path.abspath(path_a) == os.path.abspath(path_b)
+
+
 def _codeVersion():
     """ Commit of the code which runs, None if it is not a git repository. """
 
@@ -1241,20 +1250,24 @@ class MonitorStatus(object):
         return self.conditions_cache[1]
 
 
-    def _autoCalibration(self, files):
+    def _autoCalibration(self, files, platepar_path=None):
         """ The state of the automatic calibration of the camera, see RMS.Astrometry.AutoCalibration.
 
         Arguments:
             files: [list] Processed files of the night as (results_dir, info, file_result, _), results_dir
                 relative to the output directory.
 
+        Keyword arguments:
+            platepar_path: [str] The platepar the following files are processed with (see selectPlatepar), None if
+                there is none. None by default.
+
         Return:
             [dict] The number of installed platepars, the last one, the number of candidates of a dry run, whether
-                a candidate waits for the confirmation or a platepar is on trial, and the judgement of the latest
-                judged file.
+                a candidate waits for the confirmation or a platepar is on trial, the judgement of the latest
+                judged file, and in a dry run the alarm of a failing platepar in use ('dry_run_alarm').
         """
 
-        from RMS.Astrometry.AutoCalibration import FILE_RESULT_NAME, readState
+        from RMS.Astrometry.AutoCalibration import FILE_RESULT_NAME, _mtime, plateparVerdict, readState
 
         # The installed platepars (apart from the candidates of a dry run, which are not used), a pending
         #   candidate and a platepar on trial, from the state of the camera
@@ -1264,6 +1277,16 @@ class MonitorStatus(object):
                    'pending': state.get('pending') is not None, 'trial': state.get('trial') is not None}
         if installs:
             summary['last_install'] = {key: installs[-1].get(key) for key in ['path', 'reason']}
+
+        # In a dry run, the platepar in use which fails while nothing is installed (see
+        #   AutoCalibration._dryRunAlarm). The alarm holds only while that platepar is still the one in use, the
+        #   same version (another one is judged on the next file with clear sky)
+        alarm = state.get('dry_run_alarm')
+        if alarm and self.config.monitor_auto_calibration_dry_run \
+                and _samePath(alarm.get('platepar'), platepar_path) \
+                and (alarm.get('platepar_mtime') == _mtime(platepar_path)):
+            summary['dry_run_alarm'] = {key: alarm.get(key) for key in ['platepar', 'candidate', 'reasons',
+                                                                         'message']}
 
         # The judgement of the latest file which has one
         for results_dir, _, _, _ in sorted(files, key=lambda entry: entry[0], reverse=True):
@@ -1279,10 +1302,15 @@ class MonitorStatus(object):
             except ValueError:
                 continue
 
-            # What was done, and whether the platepar passed
+            # What was done, and whether the platepar is good: the platepar in use, also in a dry run, whose
+            #   saved candidate is judged as well
+            verdict = plateparVerdict(result)
             summary['latest'] = {'results_dir': results_dir, 'action': result.get('action'),
-                                 'platepar_ok': result.get('current', {}).get('ok'),
-                                 'reasons': result.get('current', {}).get('reasons', [])}
+                                 'platepar_ok': verdict.get('ok'), 'reasons': verdict.get('reasons', [])}
+            if 'in_use' in result:
+                candidate_judged = result.get('judged_platepar') != result['in_use'].get('path')
+                summary['latest']['dry_run_candidate_ok'] = result.get('current', {}).get('ok') \
+                    if candidate_judged else None
             break
 
         return summary
@@ -1312,7 +1340,7 @@ class MonitorStatus(object):
         # The automatic calibration: its judgement of the latest file judged, the last platepar it installed and a
         #   candidate which waits for the confirmation
         if self.config.monitor_auto_calibration:
-            calibration['auto_calibration'] = self._autoCalibration(files)
+            calibration['auto_calibration'] = self._autoCalibration(files, platepar_path=platepar_path)
 
         # The calibration of every file (read once per file), with its clear chunks from its conditions
         per_file = []
@@ -1542,6 +1570,12 @@ class MonitorStatus(object):
             _add('CALIBRATION_FAILING', 'error', calibration['reason'])
         elif calibration.get('status') == 'degraded':
             _add('CAMERA_MOVED', 'warning', calibration['reason'])
+
+        # A dry run of the automatic calibration whose platepar in use fails, which it never replaces
+        dry_run_alarm = (calibration.get('auto_calibration') or {}).get('dry_run_alarm')
+        if dry_run_alarm:
+            _add('CALIBRATION_DRY_RUN_PLATEPAR_FAILING', 'warning', 'Automatic calibration: '
+                 + dry_run_alarm['message'])
 
         # The night report
         reports = status['reports']

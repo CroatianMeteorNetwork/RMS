@@ -1926,3 +1926,65 @@ def test_status_reports_the_automatic_calibration(tmp_path):
     assert summary['trial'] is False
     assert summary['latest']['results_dir'] == os.path.join('2025', 'f2')
     assert summary['latest']['platepar_ok'] is False
+
+
+def test_status_warns_of_a_dry_run_whose_platepar_in_use_fails(tmp_path, now):
+    """ A dry run of the automatic calibration whose platepar in use fails, while the saved candidate is good, is a
+        warning in the status with the message of the alarm, and the judgement of the latest file is the one of the
+        platepar in use. The warning ends when the dry run is turned off or another platepar is in use. """
+
+    import RMS.Astrometry.AutoCalibration as ac
+
+    # A camera with the automatic calibration in a dry run, processed with its given platepar
+    config = _config()
+    config.monitor_auto_calibration = True
+    config.monitor_auto_calibration_dry_run = True
+    output_dir = tmp_path/'output'
+    os.makedirs(str(output_dir/'2025'/'f1'))
+    platepar_path = str(tmp_path/'platepar.cal')
+    shutil.copy(TEMPLATE_PLATEPAR, platepar_path)
+    os.utime(platepar_path, (1000.0, 1000.0))
+    status = mst.MonitorStatus('XX0001', str(output_dir), str(tmp_path/'input'), config, lambda: [], 2,
+                               platepar_path=platepar_path)
+
+    # The alarm of the dry run, and the judgement of the file: the saved candidate was good, the platepar in use not
+    candidate_path = str(output_dir/('auto_candidate_' + config.platepar_name))
+    state = ac.readState(str(output_dir))
+    state['dry_run_alarm'] = {'platepar': platepar_path, 'platepar_mtime': 1000.0, 'candidate': candidate_path,
+                              'reasons': ['only 0/12 chunks recalibrated'], 'logged_unix': 0,
+                              'message': 'the dry run is on (monitor_auto_calibration_dry_run: true) and the platepar '
+                                         'in use FAILS; a candidate platepar which is good was saved to '
+                                         + candidate_path}
+    ac.writeState(str(output_dir), state)
+    with open(str(output_dir/'2025'/'f1'/ac.FILE_RESULT_NAME), 'w') as f:
+        json.dump({'action': 'judged', 'judged_platepar': candidate_path, 'current': {'ok': True, 'reasons': []},
+                   'in_use': {'path': platepar_path, 'ok': False, 'reasons': ['only 0/12 chunks recalibrated']}}, f)
+    files = [(os.path.join('2025', 'f1'), {}, {}, None)]
+
+    # The judgement of the latest file is the one of the platepar in use, the candidate was good
+    summary = status._autoCalibration(files, platepar_path=platepar_path)
+    assert summary['latest']['platepar_ok'] is False
+    assert summary['latest']['reasons'] == ['only 0/12 chunks recalibrated']
+    assert summary['latest']['dry_run_candidate_ok'] is True
+    assert summary['dry_run_alarm']['candidate'] == candidate_path
+
+    # A warning in the status, with the keys an external monitor reads
+    built = status.build(_state())
+    faults = [fault for fault in built['faults'] if fault['code'] == 'CALIBRATION_DRY_RUN_PLATEPAR_FAILING']
+    assert len(faults) == 1
+    assert faults[0]['severity'] == 'warning'
+    assert faults[0]['message'].startswith('Automatic calibration: the dry run is on')
+    assert candidate_path in faults[0]['message']
+    assert faults[0]['since_utc']
+    assert [fault['code'] for fault in built['faults']] == ['CALIBRATION_DRY_RUN_PLATEPAR_FAILING']
+    assert built['overall'] == 'warning'
+
+    # Another version of the platepar is in use (e.g. fitted again manually): it is judged again, no warning
+    os.utime(platepar_path, (2000.0, 2000.0))
+    assert 'dry_run_alarm' not in status._autoCalibration(files, platepar_path=platepar_path)
+    os.utime(platepar_path, (1000.0, 1000.0))
+
+    # The dry run is turned off: no warning
+    config.monitor_auto_calibration_dry_run = False
+    built = status.build(_state())
+    assert 'CALIBRATION_DRY_RUN_PLATEPAR_FAILING' not in [fault['code'] for fault in built['faults']]
