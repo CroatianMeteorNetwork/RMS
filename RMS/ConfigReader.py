@@ -1880,7 +1880,7 @@ def parseCalibration(config, parser):
         config.platepar_name = os.path.basename(parser.get(section, "platepar_name"))
 
     if parser.has_option(section, "platepars_flux_recalibrated_name"):
-        config.platepar_flux_recalibrated_name = parser.get(section, "platepars_flux_recalibrated_name")
+        config.platepars_flux_recalibrated_name = parser.get(section, "platepars_flux_recalibrated_name")
 
     if parser.has_option(section, "platepars_recalibrated_name"):
         config.platepars_recalibrated_name = parser.get(section, "platepars_recalibrated_name")
