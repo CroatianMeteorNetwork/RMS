@@ -90,15 +90,15 @@ NIGHT_DATA_DIR_COL = "night_data_dir"
 
 # Keys recorded only while the night is captured: by startObservationSummaryReport (session start,
 #   station, hardware, commit, storage, camera) and by the capture itself (media_backend in
-#   BufferedCapture, dropped_frames in StartCapture). A reprocess cannot recreate them, so they are the
-#   only keys carried over from the final summary when the working one has to be recreated. Every other
-#   key is recomputed by the reprocess, and carrying it over could leave a stale value from the earlier
-#   run behind (e.g. photometry_good, which is only written when the photometric fit is attempted)
+#   BufferedCapture, dropped_frames and late_frames in StartCapture). A reprocess cannot recreate them, so
+#   they are the only keys carried over from the final summary when the working one has to be recreated.
+#   Every other key is recomputed by the reprocess, and carrying it over could leave a stale value from the
+#   earlier run behind (e.g. photometry_good, which is only written when the photometric fit is attempted)
 OBSERVATION_SUMMARY_SESSION_KEYS = (
     'start_time', 'duration_from_start_of_observation', 'stationID', 'hardware_version',
     'commit_date', 'commit_hash', 'storage_total_gb', 'storage_used_gb', 'storage_free_gb',
     'captured_directories', 'camera_information', 'camera_firmware_version',
-    'camera_firmware_build_date', 'media_backend', 'dropped_frames')
+    'camera_firmware_build_date', 'media_backend', 'dropped_frames', 'late_frames')
 
 def pingOnce(host):
     """Quickly detect if a host is pingable
