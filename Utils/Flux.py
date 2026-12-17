@@ -51,6 +51,7 @@ import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile, readFTPdetectinfo
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
 from RMS.LightDomeModel import LightDomeModel, DOME_CATALOG_LIM_MAG
+from RMS.MeteorNoise import BinNoiseTerm
 from RMS.SensitivityMap import SensitivityMap
 from RMS.Math import angularSeparation, pointInsideConvexPolygonSphere
 from RMS.Routines.FOVArea import fovArea, xyHt2Geo
@@ -3177,6 +3178,7 @@ def computeFluxCorrectionsOnBins(
     verbose=True,
     fixed_bins=False,
     sensitivity_map=None,
+    noise_term=None,
 ):
     """
 
@@ -3189,6 +3191,10 @@ def computeFluxCorrectionsOnBins(
             collection areas were computed with. When given, the bin's stellar LM is the map's measured
             best-block LM moved by the bin's zero point relative to the map's reference, instead of the
             zero-point LM model alone. None by default.
+        noise_term: [RMS.MeteorNoise.BinNoiseTerm] Correction of the meteor LM for how the meteor
+            detection threshold compares with the star gate the map was measured with, from the bin's
+            own FFs. None (the default) leaves the meteor LM as the stellar LM plus range and angular
+            velocity losses.
 
     """
 
@@ -3551,8 +3557,12 @@ def computeFluxCorrectionsOnBins(
                 d_m_ang_vel_loss = 0
 
 
+            # The meteor detection threshold relative to the star gate (RMS.MeteorNoise): the stellar LM
+            # says how deep the star extractor sees, which is not how deep the meteor detector sees
+            d_m_noise = noise_term.binTerm(bin_ffs) if (noise_term is not None) and bin_ffs else 0.0
+
             # Add all magnitude losses and compute the apparent magnitude
-            lm_m = lm_s + d_m_range + d_m_ang_vel_loss
+            lm_m = lm_s + d_m_range + d_m_ang_vel_loss + d_m_noise
 
 
             ## ##
@@ -3746,6 +3756,8 @@ def computeFluxCorrectionsOnBins(
                 log.info("Col area: {:d} km^2".format(int(collection_area/1e6)))
                 log.info("Ang vel:  {:.2f} deg/s".format(np.degrees(ang_vel_mid)))
                 log.info("LM app:   {:+.2f} mag".format(lm_m))
+                if noise_term is not None:
+                    log.info("LM noise: {:+.2f} mag".format(d_m_noise))
                 log.info("Flux:     {:.2f} meteors/1000km^2/h".format(flux))
                 log.info(
                     "to +6.50: {:.2f}, {:.0f}% CI [{:.2f}, {:.2f}] meteors/1000km^2/h".format(
@@ -4367,6 +4379,13 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         if sensitivity_map is not None:
             log.info("Camera sensitivity map found: {}".format(sensitivity_map.summary()))
 
+        # Meteor-vs-star noise term of every bin, from the night's own FFs (RMS.MeteorNoise)
+        noise_term = BinNoiseTerm.forNight(config, dir_path, sensitivity_map)
+        if noise_term is not None:
+            log.info("Flux noise term on (c0 = {:.2f} mag)".format(noise_term.c0))
+        elif getattr(config, 'flux_noise_term', True) and (sensitivity_map is not None):
+            log.info("Flux noise term off: the sensitivity map has no star gate reference (refit it)")
+
         col_areas_ht, col_area_100km_raw = getCollectingArea(dir_path, config, flux_config, platepar, mask,
             sensitivity_map=sensitivity_map)
 
@@ -4498,6 +4517,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 binduration=binduration,
                 verbose=verbose,
                 sensitivity_map=sensitivity_map,
+                noise_term=noise_term,
             )
 
 
@@ -4567,6 +4587,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 fixed_bins=True,
                 verbose=verbose,
                 sensitivity_map=sensitivity_map,
+                noise_term=noise_term,
             )
             
             log.info('Finished computing collecting areas for fixed bins')
