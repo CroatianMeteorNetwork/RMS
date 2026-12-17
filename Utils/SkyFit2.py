@@ -3627,7 +3627,14 @@ class PlateTool(QtWidgets.QMainWindow):
             QtGui.QPainter.CompositionMode.CompositionMode_SourceOver)
         self.occluder_buffer_overlay.setZValue(6)
         self.img_frame.addItem(self.occluder_buffer_overlay)
+
+        # Outline of the occluder plate to cut, with the registration tolerance
+        self.occluder_buffer_outline = pg.PlotCurveItem(pen=pg.mkPen(color=(255, 230, 0), width=2),
+            connect='finite')
+        self.occluder_buffer_outline.setZValue(7)
+        self.img_frame.addItem(self.occluder_buffer_outline)
         self.occluder_buffer_overlay.hide()
+        self.occluder_buffer_outline.hide()
 
         # Current polygon being drawn (yellow dashed line)
         self.mask_current_line = pg.PlotCurveItem(
@@ -7300,6 +7307,7 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.mask_brush_mode:
             self._exitBrushMode()
         self.occluder_buffer_overlay.hide()
+        self.occluder_buffer_outline.hide()
         self.tab.mask.setOccluderBufferShown(False)
         self.mask_polygons = []
         self.mask_current_polygon = []
@@ -7388,6 +7396,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # The tolerance buffer belongs to the occluder mask
         self.occluder_buffer_overlay.hide()
+        self.occluder_buffer_outline.hide()
         self.tab.mask.setOccluderBufferShown(False)
 
         # Finish any drawing in progress
@@ -7979,6 +7988,7 @@ class PlateTool(QtWidgets.QMainWindow):
         # The tolerance buffer was computed for the mask as it was, it does not follow the edits
         if self.occluder_buffer_overlay.isVisible():
             self.occluder_buffer_overlay.hide()
+            self.occluder_buffer_outline.hide()
             self.tab.mask.setOccluderBufferShown(False, "The mask changed - show the buffer again.")
 
         # Update current polygon line
@@ -8347,15 +8357,18 @@ class PlateTool(QtWidgets.QMainWindow):
         """Show on the image what the registration tolerance of the occluder plate does to it.
 
         The occluder mask is drawn as if the plate were placed perfectly. The plate is cut larger, so
-        that it blocks the masked directions wherever it sits within the tolerance (orange). Any plate
-        dims the sky a little beyond its edge, by the width of the lens aperture (blue). A plate that
-        sits off its place shadows more sky still (yellow): that much may be lost to the tolerance.
+        that it blocks the masked directions wherever it sits within the tolerance: the yellow outline
+        is that plate, as it looks from the camera when it sits in place. Inside the outline, the sky is
+        blocked (orange) up to a band along the edge where the plate covers only a part of the lens
+        aperture. That band and the sky the plate can reach when it sits off its place are dimmed, or
+        may be (purple).
 
         Arguments:
             show: [bool] Compute and show the buffer, or hide it.
         """
 
         self.occluder_buffer_overlay.hide()
+        self.occluder_buffer_outline.hide()
         self.tab.mask.setOccluderBufferShown(False)
 
         if not show:
@@ -8380,15 +8393,26 @@ class PlateTool(QtWidgets.QMainWindow):
         try:
             from Utils.OccluderDXF import occluderFromMask, planeToImage
 
-            layers = occluderFromMask(mask_img, self.platepar, distance=distance,
-                pupil=self.tab.mask.pupilDiameter(), **self.tab.mask.occluderTolerances())
+            # The plate is larger than the mask all round by the radius of the lens aperture and this
+            #   margin, whatever the tolerance: only then does it cover the whole aperture
+            margin = 0.5
+            aperture_mm = self.tab.mask.pupilDiameter()/2.0 + margin
+            aperture_deg = np.degrees(np.arctan(aperture_mm/distance))
 
-            # Without a tolerance there is only the plate that blocks the mask where it is
+            layers = occluderFromMask(mask_img, self.platepar, distance=distance,
+                pupil=self.tab.mask.pupilDiameter(), margin=margin, **self.tab.mask.occluderTolerances())
+
+            # The plate to cut: without a tolerance, the one that blocks the mask where it is
             plate_geom = layers.get("OCCLUDER_TOL", layers["OCCLUDER_FULL"])
             shadow_geom = layers.get("SHADOW_TOL", layers["SHADOW_FULL"])
 
-            plate, edge, shadow = planeToImage([plate_geom, layers["SHADOW_FULL"], shadow_geom],
-                self.platepar, distance)
+            # The plate blocks a direction when it covers the whole lens aperture seen from there. The
+            #   margin is taken off as well: it is kept as a reserve, as it is when the plate is made
+            #   larger than the mask, so that with no tolerance what is blocked is the mask.
+            blocked_geom = plate_geom.buffer(-aperture_mm)
+
+            plate, blocked, shadow = planeToImage([plate_geom, blocked_geom, shadow_geom], self.platepar,
+                distance)
 
         except Exception as e:
             qmessagebox(title="Tolerance Buffer", message="The tolerance buffer could not be computed:"
@@ -8398,25 +8422,45 @@ class PlateTool(QtWidgets.QMainWindow):
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
 
-        # The beam of a pixel is as wide as the lens aperture, so even a plate that sits exactly in
-        #   place dims the sky a little beyond its edge, all around (blue). Only what the tolerance adds
-        #   to that is drawn in yellow, so that it grows in the directions of the tolerance alone.
-        edge = edge & ~plate
-        shadow = shadow & ~plate & ~edge
+        # Everything is shown relative to the plate to cut: its outline, what it blocks when it sits in
+        #   place (orange), and what it dims or may dim (purple) - the edge band and the sky it can
+        #   reach when it sits off its place
+        blocked = blocked & plate
+        dimmed = (shadow | plate) & ~blocked
 
         overlay = np.zeros(mask_img.shape + (4,), dtype=np.uint8)
-        overlay[shadow] = (255, 230, 0, 70)
-        overlay[edge] = (90, 170, 255, 70)
-        overlay[plate] = (255, 140, 0, 110)
+        overlay[dimmed] = (190, 90, 255, 70)
+        overlay[blocked] = (255, 140, 0, 110)
 
         self.occluder_buffer_overlay.setImage(np.swapaxes(overlay, 0, 1), levels=(0, 255))
         self.occluder_buffer_overlay.show()
 
-        self.tab.mask.setOccluderBufferShown(True, "Of the image: mask {:.1f}%, plate {:.1f}% (orange). "
-            "Dimmed at the plate edge by the lens aperture, with the plate in place: {:.1f}% (blue). "
-            "Up to {:.1f}% more shadowed if the plate is off by the whole tolerance (yellow).".format(
-            100.0*np.mean(mask_img == 0), 100.0*np.mean(plate), 100.0*np.mean(edge),
-            100.0*np.mean(shadow)))
+        def outlineOf(region):
+            """ Outline of a region of the image, the rings one after the other with a gap between. """
+
+            contours, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_CCOMP,
+                cv2.CHAIN_APPROX_SIMPLE)
+
+            outline = []
+            for contour in contours:
+                ring = contour[:, 0, :].astype(np.float64) + 0.5
+                outline += [ring, ring[:1], np.full((1, 2), np.nan)]
+
+            return np.vstack(outline) if outline else np.zeros((0, 2))
+
+        outline = outlineOf(plate)
+        self.occluder_buffer_outline.setData(x=outline[:, 0], y=outline[:, 1], connect='finite')
+        self.occluder_buffer_outline.show()
+
+        info = "Solid yellow outline: the plate to cut, {:.1f}% of the image (mask {:.1f}%). ".format(
+            100.0*np.mean(plate), 100.0*np.mean(mask_img == 0))
+
+        info += ("The plate is {:.1f} mm ({:.1f} deg) larger than the mask all round, to cover the whole "
+            "lens aperture. With the plate to cut in place {:.1f}% is blocked (orange). Up to {:.1f}% more "
+            "is dimmed or may be, at the plate edge and where the plate can reach within the tolerance "
+            "(purple).").format(aperture_mm, aperture_deg, 100.0*np.mean(blocked), 100.0*np.mean(dimmed))
+
+        self.tab.mask.setOccluderBufferShown(True, info)
 
 
     def exportOccluderDXF(self, distance, pupil):
