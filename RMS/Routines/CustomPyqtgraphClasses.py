@@ -4315,6 +4315,7 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigMaskModeChanged = QtCore.pyqtSignal(str)
     sigExportOccluderDXF = QtCore.pyqtSignal(float, float)
     sigCopyDetectionMask = QtCore.pyqtSignal()
+    sigOccluderBufferToggled = QtCore.pyqtSignal(bool)
 
     # The tab edits two independent masks: the detection mask (mask.bmp, pixels RMS ignores) and the
     #   light occluder mask (directions a physical plate in front of the lens should block)
@@ -4531,11 +4532,80 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         occluder_layout.addLayout(occluder_form)
         self._updatePupilLabel()
 
+        # Registration tolerance: the plate is never mounted exactly where it was designed to be. The
+        #   mask is drawn as if it were, the plate is cut larger by what the tolerance allows.
+        tolerance_title = QtWidgets.QLabel('Registration tolerance')
+        tolerance_title.setStyleSheet("font-weight: bold;")
+        tolerance_title.setToolTip(
+            'How far off the plate may end up from where it was designed to be.\n'
+            'Draw the mask as if the plate were placed perfectly: the plate is\n'
+            'cut larger, so it blocks the masked directions wherever it sits\n'
+            'within the tolerance. The mask itself is not changed.')
+        occluder_layout.addWidget(tolerance_title)
+
+        tolerance_form = QtWidgets.QFormLayout()
+        tolerance_form.setSpacing(self.scaledSpacing(0.25))
+
+        def toleranceBox(maximum, step, suffix, tooltip):
+            box = QtWidgets.QDoubleSpinBox()
+            box.setRange(0, maximum)
+            box.setDecimals(1)
+            box.setSingleStep(step)
+            box.setValue(0)
+            box.setPrefix(u'\u00b1 ')
+            box.setSuffix(suffix)
+            box.setToolTip(tooltip)
+            box.editingFinished.connect(self._onToleranceEdited)
+            return box
+
+        self.tolerance_shift_x = toleranceBox(20, 0.5, ' deg',
+            'How far the plate may sit off to the left or right, as the angle\n'
+            'by which that moves its shadow in the middle of the image')
+        tolerance_form.addRow('Shift left/right:', self.tolerance_shift_x)
+
+        self.tolerance_shift_y = toleranceBox(20, 0.5, ' deg',
+            'How far the plate may sit off up or down, as the angle by which\n'
+            'that moves its shadow in the middle of the image')
+        tolerance_form.addRow('Shift up/down:', self.tolerance_shift_y)
+
+        self.tolerance_rotation = toleranceBox(20, 0.5, ' deg',
+            'How far the plate may be rotated about the optical axis. This\n'
+            'moves nothing in the middle of the image and the most at its edges.')
+        tolerance_form.addRow('Rotation:', self.tolerance_rotation)
+
+        self.tolerance_distance = toleranceBox(500, 1, ' mm',
+            'How far off the distance of the plate from the lens may be. This\n'
+            'moves nothing in the middle of the image and the most at its edges.')
+        tolerance_form.addRow('Distance:', self.tolerance_distance)
+
+        occluder_layout.addLayout(tolerance_form)
+
+        # The buffer depends on the lens and on the distance of the plate as well
+        for box in (self.lens_focal_length, self.lens_f_number, self.occluder_distance):
+            box.editingFinished.connect(self._onToleranceEdited)
+
+        self.show_buffer_button = QtWidgets.QPushButton('Show Tolerance Buffer')
+        self.show_buffer_button.setCheckable(True)
+        self.show_buffer_button.setToolTip(
+            'Show the plate with the tolerance on the image.\n'
+            'Orange: the plate as it will be cut.\n'
+            'Yellow: sky the plate can shadow, at least partly, when it sits\n'
+            'off its place by as much as the tolerance allows.')
+        self.show_buffer_button.clicked.connect(self.sigOccluderBufferToggled.emit)
+        occluder_layout.addWidget(self.show_buffer_button)
+
+        self.buffer_info = QtWidgets.QLabel('')
+        self.buffer_info.setWordWrap(True)
+        self.buffer_info.hide()
+        occluder_layout.addWidget(self.buffer_info)
+
         self.export_occluder_button = QtWidgets.QPushButton('Export Occluder DXF...')
         self.export_occluder_button.setToolTip(
             'Save the outline of a physical plate that blocks the occluder mask\n'
             'directions at the given distance, as a DXF file in mm. The station,\n'
-            'pointing azimuth and altitude and the distance go in the file name.')
+            'pointing azimuth and altitude and the distance go in the file name.\n'
+            'With a registration tolerance, the plate that allows for it is in\n'
+            'the layers ending in _TOL.')
         self.export_occluder_button.clicked.connect(
             lambda: self.sigExportOccluderDXF.emit(self.occluder_distance.value(), self.pupilDiameter()))
         occluder_layout.addWidget(self.export_occluder_button)
@@ -4586,6 +4656,22 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.save_button.setText('Save Mask...' if mode == 'detection' else 'Save Occluder Mask...')
         self.save_button.setToolTip('Open File Manager to save mask' if mode == 'detection'
             else 'Save the occluder mask as a BMP file')
+
+    def occluderTolerances(self):
+        """Registration tolerance of the occluder plate, as the keyword arguments of occluderFromMask."""
+        return {'shift_x': self.tolerance_shift_x.value(), 'shift_y': self.tolerance_shift_y.value(),
+            'rotation': self.tolerance_rotation.value(), 'distance_tol': self.tolerance_distance.value()}
+
+    def _onToleranceEdited(self):
+        """Redraw the tolerance buffer for the new tolerance, if it is shown."""
+        if self.show_buffer_button.isChecked():
+            self.sigOccluderBufferToggled.emit(True)
+
+    def setOccluderBufferShown(self, shown, info=''):
+        """Set the state of the tolerance buffer button and the text under it (called by the GUI)."""
+        self.show_buffer_button.setChecked(shown)
+        self.buffer_info.setText(info)
+        self.buffer_info.setVisible(bool(info))
 
     def pupilDiameter(self):
         """Entrance pupil diameter in mm from the lens focal length and f-number."""
