@@ -347,7 +347,7 @@ def downloadTrajectorySummary(
             The JSON is saved under ~/RMS_data/Trajectories with the input file's basename.
     """
 
-    with urllib.request.urlopen(url, timeout=30) as response:
+    with urllib.request.urlopen(url, timeout=120) as response:
         lines = response.read().decode("utf-8-sig").splitlines()
 
     numeric_fields = ("LatBeg", "LonBeg", "HtBeg", "LatEnd", "LonEnd", "HtEnd")
