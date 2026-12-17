@@ -1,4 +1,28 @@
-""" Intersect Cartesian line segments with an infinite polygonal field of view. """
+# RPi Meteor Station
+# Copyright (C) 2026 David Rollinson
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+
+""" Intersect Cartesian line segments with an infinite polygonal field of view. It is based on the
+Cyrus-Beck algorithm for clipping a line segment against a standard rectangle.
+
+https://web.archive.org/web/20101203041134/http://cs1.bradley.edu/public/jcm/cs535CyrusBeck.html
+
+"""
+
+
 
 import numpy as np
 from RMS.Math import vectNorm, vectMag
