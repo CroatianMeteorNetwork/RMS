@@ -4555,7 +4555,6 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
             box.setPrefix(u'\u00b1 ')
             box.setSuffix(suffix)
             box.setToolTip(tooltip)
-            box.editingFinished.connect(self._onToleranceEdited)
             return box
 
         self.tolerance_shift_x = toleranceBox(20, 0.5, ' deg',
@@ -4580,17 +4579,30 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         occluder_layout.addLayout(tolerance_form)
 
-        # The buffer depends on the lens and on the distance of the plate as well
-        for box in (self.lens_focal_length, self.lens_f_number, self.occluder_distance):
-            box.editingFinished.connect(self._onToleranceEdited)
+        # The tolerance is that of how the plates are mounted, so it is kept from one session to the next
+        self._loadOccluderTolerances()
+
+        # The buffer is redrawn shortly after the last change of a value, so that it follows the arrows
+        #   and the typing without being computed for every step. It depends on the lens and on the
+        #   distance of the plate as well.
+        self._tolerance_timer = QtCore.QTimer(self)
+        self._tolerance_timer.setSingleShot(True)
+        self._tolerance_timer.setInterval(300)
+        self._tolerance_timer.timeout.connect(self._onToleranceEdited)
+
+        for box in list(self._toleranceBoxes().values()) + [self.lens_focal_length, self.lens_f_number,
+            self.occluder_distance]:
+            box.valueChanged.connect(lambda _: self._tolerance_timer.start())
 
         self.show_buffer_button = QtWidgets.QPushButton('Show Tolerance Buffer')
         self.show_buffer_button.setCheckable(True)
         self.show_buffer_button.setToolTip(
             'Show the plate with the tolerance on the image.\n'
-            'Orange: the plate as it will be cut.\n'
-            'Yellow: sky the plate can shadow, at least partly, when it sits\n'
-            'off its place by as much as the tolerance allows.')
+            'Yellow outline: the plate to cut (OCCLUDER_TOL in the DXF), as\n'
+            'it looks from the camera when it sits in place.\n'
+            'Orange: sky that plate blocks when it sits in place.\n'
+            'Purple: sky it dims, at least partly, or may dim - the band along\n'
+            'its edge and what it can reach when it sits off its place.')
         self.show_buffer_button.clicked.connect(self.sigOccluderBufferToggled.emit)
         occluder_layout.addWidget(self.show_buffer_button)
 
@@ -4659,11 +4671,38 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
     def occluderTolerances(self):
         """Registration tolerance of the occluder plate, as the keyword arguments of occluderFromMask."""
+        self._saveOccluderTolerances()
         return {'shift_x': self.tolerance_shift_x.value(), 'shift_y': self.tolerance_shift_y.value(),
             'rotation': self.tolerance_rotation.value(), 'distance_tol': self.tolerance_distance.value()}
 
+    def _toleranceBoxes(self):
+        """The registration tolerance boxes by the name they are stored under."""
+        return {'shift_x': self.tolerance_shift_x, 'shift_y': self.tolerance_shift_y,
+            'rotation': self.tolerance_rotation, 'distance_tol': self.tolerance_distance}
+
+    def _loadOccluderTolerances(self):
+        """Set the registration tolerance to what it was in the previous session."""
+        try:
+            settings = QtCore.QSettings('RMS', 'SkyFit2')
+            for name, box in self._toleranceBoxes().items():
+                value = settings.value('occluder_tolerance/' + name)
+                if value is not None:
+                    box.setValue(float(value))
+        except Exception as e:
+            print('Could not read the stored occluder tolerance: {:s}'.format(str(e)))
+
+    def _saveOccluderTolerances(self):
+        """Store the registration tolerance for the next session."""
+        try:
+            settings = QtCore.QSettings('RMS', 'SkyFit2')
+            for name, box in self._toleranceBoxes().items():
+                settings.setValue('occluder_tolerance/' + name, float(box.value()))
+        except Exception as e:
+            print('Could not store the occluder tolerance: {:s}'.format(str(e)))
+
     def _onToleranceEdited(self):
-        """Redraw the tolerance buffer for the new tolerance, if it is shown."""
+        """Store the new tolerance and redraw the tolerance buffer for it, if it is shown."""
+        self._saveOccluderTolerances()
         if self.show_buffer_button.isChecked():
             self.sigOccluderBufferToggled.emit(True)
 
