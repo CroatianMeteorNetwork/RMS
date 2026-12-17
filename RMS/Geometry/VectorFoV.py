@@ -420,8 +420,6 @@ def checkTrajectorySummaryFOV(
         start_ecef = latLonAlt2ECEFDeg(*coordinates[:3])
         end_ecef = latLonAlt2ECEFDeg(*coordinates[3:])
         intersects = vectorIntersectsPyramid(start_ecef, end_ecef, pyramid)
-        if intersects:
-            print(coordinates)
 
         stations = {station.strip() for station in trajectory["Participating Stations"].split(",")}
         participated = station_code in stations
