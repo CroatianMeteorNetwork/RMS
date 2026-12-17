@@ -55,7 +55,7 @@ from RMS.SensitivityMap import (SensitivityMap, configFingerprint, frameDepth, m
 from Utils.FitLightDome import sunAltitude, moonAltPhase, SUN_ALT_MAX, MOON_PHASE_MAX
 from Utils.Flux import projectCatalogStarsInFOV
 from RMS.DetectionTools import loadImageCalibration
-from RMS.MeteorNoise import ffThresholds
+from RMS.MeteorNoise import ffDirs, ffThresholds
 
 log = getLogger("rmslogger")
 
@@ -65,13 +65,14 @@ MIN_GATE_FRAMES = 10   # fitted frames needed for the star gate reference
 TRIAL_LIM_MAG = 8.0     # deep enough to sample the rolloff of any current camera
 
 
-def frameGates(night_dir, ff_name, config, mask, dark, flat_struct, w, h, nbx, nby):
+def frameGates(ff_dirs, ff_name, config, mask, dark, flat_struct, w, h, nbx, nby):
     """ Star gate in linear light at the block centres of one FF, or None if it can't be measured. """
 
-    if not os.path.isfile(os.path.join(night_dir, ff_name)):
+    ff_dir = next((d for d in ff_dirs if os.path.isfile(os.path.join(d, ff_name))), None)
+    if ff_dir is None:
         return None
 
-    ff = FFfile.read(night_dir, ff_name)
+    ff = FFfile.read(ff_dir, ff_name)
     if ff is None:
         return None
 
@@ -134,6 +135,7 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
             _, dark, flat_struct = loadImageCalibration(night_dir, config)
         except Exception:
             dark, flat_struct = None, None
+        ff_dirs = ffDirs(night_dir, config)
 
         valid = sorted((FFfile.filenameToDatetime(ff), ff) for ff in pps)
         valid_times = np.array([t for t, _ in valid])
@@ -169,8 +171,8 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
                 depths.append(depth)
 
             # Star gate in linear light at the block centres (flux noise term, RMS.MeteorNoise).
-            # Archived nights without their FF files simply contribute none
-            gate = frameGates(night_dir, ff, config, mask, dark, flat_struct, w, h, nbx, nby)
+            # Nights whose FF files are gone simply contribute none
+            gate = frameGates(ff_dirs, ff, config, mask, dark, flat_struct, w, h, nbx, nby)
             if gate is not None:
                 gates_lin.append(gate)
 

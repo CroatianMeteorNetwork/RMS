@@ -176,3 +176,29 @@ def test_8bit_stdpixel_not_snapped_to_whole_codes():
 
     # Mean of the lowest 95% of a 50/50 mix of 1 and 2: (0.5*1 + 0.45*2)/0.95
     assert thr["t_lin"][0] == pytest.approx(2.0*(0.5 + 0.9)/0.95, rel=0.03)
+
+
+def test_ff_dirs_fall_back_to_captured_files(tmp_path):
+    """ ArchivedFiles keeps only the FFs with detections: FFs are also looked up in CapturedFiles. """
+
+    from RMS.MeteorNoise import ffDirs
+
+    config = _config()
+    config.data_dir = str(tmp_path)
+    night = "TEST01_20260101_000000_000000"
+    arch = tmp_path / "ArchivedFiles" / night
+    capt = tmp_path / config.captured_dir / night
+    arch.mkdir(parents=True)
+    assert ffDirs(str(arch), config) == [str(arch)]
+
+    capt.mkdir(parents=True)
+    assert ffDirs(str(arch), config) == [str(arch), str(capt)]
+    assert ffDirs(str(capt), config) == [str(capt)]
+
+    # The bin term reads an FF that only CapturedFiles has
+    name = "FF_TEST01_20260101_000000_000_0000000.fits"
+    FFfits.write(_ff(), str(capt), name)
+    x, y = _map().blockCentres()
+    g_ref = ffThresholds(_ff(), config, x, y)["t_lin"]/10
+    nt = BinNoiseTerm.forNight(config, str(arch), _map(g_ref))
+    assert nt.binTerm([name]) == pytest.approx(0.0, abs=0.02)

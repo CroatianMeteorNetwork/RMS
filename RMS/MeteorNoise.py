@@ -26,6 +26,8 @@ Everything else comes from the camera's own FFs.
 
 from __future__ import absolute_import, division, print_function
 
+import os
+
 import numpy as np
 
 from RMS.ExtractStars import starGate, starImageFF
@@ -82,6 +84,20 @@ def _tileTrimmedMeans(img, tile, keep=TRIM_KEEP):
     t = np.sort(_tiles(img, tile), axis=2)
 
     return np.mean(t[:, :, :max(1, int(keep*t.shape[2]))], axis=2)
+
+
+def ffDirs(night_dir, config):
+    """ Directories to look for a night's FF files in: the night directory, then its CapturedFiles
+        counterpart (ArchivedFiles keeps only the FFs with detections; CapturedFiles keeps them all
+        for recent nights). """
+
+    dirs = [night_dir]
+    captured = os.path.join(os.path.expanduser(config.data_dir), config.captured_dir,
+                            os.path.basename(os.path.normpath(night_dir)))
+    if os.path.isdir(captured) and (os.path.realpath(captured) != os.path.realpath(night_dir)):
+        dirs.append(captured)
+
+    return dirs
 
 
 def ffThresholds(ff, config, x, y, mask=None, dark=None, flat_struct=None):
@@ -179,6 +195,7 @@ class BinNoiseTerm(object):
 
         self.config = config
         self.ff_dir = ff_dir
+        self.ff_dirs = ffDirs(ff_dir, config)
         self.c0 = float(c0 if c0 is not None else getattr(config, 'flux_noise_c0', DEFAULT_C0))
         self.g_ref = np.asarray(sensitivity_map.star_gate_lin_ref, dtype=np.float64).ravel()
         self.x, self.y = sensitivity_map.blockCentres(sensitivity_map.x_res, sensitivity_map.y_res)
@@ -214,8 +231,9 @@ class BinNoiseTerm(object):
             from RMS.Formats import FFfile
 
             thr = None
+            ff_dir = next((d for d in self.ff_dirs if os.path.isfile(os.path.join(d, ff_name))), None)
             try:
-                ff = FFfile.read(self.ff_dir, ff_name)
+                ff = FFfile.read(ff_dir, ff_name) if ff_dir is not None else None
                 if ff is not None:
                     thr = ffThresholds(ff, self.config, self.x, self.y, mask=self.mask, dark=self.dark,
                         flat_struct=self.flat_struct)
