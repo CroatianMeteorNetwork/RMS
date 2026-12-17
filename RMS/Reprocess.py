@@ -58,7 +58,7 @@ from RMS.RunExternalScript import runExternalScript
 from RMS.RunFluxStage import STATE_FILE_NAME as FLUX_STATE_FILE_NAME
 from RMS.SlotGate import GATE_WORK_START_MARKER
 from RMS.Routines.Response import useNightResponse
-from RMS.SEITimebase import cameraClockSummary, _DRIFT_ALERT_S
+from RMS.SEITimebase import cameraClockSummary, _DRIFT_ALERT_S, _DRIFT_NIGHT_BAD_PCT
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
@@ -699,6 +699,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
 
     except Exception as e:
         log.warning('Plotting timestamp interval failed with message:\n' + repr(e))
+        log.warning(repr(traceback.format_exception(*sys.exc_info())))
 
     # Camera clock check: TIMEOFFS (SEI minus legacy, per block) beyond the alert bound means the
     # camera's own clock ran away from the host for that block, and so did the frame times
@@ -709,16 +710,17 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
             addObsParam(obs_dict, "camera_clock_offset_max_ms", round(clock_max_ms, 1))
             addObsParam(obs_dict, "camera_clock_offset_bad_pct", round(clock_bad_pct, 1))
             saveObservationSummaryDict(obs_dict, night_data_dir)
-            if clock_bad_pct > 0:
+            # A stall or reconnect can spoil a block or two (legacy re-converging); a runaway
+            # camera clock spoils a large share of the night
+            if clock_bad_pct >= _DRIFT_NIGHT_BAD_PCT:
                 log.warning('Camera clock ran away from the host: {:.1f}% of blocks more than {:.0f} ms '
                             'off (max {:.0f} ms); frame times in those blocks are off by as much'
                             .format(clock_bad_pct, 1000.0*_DRIFT_ALERT_S, clock_max_ms))
             else:
-                log.info('Camera clock within {:.0f} ms of the host all night (max {:.0f} ms)'
-                         .format(1000.0*_DRIFT_ALERT_S, clock_max_ms))
+                log.info('Camera clock within {:.0f} ms of the host ({:.1f}% of blocks beyond, max {:.0f} ms)'
+                         .format(1000.0*_DRIFT_ALERT_S, clock_bad_pct, clock_max_ms))
     except Exception as e:
         log.warning('Camera clock check failed: ' + repr(e))
-        log.warning(repr(traceback.format_exception(*sys.exc_info())))
 
     # Generate a config audit report
     log.info('Generate config audit report')

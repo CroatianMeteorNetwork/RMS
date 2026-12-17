@@ -683,6 +683,8 @@ class BufferedCapture(Process):
                 self.last_m_err = float('inf')
                 self.last_m_err_n = 0
                 log.info('smooth_pts detected dropped frame. Resetting regression parameters.')
+                if getattr(self, '_sei_tb', None) is not None:
+                    self._sei_tb.legacyReset()
 
                 return new_pts
         
@@ -1930,6 +1932,8 @@ class BufferedCapture(Process):
                 self.b = 0
                 self.b_error_debt = 0
                 self.m_jump_error = 0
+                if getattr(self, '_sei_tb', None) is not None:
+                    self._sei_tb.legacyReset()
                 self.last_m_err = float('inf')
                 self.last_m_err_n = 0
                 self.last_pts_correction_ns = 0

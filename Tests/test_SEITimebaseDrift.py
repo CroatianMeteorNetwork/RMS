@@ -25,35 +25,73 @@ def _make(monkeypatch):
 
     def run(seconds, offset_s):
         """ Feed `seconds` of 25 fps frames whose SEI-minus-legacy offset is offset_s, then do the
-            once-per-block checks. Returns (ready, alert). """
-        for _ in range(int(seconds*25)):
+            once-per-block (256 frames) checks, and one at the end. Returns (ready, alert). """
+        for i in range(1, int(seconds*25) + 1):
             pts[0] += 40000000
             clock.t += 0.04
             tb.feed(pts[0], clock.t, 0.01)
             tb.note_offset(offset_s)
+            if i % 256 == 0:
+                tb.clockDrift()
         return tb.ready(), tb.clockDrift()[0]
 
     return tb, run
 
 
-def test_healthy_offsets_raise_no_alert(monkeypatch):
+def _settled(monkeypatch):
+    """ A timebase whose legacy reference has converged (past the settle window), healthy. """
     tb, run = _make(monkeypatch)
+    run(stb._DRIFT_LEGACY_SETTLE_S + 10, 0.005)
+    return tb, run
+
+
+def test_healthy_offsets_raise_no_alert(monkeypatch):
+    tb, run = _settled(monkeypatch)
     assert run(10, 0.025) == (True, False)
     assert run(10, -0.030) == (True, False)
 
 
 def test_runaway_alerts_but_keeps_sei(monkeypatch):
-    tb, run = _make(monkeypatch)
-    run(10, 0.005)
-    # Alert raised, timing source untouched
-    assert run(10, 0.400) == (True, True)
+    tb, run = _settled(monkeypatch)
+    # Not on the first bad block: it must persist
+    assert run(10, 0.400) == (True, False)
+    # Alert raised once it held, timing source untouched
+    assert run(stb._DRIFT_RAISE_HOLD_S + 10, 0.400) == (True, True)
     assert tb.health()["clock_alert"]
 
 
-def test_alert_clears_only_after_a_sustained_hold(monkeypatch):
+def test_short_excursion_does_not_alert(monkeypatch):
+    tb, run = _settled(monkeypatch)
+    for _ in range(5):
+        assert not run(stb._DRIFT_RAISE_HOLD_S - 20, 0.500)[1]
+        assert not run(10, 0.005)[1]
+
+
+def test_no_alert_while_legacy_settles_after_a_reset(monkeypatch):
+    tb, run = _settled(monkeypatch)
+    # Stream stall / reconnect: legacy re-converges and is off by tenths of a second for minutes
+    tb.legacyReset()
+    assert tb.health()["n_off"] == 0
+    assert run(stb._DRIFT_LEGACY_SETTLE_S - 20, 0.600) == (True, False)
+    # Converged: back to normal, nothing raised
+    assert not run(120, 0.005)[1]
+
+
+def test_no_alert_at_startup_while_legacy_settles(monkeypatch):
     tb, run = _make(monkeypatch)
-    run(10, 0.005)
-    assert run(10, -0.500)[1]
+    assert run(stb._DRIFT_LEGACY_SETTLE_S - 20, 0.300) == (True, False)
+
+
+def test_reset_does_not_clear_a_raised_alert(monkeypatch):
+    tb, run = _settled(monkeypatch)
+    assert run(stb._DRIFT_RAISE_HOLD_S + 20, 0.500)[1]
+    tb.legacyReset()
+    assert run(stb._DRIFT_LEGACY_SETTLE_S - 20, 0.005)[1]
+
+
+def test_alert_clears_only_after_a_sustained_hold(monkeypatch):
+    tb, run = _settled(monkeypatch)
+    assert run(stb._DRIFT_RAISE_HOLD_S + 20, -0.500)[1]
 
     # Crossing zero briefly, as an oscillating clock does, does not clear it
     assert run(60, 0.010)[1]
@@ -65,9 +103,8 @@ def test_alert_clears_only_after_a_sustained_hold(monkeypatch):
 
 
 def test_between_bounds_does_not_clear(monkeypatch):
-    tb, run = _make(monkeypatch)
-    run(10, 0.005)
-    assert run(10, 0.200)[1]
+    tb, run = _settled(monkeypatch)
+    assert run(stb._DRIFT_RAISE_HOLD_S + 20, 0.200)[1]
     # 60 ms: would not raise the alert, but is not clean enough to clear it either
     assert run(stb._DRIFT_CLEAR_HOLD_S + 30, 0.060)[1]
 
