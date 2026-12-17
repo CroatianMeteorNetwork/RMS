@@ -54,12 +54,31 @@ from RMS.SensitivityMap import (SensitivityMap, configFingerprint, frameDepth, m
                                 nightPhotometry, sensitivityMapQualityIssues, ZP_EPOCH_TOL)
 from Utils.FitLightDome import sunAltitude, moonAltPhase, SUN_ALT_MAX, MOON_PHASE_MAX
 from Utils.Flux import projectCatalogStarsInFOV
+from RMS.DetectionTools import loadImageCalibration
+from RMS.MeteorNoise import ffThresholds
 
 log = getLogger("rmslogger")
 
 MATCH_RADIUS_PX = 3.0
 FF_PER_NIGHT = 30
+MIN_GATE_FRAMES = 10   # fitted frames needed for the star gate reference
 TRIAL_LIM_MAG = 8.0     # deep enough to sample the rolloff of any current camera
+
+
+def frameGates(night_dir, ff_name, config, mask, dark, flat_struct, w, h, nbx, nby):
+    """ Star gate in linear light at the block centres of one FF, or None if it can't be measured. """
+
+    if not os.path.isfile(os.path.join(night_dir, ff_name)):
+        return None
+
+    ff = FFfile.read(night_dir, ff_name)
+    if ff is None:
+        return None
+
+    yy, xx = np.meshgrid((np.arange(nby) + 0.5)*h/nby, (np.arange(nbx) + 0.5)*w/nbx, indexing="ij")
+    thr = ffThresholds(ff, config, xx.ravel(), yy.ravel(), mask=mask, dark=dark, flat_struct=flat_struct)
+
+    return None if thr is None else thr["g_lin"]
 
 
 def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
@@ -84,6 +103,7 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
 
     mags, blocks, hits = [], [], []
     zero_points, vig_coeffs, depths = [], [], []
+    gates_lin = []
     nights_used = []
     w = h = None
     pp_last = None
@@ -108,6 +128,12 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
         nights_used.append(os.path.basename(night_dir))
         mask = getMaskFile(night_dir, config, file_list=file_list,
                            default_as_backup=True)
+
+        # Calibration frames as star extraction uses them, for the star gate of the fitted frames
+        try:
+            _, dark, flat_struct = loadImageCalibration(night_dir, config)
+        except Exception:
+            dark, flat_struct = None, None
 
         valid = sorted((FFfile.filenameToDatetime(ff), ff) for ff in pps)
         valid_times = np.array([t for t, _ in valid])
@@ -141,6 +167,12 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
             depth = frameDepth(getattr(pp, "star_list", None))
             if depth is not None:
                 depths.append(depth)
+
+            # Star gate in linear light at the block centres (flux noise term, RMS.MeteorNoise).
+            # Archived nights without their FF files simply contribute none
+            gate = frameGates(night_dir, ff, config, mask, dark, flat_struct, w, h, nbx, nby)
+            if gate is not None:
+                gates_lin.append(gate)
 
             x, y, mag, az, alt, _ = projectCatalogStarsInFOV(pp, date, jd, catalog_stars,
                 mask=mask)
@@ -196,6 +228,10 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
         depth_ref=(round(float(max(depths)), 3) if depths else None),
         # The configuration the map describes; a change in its units or geometry retires the map
         fingerprint=configFingerprint(config, pp_last),
+        # Star gate in linear light per block on the fitted frames: what the stellar LM above
+        # corresponds to, for the flux noise term (RMS.MeteorNoise)
+        star_gate_lin_ref=([float("{:.5g}".format(v)) for v in np.median(np.array(gates_lin), axis=0)]
+                           if len(gates_lin) >= MIN_GATE_FRAMES else None),
         pointing=([round(float(pp_last.az_centre), 2), round(float(pp_last.alt_centre), 2)]
                   if pp_last is not None else None),
         fit_date=time.strftime("%Y-%m-%d", time.gmtime()),

@@ -392,7 +392,8 @@ class SensitivityMap(object):
             map_dict: [dict] Map as written by Utils.FitCameraSensitivityMap. Required keys: nbx,
                 nby, LM (nby*nbx values, row-major, image rows top to bottom). Optional: s,
                 fit_date, nights, n_trials, X_res, Y_res, mag_lev_ref, vignetting_coeff_ref,
-                depth_ref, fingerprint, pointing.
+                depth_ref, fingerprint, pointing, star_gate_lin_ref (nby*nbx star gates in linear
+                light on the fitted frames, for the flux noise term - see RMS.MeteorNoise).
 
         Keyword arguments:
             source_path: [str] File the map was loaded from, if any.
@@ -416,6 +417,12 @@ class SensitivityMap(object):
 
         self.mag_lev_ref = map_dict.get("mag_lev_ref")
         self.vignetting_coeff_ref = map_dict.get("vignetting_coeff_ref")
+
+        # Star gate in linear light per block on the fitted frames (RMS.MeteorNoise); maps fitted
+        # before the noise term have none, and the flux then runs without the term
+        g = map_dict.get("star_gate_lin_ref")
+        self.star_gate_lin_ref = (np.array(g, dtype=np.float64).reshape(self.nby, self.nbx)
+                                  if g is not None else None)
 
         # Reference level: the best block. Every block's sensitivity is a loss relative to it
         self.lm_ref = float(np.max(self.lm))
@@ -578,6 +585,24 @@ class SensitivityMap(object):
             return float(lm)
 
         return lm
+
+
+    def blockCentres(self, x_res=None, y_res=None):
+        """ Image positions of the block centres, row-major like LM.
+
+        Keyword arguments:
+            x_res, y_res: [int] Image size (default: the map's).
+
+        Return:
+            (x, y): [ndarrays] of nby*nbx positions (px).
+        """
+
+        w = float(x_res if x_res is not None else self.x_res)
+        h = float(y_res if y_res is not None else self.y_res)
+        yy, xx = np.meshgrid((np.arange(self.nby) + 0.5)*h/self.nby, (np.arange(self.nbx) + 0.5)*w/self.nbx,
+                             indexing="ij")
+
+        return xx.ravel(), yy.ravel()
 
 
     def sensitivityRatio(self, x, y, x_res=None, y_res=None):

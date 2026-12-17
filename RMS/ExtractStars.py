@@ -139,6 +139,64 @@ def adaptiveContrastThreshold(contrast, bit_depth=8, factor=None, valid=None, qu
     return max(factor*noise_level, MIN_CONTRAST_FLOOR_STEPS*quant_step)
 
 
+def starGate(img, mask=None, border=10, neighborhood_size=10, bit_depth=8, factor=None, quant_step=None):
+    """ The star candidate gate of extractStars: the noise-adaptive threshold on the local contrast
+        (local max - local min) of the 2x2-smoothed image. Shared with the flux noise term
+        (RMS.MeteorNoise), which compares it with the meteor detection threshold.
+
+    Arguments:
+        img: [ndarray] Image (the prepared average, see starImageFF).
+
+    Keyword arguments:
+        mask: [MaskStructure] Mask, or None.
+        border: [int] Border excluded from the noise measurement (px).
+        neighborhood_size: [int] Size of the local max/min window (px).
+        bit_depth: [int] Image bit depth.
+        factor: [float] Gate as a multiple of the median contrast (config star_gate_factor).
+        quant_step: [float] Quantization step of img in ADU.
+
+    Return:
+        (threshold, img_convolved, img_max, img_min), or None if too few pixels are usable.
+    """
+
+    # Apply a mean filter to the image to reduce noise
+    img_convolved = ndimage.filters.convolve(img, weights=np.full((2, 2), 1.0/4))
+
+    # Local maxima and minima
+    img_max = filters.maximum_filter(img_convolved, neighborhood_size)
+    img_min = filters.minimum_filter(img_convolved, neighborhood_size)
+    contrast = img_max - img_min
+
+    # Usable pixels for the noise measurement: inside the border, unmasked, and not clipped
+    # (black or saturated). Pixels whose contrast window reaches into the mask or the border
+    # are dropped too - the zeroed mask makes their contrast an edge, not noise
+    valid = np.ones(img.shape, dtype=bool)
+
+    if border > 0:
+        valid[:border, :] = False
+        valid[-border:, :] = False
+        valid[:, :border] = False
+        valid[:, -border:] = False
+
+    if (mask is not None) and (mask.img.shape == img.shape):
+        valid &= (mask.img > 0)
+
+    valid = filters.minimum_filter(valid.astype(np.uint8), neighborhood_size + 1).astype(bool)
+
+    saturation_level = 0.98*(2**bit_depth - 1)
+    valid &= (img > 0) & (img < saturation_level)
+
+    if np.count_nonzero(valid) < MIN_VALID_FRACTION*valid.size:
+        return None
+
+    # Noise-adaptive gate (see adaptiveContrastThreshold): deepens on quiet images and
+    # rises with the noise - there is no fixed-threshold path
+    threshold = adaptiveContrastThreshold(contrast, bit_depth=bit_depth,
+        factor=factor, valid=valid, quant_step=quant_step)
+
+    return threshold, img_convolved, img_max, img_min
+
+
 def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates=1000, border=10,
                  neighborhood_size=10, intensity_threshold=18,
                  segment_radius=4, roundness_threshold=0.5, max_feature_ratio=0.8, bit_depth=8,
@@ -197,45 +255,19 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     if img_median is None:
         img_median = np.median(img)
 
-    # Apply a mean filter to the image to reduce noise
-    img_convolved = ndimage.filters.convolve(img, weights=np.full((2, 2), 1.0/4))
-
-    # Locate local maxima on the image
-    img_max = filters.maximum_filter(img_convolved, neighborhood_size)
-    maxima = (img_convolved == img_max)
-    img_min = filters.minimum_filter(img_convolved, neighborhood_size)
-    contrast = img_max - img_min
-
-    # Usable pixels for the noise measurement: inside the border, unmasked, and not clipped
-    # (black or saturated). Pixels whose contrast window reaches into the mask or the border
-    # are dropped too - the zeroed mask makes their contrast an edge, not noise
-    valid = np.ones(img.shape, dtype=bool)
-
-    if border > 0:
-        valid[:border, :] = False
-        valid[-border:, :] = False
-        valid[:, :border] = False
-        valid[:, -border:] = False
-
-    if (mask is not None) and (mask.img.shape == img.shape):
-        valid &= (mask.img > 0)
-
-    valid = filters.minimum_filter(valid.astype(np.uint8), neighborhood_size + 1).astype(bool)
-
-    saturation_level = 0.98*(2**bit_depth - 1)
-    valid &= (img > 0) & (img < saturation_level)
+    # Smoothed image, local maxima and the noise-adaptive candidate gate (see starGate)
+    gate = starGate(img, mask=mask, border=border, neighborhood_size=neighborhood_size,
+        bit_depth=bit_depth, factor=gate_factor, quant_step=quant_step)
 
     # A mostly masked or clipped frame leaves no noise to measure - skip it rather than
     # guess a gate
-    if np.count_nonzero(valid) < MIN_VALID_FRACTION*valid.size:
-        log.debug('Too few usable pixels for the noise measurement ({:.1%}), skipping star '
-            'extraction'.format(np.count_nonzero(valid)/valid.size))
+    if gate is None:
+        log.debug('Too few usable pixels for the noise measurement, skipping star extraction')
         return False
 
-    # Noise-adaptive gate (see adaptiveContrastThreshold): deepens on quiet images and
-    # rises with the noise - there is no fixed-threshold path
-    threshold = adaptiveContrastThreshold(contrast, bit_depth=bit_depth,
-        factor=gate_factor, valid=valid, quant_step=quant_step)
+    threshold, img_convolved, img_max, img_min = gate
+    maxima = (img_convolved == img_max)
+    contrast = img_max - img_min
 
     # Report the gate actually applied - the tuner and the station logs need the ADU value,
     # which depends on the frame's own noise and cannot be recovered from the factor alone
@@ -468,6 +500,53 @@ def extractStarsAuto(img, mask=None,
     return x_data, y_data, amplitude, intensity, fwhm, background, snr, saturated_count
 
 
+def starImageFF(ff, config, dark=None, flat_struct=None, mask=None):
+    """ The average image of an FF that star extraction works on: the full-precision average if
+        the FF carries one, dark subtracted, flat fielded and masked. Shared with the flux noise
+        term (RMS.MeteorNoise).
+
+    Arguments:
+        ff: [FF struct] FF file.
+        config: [Config]
+
+    Keyword arguments:
+        dark: [ndarray] Dark frame, or None.
+        flat_struct: [Flat struct] Flat field, or None.
+        mask: [MaskStructure] Mask, or None.
+
+    Return:
+        (avepixel, quant_step): the image and its quantization step in ADU.
+    """
+
+    # Use the full-precision average if the FF file carries one (16-bit fixed point, 1/256 ADU
+    # units), otherwise the 8-bit avepixel. The extra precision reduces the photometric scatter
+    # of faint stars, whose per-pixel signal is comparable to the 1 ADU quantization step
+    quant_step = 2.0**(config.bit_depth - 8)
+    if getattr(ff, 'avepixel16', None) is not None:
+        avepixel = ff.avepixel16.astype(np.float32)/256.0
+        quant_step /= 256.0
+    else:
+        avepixel = ff.avepixel
+
+    # Apply the dark frame
+    if dark is not None:
+        avepixel = Image.applyDark(avepixel, dark)
+
+        # cv2.subtract only clips at zero for integer types; do the same on the float path
+        if avepixel.dtype != np.uint8:
+            avepixel = np.clip(avepixel, 0, None)
+
+    # Apply the flat
+    if flat_struct is not None:
+        avepixel = Image.applyFlat(avepixel, flat_struct)
+
+    # Mask the image
+    if mask is not None:
+        avepixel = MaskImage.applyMask(avepixel, mask)
+
+    return avepixel, quant_step
+
+
 def extractStarsFF(
         ff_dir, ff_name,
         flat_struct=None, dark=None, mask=None,
@@ -535,31 +614,8 @@ def extractStarsFF(
         return error_return
 
 
-    # Use the full-precision average if the FF file carries one (16-bit fixed point, 1/256 ADU
-    # units), otherwise the 8-bit avepixel. The extra precision reduces the photometric scatter
-    # of faint stars, whose per-pixel signal is comparable to the 1 ADU quantization step
-    quant_step = 2.0**(config.bit_depth - 8)
-    if getattr(ff, 'avepixel16', None) is not None:
-        avepixel = ff.avepixel16.astype(np.float32)/256.0
-        quant_step /= 256.0
-    else:
-        avepixel = ff.avepixel
-
-    # Apply the dark frame
-    if dark is not None:
-        avepixel = Image.applyDark(avepixel, dark)
-
-        # cv2.subtract only clips at zero for integer types; do the same on the float path
-        if avepixel.dtype != np.uint8:
-            avepixel = np.clip(avepixel, 0, None)
-
-    # Apply the flat
-    if flat_struct is not None:
-        avepixel = Image.applyFlat(avepixel, flat_struct)
-
-    # Mask the image
-    if mask is not None:
-        avepixel = MaskImage.applyMask(avepixel, mask)
+    # The average image star extraction works on (see starImageFF)
+    avepixel, quant_step = starImageFF(ff, config, dark=dark, flat_struct=flat_struct, mask=mask)
 
 
     # Calculate image mean and stddev

@@ -692,6 +692,17 @@ class Config:
 
         self.platepar_name = 'platepar_cmn2010.cal'
         self.platepars_flux_recalibrated_name = 'platepars_flux_recalibrated.json'
+
+        # Flux noise term (RMS.MeteorNoise): correct the meteor limiting magnitude for how the meteor
+        # detection threshold (k1_det, j1_det, frame-to-frame noise) compares with the star gate the
+        # sensitivity map was measured with. Needs a sensitivity map fitted with the star gate
+        # reference; without one the flux runs as before
+        self.flux_noise_term = True
+
+        # Calibration constant of the noise term (mag): the camera whose meteor threshold sits this
+        # far above its star gate in linear light gets no correction. Sets the absolute flux scale,
+        # so it is one network-wide value (Utils/CalibrateMeteorNoise.py), not a per-camera one
+        self.flux_noise_c0 = 2.5
         self.platepars_recalibrated_name = 'platepars_all_recalibrated.json'
 
         # Platepar template directory
@@ -1992,6 +2003,12 @@ def parseCalibration(config, parser):
 
     if parser.has_option(section, "platepars_recalibrated_name"):
         config.platepars_recalibrated_name = parser.get(section, "platepars_recalibrated_name")
+
+    if parser.has_option(section, "flux_noise_term"):
+        config.flux_noise_term = parser.getboolean(section, "flux_noise_term")
+
+    if parser.has_option(section, "flux_noise_c0"):
+        config.flux_noise_c0 = parser.getfloat(section, "flux_noise_c0")
 
     if parser.has_option(section, "platepar_template_dir"):
         config.platepar_template_dir = parser.get(section, "platepar_template_dir")
