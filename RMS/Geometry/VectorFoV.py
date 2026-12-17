@@ -284,6 +284,41 @@ def vectorIntersectsPyramid(start_point, end_point, pyramid, tolerance=1e-9):
 
 ### TEST CODE BELOW ###
 
+def resizeECEFSegment(start_ecef, end_ecef, length):
+    """ Resize an ECEF segment symmetrically about its midpoint.
+
+    Arguments:
+        start_ecef: [array-like] Start point in ECEF metres.
+        end_ecef: [array-like] End point in ECEF metres.
+        length: [float] Desired total length in metres, non-negative and finite.
+
+    Return:
+        [tuple] New (start, end) ECEF points as arrays. Their direction and
+            midpoint are unchanged; a smaller length shortens the segment.
+
+    Raises:
+        ValueError: If the endpoints are invalid or coincident, or the length
+            is invalid.
+    """
+    start = np.asarray(start_ecef, dtype=np.float64)
+    end = np.asarray(end_ecef, dtype=np.float64)
+    if not validateVector(start, end):
+        raise ValueError("ECEF endpoints must be finite 3D points")
+    length = float(length)
+    if not np.isfinite(length) or length < 0:
+        raise ValueError("Segment length must be non-negative and finite")
+    direction = end - start
+    magnitude = np.hypot.reduce(direction)
+    if not np.isfinite(magnitude) or magnitude == 0:
+        raise ValueError("ECEF endpoints must define a finite non-zero direction")
+    midpoint = start/2 + end/2
+    half_vector = (direction/magnitude)*(length/2)
+    new_start, new_end = midpoint - half_vector, midpoint + half_vector
+    if not validateVector(new_start, new_end):
+        raise ValueError("Resized endpoints are not finite")
+    return new_start, new_end
+
+
 def ppToECEF(pp):
     """ Convert a platepar's station position to Earth-centred, Earth-fixed coordinates.
 
@@ -457,6 +492,20 @@ def checkTrajectorySummaryFOV(
     return mismatches
 
 
+def ecefToLatLonAltDeg(ecef):
+    """ Convert Earth-centred, Earth-fixed coordinates to geographical coordinates.
+
+    Arguments:
+        ecef: [array-like] ECEF coordinates (x, y, z) in metres.
+
+    """
+
+    x, y, z = ecef
+
+    lat, lon, h = ecef2LatLonAlt(x, y, z)
+
+    return np.degrees(lat), np.degrees(lon), h
+
 if __name__ == "__main__":
 
 
@@ -480,6 +529,24 @@ if __name__ == "__main__":
     intersects = vectorIntersectsPyramid(start_ecef, end_ecef, ppToPyramid(pp))
 
     print("Expect false Intersects:", intersects)
+
+
+    # Now take the initial positive test, and lengthen the vector so that neither the start point nor
+    # the end point is inside the pyramid, but the vector still intersects it.
+
+    start_ecef = np.array(latLonAlt2ECEFDeg(-32.6125110, 115.667449, 79295.5))
+    end_ecef = np.array(latLonAlt2ECEFDeg(-32.5904310, 115.824375, 68953.0))
+
+    # Resize the segment to be 1000 times longer, symmetrically about its midpoint
+    start_ecef, end_ecef = resizeECEFSegment(start_ecef, end_ecef, 1000 * np.linalg.norm(end_ecef - start_ecef))
+    start_x, start_y, start_z = start_ecef
+    end_x, end_y, end_z = end_ecef
+    print("New start and end geographic coordinates:", ecefToLatLonAltDeg(start_ecef), ecefToLatLonAltDeg(end_ecef))
+    print("From midway between Africa and Perth, to somewhere around Honolulu")
+    print("This tests that a vector which transits the FoV, but has neither start nor end point inside the FoV is still detected as intersecting the FoV.")
+    intersects = vectorIntersectsPyramid(start_ecef, end_ecef, ppToPyramid(pp))
+
+    print("Expect true Intersects:", intersects)
 
     # Convert a trajectory into ECEF coordinates
 
