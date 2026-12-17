@@ -42,11 +42,17 @@ _MIN_OFFSET_SAMPLES = 10     # need this many SEI-vs-legacy samples before trust
 # |median(SEI - legacy)| beyond _DRIFT_ALERT_S means the camera's chrony is running away, which
 # legacy (good to ~30 ms) can see. Healthy cameras never exceeded 30 ms over ~28k blocks (US005,
 # Dec 2026); a camera chrony runaway swung +-0.8 s for three nights unnoticed (US005E, 2026-12-13).
-# The alert clears once the offset has held within _DRIFT_CLEAR_S for _DRIFT_CLEAR_HOLD_S (a
-# runaway oscillation crosses zero every few minutes).
+# The alert is raised only once the offset has stayed beyond _DRIFT_ALERT_S for _DRIFT_RAISE_HOLD_S,
+# and clears once it has held within _DRIFT_CLEAR_S for _DRIFT_CLEAR_HOLD_S (a runaway oscillation
+# crosses zero every few minutes). Legacy is only a valid reference once its PTS regression has
+# converged: after it resets (start, stream stall, reconnect) the offsets are dropped and the alert
+# is frozen for _DRIFT_LEGACY_SETTLE_S, or a transient reconnect reads as a runaway camera clock.
 _DRIFT_ALERT_S = 0.100
 _DRIFT_CLEAR_S = 0.040
+_DRIFT_RAISE_HOLD_S = 60.0
 _DRIFT_CLEAR_HOLD_S = 300.0
+_DRIFT_LEGACY_SETTLE_S = 600.0    # = the legacy smoother's startup window (25*60*10 frames)
+_DRIFT_NIGHT_BAD_PCT = 1.0        # night summary: warn only beyond this share of bad blocks
 
 
 class SEITimebase(object):
@@ -70,7 +76,9 @@ class SEITimebase(object):
         self._last_resid_s = 0.0
         self._off = deque(maxlen=200)             # recent SEI-minus-legacy offsets [s] (from the caller)
         self._drift_alert = False                 # camera clock runaway alert raised
+        self._drift_bad_since = None              # wall time the offset went beyond the alert bound
         self._drift_clear_since = None            # wall time the offset came back within bounds
+        self._legacy_reset_wall = None            # wall time legacy last (re)started converging
 
     def __getstate__(self):
         # A lock cannot be pickled, and BufferedCapture is pickled into its process under the
@@ -140,7 +148,19 @@ class SEITimebase(object):
             clock, so a large sustained offset means the camera's own clock is wrong (unsynced
             chrony) even when the SEI is internally perfect -- the gate for that lives here. """
         with self._lock:
+            if self._legacy_reset_wall is None:
+                self._legacy_reset_wall = time.time()
             self._off.append(sei_minus_legacy_s)
+
+    def legacyReset(self):
+        """ The legacy PTS regression was reset (stream stall, reconnect): its timestamps are off
+            until it converges again, so drop the offsets measured against it and freeze the clock
+            alert until it has settled. The coarse ready() gate refills within a few frames. """
+        with self._lock:
+            self._off.clear()
+            self._legacy_reset_wall = time.time()
+            self._drift_bad_since = None
+            self._drift_clear_since = None
 
     def _median_off(self):
         if not self._off:
@@ -187,24 +207,31 @@ class SEITimebase(object):
     def clockDrift(self):
         """ Update and return the camera clock alert state: (alert, median SEI-minus-legacy [s]
             or None). Monitoring only -- ready() and the timing source are not affected. Call once
-            per block. """
+            per block. While legacy is settling after a reset the state is frozen. """
         with self._lock:
             if len(self._off) < _MIN_OFFSET_SAMPLES:
                 return self._drift_alert, None
             med = self._median_off()
+            now = time.time()
+            if (self._legacy_reset_wall is None) or ((now - self._legacy_reset_wall) < _DRIFT_LEGACY_SETTLE_S):
+                return self._drift_alert, med
             if abs(med) > _DRIFT_ALERT_S:
-                self._drift_alert = True
                 self._drift_clear_since = None
-            elif self._drift_alert:
-                if abs(med) > _DRIFT_CLEAR_S:
-                    self._drift_clear_since = None
-                else:
-                    now = time.time()
-                    if self._drift_clear_since is None:
-                        self._drift_clear_since = now
-                    if (now - self._drift_clear_since) >= _DRIFT_CLEAR_HOLD_S:
-                        self._drift_alert = False
+                if self._drift_bad_since is None:
+                    self._drift_bad_since = now
+                if (now - self._drift_bad_since) >= _DRIFT_RAISE_HOLD_S:
+                    self._drift_alert = True
+            else:
+                self._drift_bad_since = None
+                if self._drift_alert:
+                    if abs(med) > _DRIFT_CLEAR_S:
                         self._drift_clear_since = None
+                    else:
+                        if self._drift_clear_since is None:
+                            self._drift_clear_since = now
+                        if (now - self._drift_clear_since) >= _DRIFT_CLEAR_HOLD_S:
+                            self._drift_alert = False
+                            self._drift_clear_since = None
             return self._drift_alert, med
 
     def health(self):
