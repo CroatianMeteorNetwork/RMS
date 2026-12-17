@@ -35,7 +35,7 @@ import json as json
 import os as os
 import urllib.request
 import tempfile
-import time
+
 
 from RMS.Astrometry.Conversions import latLonAlt2ECEF, AER2ECEF, ecef2LatLonAlt
 from RMS.Astrometry.ApplyAstrometry import xyToAltAzPP
@@ -512,7 +512,7 @@ if __name__ == "__main__":
     ### Simple example of use
 
     pp = Platepar()
-    pp.read(os.path.expanduser("~/source/RMS//Tests/ExampleStationData/au0004.cal"))
+    pp.read(os.path.expanduser("~/source/RMS/Tests/ExampleStationData/au0004.cal"))
 
 
     # Conduct two tests - one positive
