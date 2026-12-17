@@ -419,7 +419,8 @@ if __name__ == "__main__":
         help="Optical axis at the distortion centre of the platepar (default) or at the image centre.")
 
     arg_parser.add_argument('-o', '--output', metavar='DXF', type=str, default=None,
-        help="Path of the DXF file. By default occluder_<station>_<distance>mm.dxf next to the mask.")
+        help="""Path of the DXF file. By default occluder_<station>_az<azimuth>_alt<altitude>_<distance>mm.dxf
+        next to the mask, the name SkyFit2 gives it.""")
 
     cml_args = arg_parser.parse_args()
 
@@ -436,7 +437,8 @@ if __name__ == "__main__":
     dxf_path = cml_args.output
     if dxf_path is None:
         dxf_path = os.path.join(os.path.dirname(os.path.abspath(cml_args.mask)),
-            "occluder_{:s}_{:.0f}mm.dxf".format(str(platepar.station_code), cml_args.distance))
+            "occluder_{:s}_az{:03d}_alt{:02d}_{:.0f}mm.dxf".format(str(platepar.station_code),
+                int(round(platepar.az_centre))%360, int(round(platepar.alt_centre)), cml_args.distance))
 
     print(exportOccluderDXF(dxf_path, mask_img, platepar, distance=cml_args.distance, pupil=cml_args.pupil,
         margin=cml_args.margin, axis=cml_args.axis))

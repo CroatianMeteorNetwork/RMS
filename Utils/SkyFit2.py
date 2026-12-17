@@ -7321,8 +7321,11 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.mask.setUnsaved(False)
             self.updateMaskDisplay()
 
-        # Load the light occluder mask of this station, if there is one
-        for occluder_dir in (self.dir_path, self.config.config_file_path):
+        # Load the light occluder mask of this station, if there is one. It belongs to the camera and
+        #   is saved to the station folder (saveOccluderMask), so that is where it is looked for first.
+        for occluder_dir in (self.findStationFolder(), self.dir_path, self.config.config_file_path):
+            if not occluder_dir:
+                continue
             occluder_path = os.path.join(occluder_dir, "occluder_mask.bmp")
             if os.path.isfile(occluder_path):
                 self.setMaskEditMode('occluder')
@@ -7450,8 +7453,19 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.mask_edit_mode != 'occluder':
             return
 
+        # Save to the station folder, under the name the mask is loaded back by when a night of this
+        #   station is opened (initMaskFromFile). Without a station folder, save over the file the mask
+        #   was loaded from, or next to the config. A detection mask that was loaded as a starting point
+        #   is never offered: accepting the default would replace the mask the station runs with.
+        station_dir = self.findStationFolder()
         default_path = self.mask_source_path
-        if not default_path:
+
+        if station_dir is not None:
+            default_path = os.path.join(station_dir, "occluder_mask.bmp")
+
+        elif (not default_path) \
+            or (os.path.basename(default_path).lower() in ("mask.bmp", self.config.mask_file.lower())):
+
             default_path = os.path.join(self.config.config_file_path, "occluder_mask.bmp")
 
         file_path, _ = QFileDialog.getSaveFileName(
