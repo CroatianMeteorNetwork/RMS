@@ -17,6 +17,16 @@ coordinates, F the frame border and r = pupil/2 + margin, the DXF layers are:
     OPENING_SAFE    CLEAR - OCCLUDER_SAFE
     AXIS            a 10 mm cross on the optical axis
 
+The plate is never mounted exactly where it was designed to be. Given a registration tolerance - how far
+the plate may sit off sideways and up or down (as angles seen from the lens), how far it may be rotated
+about the optical axis, and how far off its distance may be - three more layers hold the outlines which
+work wherever within the tolerance the plate ends up:
+
+    CLEAR_TOL       CLEAR at every placement within the tolerance
+    OCCLUDER_TOL    OCCLUDER_FULL at every placement within the tolerance: blocks every masked direction
+                    completely however the plate sits
+    OPENING_TOL     CLEAR_TOL - OCCLUDER_TOL
+
 Coordinates: x = image +x, y = image +y (down), origin on the optical axis, as seen from behind the
 camera looking out.
 
@@ -40,6 +50,9 @@ from RMS.Astrometry.CyFunctions import refractionScale
 
 
 DXF_LAYERS = ["CLEAR", "OCCLUDER_FULL", "OCCLUDER_SAFE", "OPENING_FULL", "OPENING_SAFE"]
+
+# Only written when a registration tolerance is given
+DXF_TOLERANCE_LAYERS = ["CLEAR_TOL", "OCCLUDER_TOL", "OPENING_TOL"]
 
 
 def _importGeometryPackages():
@@ -229,8 +242,91 @@ def _asPolygons(geom):
     return [geom] if geom.geom_type == "Polygon" else []
 
 
+def opticalAxisPixel(platepar, axis):
+    """ Pixel of the optical axis: the distortion centre of the platepar (the lens barrel) for
+        "distortion", the image centre for "image". """
+
+    if axis == "distortion":
+        return [float(c) for c in platepar.getDistortionCentre()]
+
+    return [platepar.X_res/2.0, platepar.Y_res/2.0]
+
+
+def toleranceBuffer(geom, distance, shift_x=0.0, shift_y=0.0, rotation=0.0, distance_tol=0.0, step=0.25):
+    """ Grow an outline at the plane to what it covers at every placement of the plate within the
+        registration tolerance. The plate may be rotated about the optical axis, be nearer or farther
+        than designed, and sit off sideways and up or down by anything inside an ellipse.
+
+    Arguments:
+        geom: [shapely geometry] Outline at the plane (mm), origin on the optical axis.
+        distance: [float] Distance of the plane from the lens (mm).
+
+    Keyword arguments:
+        shift_x: [float] Tolerance of the plate position along image x, as the angle it subtends at the
+            lens (deg). The plate may be off by distance*tan(shift_x) mm either way.
+        shift_y: [float] Same along image y (deg).
+        rotation: [float] Tolerance of the plate rotation about the optical axis, either way (deg).
+        distance_tol: [float] Tolerance of the plate distance, either way (mm).
+        step: [float] The rotation and the distance are sampled so that no point of the outline moves
+            more than this between two samples (mm).
+
+    Return:
+        [shapely geometry] The grown outline.
+    """
+
+    shapely, _ = _importGeometryPackages()
+
+    if geom.is_empty:
+        return geom
+
+
+    def farthestPoint(g):
+        x_min, y_min, x_max, y_max = g.bounds
+        return max(np.hypot(x, y) for x in (x_min, x_max) for y in (y_min, y_max))
+
+    def sweep(g, travel, transform, values):
+
+        # The outline at a sample of placements. A point of it moves at most 'step' from one sample to
+        #   the next, so growing the union by half of that covers what lies between the samples.
+        n = int(np.ceil(travel/step)) + 1
+        copies = [transform(g, value) for value in np.linspace(values[0], values[1], max(n, 2))]
+
+        return shapely.ops.unary_union(copies).buffer(step/2.0, quad_segs=4)
+
+
+    # Rotation about the optical axis: nothing on the axis, the most at the edge of the field
+    if rotation > 0:
+        geom = sweep(geom, 2*farthestPoint(geom)*np.radians(rotation),
+            lambda g, angle: shapely.affinity.rotate(g, angle, origin=(0, 0)), (-rotation, rotation))
+
+    # A plate that is nearer covers more of the field, one that is farther covers less: the outline
+    #   which covers a direction at the distance d is the one at the nominal distance scaled by d/distance
+    if distance_tol > 0:
+        fraction = min(distance_tol/distance, 0.9)
+        geom = sweep(geom, 2*farthestPoint(geom)*fraction,
+            lambda g, s: shapely.affinity.scale(g, xfact=s, yfact=s, origin=(0, 0)),
+            (1 - fraction, 1 + fraction))
+
+    # Offset in the plane by anything inside an ellipse. Growing by an ellipse is growing by a circle in
+    #   coordinates in which the ellipse is one.
+    a = distance*np.tan(np.radians(shift_x))
+    b = distance*np.tan(np.radians(shift_y))
+
+    if (a > 0) or (b > 0):
+
+        a = max(a, 1e-3)
+        b = max(b, 1e-3)
+
+        geom = shapely.affinity.scale(geom, xfact=1.0, yfact=a/b, origin=(0, 0))
+        geom = geom.buffer(a, quad_segs=32)
+        geom = shapely.affinity.scale(geom, xfact=1.0, yfact=b/a, origin=(0, 0))
+
+    return geom
+
+
 def occluderFromMask(mask_img, platepar, distance=150.0, pupil=4.2, margin=0.5, axis="distortion",
-    min_area_px=200, simplify=0.2, min_piece=4.0, jd=None):
+    min_area_px=200, simplify=0.2, min_piece=4.0, jd=None, shift_x=0.0, shift_y=0.0, rotation=0.0,
+    distance_tol=0.0):
     """ Compute the occluder outlines at a plane in front of the lens.
 
     Arguments:
@@ -248,9 +344,18 @@ def occluderFromMask(mask_img, platepar, distance=150.0, pupil=4.2, margin=0.5, 
         simplify: [float] Polyline tolerance at the plane (mm).
         min_piece: [float] Pieces smaller than this area are dropped (mm^2).
         jd: [float] Julian date at which the platepar is evaluated. None for the platepar reference time.
+        shift_x: [float] Registration tolerance of the plate along image x, as an angle seen from the
+            lens (deg). See toleranceBuffer.
+        shift_y: [float] Same along image y (deg).
+        rotation: [float] Registration tolerance of the plate rotation about the optical axis (deg).
+        distance_tol: [float] Registration tolerance of the plate distance (mm).
 
     Return:
-        layers: [dict] Shapely geometry per DXF layer name (see DXF_LAYERS).
+        layers: [dict] Shapely geometry per DXF layer name (see DXF_LAYERS), and "SHADOW_FULL":
+            everything a plate cut to OCCLUDER_FULL shadows, at least partly, when it sits exactly in
+            place. With a registration tolerance, also the DXF_TOLERANCE_LAYERS and "SHADOW_TOL":
+            everything a plate cut to OCCLUDER_TOL can shadow, at least partly, when it sits anywhere
+            within the tolerance. The shadows are not outlines to cut, they show what is lost.
     """
 
     shapely, _ = _importGeometryPackages()
@@ -265,12 +370,7 @@ def occluderFromMask(mask_img, platepar, distance=150.0, pupil=4.2, margin=0.5, 
     if jd is None:
         jd = float(platepar.JD)
 
-    if axis == "distortion":
-        centre = [float(c) for c in platepar.getDistortionCentre()]
-    else:
-        centre = [platepar.X_res/2.0, platepar.Y_res/2.0]
-
-    frame = TangentFrame(platepar, jd, centre)
+    frame = TangentFrame(platepar, jd, opticalAxisPixel(platepar, axis))
     radius = pupil/2.0 + margin
 
 
@@ -312,10 +412,103 @@ def occluderFromMask(mask_img, platepar, distance=150.0, pupil=4.2, margin=0.5, 
     layers = {"CLEAR": clear, "OCCLUDER_FULL": occluder_full, "OCCLUDER_SAFE": occluder_safe,
         "OPENING_FULL": opening_full, "OPENING_SAFE": opening_safe}
 
+    # The beam of a pixel is as wide as the pupil, so the plate dims the sky that far beyond its edge
+    #   even when it sits exactly in place
+    layers["SHADOW_FULL"] = occluder_full.buffer(radius, quad_segs=16)
+
+    # Outlines that hold wherever the plate sits within the registration tolerance
+    if (shift_x > 0) or (shift_y > 0) or (rotation > 0) or (distance_tol > 0):
+
+        def grow(geom):
+            return toleranceBuffer(geom.simplify(0.05, preserve_topology=True), distance, shift_x=shift_x,
+                shift_y=shift_y, rotation=rotation, distance_tol=distance_tol)
+
+        clear_tol = grow(frame_mm).buffer(radius, quad_segs=64)
+        occluder_tol = grow(region_mm).buffer(radius, quad_segs=32)
+        opening_tol = dropSmall(clear_tol.difference(occluder_tol.buffer(0.2)))
+
+        # The plate as cut, at every placement, and the width of the beam around it
+        shadow_tol = grow(occluder_tol).buffer(radius, quad_segs=16)
+
+        layers.update({"CLEAR_TOL": clear_tol, "OCCLUDER_TOL": occluder_tol, "OPENING_TOL": opening_tol,
+            "SHADOW_TOL": shadow_tol})
+
     for name in layers:
         layers[name] = layers[name].simplify(simplify, preserve_topology=True)
 
     return layers
+
+
+def planeToImage(geoms, platepar, distance, axis="distortion", jd=None, grid_px=8, max_size=4000):
+    """ Draw outlines at the plane into the image: a pixel is set where the middle of its beam meets
+        the outline.
+
+    Arguments:
+        geoms: [list] Shapely geometries at the plane (mm), e.g. layers of occluderFromMask.
+        platepar: [Platepar object]
+        distance: [float] Distance of the plane from the lens (mm).
+
+    Keyword arguments:
+        axis: [str] See occluderFromMask.
+        jd: [float] Julian date at which the platepar is evaluated. None for the platepar reference time.
+        grid_px: [int] The platepar is evaluated on a grid of this spacing and interpolated (px).
+        max_size: [int] Largest side of the picture of the plane the outlines are drawn in (px).
+
+    Return:
+        images: [list] One (Y_res, X_res) bool array per geometry.
+    """
+
+    from scipy.interpolate import RectBivariateSpline
+
+    if jd is None:
+        jd = float(platepar.JD)
+
+    frame = TangentFrame(platepar, jd, opticalAxisPixel(platepar, axis))
+
+    x_res, y_res = int(platepar.X_res), int(platepar.Y_res)
+
+    # Where the beam of each pixel meets the plane (mm). Pixel i is centred on i + 0.5.
+    grid_x = np.linspace(0.5, x_res - 0.5, max(2, x_res//grid_px))
+    grid_y = np.linspace(0.5, y_res - 0.5, max(2, y_res//grid_px))
+    mesh_x, mesh_y = np.meshgrid(grid_x, grid_y)
+
+    plane = distance*frame.project(pixelsToDirections(platepar, mesh_x.ravel(), mesh_y.ravel(), jd))
+
+    pixels_x, pixels_y = np.arange(x_res) + 0.5, np.arange(y_res) + 0.5
+    plane_x = RectBivariateSpline(grid_y, grid_x, plane[:, 0].reshape(mesh_x.shape), kx=1, ky=1)(pixels_y,
+        pixels_x)
+    plane_y = RectBivariateSpline(grid_y, grid_x, plane[:, 1].reshape(mesh_x.shape), kx=1, ky=1)(pixels_y,
+        pixels_x)
+
+    # Picture of the part of the plane the image looks through
+    x_min, x_max = plane_x.min(), plane_x.max()
+    y_min, y_max = plane_y.min(), plane_y.max()
+    res = max(x_max - x_min, y_max - y_min)/float(max_size)
+
+    width = int(np.ceil((x_max - x_min)/res)) + 2
+    height = int(np.ceil((y_max - y_min)/res)) + 2
+
+    col = np.clip(np.round((plane_x - x_min)/res).astype(int), 0, width - 1)
+    row = np.clip(np.round((plane_y - y_min)/res).astype(int), 0, height - 1)
+
+    images = []
+    for geom in geoms:
+
+        # All the rings at once: fillPoly fills by the even-odd rule, which leaves the holes empty
+        rings = []
+        for polygon in _asPolygons(geom):
+            for ring in [polygon.exterior] + list(polygon.interiors):
+                xy = np.asarray(ring.coords)
+                rings.append(np.round(np.column_stack([(xy[:, 0] - x_min)/res,
+                    (xy[:, 1] - y_min)/res])).astype(np.int32))
+
+        picture = np.zeros((height, width), dtype=np.uint8)
+        if rings:
+            cv2.fillPoly(picture, rings, 1)
+
+        images.append(picture[row, col] > 0)
+
+    return images
 
 
 def writeOccluderDXF(file_path, layers):
@@ -334,7 +527,7 @@ def writeOccluderDXF(file_path, layers):
     doc.header["$INSUNITS"] = units.MM
     msp = doc.modelspace()
 
-    for i, name in enumerate(DXF_LAYERS):
+    for i, name in enumerate(DXF_LAYERS + [name for name in DXF_TOLERANCE_LAYERS if name in layers]):
         doc.layers.add(name=name, color=(i%6) + 1)
         for polygon in _asPolygons(layers[name]):
             for ring in [polygon.exterior] + list(polygon.interiors):
@@ -360,11 +553,19 @@ def occluderSummary(layers, distance):
     full = layers["OCCLUDER_FULL"].intersection(clear)
     safe = layers["OCCLUDER_SAFE"].intersection(clear)
 
-    return ("Plane at {:.0f} mm: clear opening {:s}.\n"
+    summary = ("Plane at {:.0f} mm: clear opening {:s}.\n"
         "OCCLUDER_FULL: {:s} in {:d} piece(s), {:.0f}% of the clear area.\n"
         "OCCLUDER_SAFE: {:s} in {:d} piece(s), {:.0f}% of the clear area.").format(distance, size(clear),
         size(full), len(_asPolygons(layers["OCCLUDER_FULL"])), 100.0*full.area/clear.area,
         size(safe), len(_asPolygons(layers["OCCLUDER_SAFE"])), 100.0*safe.area/clear.area)
+
+    if "OCCLUDER_TOL" in layers:
+        tol = layers["OCCLUDER_TOL"].intersection(clear)
+        summary += ("\nOCCLUDER_TOL (with the registration tolerance): {:s} in {:d} piece(s), {:.0f}% of "
+            "the clear area.").format(size(tol), len(_asPolygons(layers["OCCLUDER_TOL"])),
+            100.0*tol.area/clear.area)
+
+    return summary
 
 
 def exportOccluderDXF(file_path, mask_img, platepar, **kwargs):
@@ -418,6 +619,16 @@ if __name__ == "__main__":
     arg_parser.add_argument('-a', '--axis', choices=["distortion", "image"], default="distortion",
         help="Optical axis at the distortion centre of the platepar (default) or at the image centre.")
 
+    arg_parser.add_argument('-s', '--shift', metavar='DEG', type=float, nargs='+', default=[0.0],
+        help="""Registration tolerance: how far the plate may sit off its place, as an angle seen from the
+        lens. One value for any direction, or two for left/right and up/down. 0 by default.""")
+
+    arg_parser.add_argument('-r', '--rotation', metavar='DEG', type=float, default=0.0,
+        help="Registration tolerance: how far the plate may be rotated about the optical axis. 0 by default.")
+
+    arg_parser.add_argument('--disttol', metavar='MM', type=float, default=0.0,
+        help="Registration tolerance: how far off the distance of the plate may be. 0 by default.")
+
     arg_parser.add_argument('-o', '--output', metavar='DXF', type=str, default=None,
         help="""Path of the DXF file. By default occluder_<station>_az<azimuth>_alt<altitude>_<distance>mm.dxf
         next to the mask, the name SkyFit2 gives it.""")
@@ -441,6 +652,7 @@ if __name__ == "__main__":
                 int(round(platepar.az_centre))%360, int(round(platepar.alt_centre)), cml_args.distance))
 
     print(exportOccluderDXF(dxf_path, mask_img, platepar, distance=cml_args.distance, pupil=cml_args.pupil,
-        margin=cml_args.margin, axis=cml_args.axis))
+        margin=cml_args.margin, axis=cml_args.axis, shift_x=cml_args.shift[0], shift_y=cml_args.shift[-1],
+        rotation=cml_args.rotation, distance_tol=cml_args.disttol))
 
     print("DXF saved to:", dxf_path)

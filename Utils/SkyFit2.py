@@ -3621,6 +3621,14 @@ class PlateTool(QtWidgets.QMainWindow):
         self.img_frame.addItem(self.mask_overlay_other)
         self.mask_overlay_other.hide()
 
+        # Light occluder plate with its registration tolerance (see showOccluderBuffer)
+        self.occluder_buffer_overlay = pg.ImageItem()
+        self.occluder_buffer_overlay.setCompositionMode(
+            QtGui.QPainter.CompositionMode.CompositionMode_SourceOver)
+        self.occluder_buffer_overlay.setZValue(6)
+        self.img_frame.addItem(self.occluder_buffer_overlay)
+        self.occluder_buffer_overlay.hide()
+
         # Current polygon being drawn (yellow dashed line)
         self.mask_current_line = pg.PlotCurveItem(
             pen=pg.mkPen((255, 255, 0), width=2, style=QtCore.Qt.PenStyle.DashLine))
@@ -3734,6 +3742,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.sigExportOccluderDXF.connect(self.exportOccluderDXF)
         self.tab.mask.sigMaskModeChanged.connect(self.setMaskEditMode)
         self.tab.mask.sigCopyDetectionMask.connect(self.copyDetectionMaskToOccluder)
+        self.tab.mask.sigOccluderBufferToggled.connect(self.showOccluderBuffer)
         self.tab.mask.sigBrushModeToggled.connect(self.toggleMaskBrushMode)
         self.tab.mask.sigClearBrushStrokes.connect(self.clearBrushStrokes)
         self.tab.mask.sigBrushSizeChanged.connect(self.setBrushSize)
@@ -7290,6 +7299,8 @@ class PlateTool(QtWidgets.QMainWindow):
         #   visible whenever the new station had no mask file.
         if self.mask_brush_mode:
             self._exitBrushMode()
+        self.occluder_buffer_overlay.hide()
+        self.tab.mask.setOccluderBufferShown(False)
         self.mask_polygons = []
         self.mask_current_polygon = []
         self.mask_paint_layer = None
@@ -7374,6 +7385,10 @@ class PlateTool(QtWidgets.QMainWindow):
         if mode == self.mask_edit_mode:
             self.tab.mask.setMaskMode(mode)
             return
+
+        # The tolerance buffer belongs to the occluder mask
+        self.occluder_buffer_overlay.hide()
+        self.tab.mask.setOccluderBufferShown(False)
 
         # Finish any drawing in progress
         if self.mask_draw_mode:
@@ -7960,6 +7975,12 @@ class PlateTool(QtWidgets.QMainWindow):
 
     def updateMaskDisplay(self):
         """Update all mask graphics items."""
+
+        # The tolerance buffer was computed for the mask as it was, it does not follow the edits
+        if self.occluder_buffer_overlay.isVisible():
+            self.occluder_buffer_overlay.hide()
+            self.tab.mask.setOccluderBufferShown(False, "The mask changed - show the buffer again.")
+
         # Update current polygon line
         if len(self.mask_current_polygon) > 0:
             pts = np.array(self.mask_current_polygon)
@@ -8322,6 +8343,82 @@ class PlateTool(QtWidgets.QMainWindow):
             self._updateMaskStatus()
             self.updateFileManagerButton()
 
+    def showOccluderBuffer(self, show):
+        """Show on the image what the registration tolerance of the occluder plate does to it.
+
+        The occluder mask is drawn as if the plate were placed perfectly. The plate is cut larger, so
+        that it blocks the masked directions wherever it sits within the tolerance (orange). Any plate
+        dims the sky a little beyond its edge, by the width of the lens aperture (blue). A plate that
+        sits off its place shadows more sky still (yellow): that much may be lost to the tolerance.
+
+        Arguments:
+            show: [bool] Compute and show the buffer, or hide it.
+        """
+
+        self.occluder_buffer_overlay.hide()
+        self.tab.mask.setOccluderBufferShown(False)
+
+        if not show:
+            return
+
+        if (self.platepar is None) or (self.img.data is None):
+            qmessagebox(title="Tolerance Buffer", message="A platepar is required to show the tolerance "
+                "buffer.", message_type="warning")
+            return
+
+        mask_img = self.generateMaskImage(mode='occluder')
+
+        if np.all(mask_img != 0):
+            qmessagebox(title="Tolerance Buffer", message="The occluder mask is empty. Draw the regions "
+                "to block first.", message_type="warning")
+            return
+
+        distance = self.tab.mask.occluder_distance.value()
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+
+        try:
+            from Utils.OccluderDXF import occluderFromMask, planeToImage
+
+            layers = occluderFromMask(mask_img, self.platepar, distance=distance,
+                pupil=self.tab.mask.pupilDiameter(), **self.tab.mask.occluderTolerances())
+
+            # Without a tolerance there is only the plate that blocks the mask where it is
+            plate_geom = layers.get("OCCLUDER_TOL", layers["OCCLUDER_FULL"])
+            shadow_geom = layers.get("SHADOW_TOL", layers["SHADOW_FULL"])
+
+            plate, edge, shadow = planeToImage([plate_geom, layers["SHADOW_FULL"], shadow_geom],
+                self.platepar, distance)
+
+        except Exception as e:
+            qmessagebox(title="Tolerance Buffer", message="The tolerance buffer could not be computed:"
+                "\n{:s}".format(str(e)), message_type="error")
+            return
+
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        # The beam of a pixel is as wide as the lens aperture, so even a plate that sits exactly in
+        #   place dims the sky a little beyond its edge, all around (blue). Only what the tolerance adds
+        #   to that is drawn in yellow, so that it grows in the directions of the tolerance alone.
+        edge = edge & ~plate
+        shadow = shadow & ~plate & ~edge
+
+        overlay = np.zeros(mask_img.shape + (4,), dtype=np.uint8)
+        overlay[shadow] = (255, 230, 0, 70)
+        overlay[edge] = (90, 170, 255, 70)
+        overlay[plate] = (255, 140, 0, 110)
+
+        self.occluder_buffer_overlay.setImage(np.swapaxes(overlay, 0, 1), levels=(0, 255))
+        self.occluder_buffer_overlay.show()
+
+        self.tab.mask.setOccluderBufferShown(True, "Of the image: mask {:.1f}%, plate {:.1f}% (orange). "
+            "Dimmed at the plate edge by the lens aperture, with the plate in place: {:.1f}% (blue). "
+            "Up to {:.1f}% more shadowed if the plate is off by the whole tolerance (yellow).".format(
+            100.0*np.mean(mask_img == 0), 100.0*np.mean(plate), 100.0*np.mean(edge),
+            100.0*np.mean(shadow)))
+
+
     def exportOccluderDXF(self, distance, pupil):
         """Export the outline of a physical light occluder for the occluder mask as a DXF file.
 
@@ -8378,7 +8475,8 @@ class PlateTool(QtWidgets.QMainWindow):
 
         try:
             from Utils.OccluderDXF import exportOccluderDXF
-            summary = exportOccluderDXF(file_path, mask_img, self.platepar, distance=distance, pupil=pupil)
+            summary = exportOccluderDXF(file_path, mask_img, self.platepar, distance=distance, pupil=pupil,
+                **self.tab.mask.occluderTolerances())
 
         except Exception as e:
             qmessagebox(title="Export Occluder DXF", message="The occluder export failed:\n{:s}".format(
