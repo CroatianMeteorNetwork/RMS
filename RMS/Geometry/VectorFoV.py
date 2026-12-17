@@ -447,16 +447,15 @@ if __name__ == "__main__":
     end_ecef = latLonAlt2ECEFDeg(-32.5904310,115.824375,  68953.0)
     intersects = vectorIntersectsPyramid(start_ecef, end_ecef, ppToPyramid(pp))
 
-    print("Intersects:", intersects)
-    time.sleep(5)
+    print("Expect true Intersects:", intersects)
+
 
     # One negative
     start_ecef = latLonAlt2ECEFDeg(+32.6125110,  115.667449,  79295.5)
     end_ecef = latLonAlt2ECEFDeg(+32.5904310,115.824375,  68953.0)
     intersects = vectorIntersectsPyramid(start_ecef, end_ecef, ppToPyramid(pp))
 
-    print("Intersects:", intersects)
-    time.sleep(5)
+    print("Expect false Intersects:", intersects)
 
     # Convert a trajectory into ECEF coordinates
 
