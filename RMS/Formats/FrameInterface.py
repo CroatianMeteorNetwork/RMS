@@ -4,6 +4,7 @@
 from __future__ import print_function, division, absolute_import
 
 import os
+import re
 import sys
 import copy
 import datetime
@@ -1565,6 +1566,99 @@ class InputTypeUWOVid(InputType):
 
 
     
+# Frames which RMS saves at a set interval: <station>_YYYYMMDD_hhmmss_mss(_d or _n).png or .jpg
+RMS_FRAME_NAME = re.compile(r"^([^_]+)_(\d{8})_(\d{6})_(\d{3})(?:_[A-Za-z])?\.(?:png|jpg|jpeg)$", re.IGNORECASE)
+
+
+def rmsFrameTime(file_name):
+    """ Time of a frame saved by RMS (see config.frame_dir), read from its name.
+
+    Arguments:
+        file_name: [str] Name or path of the image.
+
+    Return:
+        [datetime] Time of the frame, None if this is not the name of a saved frame.
+    """
+
+    match = RMS_FRAME_NAME.match(os.path.basename(file_name))
+
+    if match is None:
+        return None
+
+    try:
+        return datetime.datetime.strptime(match.group(2) + match.group(3), "%Y%m%d%H%M%S") \
+            + datetime.timedelta(milliseconds=int(match.group(4)))
+
+    except ValueError:
+        return None
+
+
+def rmsFramesStation(dir_path, max_depth=3):
+    """ Station code of the frames saved by RMS in a folder or in the folders in it, from the name of the
+        first one found.
+
+    Arguments:
+        dir_path: [str] Folder to look in.
+
+    Keyword arguments:
+        max_depth: [int] How many levels of folders below dir_path are looked into.
+
+    Return:
+        [str] Station code, None if there are no saved frames.
+    """
+
+    base_depth = os.path.abspath(dir_path).rstrip(os.sep).count(os.sep)
+
+    for root, dirs, files in os.walk(dir_path):
+
+        if os.path.abspath(root).rstrip(os.sep).count(os.sep) - base_depth >= max_depth:
+            del dirs[:]
+
+        dirs.sort()
+
+        for file_name in files:
+
+            match = RMS_FRAME_NAME.match(file_name)
+
+            if (match is not None) and (rmsFrameTime(file_name) is not None):
+                return match.group(1)
+
+    return None
+
+
+def findRMSFrames(dir_path, max_depth=3):
+    """ Find the frames saved by RMS in a folder and in the folders in it, e.g. in FramesFiles/<year> with
+        a folder per day and per hour in it.
+
+    Arguments:
+        dir_path: [str] Folder to look in.
+
+    Keyword arguments:
+        max_depth: [int] How many levels of folders below dir_path are looked into.
+
+    Return:
+        [list] Paths of the frames relative to dir_path, in the order of their times.
+    """
+
+    frames = []
+
+    base_depth = os.path.abspath(dir_path).rstrip(os.sep).count(os.sep)
+
+    for root, dirs, files in os.walk(dir_path):
+
+        if os.path.abspath(root).rstrip(os.sep).count(os.sep) - base_depth >= max_depth:
+            del dirs[:]
+
+        for file_name in files:
+
+            frame_time = rmsFrameTime(file_name)
+
+            if frame_time is not None:
+                frames.append((frame_time, os.path.relpath(os.path.join(root, file_name), dir_path)))
+
+    return [path for _, path in sorted(frames)]
+
+
 class InputTypeImages(InputType):
     def __init__(self, dir_path, config, beginning_time=None, fps=None, detection=False, flipud=False,
                  chunk_frames=64):
@@ -1638,6 +1732,27 @@ class InputTypeImages(InputType):
                     self.img_list.append(file_name)
                     break
 
+        ### Frames saved by RMS: every file is one image with its time in its name, and the folders of
+        ###   the days and hours in the given folder are read as well
+
+        self.rms_frames_mode = False
+
+        if all(rmsFrameTime(file_name) is not None for file_name in self.img_list):
+
+            rms_frames = findRMSFrames(self.dir_path)
+
+            if rms_frames:
+
+                self.rms_frames_mode = True
+                self.img_list = rms_frames
+
+                # One file is one image, they are not frames of a video to stack
+                self.chunk_frames = 1
+
+                print("RMS saved frames mode: {:d} frames".format(len(self.img_list)))
+
+        ### ###
+
         if len(self.img_list) == 0:
             messagebox(title='Input error',
             message="Can't find any images in the given directory! Only PNG, JPG and BMP are supported!")
@@ -1655,6 +1770,11 @@ class InputTypeImages(InputType):
 
         ###
 
+        # The time of every frame saved by RMS is known from its name
+        if self.rms_frames_mode:
+            self.frame_dt_dict = {i: rmsFrameTime(entry) for i, entry in enumerate(self.img_list)}
+            beginning_time = self.frame_dt_dict[0]
+
 
         # Compute the total number of used frames
         self.total_frames = len(self.img_list)
@@ -1664,7 +1784,7 @@ class InputTypeImages(InputType):
         self.single_image_mode = False
 
         # If there is only one image, enable the single image mode
-        if self.total_frames == 1:
+        if (self.total_frames == 1) and (not self.rms_frames_mode):
 
             self.single_image_mode = True
 
@@ -2002,7 +2122,7 @@ class InputTypeImages(InputType):
                 ff_struct_fake.dtype = self.getTargetDtype(frame)
 
             # Add the datetime of the frame to list of the UWO png is used
-            if self.uwo_png_mode or self.fripon_mode:
+            if self.uwo_png_mode or self.fripon_mode or self.rms_frames_mode:
                 self.frame_dt_list.append(self.currentFrameTime(frame_no=img_indx, dt_obj=True))
 
         self.current_fr_chunk_size = i
@@ -2194,9 +2314,24 @@ class InputTypeImages(InputType):
 
 
         
-        # Convert the image to black and white if it's 8 bit and has colors
-        if (8*frame.itemsize == 8) and (frame.ndim == 3):
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if frame is None:
+            raise IOError("The image could not be read: {:s}".format(os.path.join(self.dir_path,
+                current_img_file)))
+
+        # Convert the image to black and white if it has colors. Frames saved by RMS may be 16 bit ones.
+        if (frame.ndim == 3) and ((8*frame.itemsize == 8) or self.rms_frames_mode):
+
+            if frame.shape[2] == 4:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+
+            elif frame.shape[2] == 3:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+            else:
+                frame = frame[:, :, 0]
+
+        if self.rms_frames_mode:
+            self.dt_frame_time = self.frame_dt_dict[fr_no]
 
 
         # If UWO PNG's are used, byteswap the image and read the image time
@@ -2288,7 +2423,7 @@ class InputTypeImages(InputType):
                 time of the chunk.
         """
 
-        if self.uwo_png_mode or self.fripon_mode:
+        if self.uwo_png_mode or self.fripon_mode or self.rms_frames_mode:
 
             # Convert datetimes to Unix times
             unix_times = [datetime2UnixTime(dt) for dt in self.frame_dt_list]
@@ -2336,7 +2471,7 @@ class InputTypeImages(InputType):
             frame_no = self.current_frame
 
         # If the UWO png or FRIPON fit is used, return the time read from the file
-        if (self.uwo_png_mode or self.fripon_mode) and (not self.cabernet_status):
+        if (self.uwo_png_mode or self.fripon_mode or self.rms_frames_mode) and (not self.cabernet_status):
 
             # If the frame number is not given, return the time of the current frame
             if frame_no is None:
@@ -2685,6 +2820,10 @@ def detectInputTypeFolder(input_dir, config, beginning_time=None, fps=None, skip
         img_files = [file for file in os.listdir(input_dir)
                      if any(file.lower().endswith(x) for x in img_types) and (file.lower() not in calib_files)]
         video_files = [file for file in os.listdir(input_dir) if checkIfVideoFile(file)]
+
+        # Frames saved by RMS are in folders per day and hour, e.g. below FramesFiles/<year>
+        if (not img_files) and (not video_files):
+            img_files = findRMSFrames(input_dir)
 
         if img_files and config.width != 4912 and config.width != 7360:
             img_handle = InputTypeImages(input_dir, config, beginning_time=beginning_time, fps=fps,
