@@ -200,7 +200,7 @@ import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.Platepar import Platepar, getCatalogStarsImagePositions
 from RMS.Formats.FFfile import convertFRNameToFF, constructFFName, validFFName
 from RMS.Formats.FFfile import read as readFF
-from RMS.Formats.FrameInterface import detectInputTypeFolder, detectInputTypeFile
+from RMS.Formats.FrameInterface import detectInputTypeFolder, detectInputTypeFile, rmsFramesStation
 from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo
 from RMS.Formats import StarCatalog
 from RMS.Pickling import loadPickle, savePickle
@@ -2376,6 +2376,46 @@ class GeoPoints(object):
 # CatalogStar, GeoPoint, and PairedStars are now imported from RMS.Astrometry.StarClasses
 
 
+def savedFramesStationConfig(dir_path):
+    """ Config file of the station which saved the frames in the given folder (e.g. FramesFiles/<year>).
+        Such folders hold no config file, but the frames carry the station code in their names.
+
+    Arguments:
+        dir_path: [str] Path to the folder or to a file in it.
+
+    Return:
+        [str] Path to the .config in the station folder (~/source/Stations/<station code>), None if the
+            folder has a config file of its own, holds no saved frames, or the station folder is not
+            there.
+    """
+
+    if os.path.isfile(dir_path):
+        dir_path = os.path.dirname(dir_path)
+
+    if not os.path.isdir(dir_path):
+        return None
+
+    try:
+        if any(file_name.endswith('.config') or file_name.endswith('dfnstation.cfg')
+            for file_name in os.listdir(dir_path)):
+            return None
+
+        station_id = rmsFramesStation(dir_path)
+
+    except OSError:
+        return None
+
+    if station_id is None:
+        return None
+
+    config_path = os.path.join(os.path.expanduser("~"), "source", "Stations", station_id, ".config")
+
+    if CalibrationFilesDialog._readStationId(os.path.dirname(config_path)) != station_id:
+        return None
+
+    return config_path
+
+
 class ImageReadSignal(QtCore.QObject):
     """ Carries an FF file read on a background thread back to the GUI thread. """
 
@@ -4002,6 +4042,13 @@ class PlateTool(QtWidgets.QMainWindow):
             self.dir_path = dir_path
 
             # Load config - use override if provided, otherwise auto-detect from dir
+            if config_override is None:
+
+                # Frames saved by RMS come without a config file: take that of their station
+                frames_config = savedFramesStationConfig(self.dir_path)
+                if frames_config is not None:
+                    config_override = [frames_config]
+
             if config_override is not None:
                 self.config = cr.loadConfigFromDirectory(config_override, self.dir_path)
             else:
@@ -10862,6 +10909,27 @@ class PlateTool(QtWidgets.QMainWindow):
         self.autoComputeSatelliteTracks()
 
 
+    def navigationImages(self):
+        """ The images which the navigation slider goes through in SkyFit.
+
+        Return:
+            (total, index): [tuple of ints] Number of images and index of the current one (from 0). None
+                if the input is not a series of separate images.
+        """
+
+        img_handle = self.img_handle
+
+        # FF files in a folder
+        if hasattr(img_handle, 'ff_list'):
+            return len(img_handle.ff_list), img_handle.current_ff_index
+
+        # Frames saved by RMS, one image per file
+        if getattr(img_handle, 'rms_frames_mode', False):
+            return img_handle.total_fr_chunks, img_handle.current_frame_chunk
+
+        return None
+
+
     def jumpToImage(self, image_num, interactive=False):
         """ Jump directly to a specific image number (1-indexed), or to a frame in manual reduction.
 
@@ -10883,13 +10951,14 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.mode != 'skyfit':
             return
 
-        # Check if we have a valid image handle with ff_list
-        if not hasattr(self.img_handle, 'ff_list'):
+        # Check if the input is a series of images
+        images = self.navigationImages()
+        if images is None:
             return
 
         # Convert 1-indexed UI to 0-indexed internal
         target_index = image_num - 1
-        current_index = self.img_handle.current_ff_index
+        current_index = images[1]
 
         # Calculate delta and navigate
         delta = target_index - current_index
@@ -10925,8 +10994,9 @@ class PlateTool(QtWidgets.QMainWindow):
 
             return
 
-        # Only update if we have a multi-image handle with ff_list
-        if not hasattr(self.img_handle, 'ff_list'):
+        # Only update if the input is a series of images
+        images = self.navigationImages()
+        if images is None:
             self.image_navigation_slider.hide()
             self.image_navigation_label.hide()
             return
@@ -10936,8 +11006,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.image_navigation_label.show()
 
         # Update bounds and current value
-        total_images = len(self.img_handle.ff_list)
-        current_index = self.img_handle.current_ff_index
+        total_images, current_index = images
 
         # The handle is left alone while the slider is ahead of the image that is shown, or it would be
         #   pulled back from under the mouse
@@ -20563,7 +20632,13 @@ if __name__ == '__main__':
         # Load the config file
         # If no -c flag given, use '.' to auto-detect the .config in the data directory
         # (same as changeStation does via the File Manager)
-        config = cr.loadConfigFromDirectory(cml_args.config if cml_args.config is not None else '.', dir_path)
+        # Frames saved by RMS come without a config file: that of their station is used
+        config_arg = cml_args.config
+        if config_arg is None:
+            frames_config = savedFramesStationConfig(dir_path)
+            config_arg = [frames_config] if frames_config is not None else '.'
+
+        config = cr.loadConfigFromDirectory(config_arg, dir_path)
 
         if cml_args.mask is not None:
             print("Given a path to a mask at {}".format(cml_args.mask))
