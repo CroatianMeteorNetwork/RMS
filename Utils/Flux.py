@@ -442,6 +442,30 @@ def calculatePopulationIndex(mass_index):
     return 10**((mass_index - 1)/2.5)
 
 
+def meteorPeakAltAz(meteor, platepar):
+    """ Apparent azimuth and elevation (deg, no refraction, as the radiant) of the meteor's brightest
+        point. The flux counts a meteor where it peaks: of its measured points, the peak is the one
+        closest to the reference height the collecting area is computed at.
+
+    Arguments:
+        meteor: [MeteorSingleStation] Meteor from the shower association.
+        platepar: [Platepar] For the station location.
+
+    Return:
+        (azim, alt): [tuple of floats] In degrees. The beginning point if there are no magnitudes.
+    """
+
+    if (len(meteor.mag_array) == 0) or (len(meteor.ra_array) != len(meteor.mag_array)):
+        return meteor.beg_azim, meteor.beg_alt
+
+    i = int(np.argmin(meteor.mag_array))
+
+    azim, alt = trueRaDec2ApparentAltAz(meteor.ra_array[i], meteor.dec_array[i], meteor.jd_array[i], \
+        platepar.lat, platepar.lon, refraction=False)
+
+    return float(azim), float(alt)
+
+
 def calculateMassIndex(population_index):
     """ Compute the mass index given the population index. """
 
@@ -4189,12 +4213,16 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         ### ###
 
 
-        # Remove all meteors which begin below the limit height
+        # Remove all meteors whose peak is below the elevation limit. The collecting area stops at
+        # elev_limit at the meteor height, and the peak is the point closest to that height; the
+        # beginning is higher in the sky than the meteor at the reference height, so testing it
+        # counted meteors (5-12% on cameras pointed at 30 deg) whose sky contributes no area
         filtered_associations = {}
         for key in associations:
             meteor, shower = associations[key]
 
-            if meteor.beg_alt > flux_config.elev_limit:
+            _, peak_alt = meteorPeakAltAz(meteor, platepar)
+            if peak_alt > flux_config.elev_limit:
                 filtered_associations[key] = (meteor, shower)
 
         associations = filtered_associations
@@ -4255,13 +4283,15 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         for meteor, shower in associations.values():
             meteor_date = jd2Date(meteor.jdt_ref, dt_obj=True)
 
-            # Filter out meteors beginning or ending too close to the radiant (blocks within
-            # rad_dist_min of the radiant are excluded from the effective collection area, so
-            # meteors seen there must not be counted either)
+            # Filter out meteors too close to the radiant: blocks whose centre is within rad_dist_min
+            # of the radiant are excluded from the effective collection area, so meteors seen there
+            # must not be counted either. Tested at the peak, the same point as the elevation limit
+            # (testing both ends dropped meteors that peak in sky that does have area)
             ra, dec, _ = shower.computeApparentRadiant(platepar.lat, platepar.lon, meteor.jdt_ref, \
                 meteor_fixed_ht=meteor_ht)
             radiant_azim, radiant_elev = trueRaDec2ApparentAltAz(ra, dec, meteor.jdt_ref, platepar.lat, \
                 platepar.lon, refraction=False)
+            peak_azim, peak_alt = meteorPeakAltAz(meteor, platepar)
 
             # Skip meteors don't belonging to the shower, outside the bin, and too close to the radiant
             if (
@@ -4273,17 +4303,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                     angularSeparation(
                         np.radians(radiant_azim),
                         np.radians(radiant_elev),
-                        np.radians(meteor.end_azim),
-                        np.radians(meteor.end_alt),
-                    )
-                )
-                < flux_config.rad_dist_min
-                or np.degrees(
-                    angularSeparation(
-                        np.radians(radiant_azim),
-                        np.radians(radiant_elev),
-                        np.radians(meteor.beg_azim),
-                        np.radians(meteor.beg_alt),
+                        np.radians(peak_azim),
+                        np.radians(peak_alt),
                     )
                 )
                 < flux_config.rad_dist_min
