@@ -49,6 +49,7 @@
  9996|oM2025L2|M2025L2                      | 68.8| 71.5| 73  |203.1|-0.07|  7.6 | 0.46|11.7|-0.05|2025  | 71.5  | 100|0.2  |0.2  |2.5 | 83.1|   3.0|{'yearly': {'min_tap': 400, 'min_meteors':  20, 'min_bin_duration':   4, 'max_bin_duration': 48}}
  1044|oEPU2025|epsilon-Ursae Minorids       |179.4|181.0|183.0|277.7|-6.68| 82.8 | 0.11|33.8| 0.22|2025  |181.0  | 100|0.2  |0.2  |2.5 | 83.1|   3.0|{'yearly': {'min_tap': 400, 'min_meteors':  20, 'min_bin_duration':   4, 'max_bin_duration': 48}}
  9995|oM2026E1|M2026E1                      |328  |330  |334  | 69.4|-0.35|-54.8 |-0.03|17.3|-0.02|2026  |330.0  | 100|0.2  |0.2  |2.5 | 88.4|   7.3|{'yearly': {'min_tap': 100, 'min_meteors':  50, 'min_bin_duration':   4, 'max_bin_duration': 48}}
-
+ 9994|oBla2026|289P Blanpain 1830 outburst  |264.0|265.8|268.5|338.5| 0.05| 13.5 |-2.25| 9.2|-0.07|2026  |265.8  |   2|1.0  |1.0  |2.5 | 80.7|   3.0|{'yearly': {'min_tap':  15, 'min_meteors':  10, 'min_bin_duration':   2, 'max_bin_duration': 24}}
+ 9993|oBlb2026|289P Blanpain 1866-72 trails |269.0|273.0|276.5|338.0|-0.30|  3.9 |-0.98| 9.3| 0.02|2026  |273.0  |   2|0.5  |0.5  |2.5 | 80.7|   4.0|{'yearly': {'min_tap':  15, 'min_meteors':  10, 'min_bin_duration':   2, 'max_bin_duration': 24}}
 # An outburst in a certain year can be defined as e.g.:
 #   9|oDRA2011|Draconids 2011 Outburst      |192.2|195  |197.1|262.9| 0.34| 55.7|-0.05|20.7| 0.00|2011  |195.438|200 |7.225|0    |2.5 | -1  |   3.0|
