@@ -185,7 +185,8 @@ def makeFlat(dir_path, config, nostars=False, use_images=False, make_dark=False)
 
 
     # Combine the images in chunks, then combine the chunk results. The chunk results are kept in
-    # float32, exact for the half-integer medians of 8 and 16-bit input, in one preallocated block, so
+    # float32, exact for the medians of 8 and 16-bit input (and of the 1/256 ADU full-precision
+    # average), in one preallocated block, so
     # the peak is that block plus one chunk of images rather than a float64 copy of everything
     chunk_size = 10
     n_files = len(ff_list_good)
@@ -208,6 +209,12 @@ def makeFlat(dir_path, config, nostars=False, use_images=False, make_dark=False)
                 continue
 
             img = ff.avepixel
+
+            # Flats use the full-precision average when the FF carries one. The 8-bit average
+            # quantizes a dark sky to whole ADU, steps of several percent in the flat; the 16-bit
+            # plane resolves 1/256 ADU. Darks stay on the 8-bit plane, so their rounding is unchanged
+            if (not make_dark) and (getattr(ff, 'avepixel16', None) is not None):
+                img = ff.avepixel16.astype(np.float32)/256.0
 
         img_list.append(img)
 
