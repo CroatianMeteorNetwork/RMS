@@ -248,7 +248,7 @@ def stackFFs(dir_path, file_format, deinterlace=False, subavg=False, filter_brig
         if validFFName(ff_name):
 
             # Load the two planes the stack uses
-            ff = readFF(dir_path, ff_name, planes=('maxpixel', 'avepixel'))
+            ff = readFF(dir_path, ff_name, planes=('maxpixel', 'avepixel'), residuals=False)
 
             # Skip the file if it is corrupted
             if ff is None:
