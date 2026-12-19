@@ -77,7 +77,7 @@ def readFFpng(directory, filename, full_filename=False):
 
 #@memoizeSingle
 def read(directory, filename, fmt=None, array=False, full_filename=False, verbose=True, memmap=True,
-        planes=None):
+        planes=None, drop_cache=False, residuals=True):
     """ Read FF file from the specified directory and choose the proper format for reading.
     
     Arguments:
@@ -95,6 +95,10 @@ def read(directory, filename, fmt=None, array=False, full_filename=False, verbos
         planes: [iterable of str] Names of the image planes to load, out of 'maxpixel', 'maxframe',
             'avepixel', 'stdpixel'. None by default, which loads all four. Planes not listed are left
             as None on the structure. Honoured by the bin and FITS readers; PNG always loads everything.
+        drop_cache: [bool] Drop the file from the page cache after reading it, for bulk passes that
+            will not read it again. FITS only. False by default.
+        residuals: [bool] Read the sub-ADU residual planes to build ff.avepixel16 and ff.stdpixel16.
+            True by default; with False they are left as None. FITS only.
     
     Return:
         [ff structure]
@@ -118,7 +122,8 @@ def read(directory, filename, fmt=None, array=False, full_filename=False, verbos
 
             # Try reading the file as FITS
             try:
-                ff = readFFfits(directory, filename, array=array, planes=planes)
+                ff = readFFfits(directory, filename, array=array, planes=planes,
+                    drop_cache=drop_cache, residuals=residuals)
                 fmt = 'fits'
 
             except IOError:
@@ -144,7 +149,7 @@ def read(directory, filename, fmt=None, array=False, full_filename=False, verbos
         try:
             # Read the file as FITS
             ff = readFFfits(directory, filename, array=array, full_filename=full_filename, memmap=memmap,
-                planes=planes)
+                planes=planes, drop_cache=drop_cache, residuals=residuals)
 
         except IOError:
             if verbose:

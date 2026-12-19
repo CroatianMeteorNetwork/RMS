@@ -2,6 +2,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import contextlib
 import os
 
 import numpy as np
@@ -199,7 +200,56 @@ def joinStdpixel16(stdpixel, stdresid):
 
 
 
-def read(directory, filename, array=False, full_filename=False, memmap=True, planes=None):
+def dropFileCache(file_path):
+    """ Ask the kernel to drop the cached pages of a file (POSIX_FADV_DONTNEED). Does nothing where
+        posix_fadvise is not available (Windows, macOS) or the call fails.
+    """
+
+    if not hasattr(os, 'posix_fadvise'):
+        return
+
+    try:
+        fd = os.open(file_path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _fitsSource(file_path, random_access=False, drop_cache=False):
+    """ Yield what fits.open should open: the file path, or with random_access a file object whose
+        kernel readahead is turned off (POSIX_FADV_RANDOM), so that only the bytes asked for are
+        read from the disk. On exit the file object is closed if astropy did not close it, and with
+        drop_cache the file is dropped from the page cache.
+    """
+
+    file_obj = None
+
+    try:
+        if random_access:
+            # Unbuffered, or Python's own read buffer fetches past every header it reads
+            file_obj = open(file_path, 'rb', buffering=0)
+            try:
+                os.posix_fadvise(file_obj.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
+            except OSError:
+                pass
+
+        yield file_path if file_obj is None else file_obj
+
+    finally:
+        if (file_obj is not None) and (not file_obj.closed):
+            file_obj.close()
+
+        if drop_cache:
+            dropFileCache(file_path)
+
+
+def read(directory, filename, array=False, full_filename=False, memmap=True, planes=None,
+        drop_cache=False, residuals=True):
     """ Read a FF structure from a FITS file. 
     
     Arguments:
@@ -214,6 +264,11 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
         planes: [iterable of str] Names of the image planes to load, out of 'maxpixel', 'maxframe',
             'avepixel', 'stdpixel'. None by default, which loads all four. Planes not listed are left
             as None on the structure. Ignored when array is True, as the array needs all planes.
+        drop_cache: [bool] Drop the file from the page cache after reading it (POSIX_FADV_DONTNEED),
+            for bulk passes over a whole night that will not read the file again. False by default.
+        residuals: [bool] Read the AVERESID and STDRESID planes that go with the requested planes,
+            to build ff.avepixel16 and ff.stdpixel16. True by default. With False they are left as
+            None, which saves reading one more plane per FF for readers of the 8-bit planes only.
     
     Return:
         [ff structure]
@@ -232,6 +287,16 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
     # Resolve which planes to load
     load_all, planes = selectPlanes(planes, array)
 
+    # When only some planes are wanted, turn off the kernel readahead on the file and read it
+    # without memory mapping (mapped reads ignore the advice). The readahead of a data HDD can be
+    # larger than the whole FF (8 MB vs 5.55 MB), so the first read would otherwise pull every
+    # plane from the disk, wanted or not: measured 5.55 MB -> 1.86 MB read per FF for
+    # maxpixel + avepixel without the residuals (2.80 MB with AVERESID). A plain read also handles
+    # the BZERO scaling of 16-bit planes
+    random_access = (not load_all) and hasattr(os, 'posix_fadvise')
+    if random_access:
+        memmap = False
+
     # Unsigned 16-bit planes (native 16-bit camera files) carry BZERO scaling, which astropy
     # refuses to read lazily from an explicitly requested memory map. Fall back to a plain read
     # for such files - all planes are copied out below anyway, so nothing is lost. 8-bit files
@@ -248,7 +313,8 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
     # file is closed. Without the copy, returning memmap-backed views keeps a file handle
     # open per FF; reading many FFs in sequence and retaining the arrays then exhausts the
     # process file descriptor limit ("too many open files"). See issue #406.
-    with fits.open(file_path, memmap=memmap) as hdulist:
+    with _fitsSource(file_path, random_access=random_access, drop_cache=drop_cache) as fits_source, \
+            fits.open(fits_source, memmap=memmap) as hdulist:
 
         # Read the header
         head = hdulist[0].header
@@ -290,7 +356,8 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
         # so avepixel16 = 256*avepixel + residual. Readers that only know the four legacy planes
         # never see the extra HDU
         avefrac = head.get('AVEFRAC', 0)
-        averesid = findExtraHDU(hdulist, AVERESID_NAMES) if avefrac else None
+        averesid = findExtraHDU(hdulist, AVERESID_NAMES) \
+            if (residuals and avefrac and (ff.avepixel is not None)) else None
         if (ff.avepixel is not None) and (averesid is not None):
             ff.avepixel16 = joinAvepixel16(ff.avepixel, averesid)
             ff.avegamma = head.get('AVEGAMMA', 1.0)
@@ -309,7 +376,8 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
         # Full-precision standard deviation, stored like the average: the STDPIXEL plane is the
         # legacy 8-bit value and an optional STDRESID HDU carries the signed sub-code residual of
         # the 8.8 fixed-point sigma. Readers that only know the four legacy planes never see it
-        stdresid = findExtraHDU(hdulist, STDRESID_NAMES) if head.get('STDFRAC', 0) else None
+        stdresid = findExtraHDU(hdulist, STDRESID_NAMES) \
+            if (residuals and head.get('STDFRAC', 0) and (ff.stdpixel is not None)) else None
         if (ff.stdpixel is not None) and (stdresid is not None):
             ff.stdpixel16 = joinStdpixel16(ff.stdpixel, stdresid)
 

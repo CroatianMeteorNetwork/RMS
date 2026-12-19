@@ -174,7 +174,10 @@ def generateCapturedProducts(captured_path, config, mask=None, make_timelapse=Tr
     try:
         for ff_name in ff_list:
 
-            ff = readFF(captured_path, ff_name, planes=('maxpixel', 'avepixel'))
+            # Every FF of the night is read once here, for its 8-bit planes only: skip the residual
+            # plane of the average, and drop each file from the page cache afterwards
+            ff = readFF(captured_path, ff_name, planes=('maxpixel', 'avepixel'), drop_cache=True,
+                residuals=False)
 
             if ff is None:
                 # A corrupted FF still takes its slot in the mosaic
