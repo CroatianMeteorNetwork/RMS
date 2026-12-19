@@ -1135,7 +1135,12 @@ install_missing_dependencies() {
         return
     fi
 
-    sudo apt-get update
+    # A failed index refresh must not abort the update: on end-of-life OS
+    # releases (e.g. Raspbian buster) the repositories are gone and apt-get
+    # update always fails. Try the install anyway with the cached indexes.
+    if ! sudo apt-get update; then
+        print_status "warning" "apt-get update failed, trying to install with the existing package lists."
+    fi
     for package in "${missing_packages[@]}"; do
         if ! sudo apt-get install -y "$package"; then
             print_status "error" "Failed to install $package. Please install it manually."
