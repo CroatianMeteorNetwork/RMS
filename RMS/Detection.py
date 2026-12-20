@@ -467,6 +467,9 @@ def trackVelocity(centroids):
         np.polyfit(centroids[:, 0], centroids[:, 3], 1)[0]])
 
 
+# Stretches of points taken along one line, at most. A gap ends a stretch of the points of a line
+LINE_MAX_STRETCHES = 3
+
 # Share of the centroids of a detection which must lie in the cutouts of an FR line to be on that line
 FR_LINE_MIN_SHARE = 0.8
 
@@ -1124,6 +1127,42 @@ def getLines(img_handle, k1, j1, time_slide, time_window_size, max_lines, max_wh
 
 
     return line_results
+
+
+def splitCentroids(centroids, max_distance, frame_gap_multiplier=3.5):
+    """ Split the centroids of a line into stretches where the object was not seen: a gap in frames longer
+        than frame_gap_multiplier times the median step (as filterCentroids strips at the ends), or a jump
+        in position longer than max_distance (as filterCentroids splits its chains).
+
+    Arguments:
+        centroids: [list] Centroids [frame, sequence number, X, Y, ...], sorted by frame.
+        max_distance: [float] Largest step in position within a stretch (px).
+
+    Keyword arguments:
+        frame_gap_multiplier: [float] Largest step in frames within a stretch, in median steps. 3.5 by
+            default.
+
+    Return:
+        [list] Stretches as lists of centroids, in order.
+    """
+
+    if len(centroids) < 3:
+        return [centroids]
+
+    centroids_array = np.array(centroids, dtype=np.float64)
+    frame_steps = np.diff(centroids_array[:, 0])
+    position_steps = np.hypot(np.diff(centroids_array[:, 2]), np.diff(centroids_array[:, 3]))
+    max_frame_step = frame_gap_multiplier*max(np.median(frame_steps), 0.5)
+
+    stretches = [[centroids[0]]]
+    for centroid, frame_step, position_step in zip(centroids[1:], frame_steps, position_steps):
+
+        if (frame_step > max_frame_step) or (position_step > max_distance):
+            stretches.append([])
+
+        stretches[-1].append(centroid)
+
+    return stretches
 
 
 def filterCentroids(centroids, centroid_max_deviation, max_distance):
@@ -1946,282 +1985,308 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             # # Show 3D cloud
             # show3DCloud(img_handle.ff, xs, ys, zs, detected_line, stripe_points, config)
 
-            # Get points of the given line
-            line_points = getAllPoints(stripe_points, x1, y1, z1, x2, y2, z2, config, 
-                fireball_detection=False)
+            # Get the points of the line, one stretch after another: the points are grouped along the line
+            #   and a gap (gap_threshold_det) ends a stretch, so the first stretch was all that was kept of a line
+            #   with gaps, e.g. a plane whose lights blink or two meteors one after the other on one line. The
+            #   stretches become detections of their own, and mergeDetections joins those of one object
+            line_segments = []
+            remaining_points = stripe_points
+            for _ in range(LINE_MAX_STRETCHES):
+
+                line_points = getAllPoints(remaining_points, x1, y1, z1, x2, y2, z2, config,
+                    fireball_detection=False)
+                if not line_points.any():
+                    break
+
+                line_segments.append(line_points)
+
+                # The rest of the points, for the next stretch
+                on_line = set(map(tuple, np.asarray(line_points, dtype=np.int64)))
+                remaining_points = remaining_points[np.array([tuple(point) not in on_line
+                    for point in np.asarray(remaining_points, dtype=np.int64)], dtype=bool)]
+                if len(remaining_points) < config.min_pixels_det:
+                    break
 
             # Skip if no points were returned
-            if not line_points.any():
+            if not line_segments:
                 logDebug('No line found in line refinement...')
                 continue
 
-            # Skip if the points cover too small a frame range
-            frame_range = abs(np.max(line_points[:,2]) - np.min(line_points[:,2])) + 1
-            if frame_range < config.line_minimum_frame_range_det:
-                logDebug('Too small frame range! {:d} < {:d}'.format(frame_range, \
-                    config.line_minimum_frame_range_det))
-                continue
-            
-            
-            avepixel_img = img_handle.ff.avepixel
+            for line_points in line_segments:
 
-            # Get the bit depth of the image data, which may be lower than the configured one (e.g. 8-bit FF
-            #   files from live capture), and scale the gamma white point and saturation level to it
-            bit_depth = Image.effectiveBitDepth(img_handle.ff.maxpixel, config.bit_depth)
-            gamma_wp = 2**bit_depth - 1
-
-            # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
-            saturation_threshold_report = int(round(0.98*gamma_wp))
-            
-            # Apply the gamma correction to the average pixel image if needed
-            if config.gamma != 1.0:
-                avepixel_img = Image.gammaCorrectionImage(avepixel_img, config.gamma,
-                    wp=gamma_wp, out_type=np.float32)
-
-            # Calculate centroids
-            centroids = []
-            for i in range(frame_min, frame_max + 1):
-
-                t_centroid = time()
-                
-                # Select pixel indicies belonging to a given frame
-                frame_pixels_inds = np.where(line_points[:,2] == i)
-                
-                # Get pixel positions in a given frame (pixels belonging to a found line)
-                frame_pixels = line_points[frame_pixels_inds].astype(np.int64)
-
-                # Get pixel positions in a given frame (pixels belonging to the whole stripe)
-                frame_pixels_stripe = stripe_points[np.where(stripe_points[:,2] == i)].astype(np.int64)
-
-                # Skip if there are no pixels in the frame
-                if not len(frame_pixels):
+                # Skip if the points cover too small a frame range
+                frame_range = abs(np.max(line_points[:,2]) - np.min(line_points[:,2])) + 1
+                if frame_range < config.line_minimum_frame_range_det:
+                    logDebug('Too small frame range! {:d} < {:d}'.format(frame_range, \
+                        config.line_minimum_frame_range_det))
                     continue
+            
+            
+                avepixel_img = img_handle.ff.avepixel
 
-                # Dilate the coordinates to encompass more pixels for photometry and centroiding
-                # Only for non-FF files
-                if img_handle.input_type != 'ff':
+                # Get the bit depth of the image data, which may be lower than the configured one (e.g. 8-bit FF
+                #   files from live capture), and scale the gamma white point and saturation level to it
+                bit_depth = Image.effectiveBitDepth(img_handle.ff.maxpixel, config.bit_depth)
+                gamma_wp = 2**bit_depth - 1
 
-                    frame_pixels_stripe = dilateCoordinates(
-                        frame_pixels_stripe, config.height, config.width, width=config.centroid_dilation
-                        )
+                # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
+                saturation_threshold_report = int(round(0.98*gamma_wp))
+            
+                # Apply the gamma correction to the average pixel image if needed
+                if config.gamma != 1.0:
+                    avepixel_img = Image.gammaCorrectionImage(avepixel_img, config.gamma,
+                        wp=gamma_wp, out_type=np.float32)
 
-                # Calculate centroids by half-frame
-                for half_frame in range(2):
+                # Calculate centroids
+                centroids = []
+                for i in range(frame_min, frame_max + 1):
 
-                    # Apply deinterlacing if it is present in the video
-                    if config.deinterlace_order >= 0:
+                    t_centroid = time()
+                
+                    # Select pixel indicies belonging to a given frame
+                    frame_pixels_inds = np.where(line_points[:,2] == i)
+                
+                    # Get pixel positions in a given frame (pixels belonging to a found line)
+                    frame_pixels = line_points[frame_pixels_inds].astype(np.int64)
 
-                        # Deinterlace by fields (line lixels)
-                        half_frame_pixels = frame_pixels[frame_pixels[:,1]%2 == (config.deinterlace_order 
-                            + half_frame)%2]
+                    # Get pixel positions in a given frame (pixels belonging to the whole stripe)
+                    frame_pixels_stripe = stripe_points[np.where(stripe_points[:,2] == i)].astype(np.int64)
 
-                        # Deinterlace by fields (stripe pixels)
-                        half_frame_pixels_stripe = frame_pixels_stripe[frame_pixels_stripe[:,1] % 2 == (config.deinterlace_order 
-                            + half_frame)%2]
-
-
-                        # Skip if there are no pixels in the half-frame
-                        if not len(half_frame_pixels):
-                            continue
-
-                        # Calculate half-frame value
-                        frame_no = i + half_frame*0.5
-
-
-                    # No deinterlacing
-                    else:
-
-                        # Skip the second half frame
-                        if half_frame == 1:
-                            continue
-
-                        half_frame_pixels = frame_pixels
-                        half_frame_pixels_stripe = frame_pixels_stripe
-                        frame_no = i
-
-
-                    # Get maxpixel-avepixel values of given pixel indices (this will be used as weights)
-                    max_weights = flattened_weights[half_frame_pixels[:,1], half_frame_pixels[:,0]]
-
-                    # Compute the sum of the weights on the given frame
-                    max_weights_sum = np.sum(max_weights)
-
-                    # If the sum of the weights is zero, skip the frame
-                    if max_weights_sum == 0:
+                    # Skip if there are no pixels in the frame
+                    if not len(frame_pixels):
                         continue
 
-                    # Calculate weighted centroids
-                    x_weighted = half_frame_pixels[:,0]*np.transpose(max_weights)
-                    x_centroid = np.sum(x_weighted.astype(np.float64))/float(max_weights_sum)
-
-                    y_weighted = half_frame_pixels[:,1]*np.transpose(max_weights)
-                    y_centroid = np.sum(y_weighted.astype(np.float64))/float(max_weights_sum)
-
-
-                    # Correct the rolling shutter effect: the row of the centroid is read later than the top row,
-                    #   by its share of the readout time of the sensor (see RMS.Routines.RollingShutterCorrection)
-                    if config.deinterlace_order == -1:
-
-                        # Compute the corrected frame time, with the row and the height of the image before the
-                        #   binning (the crop of the capture is in the rows of the unbinned image, and only the
-                        #   inputs from the RMS capture are cropped)
-                        bin_factor = config.detection_binning_factor if (img_handle.input_type != 'ff') else 1
-                        frame_no = RollingShutterCorrection.correctFrameTime(frame_no, y_centroid*bin_factor,
-                            img_handle.ff.maxpixel.shape[0]*bin_factor, config,
-                            fps=rollingShutterFPS(img_handle, config),
-                            cropped=RollingShutterCorrection.croppedInput(img_handle.input_type))
-
-
-                    # Get current frame if video or images are used as input
+                    # Dilate the coordinates to encompass more pixels for photometry and centroiding
+                    # Only for non-FF files
                     if img_handle.input_type != 'ff':
 
-                        ### Extract intensity from frame ###
+                        frame_pixels_stripe = dilateCoordinates(
+                            frame_pixels_stripe, config.height, config.width, width=config.centroid_dilation
+                            )
 
-                        # Load the frame
-                        img_handle.setFrame(int(frame_no))
-                        fr_img = img_handle.loadFrame()
+                    # Calculate centroids by half-frame
+                    for half_frame in range(2):
 
-                        # Save a raw copy on which saturation will be checked
-                        fr_img_raw = np.copy(fr_img)
+                        # Apply deinterlacing if it is present in the video
+                        if config.deinterlace_order >= 0:
 
-                        # Get the frame sequence number (frame number since the beginning of the recording)
-                        seq_num = img_handle.getSequenceNumber()
+                            # Deinterlace by fields (line lixels)
+                            half_frame_pixels = frame_pixels[frame_pixels[:,1]%2 == (config.deinterlace_order 
+                                + half_frame)%2]
 
-                        # Apply dark frame
-                        if dark is not None:
-                            fr_img = Image.applyDark(fr_img, dark)
-
-
-                        # Apply the flat to frame
-                        if flat_struct is not None:
-                            fr_img = Image.applyFlat(fr_img, flat_struct)
+                            # Deinterlace by fields (stripe pixels)
+                            half_frame_pixels_stripe = frame_pixels_stripe[frame_pixels_stripe[:,1] % 2 == (config.deinterlace_order 
+                                + half_frame)%2]
 
 
-                        # Mask the image
-                        if mask is not None:
-                            fr_img = MaskImage.applyMask(fr_img, mask)
+                            # Skip if there are no pixels in the half-frame
+                            if not len(half_frame_pixels):
+                                continue
 
-                        # Apply gamma correction
-                        if config.gamma != 1.0:
-                            fr_img = Image.gammaCorrectionImage(fr_img, config.gamma,
-                                wp=gamma_wp, out_type=np.float32)
-
-                        # Subtract average
-                        max_avg_corrected = Image.applyDark(fr_img, avepixel_img)
-
-                    else:
-
-                        # If the FF file is used, set the sequence number to the current frame number
-                        seq_num = i
-
-                        # Check the saturation on the maxpixel image as recorded, the thresholded image
-                        #   only holds 0 and 1
-                        fr_img_raw = ff_maxpixel_raw
+                            # Calculate half-frame value
+                            frame_no = i + half_frame*0.5
 
 
-                    # Calculate intensity as the sum of threshold passer pixels on the stripe
-                    intensity_values = max_avg_corrected[half_frame_pixels_stripe[:,1], 
-                            half_frame_pixels_stripe[:,0]]
+                        # No deinterlacing
+                        else:
 
-                    intensity = int(np.sum(intensity_values))
+                            # Skip the second half frame
+                            if half_frame == 1:
+                                continue
+
+                            half_frame_pixels = frame_pixels
+                            half_frame_pixels_stripe = frame_pixels_stripe
+                            frame_no = i
 
 
-                    # Calculate the background intensity as the media of the pixel values on the avepixel
-                    #   in the same area as the meteor
-                    background_intensity = np.median(avepixel_img[half_frame_pixels_stripe[:,1], 
-                            half_frame_pixels_stripe[:,0]])
+                        # Get maxpixel-avepixel values of given pixel indices (this will be used as weights)
+                        max_weights = flattened_weights[half_frame_pixels[:,1], half_frame_pixels[:,0]]
+
+                        # Compute the sum of the weights on the given frame
+                        max_weights_sum = np.sum(max_weights)
+
+                        # If the sum of the weights is zero, skip the frame
+                        if max_weights_sum == 0:
+                            continue
+
+                        # Calculate weighted centroids
+                        x_weighted = half_frame_pixels[:,0]*np.transpose(max_weights)
+                        x_centroid = np.sum(x_weighted.astype(np.float64))/float(max_weights_sum)
+
+                        y_weighted = half_frame_pixels[:,1]*np.transpose(max_weights)
+                        y_centroid = np.sum(y_weighted.astype(np.float64))/float(max_weights_sum)
+
+
+                        # Correct the rolling shutter effect: the row of the centroid is read later than the top row,
+                        #   by its share of the readout time of the sensor (see RMS.Routines.RollingShutterCorrection)
+                        if config.deinterlace_order == -1:
+
+                            # Compute the corrected frame time, with the row and the height of the image before the
+                            #   binning (the crop of the capture is in the rows of the unbinned image, and only the
+                            #   inputs from the RMS capture are cropped)
+                            bin_factor = config.detection_binning_factor if (img_handle.input_type != 'ff') else 1
+                            frame_no = RollingShutterCorrection.correctFrameTime(frame_no, y_centroid*bin_factor,
+                                img_handle.ff.maxpixel.shape[0]*bin_factor, config,
+                                fps=rollingShutterFPS(img_handle, config),
+                                cropped=RollingShutterCorrection.croppedInput(img_handle.input_type))
+
+
+                        # Get current frame if video or images are used as input
+                        if img_handle.input_type != 'ff':
+
+                            ### Extract intensity from frame ###
+
+                            # Load the frame
+                            img_handle.setFrame(int(frame_no))
+                            fr_img = img_handle.loadFrame()
+
+                            # Save a raw copy on which saturation will be checked
+                            fr_img_raw = np.copy(fr_img)
+
+                            # Get the frame sequence number (frame number since the beginning of the recording)
+                            seq_num = img_handle.getSequenceNumber()
+
+                            # Apply dark frame
+                            if dark is not None:
+                                fr_img = Image.applyDark(fr_img, dark)
+
+
+                            # Apply the flat to frame
+                            if flat_struct is not None:
+                                fr_img = Image.applyFlat(fr_img, flat_struct)
+
+
+                            # Mask the image
+                            if mask is not None:
+                                fr_img = MaskImage.applyMask(fr_img, mask)
+
+                            # Apply gamma correction
+                            if config.gamma != 1.0:
+                                fr_img = Image.gammaCorrectionImage(fr_img, config.gamma,
+                                    wp=gamma_wp, out_type=np.float32)
+
+                            # Subtract average
+                            max_avg_corrected = Image.applyDark(fr_img, avepixel_img)
+
+                        else:
+
+                            # If the FF file is used, set the sequence number to the current frame number
+                            seq_num = i
+
+                            # Check the saturation on the maxpixel image as recorded, the thresholded image
+                            #   only holds 0 and 1
+                            fr_img_raw = ff_maxpixel_raw
+
+
+                        # Calculate intensity as the sum of threshold passer pixels on the stripe
+                        intensity_values = max_avg_corrected[half_frame_pixels_stripe[:,1], 
+                                half_frame_pixels_stripe[:,0]]
+
+                        intensity = int(np.sum(intensity_values))
+
+
+                        # Calculate the background intensity as the media of the pixel values on the avepixel
+                        #   in the same area as the meteor
+                        background_intensity = np.median(avepixel_img[half_frame_pixels_stripe[:,1], 
+                                half_frame_pixels_stripe[:,0]])
                     
                     
-                    #### Compute the signal-to-noise ratio
+                        #### Compute the signal-to-noise ratio
 
-                    if intensity > 0:
+                        if intensity > 0:
 
-                        # Count the number of threshold passer pixels in the stripe
-                        source_px_count = np.sum(intensity_values > 0)
+                            # Count the number of threshold passer pixels in the stripe
+                            source_px_count = np.sum(intensity_values > 0)
 
-                        # Compute the standard deviation of the background
-                        background_std = np.mean(img_handle.ff.stdpixel[half_frame_pixels_stripe[:,1],
-                            half_frame_pixels_stripe[:,0]])
+                            # Compute the standard deviation of the background
+                            background_std = np.mean(img_handle.ff.stdpixel[half_frame_pixels_stripe[:,1],
+                                half_frame_pixels_stripe[:,0]])
 
-                        # Compute the SNR
-                        snr = signalToNoise(intensity, source_px_count, background_intensity, background_std)
+                            # Compute the SNR
+                            snr = signalToNoise(intensity, source_px_count, background_intensity, background_std)
 
-                    else:
-                        snr = 0
+                        else:
+                            snr = 0
 
-                    ###
-
-
-                    # Count the number of saturated pixels (on original, non-gamma corrected image)
-                    saturated_count = np.sum(
-                        fr_img_raw[half_frame_pixels_stripe[:,1], half_frame_pixels_stripe[:,0]]
-                            >= saturation_threshold_report
-                        )
+                        ###
 
 
-                    # Rescale the centroid position and intensity back to the pre-binned size
-                    if (img_handle.input_type != 'ff') and (config.detection_binning_factor > 1):
-                        x_centroid *= config.detection_binning_factor
-                        y_centroid *= config.detection_binning_factor
-
-                        # Rescale the intensity only if the binning method was 'average'
-                        if config.detection_binning_method == 'avg':
-                            intensity *= config.detection_binning_factor**2
-
-                    logDebug("centroid: fr {:>12.3f}, x {:>7.2f}, y {:>7.2f}, intens {:d}, runtime: {:.6f} s".format(frame_no, \
-                        x_centroid, y_centroid, intensity, time() - t_centroid))
-
-                    # Add computed centroid to the centroid list
-                    centroids.append([
-                        frame_no, seq_num, 
-                        x_centroid, y_centroid, 
-                        intensity, background_intensity, snr, saturated_count
-                        ])
+                        # Count the number of saturated pixels (on original, non-gamma corrected image)
+                        saturated_count = np.sum(
+                            fr_img_raw[half_frame_pixels_stripe[:,1], half_frame_pixels_stripe[:,0]]
+                                >= saturation_threshold_report
+                            )
 
 
-            # Filter centroids (confirm propagation)
-            centroids = filterCentroids(centroids, config.centroids_max_deviation, 
-                config.centroids_max_distance)
+                        # Rescale the centroid position and intensity back to the pre-binned size
+                        if (img_handle.input_type != 'ff') and (config.detection_binning_factor > 1):
+                            x_centroid *= config.detection_binning_factor
+                            y_centroid *= config.detection_binning_factor
 
-            # Convert to numpy array for easy slicing
-            centroids = np.array(centroids)
+                            # Rescale the intensity only if the binning method was 'average'
+                            if config.detection_binning_method == 'avg':
+                                intensity *= config.detection_binning_factor**2
 
+                        logDebug("centroid: fr {:>12.3f}, x {:>7.2f}, y {:>7.2f}, intens {:d}, runtime: {:.6f} s".format(frame_no, \
+                            x_centroid, y_centroid, intensity, time() - t_centroid))
 
-            logDebug('Filtering centroids close to the edge or the mask...')
-
-            # Extract x and y coordinates
-            centroid_xy = centroids[:, 2:4]
-
-            # Filter out centroids that are too close to the edge or the mask
-            _, valid_flags = edge_filter.filterCoordinates(centroid_xy)
-            centroids = centroids[valid_flags]
-
-            # Reject the solution if there are too few centroids
-            if len(centroids) < config.line_minimum_frame_range_det:
-                logDebug('Rejected due to too few frames!')
-                continue
-
-            # Check that the detection has a surface brightness above the background
-            # The assumption here is that the peak of the meteor should have the intensity which is at least
-            # that of a patch of 4x4 pixels that are of the mean background brightness
-            if np.max(centroids[:, 4]) < min_patch_intensity:
-                logDebug('Rejected due to too low max patch intensity:', np.max(centroids[:, 4]), ' < ', \
-                    min_patch_intensity)
-                continue
+                        # Add computed centroid to the centroid list
+                        centroids.append([
+                            frame_no, seq_num, 
+                            x_centroid, y_centroid, 
+                            intensity, background_intensity, snr, saturated_count
+                            ])
 
 
-            # Check the detection if it has the proper angular velocity
-            ang_vel, ang_vel_status = checkAngularVelocity(centroids, config)
-            if not ang_vel_status:
-                logDebug('Rejected due to the angular velocity: {:.2f} deg/s'.format(ang_vel))
-                continue
+                # Split the centroids where the object was not seen (a gap in frames or a jump in position), and
+                #   check every stretch on its own. filterCentroids keeps one chain of centroids, so the object after
+                #   a gap was lost: a plane whose lights blink, or a second meteor on the same line
+                for centroids in splitCentroids(centroids, config.centroids_max_distance):
 
 
-            # Append the result to the meteor detections
-            meteor_detections.append([rho_cams, theta_cams, centroids])
+                    # Filter centroids (confirm propagation)
+                    centroids = filterCentroids(centroids, config.centroids_max_deviation, 
+                        config.centroids_max_distance)
+
+                    # Convert to numpy array for easy slicing
+                    centroids = np.array(centroids)
 
 
-            logDebug('Running time:', time() - t_all)
+                    logDebug('Filtering centroids close to the edge or the mask...')
+
+                    # Extract x and y coordinates
+                    centroid_xy = centroids[:, 2:4]
+
+                    # Filter out centroids that are too close to the edge or the mask
+                    _, valid_flags = edge_filter.filterCoordinates(centroid_xy)
+                    centroids = centroids[valid_flags]
+
+                    # Reject the solution if there are too few centroids
+                    if len(centroids) < config.line_minimum_frame_range_det:
+                        logDebug('Rejected due to too few frames!')
+                        continue
+
+                    # Check that the detection has a surface brightness above the background
+                    # The assumption here is that the peak of the meteor should have the intensity which is at least
+                    # that of a patch of 4x4 pixels that are of the mean background brightness
+                    if np.max(centroids[:, 4]) < min_patch_intensity:
+                        logDebug('Rejected due to too low max patch intensity:', np.max(centroids[:, 4]), ' < ', \
+                            min_patch_intensity)
+                        continue
+
+
+                    # Check the detection if it has the proper angular velocity
+                    ang_vel, ang_vel_status = checkAngularVelocity(centroids, config)
+                    if not ang_vel_status:
+                        logDebug('Rejected due to the angular velocity: {:.2f} deg/s'.format(ang_vel))
+                        continue
+
+
+                    # Append the result to the meteor detections
+                    meteor_detections.append([rho_cams, theta_cams, centroids])
+
+
+                    logDebug('Running time:', time() - t_all)
 
 
             

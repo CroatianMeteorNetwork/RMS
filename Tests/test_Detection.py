@@ -396,3 +396,98 @@ def test_photometry_from_FR_file_keeps_light_the_FF_file_loses(tmp_path):
     assert results[False][0] < 0.5
     assert results[True][0] > 0.8
     assert results[True][1] < 0.3
+
+
+def writeTracksFF(dir_path, tracks, seed=1):
+    """ Write an 8-bit FF file with objects moving along straight tracks, lit in the given frames.
+
+    Arguments:
+        dir_path: [str] Directory to write the FF file into.
+        tracks: [list] (x_beg, y_beg, x_end, y_end, frame_beg, frame_end, lit) of every object, lit a function
+            of the frame telling whether the object is seen in it.
+
+    Keyword arguments:
+        seed: [int] Seed of the random numbers. 1 by default.
+
+    Return:
+        [str] Name of the FF file.
+    """
+
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:FF_HEIGHT, 0:FF_WIDTH]
+
+    avepixel = np.full((FF_HEIGHT, FF_WIDTH), 30.0) + rng.normal(0, 1, (FF_HEIGHT, FF_WIDTH))
+    stdpixel = np.full((FF_HEIGHT, FF_WIDTH), 3.0)
+    maxpixel = avepixel + 2*np.abs(rng.normal(0, 3, (FF_HEIGHT, FF_WIDTH)))
+    maxframe = rng.integers(0, 256, (FF_HEIGHT, FF_WIDTH)).astype(np.float64)
+
+    for x_beg, y_beg, x_end, y_end, frame_beg, frame_end, lit in tracks:
+        for frame in range(frame_beg, frame_end + 1):
+            if not lit(frame):
+                continue
+
+            t = (frame - frame_beg)/(frame_end - frame_beg)
+            x_cent = x_beg + t*(x_end - x_beg)
+            y_cent = y_beg + t*(y_end - y_beg)
+            level = avepixel + 150.0*np.exp(-((xx - x_cent)**2 + (yy - y_cent)**2)/(2*1.2**2))
+
+            brighter = level > maxpixel
+            maxpixel[brighter] = level[brighter]
+            maxframe[brighter] = frame
+
+    ff = FFStruct()
+    ff.nrows, ff.ncols = FF_HEIGHT, FF_WIDTH
+    ff.nbits, ff.nframes, ff.first, ff.camno, ff.fps = 8, 256, 256, 'XX0001', 25.0
+    ff.starttime = '2026-11-23T00:00:00.000000'
+    ff.array = np.zeros((4, FF_HEIGHT, FF_WIDTH), np.uint8)
+    for i, img in enumerate((maxpixel, maxframe, avepixel, stdpixel)):
+        ff.array[i] = np.clip(np.round(img), 0, 255)
+
+    ff_name = 'FF_XX0001_20261123_000000_000_0000256.fits'
+    FFfile.write(ff, dir_path, ff_name, fmt='fits')
+
+    return ff_name
+
+
+def detectTracks(dir_path, tracks, merge=True):
+    """ Detect the objects of writeTracksFF() with the default config. Return the centroids of every detection. """
+
+    ff_name = writeTracksFF(dir_path, tracks)
+
+    config = cr.Config()
+    config.width, config.height = FF_WIDTH, FF_HEIGHT
+    config.merge_detections = merge
+
+    img_handle = detectInputType(os.path.join(dir_path, ff_name), config, skip_ff_dir=True, detection=True)
+
+    return [np.array(centroids) for _, _, centroids in Detection.detectMeteors(img_handle, config)]
+
+
+def test_object_seen_again_after_a_gap_is_kept(tmp_path):
+    """ An object unseen for 12 frames (a blinking light) was detected until the gap only: one line was
+        found through both parts, and only one chain of centroids was kept. Both parts are detected, and
+        merged into one detection. """
+
+    blinking = [(40, 40, 280, 200, 60, 132, lambda frame: not (90 < frame <= 102))]
+
+    pieces = detectTracks(str(tmp_path), blinking, merge=False)
+    assert len(pieces) == 2
+    assert pieces[1][0, 0] > 100
+
+    merged = detectTracks(str(tmp_path), blinking)
+    assert len(merged) == 1
+    assert merged[0][0, 0] < 65
+    assert merged[0][-1, 0] > 125
+
+
+def test_two_meteors_one_after_another_on_one_line(tmp_path):
+    """ The second of two meteors on one line, at different speeds, was lost; both are detected and kept
+        apart. """
+
+    always = lambda frame: True
+    meteors = [(30, 30, 130, 90, 50, 80, always), (170, 114, 290, 186, 100, 120, always)]
+
+    detections = detectTracks(str(tmp_path), meteors)
+    assert len(detections) == 2
+    assert detections[0][-1, 0] <= 81
+    assert detections[1][0, 0] >= 99
