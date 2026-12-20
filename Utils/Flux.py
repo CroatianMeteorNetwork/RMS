@@ -1871,14 +1871,19 @@ def getSensorCharacterization(dir_path, config, flux_config, meteor_data, defaul
             data = " ".join(f.readlines())
             sensor_data = json.loads(data)
 
-            # Remove the info entry
-            if '-1' in sensor_data:
-                del sensor_data['-1']
-
-            # The FWHM of files saved before the definition of the FWHM was stored is the FWHM of older CALSTARS
-            #   files, larger by sqrt(2) (see CALSTARS.writeCALSTARS): it is converted, so the flux doesn't
-            #   depend on whether this file existed
+            # Remove the metadata before looking up FF times or measuring widths. Some stations
+            #   record the round-star FWHM with a version number instead of its definition.
+            sensor_data.pop('-1', None)
+            version_info = sensor_data.pop('-2', {})
             fwhm_definition = sensor_data.pop('fwhm_definition', None)
+            try:
+                version = int(version_info['version'][0])
+            except (KeyError, IndexError, TypeError, ValueError):
+                version = 1
+
+            # Match readCALSTARS for the older widths, which are larger by sqrt(2).
+            legacy_fwhm = fwhm_definition is None and version < 2
+
             # Some archives store strings or missing widths. Convert only measured widths, since
             #   the fallback is already expressed in the current definition.
             for key in sensor_data:
@@ -1889,7 +1894,7 @@ def getSensorCharacterization(dir_path, config, flux_config, meteor_data, defaul
 
                 if not np.isfinite(fwhm) or fwhm <= 0:
                     fwhm = default_fwhm if default_fwhm is not None and default_fwhm > 0 else -1
-                elif fwhm_definition is None:
+                elif legacy_fwhm:
                     fwhm /= np.sqrt(2)
 
                 sensor_data[key][0] = fwhm

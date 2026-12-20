@@ -26,6 +26,18 @@ def test_sensor_cache_numbers_and_missing_values(tmp_path, legacy):
         assert values[key][0] == 2.1
 
 
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_sensor_cache_version_marker(tmp_path, version):
+    """ The version entry is metadata. Version 2 already uses the round-star FWHM. """
+
+    ff = "FF_XX0001_20261216_023500_123_0000256.fits"
+    data = {"-1": {"FF file name": ["median star FWHM"]}, "-2": {"version": [version]}, ff: [2.3]}
+    (tmp_path/"flux_sensor_characterization.json").write_text(json.dumps(data))
+    values = Flux.getSensorCharacterization(str(tmp_path), None, None, None)
+    assert list(values) == [ff]
+    assert values[ff][0] == pytest.approx(2.3 if version >= 2 else 2.3/np.sqrt(2))
+
+
 @pytest.mark.parametrize("duration", [10, 15893.5])
 def test_fresh_grid_contains_first_interval(tmp_path, duration):
     """ Cover a single short interval and the timing of the US002W observing interval. """
