@@ -910,7 +910,7 @@ def computeTimeIntervalsParallel(dir_params, cpu_cores=1):
 
 
 def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref_ht, bin_datetime_yearly, \
-    sol_bins, ci, compute_single):
+    sol_bins, ci, compute_single, cache_path=None):
     """ Compute the flux for individual stations. """
 
     all_fixed_bin_information = []
@@ -952,6 +952,7 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
             forced_bins=forced_bins,
             compute_single=compute_single,
             metadata_dir=metadata_dir,
+            cache_path=cache_path,
         )
 
         if ret is None:
@@ -991,7 +992,7 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
 
 
 def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_datetime_yearly, sol_bins, ci, \
-    compute_single, metadata_dir, cpu_cores=1):
+    compute_single, metadata_dir, cpu_cores=1, cache_path=None):
     """ Compute flux in batch by distributing the computations on multiple CPU cores. 
     """
 
@@ -1024,7 +1025,7 @@ def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_dat
                 bin_datetime_yearly, 
                 sol_bins, 
                 ci, 
-                compute_single
+                compute_single, cache_path
                 )
 
             total_all_fixed_bin_information += all_fixed_bin_information
@@ -1038,7 +1039,7 @@ def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_dat
 
         # Run the QueuedPool for detection (limit the input queue size for better memory management)
         workpool = QueuedPool(computeFluxPerStation, cores=cpu_cores, backup_dir=None, \
-            func_extra_args=(shower_code, mass_index, ref_ht, bin_datetime_yearly, sol_bins, ci, compute_single),
+            func_extra_args=(shower_code, mass_index, ref_ht, bin_datetime_yearly, sol_bins, ci, compute_single, cache_path),
             input_queue_maxsize=2*cpu_cores, worker_wait_inbetween_jobs=0.01,
             )
 
@@ -1095,7 +1096,7 @@ def fluxBatch(
         ref_ht=-1, atomic_bin_duration=5, ci=0.95, 
         min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, 
         compute_single=False, metadata_dir=None, cpu_cores=1,
-        diurnal_correction=False, diurnal_bandwidth=0.05):
+        diurnal_correction=False, diurnal_bandwidth=0.05, cache_path=None):
     """ Compute flux by combining flux measurements from multiple stations.
     
     Arguments:
@@ -1120,6 +1121,7 @@ def fluxBatch(
         min_bin_duration: [float] Minimum bin duration in hours.
         max_bin_duration: [float] Maximum bin duration in hours.
         compute_single: [bool] Compute single-station flux. False by default.
+        cache_path: [str] Optional local SQLite file for decoded fixed-bin tables.
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         cpu_cores: [int] Number of CPU cores to use. If -1, all available cores will be used. 1 by default.
@@ -1162,7 +1164,7 @@ def fluxBatch(
         [data[1] for data in file_data],
         shower,
         atomic_bin_duration=atomic_bin_duration,
-        metadata_dir=metadata_dir
+        metadata_dir=metadata_dir, cache_path=cache_path
         )
 
 
@@ -1183,7 +1185,7 @@ def fluxBatch(
         ci, 
         compute_single, 
         metadata_dir, 
-        cpu_cores=cpu_cores
+        cpu_cores=cpu_cores, cache_path=cache_path
         )
 
     # Sum meteors in every bin (this is a 2D along the first axis, producing an array)
@@ -2395,6 +2397,9 @@ if __name__ == "__main__":
         help="Maximum time per bin in hours. If this is not satisfied, the bin will be discarded. Default = 12 h.",
     )
 
+    arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
+        help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
+
     arg_parser.add_argument('-m', '--metadir', metavar='FLUX_METADATA_DIRECTORY', type=str,
         help="Path to a directory with flux metadata (ECSV files). If not given, the data directory will be used.")
 
@@ -2516,7 +2521,8 @@ if __name__ == "__main__":
             atomic_bin_duration=atomic_bin_duration, min_meteors=fb_bin_params.min_meteors, 
             min_tap=fb_bin_params.min_tap, min_bin_duration=fb_bin_params.min_bin_duration, 
             max_bin_duration=fb_bin_params.max_bin_duration, compute_single=fluxbatch_cml_args.single,
-            metadata_dir=fluxbatch_cml_args.metadir, cpu_cores=fluxbatch_cml_args.cpucores)
+            metadata_dir=fluxbatch_cml_args.metadir, cpu_cores=fluxbatch_cml_args.cpucores,
+            cache_path=fluxbatch_cml_args.flux_cache)
 
 
     ### Print camera tally

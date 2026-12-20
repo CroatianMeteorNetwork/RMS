@@ -458,7 +458,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
     metadata_dir=None, output_dir=None, csv_dir=None, index_dir=None, generate_website=False, 
     website_plot_url=None, shower_code=None, forced_mass_index=None, shower_suffix_filename=None, 
     custom_binning_dict=None, cpu_cores=1, excluded_stations_file="excluded_stations.txt",
-    skip_allyear=False, publication_quality=False):
+    skip_allyear=False, publication_quality=False, cache_path=None):
     """ Given the reference time, automatically identify active showers and produce the flux graphs and
         CSV files.
 
@@ -472,6 +472,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
         days_prev: [int] Produce graphs for showers active N days before.
         days_next: [int] Produce graphs for showers active N days in the future.
         all_prev_year_limit: [int] Only go back N years for the all data plot.
+        cache_path: [str] Optional local SQLite file for decoded fixed-bin tables.
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         output_dir: [str] Directory where the final data products will be saved. If None, data_path directory
@@ -833,6 +834,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 compute_single=False,
                 metadata_dir=metadata_dir,
                 cpu_cores=cpu_cores,
+                cache_path=cache_path,
                 diurnal_correction=fb_bin_params.diurnal_correction,
                 diurnal_bandwidth=fb_bin_params.diurnal_bandwidth,
                 )
@@ -962,6 +964,9 @@ if __name__ == "__main__":
     arg_parser.add_argument('-t', '--time', nargs=1, metavar='TIME', type=str,
         help="Give the time in the YYYYMMDD_hhmmss.uuuuuu format at which the flux will be computed (instead of now).")
 
+    arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
+        help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
+
     arg_parser.add_argument('-m', '--metadir', metavar='FLUX_METADATA_DIRECTORY', type=str,
         help="Path to a directory with flux metadata (ECSV files). If not given, the data directory will be used.")
 
@@ -1076,6 +1081,7 @@ if __name__ == "__main__":
             forced_mass_index=forced_mass_index,
             shower_suffix_filename=cml_args.suffix, custom_binning_dict=custom_binning_dict,
             cpu_cores=cml_args.cpucores,
+            cache_path=cml_args.flux_cache,
             skip_allyear=cml_args.skipallyear,
             publication_quality=cml_args.publication
             )

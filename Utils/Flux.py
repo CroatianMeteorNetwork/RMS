@@ -634,7 +634,8 @@ def loadShower(config, shower_code, mass_index, force_flux_list=False):
 
 
 
-def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration=5, metadata_dir=None):
+def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration=5, metadata_dir=None,
+    cache_path=None):
     """
     Function to calculate the bins that any amount of stations over any number of years for one shower
     can be put into.
@@ -647,6 +648,7 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
     Keyword arguments:
         atomic_bin_duration: [float] Bin duration in minutes (this is only an approximation since the bins are
             fixed to solar longitude)
+        cache_path: [str] Optional local SQLite file for decoded fixed-bin tables.
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
 
@@ -707,7 +709,7 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
             if checkFluxFixedBinsName(file_name, shower.name, shower.mass_index):
 
                 # Load the solar longitude edges
-                sol_bins_loaded = loadForcedBinFluxData(dir_name, file_name)[0]
+                sol_bins_loaded = loadForcedBinFluxData(dir_name, file_name, cache_path)[0]
 
                 if len(sol_bins_loaded):
 
@@ -874,7 +876,17 @@ def loadFluxData(dir_path, file_name):
         meteor_num_data, population_index
 
 
-def loadForcedBinFluxData(dir_path, file_name):
+def loadForcedBinFluxData(dir_path, file_name, cache_path=None):
+    """ Load fixed bins from ECSV, optionally caching decoded values in a local SQLite database. """
+
+    if cache_path is None:
+        return _readForcedBinFluxData(dir_path, file_name)
+
+    from Utils.FluxCache import loadCachedBins
+    return loadCachedBins(cache_path, dir_path, file_name, _readForcedBinFluxData)
+
+
+def _readForcedBinFluxData(dir_path, file_name):
     """Load solar longitude, number of meteors, collecting area and time values for fixed bins
 
     Return:
@@ -2594,7 +2606,7 @@ def createMetadataDir(dir_path, metadata_dir):
 def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_end, mass_index, \
     binduration=None, binmeteors=None, timebin_intdt=0.25, ref_height=None, ht_std_percent=5.0, mask=None, \
     show_plots=True, show_mags=False, save_plots=False, confidence_interval=0.95, default_fwhm=None, \
-    forced_bins=None, compute_single=True, metadata_dir=None, verbose=False):
+    forced_bins=None, compute_single=True, metadata_dir=None, verbose=False, cache_path=None):
     """Compute flux using measurements in the given FTPdetectinfo file.
 
     Arguments:
@@ -2633,6 +2645,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             are independent of the binduration and binmeteors parameters
         compute_single: [bool] Only considered if forced bins are given. If False, single station flux will
             not be computed. True by default.
+        cache_path: [str] Optional local SQLite file for decoded fixed-bin tables.
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         verbose: [bool] Print additional debug information. False by default.
@@ -2727,7 +2740,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 forced_bins_lm_m, 
                 forced_radiant_elev, forced_radiant_dist,
                 forced_ang_vel, forced_v_init
-                ) = loadForcedBinFluxData(metadata_dir, forced_bins_ecsv_file_name)
+                ) = loadForcedBinFluxData(metadata_dir, forced_bins_ecsv_file_name, cache_path)
 
             log.info("    ... loaded!")
 

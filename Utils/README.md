@@ -76,6 +76,18 @@ Detailed atmospheric and orbital analysis tools, particularly for computing mete
 - **`SaturationSimulation.py`**: Simulates pixel saturation given a moving Gaussian meteor profile.
 - **`RecomputeCollectionAreas.py`**: Recomputes the atmospheric collection area (`.json` files) across directories.
 
+For repeated analyses, add `--flux-cache /path/to/flux.sqlite` to a FluxBatch or FluxAuto command.
+Choose a dedicated file on local storage in an existing writable directory. The first run decodes
+the fixed-bin ECSV tables and fills the database. Subsequent runs check each source file's identity,
+size and timestamps before reusing its decoded columns. The default is to read ECSV directly.
+Workers open short-lived connections and read the ECSV if the database is unavailable.
+
+The database is disposable. Stop jobs using it before rebuilding it. Deleting it does not recompute
+any scientific products. For an independent recomputation from station inputs, use `--metadir`
+with a new empty directory. In particular, an old empty fixed-bin table can represent either an
+intentional rejection or an interval missed by an older grid calculation. Keep the original
+tables and compare the two sets before replacing any archived results.
+
 ## 🗃️ File & Log Management
 
 - **`LogArchiver.py`**: Handles archiving of logs to the main server.

@@ -109,3 +109,14 @@ def test_seasons_across_years(tmp_path):
     shower = SimpleNamespace(name="PER", mass_index=1.75)
     _, years = Flux.calculateFixedBins(intervals, [str(tmp_path)], shower)
     assert {times[0].year for _, times in years} == {2024, 2025}
+
+
+def test_sensor_metadata_is_not_a_frame(tmp_path):
+    """ Empty meteor bins select the nearest FF, so every key must be a frame name. """
+
+    name = "FF_US002W_20240812_020445_605_0000000.fits"
+    data = {name: [2.4], "fwhm_definition": "2.355*sqrt((sigma_x^2 + sigma_y^2)/2)"}
+    (tmp_path/"flux_sensor_characterization.json").write_text(json.dumps(data))
+    sensor = Flux.getSensorCharacterization(str(tmp_path), None, None, None, default_fwhm=2.1)
+    assert list(sensor) == [name]
+    assert min(sensor, key=Flux.FFfile.filenameToDatetime) == name
