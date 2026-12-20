@@ -1,8 +1,9 @@
 """ Calibrate the flux noise term constant c0 (config flux_noise_c0) on network cameras.
 
 The noise term (RMS.MeteorNoise) corrects the meteor limiting magnitude by
--(2.5 log10(T_lin/G_lin) - c0): T_lin is the meteor detection threshold and G_lin the star gate,
-both in linear light. c0 sets which camera gets no correction, and with it the absolute flux scale.
+-(2.5 log10(T_lin/G_lin) - c0): T_lin is the meteor detection threshold and G_lin the star gate at
+the nominal gate factor (RMS.MeteorNoise.NOMINAL_GATE_FACTOR, whatever the station's
+star_gate_factor), both in linear light. c0 sets which camera gets no correction, and with it the absolute flux scale.
 The network's published fluxes come from cameras without the term, so c0 is set to the typical
 2.5 log10(T_lin/G_lin) of those cameras: on average the term then leaves them unchanged and only
 corrects the cameras that differ from the typical one (dark skies, little fixed-pattern noise,

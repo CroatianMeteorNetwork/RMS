@@ -393,7 +393,9 @@ class SensitivityMap(object):
                 nby, LM (nby*nbx values, row-major, image rows top to bottom). Optional: s,
                 fit_date, nights, n_trials, X_res, Y_res, mag_lev_ref, vignetting_coeff_ref,
                 depth_ref, fingerprint, pointing, star_gate_lin_ref (nby*nbx star gates in linear
-                light on the fitted frames, for the flux noise term - see RMS.MeteorNoise).
+                light on the fitted frames, for the flux noise term - see RMS.MeteorNoise),
+                star_gate_ref_factor (the gate factor star_gate_lin_ref is taken at; absent on
+                maps that stored it at the station's star_gate_factor).
 
         Keyword arguments:
             source_path: [str] File the map was loaded from, if any.
@@ -423,6 +425,7 @@ class SensitivityMap(object):
         g = map_dict.get("star_gate_lin_ref")
         self.star_gate_lin_ref = (np.array(g, dtype=np.float64).reshape(self.nby, self.nbx)
                                   if g is not None else None)
+        self.star_gate_ref_factor = map_dict.get("star_gate_ref_factor")
 
         # Reference level: the best block. Every block's sensitivity is a loss relative to it
         self.lm_ref = float(np.max(self.lm))

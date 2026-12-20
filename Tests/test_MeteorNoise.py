@@ -13,7 +13,7 @@ import pytest
 import RMS.ConfigReader as cr
 from RMS.ExtractStars import starGate
 from RMS.Formats import FFfits, FFStruct
-from RMS.MeteorNoise import BinNoiseTerm, ffThresholds, termMag, MAX_TERM
+from RMS.MeteorNoise import BinNoiseTerm, ffThresholds, gateReference, termMag, MAX_TERM, NOMINAL_GATE_FACTOR
 from RMS.SensitivityMap import SensitivityMap
 
 
@@ -50,10 +50,12 @@ def _ff(sky=20.0, sigma=2.0, fpn=0.5, seed=1):
     return ff
 
 
-def _map(g_ref=None):
+def _map(g_ref=None, ref_factor=NOMINAL_GATE_FACTOR):
     d = dict(nbx=4, nby=3, LM=[5.0]*12, X_res=W, Y_res=H, stationID="TEST01")
     if g_ref is not None:
         d["star_gate_lin_ref"] = list(np.ravel(g_ref))
+        if ref_factor is not None:
+            d["star_gate_ref_factor"] = ref_factor
     return SensitivityMap(d)
 
 
@@ -114,6 +116,31 @@ def test_lowered_meteor_threshold_deepens_meteors():
     lo = ffThresholds(ff, _config(k1=1.5, j1=9), x, y)
     g = hi["g_lin"][0]
     assert termMag(lo["t_lin"][0], g) > termMag(hi["t_lin"][0], g)
+
+
+def test_gate_taken_at_the_nominal_factor():
+    """ The station's star_gate_factor changes the gate star extraction applies, not the term's
+        gate: stellar depth hardly follows the factor, so neither may the term. """
+
+    ff = _ff()
+    x, y = np.array([160.0]), np.array([120.0])
+    lo, hi = _config(), _config()
+    lo.star_gate_factor, hi.star_gate_factor = 2.0, 2.5
+    a, b = ffThresholds(ff, lo, x, y), ffThresholds(ff, hi, x, y)
+    assert b["gate_adu"] == pytest.approx(a["gate_adu"]*2.5/2.0)
+    assert b["g_lin"] == pytest.approx(a["g_lin"])
+    assert b["t_lin"] == pytest.approx(a["t_lin"])
+
+
+def test_gate_reference_of_legacy_maps_rescaled():
+    """ Maps without star_gate_ref_factor stored the gate at the station's factor. """
+
+    g = np.full(12, 2.0)
+    config = _config()
+    config.star_gate_factor = 2.0
+    assert gateReference(_map(g), config) == pytest.approx(g)
+    assert gateReference(_map(g, ref_factor=None), config) == pytest.approx(g*NOMINAL_GATE_FACTOR/2.0)
+    assert gateReference(_map(), config) is None
 
 
 def test_map_reference_round_trip_and_block_centres():
