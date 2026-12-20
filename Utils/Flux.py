@@ -1939,6 +1939,25 @@ def stellarLMModel(p0):
     return lm_s
 
 
+def _referenceHeight(height):
+    """ Map the batch model sentinel to None and validate an explicit layer height in km. """
+
+    if height is None or height == -1:
+        return None
+    if not np.isfinite(height) or height <= 0:
+        raise ValueError("Reference height must be positive or -1 for the velocity model")
+    return height
+
+
+def poissonCountBounds(count, confidence):
+    """ Return equal-tailed Poisson bounds for a count, including the zero-count case. """
+
+    tail = (1 - confidence)/2
+    lower = scipy.stats.chi2.ppf(tail, 2*count)/2 if count else 0.0
+    upper = scipy.stats.chi2.ppf(1 - tail, 2*(count + 1))/2
+    return lower, upper
+
+
 def _areaBlocks(col_areas_ht):
     """ Flatten the fixed camera geometry once, retaining the height index for each block. """
 
@@ -2262,7 +2281,10 @@ def computeFluxCorrectionsOnBins(
             # Normalize the discrete Gaussian over the layers within three standard deviations.
             weights = meteor_ht_gauss.pdf(heights)
             weights[(heights < meteor_ht - 3*meteor_ht_std) | (heights > meteor_ht + 3*meteor_ht_std)] = 0
-            weights /= np.sum(weights)
+            weight_sum = np.sum(weights)
+            if not np.isfinite(weight_sum) or weight_sum <= 0:
+                raise ValueError("No collecting areas within three sigma of {:.2f} km".format(meteor_ht/1000))
+            weights /= weight_sum
             col_area_meteor_ht_raw = np.sum(weights*area_per_height)
 
             if verbose:
@@ -2376,9 +2398,7 @@ def computeFluxCorrectionsOnBins(
             flux_lm_6_5 = 1e9*len(bin_meteor_list)/collection_area_lm_6_5/bin_hours
 
             # Compute confidence interval of the flux
-            ci = 1.0 - confidence_interval
-            num_ci_lower = scipy.stats.chi2.ppf(ci/2, 2*len(bin_meteor_list))/2
-            num_ci_upper = scipy.stats.chi2.ppf(1 - ci/2, 2*(len(bin_meteor_list) + 1))/2
+            num_ci_lower, num_ci_upper = poissonCountBounds(len(bin_meteor_list), confidence_interval)
             flux_lm_6_5_ci_lower = 1e9*num_ci_lower/collection_area_lm_6_5/bin_hours
             flux_lm_6_5_ci_upper = 1e9*num_ci_upper/collection_area_lm_6_5/bin_hours
 
@@ -2613,6 +2633,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             return None
 
 
+    ref_height = _referenceHeight(ref_height)
     if ref_height is not None:
         log.info("Using a manually specified reference height: {:.2f} km".format(ref_height))
 
@@ -3009,7 +3030,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             elev_limit=flux_config.elev_limit,
         )
 
-        log.info("Range at 100 km in the middle of the image: {:.2f} km".format(r_mid/1000))
+        log.info("Range to the meteor layer in the middle of the image: {:.2f} km".format(r_mid/1000))
 
 
 
@@ -3110,6 +3131,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 platepar,
                 frame_min_loss,
                 sensor_data,
+                ref_height=ref_height,
                 confidence_interval=confidence_interval,
                 binduration=binduration,
                 verbose=verbose
@@ -3178,6 +3200,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 platepar,
                 frame_min_loss,
                 sensor_data,
+                ref_height=ref_height,
                 confidence_interval=confidence_interval,
                 fixed_bins=True,
                 verbose=verbose

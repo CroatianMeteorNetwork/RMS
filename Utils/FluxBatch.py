@@ -27,7 +27,7 @@ import RMS.ConfigReader as cr
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
 from Utils.Flux import calculatePopulationIndex, calculateMassIndex, computeFlux, detectClouds, fluxParser, \
-    calculateFixedBins, calculateZHR, massVerniani, loadShower
+    calculateFixedBins, calculateZHR, massVerniani, loadShower, poissonCountBounds
 from RMS.Routines.SolarLongitude import unwrapSol, jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, roundToSignificantDigits, SegmentedScale, mkdirP, \
     setMultiprocessingStartMethod
@@ -308,10 +308,32 @@ def addFixedBins(sol_bins, small_sol_bins, small_dt_bins, meteor_num_arr, collec
         rad_dist_binned, ang_vel_binned, v_init_binned]
 
 
+def _aggregateFixedBins(stations, size):
+    """ Accumulate counts and exposure, retaining a separate valid exposure for each diagnostic. """
+
+    counts = np.zeros(size)
+    exposure = np.zeros(size)
+    sums = np.zeros((5, size))
+    weights = np.zeros_like(sums)
+    for meteors, area, duration, *measurements in stations:
+        tap = np.asarray(area)*np.asarray(duration)
+        counts += meteors
+        exposure += tap
+
+        # A missing speed or magnitude does not invalidate the other quantities.
+        for values, total, weight in zip(measurements, sums, weights):
+            valid = np.isfinite(values) & (tap > 0)
+            total[valid] += np.asarray(values)[valid]*tap[valid]
+            weight[valid] += tap[valid]
+
+    means = np.divide(sums, weights, out=np.full_like(sums, np.nan), where=weights > 0)
+    return counts, exposure, means, weights
+
+
 def combineFixedBinsAndComputeFlux(
     sol_bins, meteors, time_area_prod, lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data,
     ci=0.95,
-    min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12):
+    min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, diagnostic_weights=None):
     """
     Computes flux values and their corresponding solar longitude based on bins containing
     number of meteors, and time-area product. Bins will be combined so that each bin has the
@@ -329,6 +351,7 @@ def combineFixedBinsAndComputeFlux(
         v_init_data: [ndarray]
 
     Keyword arguments:
+        diagnostic_weights: [ndarray] Valid exposure per diagnostic and bin. Defaults to the full exposure.
         ci: [float] Confidence interval for calculating the flux error bars (from 0 to 1)
         min_meteors: [int] Minimum number of meteors to have in a bin
         min_tap: [float] Minimum time area product in 1000 km^2*h.
@@ -345,6 +368,10 @@ def combineFixedBinsAndComputeFlux(
             - time_area_product: [ndarray] Time area product of bin
 
     """
+    diagnostics = (lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data)
+    if diagnostic_weights is None:
+        diagnostic_weights = [time_area_prod]*len(diagnostics)
+
     middle_bin_sol = (sol_bins[1:] + sol_bins[:-1])/2
 
     flux_list = []
@@ -397,42 +424,24 @@ def combineFixedBinsAndComputeFlux(
                 else:
 
                     # Compute Poisson errors
-                    n_meteors_upper = scipy.stats.chi2.ppf(0.5 + ci/2, 2*(num_meteors + 1))/2
-                    n_meteors_lower = scipy.stats.chi2.ppf(0.5 - ci/2, 2*num_meteors)/2
+                    n_meteors_lower, n_meteors_upper = poissonCountBounds(num_meteors, ci)
 
                     # Compute the flux
                     flux_list.append(1e9*num_meteors/ta_prod)
                     flux_upper_list.append(1e9*n_meteors_upper/ta_prod)
                     flux_lower_list.append(1e9*n_meteors_lower/ta_prod)
 
-                    # Compute the TAP-weighted meteor limiting magnitude
-                    lm_m_select = lm_m_data[sl]*time_area_prod[sl]
-                    lm_m_weighted = np.sum(lm_m_select[~np.isnan(lm_m_select)])/ta_prod
-                    lm_m_list.append(lm_m_weighted)
-
-                    # Compute the TAP-weighted radiant elevation
-                    rad_elev_select = rad_elev_data[sl]*time_area_prod[sl]
-                    rad_elev_weighted = np.sum(rad_elev_select[~np.isnan(rad_elev_select)])/ta_prod
-                    rad_elev_list.append(rad_elev_weighted)
-
-                    # Compute the TAP-weighted radiant distance
-                    rad_dist_select = rad_dist_data[sl]*time_area_prod[sl]
-                    rad_dist_weighted = np.sum(rad_dist_select[~np.isnan(rad_dist_select)])/ta_prod
-                    rad_dist_list.append(rad_dist_weighted)
-
-                    # Compute the TAP-weighted angular velocity
-                    ang_vel_select = ang_vel_data[sl]*time_area_prod[sl]
-                    ang_vel_weighted = np.sum(ang_vel_select[~np.isnan(ang_vel_select)])/ta_prod
-                    ang_vel_list.append(ang_vel_weighted)
-
-                    # Compute the TAP-weighted initial velocity
-                    v_init_select = v_init_data[sl]*time_area_prod[sl]
-                    v_init_weighted = np.sum(v_init_select[~np.isnan(v_init_select)])/ta_prod
-                    v_init_list.append(v_init_weighted)
-
+                    # Only the stations and time bins with a measurement contribute to its mean.
+                    outputs = (lm_m_list, rad_elev_list, rad_dist_list, ang_vel_list, v_init_list)
+                    for values, weights, output in zip(diagnostics, diagnostic_weights, outputs):
+                        data = np.asarray(values[sl])
+                        weight = np.asarray(weights[sl])
+                        valid = np.isfinite(data) & (weight > 0)
+                        output.append(np.average(data[valid], weights=weight[valid]) if valid.any() else np.nan)
 
                 sol_list.append(np.mean(middle_bin_sol[sl]))
-                sol_tap_weighted_list.append(np.average(middle_bin_sol[sl], weights=time_area_prod[sl]))
+                sol_tap_weighted_list.append(np.average(middle_bin_sol[sl], weights=time_area_prod[sl])
+                    if ta_prod > 0 else np.nan)
                 sol_bin_list.append(sol_bins[start_idx])
                 start_idx = end_idx
 
@@ -1188,77 +1197,10 @@ def fluxBatch(
         cpu_cores=cpu_cores, cache_path=cache_path
         )
 
-    # Sum meteors in every bin (this is a 2D along the first axis, producing an array)
-    num_meteors = np.sum(np.array(meteors, dtype=float) \
-        for meteors, _, _, _, _, _, _, _ in all_fixed_bin_information)
-
-    # Compute time-area product in every bin
-    time_area_product = np.sum(np.array(area, dtype=float)*np.array(time, dtype=float) \
-        for _, area, time, _, _, _, _, _ in all_fixed_bin_information)
-
-    # Compute TAP-weighted meteor limiting magnitude in every bin
-    lm_m_data = np.zeros_like(num_meteors, dtype=float)
-    for _, area, time, lm_m, _, _, _, _ in all_fixed_bin_information:
-
-        lm_m_data[~np.isnan(lm_m)] += (
-             np.array(lm_m[~np.isnan(lm_m)])
-            *np.array(area[~np.isnan(lm_m)])
-            *np.array(time[~np.isnan(lm_m)])
-            )
-
-    lm_m_data /= time_area_product
-
-    # Compute TAP-weighted radiant elevation in every bin
-    rad_elev_data = np.zeros_like(num_meteors, dtype=float)
-    for _, area, time, _, rad_elev, _, _, _ in all_fixed_bin_information:
-
-        rad_elev_data[~np.isnan(rad_elev)] += (
-             np.array(rad_elev[~np.isnan(rad_elev)])
-            *np.array(area[~np.isnan(rad_elev)])
-            *np.array(time[~np.isnan(rad_elev)])
-            )
-
-    rad_elev_data /= time_area_product
-
-
-    # Compute TAP-weighted radiant distance in every bin
-    rad_dist_data = np.zeros_like(num_meteors, dtype=float)
-    for _, area, time, _, _, rad_dist, _, _ in all_fixed_bin_information:
-
-        rad_dist_data[~np.isnan(rad_dist)] += (
-             np.array(rad_dist[~np.isnan(rad_dist)])
-            *np.array(area[~np.isnan(rad_dist)])
-            *np.array(time[~np.isnan(rad_dist)])
-            )
-
-    rad_dist_data /= time_area_product
-
-
-    # Compute TAP-weighted angular velocity in every bin
-    ang_vel_data = np.zeros_like(num_meteors, dtype=float)
-    for _, area, time, _, _, _, ang_vel, _ in all_fixed_bin_information:
-
-        ang_vel_data[~np.isnan(ang_vel)] += (
-             np.array(ang_vel[~np.isnan(ang_vel)])
-            *np.array(area[~np.isnan(ang_vel)])
-            *np.array(time[~np.isnan(ang_vel)])
-            )
-
-    ang_vel_data /= time_area_product
-
-    # Compute the TAP-weighted initial velocity across all bins
-    v_init_data = np.zeros_like(num_meteors, dtype=float)
-    for _, area, time, _, _, _, _, v0 in all_fixed_bin_information:
-            
-        v_init_data[~np.isnan(v0)] += (
-             np.array(v0[~np.isnan(v0)])
-            *np.array(area[~np.isnan(v0)])
-            *np.array(time[~np.isnan(v0)])
-            )
-
-    v_init_data /= time_area_product
-
-
+    # Combine station measurements on the common grid before applying the adaptive bin rules.
+    num_meteors, time_area_product, means, diagnostic_weights = _aggregateFixedBins(
+        all_fixed_bin_information, max(0, len(sol_bins) - 1))
+    lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data = means
 
     (
         comb_sol,
@@ -1283,6 +1225,7 @@ def fluxBatch(
         rad_dist_data,
         ang_vel_data,
         v_init_data,
+        diagnostic_weights=diagnostic_weights,
         ci=ci,
         min_tap=min_tap,
         min_meteors=min_meteors,

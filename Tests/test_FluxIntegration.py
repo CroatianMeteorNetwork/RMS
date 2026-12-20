@@ -148,3 +148,57 @@ def test_vector_area_preserves_scalar_corrections():
     assert result[0] == pytest.approx(expected, rel=1e-12)
     np.testing.assert_allclose(result[1:5], np.mean(corrections, axis=0)[:4])
     assert result[5] == pytest.approx(np.median(np.asarray(corrections)[:, 4]))
+
+
+def test_zero_count_and_unobserved_bins():
+    """ An observed zero has a finite upper bound. No exposure gives no rate. """
+
+    from Utils.FluxBatch import combineFixedBinsAndComputeFlux
+
+    edges = np.radians([100., 100.05, 100.1])
+    values = np.ones(2)
+    result = combineFixedBinsAndComputeFlux(edges, np.zeros(2), np.array([1e9, 0]),
+        values, values, values, values, values, min_meteors=0, min_tap=0)
+    assert result[4][0] == 0
+    assert result[5][0] == pytest.approx(-np.log(0.025))
+    assert np.isnan(result[3][1])
+    assert np.isnan(result[1][1])
+
+
+def test_missing_diagnostic_keeps_exposure():
+    """ A missing speed must not be treated as a zero speed when combining measurements. """
+
+    from Utils.FluxBatch import combineFixedBinsAndComputeFlux
+
+    values = np.ones(2)
+    result = combineFixedBinsAndComputeFlux(np.radians([100., 100.05, 100.1]), 25*values,
+        1e9*values, 4*values, values, values, [np.nan, np.nan], np.array([60000., np.nan]))
+    assert result[3][0] == 25
+    assert result[7][0] == 2e9
+    assert np.isnan(result[11][0])
+    assert result[12][0] == 60000.
+
+
+def test_meteor_height_sentinel():
+    """ Batch jobs request the speed-dependent model with -1 km. """
+
+    assert Flux._referenceHeight(-1) is None
+    assert Flux._referenceHeight(None) is None
+    assert Flux._referenceHeight(102.4) == 102.4
+    with pytest.raises(ValueError):
+        Flux._referenceHeight(0)
+
+
+def test_partial_station_coverage():
+    """ Preserve the diagnostic denominator through both levels of aggregation. """
+
+    from Utils.FluxBatch import _aggregateFixedBins, combineFixedBinsAndComputeFlux
+
+    ones = np.ones(2)
+    stations = [(10*ones, 1e9*ones, ones, ones, ones, ones, ones, [10., 20.]),
+                (10*ones, 3e9*ones, ones, ones, ones, ones, ones, [np.nan, 30.])]
+    count, tap, means, weights = _aggregateFixedBins(stations, 2)
+    result = combineFixedBinsAndComputeFlux(np.radians([10., 10.05, 10.1]), count, tap, *means,
+        min_meteors=40, diagnostic_weights=weights)
+    assert result[12][0] == (10 + 20 + 3*30)/5
+    assert result[3][0] == 5
