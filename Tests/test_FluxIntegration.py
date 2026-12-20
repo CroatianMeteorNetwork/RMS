@@ -229,3 +229,46 @@ def test_duration_bin_membership(sub_bins):
         for time in (edge - tick, edge, edge + tick, end - tick):
             expected = [i for i, (a, b) in enumerate(windows) if a <= time < b]
             assert list(Flux._durationBinIndices(time, start, step, sub_bins)) == expected
+
+
+@pytest.mark.parametrize("start", [264., 359.9])
+def test_camera_tally_shared_edge(start):
+    """ The fixed bin at a shared edge belongs only to the later window. """
+
+    from Utils.FluxBatch import cameraTally
+
+    edges = start + np.arange(3)*0.1
+    sol = np.radians(edges%360)
+    sol[1] -= 1e-12
+    values = np.ones(2)
+    info = (sol, [], [2, 3], [10, 20], values, *([values]*5))
+    means = (edges[1:] + edges[:-1])/2
+    cameras = cameraTally(means, edges, [('XX0001', info)])[0]
+    assert [cameras[m]['XX0001']['meteors'] for m in means] == [2, 3]
+    assert [cameras[m]['XX0001']['tap'] for m in means] == [10, 20]
+
+
+def test_batch_csv_longitudes_and_final_edge(tmp_path):
+    """ A large difference between the mean and weighted longitude makes a column swap visible. """
+
+    import csv
+    from Utils.FluxBatch import saveBatchFluxCSV
+
+    data = SimpleNamespace(shower=SimpleNamespace(name='oBla2026'), population_index_mean=2.5,
+        mass_lim=5.97e-6, lm_m_mean=5.27, mass_lim_lm_m_mean=2.11e-5, ci=0.95, min_meteors=10,
+        min_tap=15., min_bin_duration=2., max_bin_duration=24., diurnal_correction=False,
+        diurnal_bandwidth=0.1, comb_sol_bins=[264.00632961, 264.44439510], comb_sol=[264.22536235],
+        comb_sol_tap_weighted=[264.30741292], comb_num_meteors=[10], comb_ta_prod=[356.764e9])
+    for field in ('flux_nodiurnal', 'flux', 'flux_lower', 'flux_upper', 'flux_lm_m', 'flux_lm_m_lower',
+                  'flux_lm_m_upper', 'zhr', 'zhr_lower', 'zhr_upper', 'lm_m', 'rad_elev', 'rad_dist', 'ang_vel'):
+        setattr(data, 'comb_' + field, [1.])
+    path = saveBatchFluxCSV(data, str(tmp_path), 'flux')
+    with open(path) as stream:
+        header, row, edge = list(csv.reader(stream, skipinitialspace=True))[-3:]
+    assert float(row[header.index('Mean Sol (deg)')]) == data.comb_sol[0]
+    assert float(row[header.index('TAP-weighted Sol (deg)')]) == data.comb_sol_tap_weighted[0]
+    assert len(header) == len(row) == len(edge)
+    assert 'km^2 h' in header[14]
+    assert float(row[14]) == pytest.approx(356.764)
+    assert float(edge[0]) == data.comb_sol_bins[-1]
+    assert not any(edge[1:])

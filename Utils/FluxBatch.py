@@ -28,7 +28,7 @@ from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
 from Utils.Flux import calculatePopulationIndex, calculateMassIndex, computeFlux, detectClouds, fluxParser, \
     calculateFixedBins, calculateZHR, massVerniani, loadShower, poissonCountBounds
-from RMS.Routines.SolarLongitude import unwrapSol, jd2SolLonSteyaert, solLon2jdSteyaert
+from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, roundToSignificantDigits, SegmentedScale, mkdirP, \
     setMultiprocessingStartMethod
 from RMS.QueuedPool import QueuedPool
@@ -544,19 +544,12 @@ def cameraTally(comb_sol, comb_sol_bins, single_fixed_bin_information):
             rad_dist = np.array(rad_dist)
             ang_vel  = np.array(ang_vel)
 
-            # If there are no good bins, skip this
-            if lm_m is None:
-                continue
-
-            if np.count_nonzero(~np.isnan(lm_m)) == 0:
-                continue
-
-            # Select data in the solar longitude range and with non-nan limiting magnitude
-            sol_arr_unwrapped = unwrapSol(sol_arr[:-1], sol_start, sol_end)
-            mask_arr = (sol_arr_unwrapped >= sol_start) & (sol_arr_unwrapped <= sol_end) & ~np.isnan(lm_m)
-
-            # Set the number of meteors to 0 where the TAP or the observing duration are 0
-            met_num[(area == 0) | (time_bin == 0)] = 0
+            # Match the half-open intervals and radian tolerance of the batch grid. An atomic
+            #   bin starting on the right edge contributes only to the next tally.
+            starts = sol_arr[:-1]
+            starts = starts + 2*np.pi*np.rint((sol_start - starts)/(2*np.pi))
+            mask_arr = (starts >= sol_start - 1e-7) & (starts < sol_end - 1e-7)
+            mask_arr &= np.isfinite(lm_m) & (area > 0) & (time_bin > 0)
 
             if np.any(mask_arr):
 
@@ -2025,12 +2018,12 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("# Diurnal correction = {:s}\n".format(str(fbr.diurnal_correction)))
             fout.write("# Diurnal bandwidth   = {:.2f} deg\n".format(fbr.diurnal_bandwidth))
             fout.write(
-                "# Sol bin start (deg), Mean Sol (deg), TAP-weighted Sol (deg), Flux@+6.5M no diurnal corr, Flux@+6.5M (met / 1000 km^2 h), Flux CI low, Flux CI high, Flux@+{:.2f}M (met / 1000 km^2 h), Flux CI low, Flux CI high, ZHR, ZHR CI low, ZHR CI high, Meteor Count, Time-area product (corrected to +6.5M) (1000 km^2/h), Meteor LM, Radiant elev (deg), Radiat dist (deg), Ang vel (deg/s)\n".format(fbr.lm_m_mean)
+                "# Sol bin start (deg), Mean Sol (deg), TAP-weighted Sol (deg), Flux@+6.5M no diurnal corr, Flux@+6.5M (met / 1000 km^2 h), Flux CI low, Flux CI high, Flux@+{:.2f}M (met / 1000 km^2 h), Flux CI low, Flux CI high, ZHR, ZHR CI low, ZHR CI high, Meteor Count, Time-area product (corrected to +6.5M) (1000 km^2 h), Meteor LM, Radiant elev (deg), Radiat dist (deg), Ang vel (deg/s)\n".format(fbr.lm_m_mean)
             )
             for (
                 _sol_bin_start,
-                _tap_weighted_sol,
                 _mean_sol,
+                _tap_weighted_sol,
                 _flux_nodiurnal,
                 _flux,
                 _flux_lower,
@@ -2092,7 +2085,8 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     _ang_vel,
                     ))
 
-            fout.write("{:.8f},,,,,,,,,,,,,,,,,\n".format(fbr.comb_sol_bins[-1]))
+            # The final edge has a longitude and eighteen empty fields.
+            fout.write("{:.8f}".format(fbr.comb_sol_bins[-1]) + ","*18 + "\n")
 
 
         return data_out_path
