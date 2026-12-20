@@ -1224,10 +1224,18 @@ def loadFluxCSV(file_path):
     if header_line is None:
         raise ValueError("Could not find header line starting with '# Sol bin start'")
 
-    # Read data
-    # We pass the list of lines starting from data_start_line
-    # and provide column names manually
-    table = ascii.read(lines[data_start_line:], format='csv', names=col_names)
+    # The commented header has already been removed. The first remaining line is a measurement.
+    rows = lines[data_start_line:]
+    table = ascii.read(rows, format='csv', names=col_names, data_start=0)
+
+    # The older batch writer interchanged the two longitude values. Identify its files by
+    #   both the old exposure unit and the closing edge one field shorter than the header.
+    old_tap = 'Time-area product (corrected to +6.5M) (1000 km^2/h)'
+    mean, weighted = 'Mean Sol (deg)', 'TAP-weighted Sol (deg)'
+    if old_tap in col_names and mean in col_names and weighted in col_names:
+        edge = rows[-1].strip().split(',')
+        if len(edge) == len(col_names) - 1 and not any(edge[1:]):
+            table[mean], table[weighted] = table[weighted].copy(), table[mean].copy()
     
     # Assign metadata
     table.meta = meta

@@ -272,3 +272,26 @@ def test_batch_csv_longitudes_and_final_edge(tmp_path):
     assert float(row[14]) == pytest.approx(356.764)
     assert float(edge[0]) == data.comb_sol_bins[-1]
     assert not any(edge[1:])
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_activity_csv_reads_first_measurement(tmp_path, legacy):
+    """ The CSV header is a comment and the last row is the closing edge. """
+
+    from Utils.FluxFitActivityCurve import loadFluxCSV
+
+    path = tmp_path/"flux.csv"
+    unit = "km^2/h" if legacy else "km^2 h"
+    sol = "264.30741292,264.22536235" if legacy else "264.22536235,264.30741292"
+    path.write_text(
+        "# r = 2.50\n"
+        "# Sol bin start (deg), Mean Sol (deg), TAP-weighted Sol (deg), "
+        "Time-area product (corrected to +6.5M) (1000 " + unit + ")\n"
+        "264.00632961," + sol + ",356.764\n"
+        "264.44439510" + (",,\n" if legacy else ",,,\n"))
+    table = loadFluxCSV(path)
+    assert len(table) == 2
+    assert table.meta["r"] == 2.5
+    np.testing.assert_allclose(table["Sol bin start (deg)"], [264.00632961, 264.44439510])
+    assert table["Mean Sol (deg)"][0] == 264.22536235
+    assert table["TAP-weighted Sol (deg)"][0] == 264.30741292
