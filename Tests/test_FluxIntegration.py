@@ -120,3 +120,31 @@ def test_sensor_metadata_is_not_a_frame(tmp_path):
     sensor = Flux.getSensorCharacterization(str(tmp_path), None, None, None, default_fwhm=2.1)
     assert list(sensor) == [name]
     assert min(sensor, key=Flux.FFfile.filenameToDatetime) == name
+
+
+def test_vector_area_preserves_scalar_corrections():
+    """ Compare masked, slow and inactive blocks with the published scalar calculation. """
+
+    layers = {90000: {0: [100., 0., 45., 1., 90000.], 1: [130., 90., 35., 0.8, 180000.]},
+              100000: {0: [120., 70., 50., 0.9, 150000.], 1: [50., 90., 20., 1., 2e6]},
+              120000: {0: [500., 10., 20., 1., 120000.]}}
+    cfg = Flux.FluxConfig()
+    weights = np.array([0.4, 0.6, 0.])
+    expected = 0.
+    corrections = []
+    for weight, blocks in zip(weights, layers.values()):
+        if not weight:
+            continue
+        for area, azim, elev, sensitivity, distance in blocks.values():
+            angle = Flux.angularSeparation(0., np.pi/4, np.radians(azim), np.radians(elev))
+            speed = 59000*np.sin(angle)/distance
+            factors = [sensitivity, (1e5/distance)**2, np.sin(np.pi/4)**cfg.gamma, speed/0.3]
+            total = np.prod(factors)**0.75
+            corrections.append(factors + [total])
+            if np.degrees(angle) >= cfg.rad_dist_min and np.degrees(speed) >= cfg.ang_vel_min:
+                expected += area*weight*total
+
+    result = Flux._effectiveArea(Flux._areaBlocks(layers), weights, 0., 45., 59000., 0.3, 1.75, cfg)
+    assert result[0] == pytest.approx(expected, rel=1e-12)
+    np.testing.assert_allclose(result[1:5], np.mean(corrections, axis=0)[:4])
+    assert result[5] == pytest.approx(np.median(np.asarray(corrections)[:, 4]))

@@ -1939,6 +1939,59 @@ def stellarLMModel(p0):
     return lm_s
 
 
+def _areaBlocks(col_areas_ht):
+    """ Flatten the fixed camera geometry once, retaining the height index for each block. """
+
+    # A masked image can have different numbers of usable blocks at different heights.
+    heights = np.asarray(list(col_areas_ht), dtype=float)
+    counts = [len(blocks) for blocks in col_areas_ht.values()]
+    layer = np.repeat(np.arange(len(heights)), counts)
+    rows = [row for blocks in col_areas_ht.values() for row in blocks.values()]
+    area, azim, elev, sensitivity, distance = np.asarray(rows, dtype=float).reshape(-1, 5).T
+    return heights, layer, area, np.radians(azim), np.radians(elev), sensitivity, distance
+
+
+def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_mid, mass_index, flux_config):
+    """ Compute the effective area and the legacy correction diagnostics for one time bin.
+
+    Arguments:
+        blocks: [tuple] Arrays from _areaBlocks, with angles in radians and ranges in metres.
+        weights: [ndarray] Normalized height weights, in the same order as the layers.
+        radiant_azim: [float] Apparent radiant azimuth in degrees.
+        radiant_elev: [float] Apparent radiant elevation in degrees.
+        v_init: [float] Apparent speed in metres per second.
+        ang_vel_mid: [float] Angular speed at the field centre in radians per second.
+        mass_index: [float] Differential mass index.
+        flux_config: [FluxConfig] Thresholds and zenith exponent.
+
+    Return:
+        [tuple] Area in square metres, mean sensitivity, range, elevation and angular speed
+            corrections, and median total correction.
+    """
+
+    # Only layers inside the height distribution enter the diagnostic averages.
+    _, layer, area, azim, elev, sensitivity, distance = blocks
+    active = weights[layer] != 0
+    distance = distance[active]
+    sensitivity = sensitivity[active]
+    rad_dist = angularSeparation(np.radians(radiant_azim), np.radians(radiant_elev),
+        azim[active], elev[active])
+    ang_vel = v_init*np.sin(rad_dist)/distance
+
+    # Excluded blocks have zero area but still contribute to the historical diagnostics.
+    excluded = (np.degrees(rad_dist) < flux_config.rad_dist_min) | (
+        np.degrees(ang_vel) < flux_config.ang_vel_min)
+    weighted_area = weights[layer[active]]*np.where(excluded, 0.0, area[active])
+
+    # Keep the published corrections unchanged when evaluating all blocks together.
+    range_corr = (1e5/distance)**2
+    elevation_corr = np.sin(np.radians(radiant_elev))**flux_config.gamma
+    speed_corr = ang_vel/ang_vel_mid
+    total = (sensitivity*range_corr*elevation_corr*speed_corr)**(mass_index - 1)
+    return (np.sum(weighted_area*total), np.mean(sensitivity), np.mean(range_corr),
+        elevation_corr, np.mean(speed_corr), np.median(total))
+
+
 def computeFluxCorrectionsOnBins(
     bin_meteor_information,
     bin_intervals,
@@ -2025,6 +2078,11 @@ def computeFluxCorrectionsOnBins(
 
 
     ### ###
+
+    # Camera geometry stays fixed as the radiant moves through the night.
+    blocks = _areaBlocks(col_areas_ht)
+    heights, layer, areas = blocks[:3]
+    area_per_height = np.bincount(layer, weights=areas, minlength=len(heights))
 
     # Compute corrections and flux in all given bins
     for ((bin_meteor_list, bin_ffs), (bin_dt_beg, bin_dt_end)) in zip(bin_meteor_information, bin_intervals):
@@ -2201,35 +2259,11 @@ def computeFluxCorrectionsOnBins(
 
             ### Weight collection area by meteor height distribution ###
 
-            # Determine weights for each height, but skip very small weights
-            weight_sum = 0
-            weights = {}
-            for ht in col_areas_ht:
-                wt = meteor_ht_gauss.pdf(float(ht))
-
-                # Skip weights outside 3 sigma to speed up calculation
-                if (ht < meteor_ht - 3*meteor_ht_std) or (ht > meteor_ht + 3*meteor_ht_std):
-                    wt = 0
-
-                weight_sum += wt
-                weights[ht] = wt
-
-            # Normalize the weights so that the sum is 1
-            for ht in weights:
-                weights[ht] /= weight_sum
-
-            ### ###
-
-
-            # Compute the raw collection area at the height meteors of of the given shower
-            col_area_meteor_ht_raw = 0
-            for ht in col_areas_ht:
-
-                if weights[ht] == 0:
-                    continue
-
-                for block in col_areas_ht[ht]:
-                    col_area_meteor_ht_raw += weights[ht]*col_areas_ht[ht][block][0]
+            # Normalize the discrete Gaussian over the layers within three standard deviations.
+            weights = meteor_ht_gauss.pdf(heights)
+            weights[(heights < meteor_ht - 3*meteor_ht_std) | (heights > meteor_ht + 3*meteor_ht_std)] = 0
+            weights /= np.sum(weights)
+            col_area_meteor_ht_raw = np.sum(weights*area_per_height)
 
             if verbose:
                 log.info("Raw collection area at meteor heights: {:.2f} km^2".format(col_area_meteor_ht_raw/1e6))
@@ -2327,139 +2361,13 @@ def computeFluxCorrectionsOnBins(
             lm_m = lm_s + d_m_range + d_m_ang_vel_loss
 
 
-            ## ##
-
-
-
-
-            ### ###
-
-            # Final correction area value (height-weighted)
-            collection_area = 0
-
-            # Keep track of the corrections
-            sensitivity_corr_arr = []
-            range_corr_arr = []
-            radiant_elev_corr_arr = []
-            ang_vel_corr_arr = []
-            total_corr_arr = []
-            col_area_raw_arr = []
-            col_area_eff_arr = []
-            col_area_eff_block_dict = {}
-
-            # Go through all heights and segment blocks
-            for ht in col_areas_ht:
-
-                # Skip heights for which the weights are zero
-                if weights[ht] == 0:
-                    continue
-
-                for img_coords in col_areas_ht[ht]:
-
-                    # Unpack precomputed values
-                    area, azim, elev, sensitivity_ratio, r = col_areas_ht[ht][img_coords]
-
-                    # Compute the angular velocity (rad/s) in the middle of this block
-                    rad_dist = angularSeparation(
-                        np.radians(radiant_azim), np.radians(radiant_elev), np.radians(azim), np.radians(elev)
-                    )
-                    ang_vel = v_init*np.sin(rad_dist)/r
-
-                    # If the angular distance from the radiant is less than 15 deg, don't use the block
-                    #   in the effective collection area
-                    if np.degrees(rad_dist) < flux_config.rad_dist_min:
-                        area = 0.0
-
-                    # If the angular velocity of the block is too low, don't the use block
-                    if np.degrees(ang_vel) < flux_config.ang_vel_min:
-                        area = 0.0
-
-                    # Compute the range correction
-                    range_correction = (1e5/r)**2
-
-                    # Compute angular velocity correction relative to the nightly mean
-                    ang_vel_correction = ang_vel/ang_vel_mid
-
-                    # Apply corrections
-
-                    correction_ratio = 1.0
-
-                    # Correct the area for vignetting and extinction
-                    sensitivity_corr_arr.append(sensitivity_ratio)
-                    correction_ratio *= sensitivity_ratio
-
-                    # Correct for the range (cap to an order of magnitude correction)
-                    # range_correction = max(range_correction, 0.1)
-                    range_corr_arr.append(range_correction)
-                    correction_ratio *= range_correction
-
-                    # Correct for the radiant elevation (cap to an order of magnitude correction)
-                    #   Apply the zenith exponent gamma
-                    radiant_elev_correction = np.sin(np.radians(radiant_elev))**flux_config.gamma
-                    # radiant_elev_correction = max(radiant_elev_correction, 0.1)
-                    radiant_elev_corr_arr.append(radiant_elev_correction)
-                    correction_ratio *= radiant_elev_correction
-
-                    # Correct for angular velocity (cap to an order of magnitude correction)
-                    # ang_vel_correction = min(max(ang_vel_correction, 0.1), 10)
-                    correction_ratio *= ang_vel_correction
-                    ang_vel_corr_arr.append(ang_vel_correction)
-
-                    # Add the collection area to the final estimate with the height weight
-                    #   Raise the correction to the mass index power
-                    total_correction = correction_ratio**(mass_index - 1)
-                    collection_area += weights[ht]*area*total_correction
-                    total_corr_arr.append(total_correction)
-
-                    col_area_raw_arr.append(weights[ht]*area)
-                    col_area_eff_arr.append(weights[ht]*area*total_correction)
-
-                    if img_coords not in col_area_eff_block_dict:
-                        col_area_eff_block_dict[img_coords] = []
-
-                    col_area_eff_block_dict[img_coords].append(weights[ht]*area*total_correction)
-                    
-
-            # Compute mean corrections
-            sensitivity_corr_avg = np.mean(sensitivity_corr_arr)
-            range_corr_avg = np.mean(range_corr_arr)
-            radiant_elev_corr_avg = np.mean(radiant_elev_corr_arr)
-            ang_vel_corr_avg = np.mean(ang_vel_corr_arr)
-            total_corr_avg = np.median(total_corr_arr)
-            col_area_raw_sum = np.sum(col_area_raw_arr)
-            col_area_eff_sum = np.sum(col_area_eff_arr)
+            # Sum the contributions of all active heights and field positions.
+            (collection_area, sensitivity_corr_avg, range_corr_avg, radiant_elev_corr_avg,
+                ang_vel_corr_avg, total_corr_avg) = _effectiveArea(blocks, weights, radiant_azim,
+                    radiant_elev, v_init, ang_vel_mid, mass_index, flux_config)
 
             if verbose:
-                log.info("Raw collection area at meteor heights (CHECK): {:.2f} km^2".format(col_area_raw_sum/1e6))
-                log.info("Eff collection area at meteor heights (CHECK): {:.2f} km^2".format(col_area_eff_sum/1e6))
-
-            # ### PLOT HOW THE CORRECTION VARIES ACROSS THE FOV
-            # x_arr = []
-            # y_arr = []
-            # col_area_eff_block_arr = []
-
-            # for img_coords in col_area_eff_block_dict:
-
-            #     x_mean, y_mean = img_coords
-
-            #     #if x_mean not in x_arr:
-            #     x_arr.append(x_mean)
-            #     #if y_mean not in y_arr:
-            #     y_arr.append(y_mean)
-
-            #     col_area_eff_block_arr.append(np.sum(col_area_eff_block_dict[img_coords]))
-
-            # x_unique = np.unique(x_arr)
-            # y_unique = np.unique(y_arr)
-            # # plt.pcolormesh(x_arr, y_arr, np.array(col_area_eff_block_arr).reshape(len(x_unique), len(y_unique)).T, shading='auto')
-            # plt.title("TOTAL = " + str(np.sum(col_area_eff_block_arr)/1e6))
-            # plt.scatter(x_arr, y_arr, c=np.array(col_area_eff_block_arr)/1e6)
-            # #plt.pcolor(np.array(x_arr).reshape(len(x_unique), len(y_unique)), np.array(y_arr).reshape(len(x_unique), len(y_unique)), np.array(col_area_eff_block_arr).reshape(len(x_unique), len(y_unique))/1e6)
-            # plt.colorbar(label="km^2")
-            # plt.gca().invert_yaxis()
-            # plt.show()
-
-            # ###
+                log.info("Effective collection area: {:.2f} km^2".format(collection_area/1e6))
 
             # Compute the nominal flux at the bin LM (meteors/1000km^2/h)
             collection_area_lm_6_5 = collection_area/population_index**(6.5 - lm_m)
