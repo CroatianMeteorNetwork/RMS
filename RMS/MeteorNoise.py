@@ -15,7 +15,12 @@ response. The term added to the meteor limiting magnitude is
     dm = -(2.5 log10(T_lin / G_ref_lin) - c0)
 
 - G_ref_lin: the star gate in linear light on the frames the sensitivity map was fitted on (what
-  the map's stellar LM corresponds to), stored per map block.
+  the map's stellar LM corresponds to), stored per map block. The gate is taken at the nominal
+  star_gate_factor (NOMINAL_GATE_FACTOR), not at the station's: the stellar LM of the map hardly
+  moves with the factor (the PSF fit and the catalog match, not the candidate gate, set the faint
+  end), so a station's own factor would shift its term by 2.5 log10(factor/nominal) without any
+  change in how deep it sees. Two pods at gate factors 2 and 2.5 disagreed on the flux by 18% with
+  the station's factor and agreed within 4% with the nominal one.
 - T_lin: the meteor threshold in linear light in the time bin.
 - c0: a fixed constant (config flux_noise_c0). It sets which camera gets no correction, and with it
   the absolute flux scale; it is calibrated on typical network cameras, so it does not depend on
@@ -30,7 +35,7 @@ import os
 
 import numpy as np
 
-from RMS.ExtractStars import starGate, starImageFF
+from RMS.ExtractStars import starGate, starImageFF, NOISE_CONTRAST_FACTOR
 from RMS.Formats.FFStruct import stdpixelFloat
 from RMS.Routines import Image
 from RMS.Routines.Response import responseOf
@@ -48,6 +53,34 @@ DEFAULT_C0 = 2.5
 
 # Largest correction applied either way (mag), against a broken frame or response
 MAX_TERM = 1.5
+
+# Gate factor the star gate of the term is taken at, whatever the station's star_gate_factor
+NOMINAL_GATE_FACTOR = NOISE_CONTRAST_FACTOR
+
+
+def gateFactor(config):
+    """ The star_gate_factor star extraction uses on this station. """
+
+    factor = getattr(config, 'star_gate_factor', None)
+
+    return float(factor) if factor else NOISE_CONTRAST_FACTOR
+
+
+def gateReference(sensitivity_map, config):
+    """ The map's star gate reference at the nominal gate factor, per block (flat array), or None.
+
+    Maps store it at the nominal factor and say so (star_gate_ref_factor). Older maps stored it at
+    the station's factor; it is scaled in linear light, which is exact for a linear response and
+    within a few percent for gamma 0.5 at the usual gate-to-sky ratios.
+    """
+
+    g = getattr(sensitivity_map, 'star_gate_lin_ref', None) if sensitivity_map is not None else None
+    if g is None:
+        return None
+
+    ref_factor = getattr(sensitivity_map, 'star_gate_ref_factor', None) or gateFactor(config)
+
+    return np.asarray(g, dtype=np.float64).ravel()*(NOMINAL_GATE_FACTOR/float(ref_factor))
 
 
 def _linear(config, values):
@@ -112,20 +145,24 @@ def ffThresholds(ff, config, x, y, mask=None, dark=None, flat_struct=None):
         mask, dark, flat_struct: as for star extraction.
 
     Return:
-        dict(gate_adu, g_lin, t_lin) - g_lin and t_lin are arrays along x, y - or None if the gate
-        cannot be measured (frame mostly masked or clipped).
+        dict(gate_adu, g_lin, t_lin) - gate_adu is the gate star extraction applies, g_lin the gate
+        at the nominal factor (NOMINAL_GATE_FACTOR) in linear light; g_lin and t_lin are arrays
+        along x, y - or None if the gate cannot be measured (frame mostly masked or clipped).
     """
 
     img, quant_step = starImageFF(ff, config, dark=dark, flat_struct=flat_struct, mask=mask)
     img = np.asarray(img, dtype=np.float32)
 
     gate = starGate(img, mask=mask, border=config.border, neighborhood_size=config.neighborhood_size,
-        bit_depth=config.bit_depth, factor=getattr(config, 'star_gate_factor', None), quant_step=quant_step)
+        bit_depth=config.bit_depth, factor=gateFactor(config), quant_step=quant_step)
 
     if gate is None:
         return None
 
     gate_adu = float(gate[0])
+
+    # The gate is proportional to the factor (above the floor, which only guards a flat image)
+    gate_nom_adu = gate_adu*NOMINAL_GATE_FACTOR/gateFactor(config)
 
     # Sky level of the average and frame-to-frame noise near every position
     sky_t = _tileMedians(img, TILE_PX)
@@ -138,7 +175,7 @@ def ffThresholds(ff, config, x, y, mask=None, dark=None, flat_struct=None):
 
     wp = 2**config.bit_depth - 1
     sky_lin = _linear(config, sky)
-    g_lin = _linear(config, np.minimum(sky + gate_adu, wp)) - sky_lin
+    g_lin = _linear(config, np.minimum(sky + gate_nom_adu, wp)) - sky_lin
     t_lin = _linear(config, np.minimum(sky + config.k1_det*sig + config.j1_det, wp)) - sky_lin
 
     return dict(gate_adu=gate_adu, g_lin=g_lin, t_lin=t_lin)
@@ -197,7 +234,7 @@ class BinNoiseTerm(object):
         self.ff_dir = ff_dir
         self.ff_dirs = ffDirs(ff_dir, config)
         self.c0 = float(c0 if c0 is not None else getattr(config, 'flux_noise_c0', DEFAULT_C0))
-        self.g_ref = np.asarray(sensitivity_map.star_gate_lin_ref, dtype=np.float64).ravel()
+        self.g_ref = gateReference(sensitivity_map, config)
         self.x, self.y = sensitivity_map.blockCentres(sensitivity_map.x_res, sensitivity_map.y_res)
 
         try:
