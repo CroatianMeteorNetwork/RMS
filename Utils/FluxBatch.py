@@ -230,6 +230,21 @@ class FluxBatchResults(object):
 
 
 
+def _fixedBinSlice(sol_bins, small_sol_bins):
+    """ Find the contiguous portion of the batch grid covered by one observing interval. """
+
+    # Both grids are in radians. Check every edge so a mismatched archive cannot silently
+    #   contribute to the first bin or to a grid with a different spacing.
+    edges = np.asarray(small_sol_bins)
+    edges = edges + 2*np.pi*round((sol_bins[0] - edges[0])/(2*np.pi))
+    i = np.searchsorted(sol_bins, edges[0] - 1e-7)
+    if i + len(edges) > len(sol_bins) or not np.allclose(
+            sol_bins[i:i + len(edges)], edges, rtol=0, atol=1e-7):
+        raise ValueError("Station and batch solar longitude grids do not align")
+
+    return slice(i, i + len(edges) - 1)
+
+
 def addFixedBins(sol_bins, small_sol_bins, small_dt_bins, meteor_num_arr, collecting_area_arr, obs_time_arr, \
     lm_m_arr, rad_elev_arr, rad_dist_arr, ang_vel_arr, v_init_arr):
     """ Sort data into fixed bins by solar longitude. 
@@ -254,14 +269,7 @@ def addFixedBins(sol_bins, small_sol_bins, small_dt_bins, meteor_num_arr, collec
                 now corresponds to an index in sol_bins, padding all other values with zeros
     """
 
-    # Both grids are in radians. Check every edge so a mismatched archive cannot silently
-    #   contribute to the first bin or to a grid with a different spacing.
-    edges = np.asarray(small_sol_bins)
-    edges = edges + 2*np.pi*round((sol_bins[0] - edges[0])/(2*np.pi))
-    i = np.searchsorted(sol_bins, edges[0] - 1e-7)
-    if i + len(edges) > len(sol_bins) or not np.allclose(
-            sol_bins[i:i + len(edges)], edges, rtol=0, atol=1e-7):
-        raise ValueError("Station and batch solar longitude grids do not align")
+    i = _fixedBinSlice(sol_bins, small_sol_bins).start
 
     collecting_area_binned = np.zeros(len(sol_bins) - 1)
     collecting_area_binned[i:i + len(collecting_area_arr)] = collecting_area_arr
@@ -308,22 +316,33 @@ def addFixedBins(sol_bins, small_sol_bins, small_dt_bins, meteor_num_arr, collec
         rad_dist_binned, ang_vel_binned, v_init_binned]
 
 
-def _aggregateFixedBins(stations, size):
-    """ Accumulate counts and exposure, retaining a separate valid exposure for each diagnostic. """
+def _aggregateFixedBins(stations, size, grid=None, block_geometry=False):
+    """ Accumulate counts and valid exposure per diagnostic on a dense or compact station grid. """
 
     counts = np.zeros(size)
     exposure = np.zeros(size)
-    sums = np.zeros((5, size))
+    sums = np.zeros((6 if block_geometry else 5, size))
     weights = np.zeros_like(sums)
-    for meteors, area, duration, *measurements in stations:
+    for station in stations:
+        # Workers can return just the short observed interval already needed for camera tallies.
+        if grid is None:
+            interval = slice(None)
+            meteors, area, duration, *measurements = station
+        else:
+            edges, _, meteors, area, duration, *measurements = station
+            interval = _fixedBinSlice(grid, edges)
+
         tap = np.asarray(area)*np.asarray(duration)
-        counts += meteors
-        exposure += tap
+        if len(measurements) != len(sums) or tap.shape != counts[interval].shape:
+            raise ValueError("Incompatible station measurements on fixed grid")
+        counts[interval] += np.where(tap > 0, meteors, 0)
+        exposure[interval] += tap
 
         # A missing speed or magnitude does not invalidate the other quantities.
-        for values, total, weight in zip(measurements, sums, weights):
+        for values, total, weight in zip(measurements, sums[:, interval], weights[:, interval]):
+            values = np.asarray(values, dtype=float)
             valid = np.isfinite(values) & (tap > 0)
-            total[valid] += np.asarray(values)[valid]*tap[valid]
+            total[valid] += values[valid]*tap[valid]
             weight[valid] += tap[valid]
 
     means = np.divide(sums, weights, out=np.full_like(sums, np.nan), where=weights > 0)
@@ -333,7 +352,8 @@ def _aggregateFixedBins(stations, size):
 def combineFixedBinsAndComputeFlux(
     sol_bins, meteors, time_area_prod, lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data,
     ci=0.95,
-    min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, diagnostic_weights=None):
+    min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, diagnostic_weights=None,
+    reference_mag=None):
     """
     Computes flux values and their corresponding solar longitude based on bins containing
     number of meteors, and time-area product. Bins will be combined so that each bin has the
@@ -369,6 +389,8 @@ def combineFixedBinsAndComputeFlux(
 
     """
     diagnostics = (lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data)
+    if reference_mag is not None:
+        diagnostics += (reference_mag,)
     if diagnostic_weights is None:
         diagnostic_weights = [time_area_prod]*len(diagnostics)
 
@@ -387,6 +409,7 @@ def combineFixedBinsAndComputeFlux(
     rad_dist_list = []
     ang_vel_list = []
     v_init_list = []
+    reference_list = []
 
     # In some cases meteors can be an integer and the program crashes, so we need to check
     if not isinstance(meteors, int):
@@ -420,6 +443,7 @@ def combineFixedBinsAndComputeFlux(
                     rad_dist_list.append(np.nan)
                     ang_vel_list.append(np.nan)
                     v_init_list.append(np.nan)
+                    reference_list.append(np.nan)
 
                 else:
 
@@ -433,6 +457,8 @@ def combineFixedBinsAndComputeFlux(
 
                     # Only the stations and time bins with a measurement contribute to its mean.
                     outputs = (lm_m_list, rad_elev_list, rad_dist_list, ang_vel_list, v_init_list)
+                    if reference_mag is not None:
+                        outputs += (reference_list,)
                     for values, weights, output in zip(diagnostics, diagnostic_weights, outputs):
                         data = np.asarray(values[sl])
                         weight = np.asarray(weights[sl])
@@ -465,7 +491,7 @@ def combineFixedBinsAndComputeFlux(
         np.array(rad_dist_list),
         np.array(ang_vel_list),
         np.array(v_init_list)
-    )
+    ) + ((np.array(reference_list),) if reference_mag is not None else ())
 
 
 
@@ -912,7 +938,7 @@ def computeTimeIntervalsParallel(dir_params, cpu_cores=1):
 
 
 def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref_ht, bin_datetime_yearly, \
-    sol_bins, ci, compute_single, cache_path=None):
+    sol_bins, ci, compute_single, cache_path=None, block_geometry=False, compact=False):
     """ Compute the flux for individual stations. """
 
     all_fixed_bin_information = []
@@ -955,6 +981,7 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
             compute_single=compute_single,
             metadata_dir=metadata_dir,
             cache_path=cache_path,
+            block_geometry=block_geometry,
         )
 
         if ret is None:
@@ -974,7 +1001,8 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
             continue
 
         # Sort measurements into fixed bins
-        all_fixed_bin_information.append(addFixedBins(sol_bins, *bin_information))
+        if not compact:
+            all_fixed_bin_information.append(addFixedBins(sol_bins, *bin_information[:10]))
 
         single_fixed_bin_information.append([config_station.stationID, bin_information])
         summary_population_index.append(population_index)
@@ -994,7 +1022,7 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
 
 
 def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_datetime_yearly, sol_bins, ci, \
-    compute_single, metadata_dir, cpu_cores=1, cache_path=None):
+    compute_single, metadata_dir, cpu_cores=1, cache_path=None, block_geometry=False, compact=False):
     """ Compute flux in batch by distributing the computations on multiple CPU cores. 
     """
 
@@ -1027,7 +1055,7 @@ def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_dat
                 bin_datetime_yearly, 
                 sol_bins, 
                 ci, 
-                compute_single, cache_path
+                compute_single, cache_path, block_geometry, compact
                 )
 
             total_all_fixed_bin_information += all_fixed_bin_information
@@ -1041,7 +1069,8 @@ def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_dat
 
         # Run the QueuedPool for detection (limit the input queue size for better memory management)
         workpool = QueuedPool(computeFluxPerStation, cores=cpu_cores, backup_dir=None, \
-            func_extra_args=(shower_code, mass_index, ref_ht, bin_datetime_yearly, sol_bins, ci, compute_single, cache_path),
+            func_extra_args=(shower_code, mass_index, ref_ht, bin_datetime_yearly, sol_bins, ci,
+                compute_single, cache_path, block_geometry, compact),
             input_queue_maxsize=2*cpu_cores, worker_wait_inbetween_jobs=0.01,
             )
 
@@ -1098,7 +1127,7 @@ def fluxBatch(
         ref_ht=-1, atomic_bin_duration=5, ci=0.95, 
         min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, 
         compute_single=False, metadata_dir=None, cpu_cores=1,
-        diurnal_correction=False, diurnal_bandwidth=0.05, cache_path=None):
+        diurnal_correction=False, diurnal_bandwidth=0.05, cache_path=None, block_geometry=False):
     """ Compute flux by combining flux measurements from multiple stations.
     
     Arguments:
@@ -1127,8 +1156,9 @@ def fluxBatch(
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         cpu_cores: [int] Number of CPU cores to use. If -1, all available cores will be used. 1 by default.
-        diurnal_correction: [bool] Apply diurnal correction to the flux. False by default.
-        diurnal_bandwidth: [float] Bandwidth of the notch filter for the diurnal correction in degrees. 
+        block_geometry: [bool] Apply per-block range and trailing losses and report reference flux.
+        diurnal_correction: [bool] Overlay a filtered curve on the plot. Measurements stay unfiltered.
+        diurnal_bandwidth: [float] Half-width of the plot notch in cycles per degree.
             0.05 by default.
 
     Returns:
@@ -1140,6 +1170,9 @@ def fluxBatch(
         if not os.path.exists(metadata_dir):
             mkdirP(metadata_dir)
 
+
+    if cpu_cores < 0:
+        cpu_cores = multiprocessing.cpu_count()
 
     # Go through all directories containing the flux data and prepare the time intervals
     print("Computing time intervals...")
@@ -1160,10 +1193,10 @@ def fluxBatch(
     print()
     print("Calculating fixed bins...")
 
-    # Compute 5 minute bins of equivalent solar longitude every year
+    # Block tables always use the deterministic grid, independent of older station products.
     sol_bins, bin_datetime_yearly = calculateFixedBins(
         [time_interval for data in file_data for time_interval in data[3]],
-        [data[1] for data in file_data],
+        [] if block_geometry else [data[1] for data in file_data],
         shower,
         atomic_bin_duration=atomic_bin_duration,
         metadata_dir=metadata_dir, cache_path=cache_path
@@ -1187,13 +1220,18 @@ def fluxBatch(
         ci, 
         compute_single, 
         metadata_dir, 
-        cpu_cores=cpu_cores, cache_path=cache_path
+        cpu_cores=cpu_cores, cache_path=cache_path, block_geometry=block_geometry, compact=True
         )
 
     # Combine station measurements on the common grid before applying the adaptive bin rules.
     num_meteors, time_area_product, means, diagnostic_weights = _aggregateFixedBins(
-        all_fixed_bin_information, max(0, len(sol_bins) - 1))
-    lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data = means
+        (row for _, row in single_fixed_bin_information), max(0, len(sol_bins) - 1),
+        grid=sol_bins, block_geometry=block_geometry)
+    lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data = means[:5]
+
+    # Keep the ten-field camera tally interface independent of the geometry model.
+    if block_geometry:
+        single_fixed_bin_information = [(station, row[:10]) for station, row in single_fixed_bin_information]
 
     (
         comb_sol,
@@ -1209,6 +1247,7 @@ def fluxBatch(
         comb_rad_dist,
         comb_ang_vel,
         comb_v_init,
+        *reference,
     ) = combineFixedBinsAndComputeFlux(
         sol_bins,
         num_meteors,
@@ -1219,6 +1258,7 @@ def fluxBatch(
         ang_vel_data,
         v_init_data,
         diagnostic_weights=diagnostic_weights,
+        reference_mag=means[5] if block_geometry else None,
         ci=ci,
         min_tap=min_tap,
         min_meteors=min_meteors,
@@ -1230,35 +1270,10 @@ def fluxBatch(
     comb_sol_bins = np.degrees(comb_sol_bins)
 
 
-    # Apply the diurnal correction to the flux
+    # Retain the original CSV column. The optional filter belongs only to the plot.
     comb_flux_nodiurnal = comb_flux.copy()
-    if diurnal_correction and (len(comb_sol) > 0):
-        
-        # Filter the nominal flux
-        comb_flux_new = stftNotchFilter(
-            comb_sol_tap_weighted, comb_flux, bandwidth=diurnal_bandwidth
-        )
 
-        # Filter the lower and upper confidence interval fluxes
-        comb_flux_lower_new = stftNotchFilter(
-            comb_sol_tap_weighted, comb_flux_lower, bandwidth=diurnal_bandwidth
-        )
-        comb_flux_upper_new = stftNotchFilter(
-            comb_sol_tap_weighted, comb_flux_upper, bandwidth=diurnal_bandwidth
-        )
-
-        # Scale the TAP for the difference in the flux after the diurnal correction
-        comb_flux_correction_factor = comb_flux_new/comb_flux
-        comb_ta_prod /= comb_flux_correction_factor
-
-        # Assign the new flux values
-        comb_flux = comb_flux_new
-        comb_flux_lower = comb_flux_lower_new
-        comb_flux_upper = comb_flux_upper_new
-
-
-
-    # Computed the weighted mean initial velocity
+    # Compute the weighted mean initial velocity
     summary_v_init = np.sum(
         comb_v_init[~np.isnan(comb_v_init)]*comb_ta_prod[~np.isnan(comb_v_init)]) \
             /np.sum(comb_ta_prod[~np.isnan(comb_v_init)]
@@ -1323,6 +1338,14 @@ def fluxBatch(
         # Supplementary information
         summary_v_init, summary_population_index, population_index_mean, single_fixed_bin_information,
         single_station_flux)
+
+    if block_geometry:
+        # Scale the rate and its count limits to the same reference for each combined interval.
+        flux_batch_results.comb_reference_mag = reference[0]
+        factor = population_index_mean**(reference[0] - 6.5)
+        flux_batch_results.comb_reference_flux = comb_flux*factor
+        flux_batch_results.comb_reference_lower = comb_flux_lower*factor
+        flux_batch_results.comb_reference_upper = comb_flux_upper*factor
 
     return flux_batch_results
 
@@ -1689,6 +1712,13 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
             capsize=3,
         )
 
+        # Display the harmonic filter separately. Its values are not Poisson measurements.
+        if fbr.diurnal_correction:
+            filtered = stftNotchFilter(fbr.comb_sol_tap_weighted, fbr.comb_flux,
+                bandwidth=fbr.diurnal_bandwidth)
+            ax[0].plot(fbr.comb_sol_tap_weighted%360, filtered, color='tab:blue',
+                label="Filtered +6.5 (display only)")
+
         # Plot the flux to the meteor LM
         lm_flux_plot = ax[0].errorbar(
             fbr.comb_sol_tap_weighted%360,
@@ -1735,22 +1765,22 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
 
         ### Plot the ZHR on another axis ###
 
-        # Create the right axis
-        zhr_ax = ax[0].twinx()
+        population_index = fbr.population_index_mean
+        if population_index > 1.3:
+            # Create the right axis
+            zhr_ax = ax[0].twinx()
 
-        population_index = np.mean(fbr.summary_population_index)
+            # Set the same range on the Y axis
+            y_min, y_max = ax[0].get_ylim()
+            zhr_min, zhr_max = calculateZHR([y_min, y_max], population_index)
+            zhr_ax.set_ylim(zhr_min, zhr_max)
 
-        # Set the same range on the Y axis
-        y_min, y_max = ax[0].get_ylim()
-        zhr_min, zhr_max = calculateZHR([y_min, y_max], population_index)
-        zhr_ax.set_ylim(zhr_min, zhr_max)
+            # Get the flux ticks and set them to the zhr axis
+            flux_ticks = ax[0].get_yticks()
+            zhr_ax.set_yscale('segmented',
+                points=roundToSignificantDigits(calculateZHR(flux_ticks, population_index), n=2))
 
-        # Get the flux ticks and set them to the zhr axis
-        flux_ticks = ax[0].get_yticks()
-        zhr_ax.set_yscale('segmented', 
-            points=roundToSignificantDigits(calculateZHR(flux_ticks, population_index), n=2))
-
-        zhr_ax.set_ylabel("ZHR at +6.5$^{\\mathrm{M}}$")
+            zhr_ax.set_ylabel("ZHR at +6.5$^{\\mathrm{M}}$")
 
         ### ###
 
@@ -2015,8 +2045,10 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("# Min TAP          = {:.2f} x 1000 km^2 h\n".format(fbr.min_tap))
             fout.write("# Min bin duration = {:.2f} h\n".format(fbr.min_bin_duration))
             fout.write("# Max bin duration = {:.2f} h\n".format(fbr.max_bin_duration))
-            fout.write("# Diurnal correction = {:s}\n".format(str(fbr.diurnal_correction)))
-            fout.write("# Diurnal bandwidth   = {:.2f} deg\n".format(fbr.diurnal_bandwidth))
+            fout.write("# Diurnal correction = False\n")
+            if hasattr(fbr, 'comb_reference_mag'):
+                fout.write("# Geometry = block-v1\n")
+            fout.write("# Diurnal bandwidth   = {:.2f} cycles/deg\n".format(fbr.diurnal_bandwidth))
             fout.write(
                 "# Sol bin start (deg), Mean Sol (deg), TAP-weighted Sol (deg), Flux@+6.5M no diurnal corr, Flux@+6.5M (met / 1000 km^2 h), Flux CI low, Flux CI high, Flux@+{:.2f}M (met / 1000 km^2 h), Flux CI low, Flux CI high, ZHR, ZHR CI low, ZHR CI high, Meteor Count, Time-area product (corrected to +6.5M) (1000 km^2 h), Meteor LM, Radiant elev (deg), Radiat dist (deg), Ang vel (deg/s)\n".format(fbr.lm_m_mean)
             )
@@ -2089,6 +2121,13 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("{:.8f}".format(fbr.comb_sol_bins[-1]) + ","*18 + "\n")
 
 
+        # A separate table keeps the historical batch columns and final edge intact.
+        if hasattr(fbr, 'comb_reference_mag'):
+            values = np.column_stack((fbr.comb_sol_tap_weighted, fbr.comb_reference_mag,
+                fbr.comb_reference_flux, fbr.comb_reference_lower, fbr.comb_reference_upper))
+            np.savetxt(os.path.join(dir_path, output_filename + "_reference.csv"), values, delimiter=",",
+                header="TAP-weighted Sol (deg),reference magnitude,flux (met / 1000 km^2 h),CI low,CI high")
+
         return data_out_path
 
 
@@ -2096,7 +2135,7 @@ def stftNotchFilter(
     sol_lon, flux, harmonics=[1, 2, 3], bandwidth=0.1, base_freq=365.25/360
     ):
     """
-    Apply STFT-based harmonic notch filtering to flux and confidence intervals.
+    Apply STFT-based harmonic notch filtering to the display curve.
 
     Arguments:
         sol_lon: [ndarray] 1D array of solar longitude in degrees.
@@ -2113,7 +2152,9 @@ def stftNotchFilter(
     """
 
     # If input is too small or has no variation, skip filtering
-    if len(sol_lon) < 2 or len(np.unique(sol_lon)) < 2:
+    sol_lon = np.array(sol_lon, dtype=float, copy=True)
+    if (len(sol_lon) < 2 or not np.all(np.isfinite(sol_lon)) or not np.all(np.isfinite(flux))
+            or len(np.unique(sol_lon)) < 2):
         return flux.copy()
 
     # Create uniform samples in solar longitude (keep in mind that sol is periodic and wraps around)
@@ -2334,6 +2375,9 @@ if __name__ == "__main__":
         help="Maximum time per bin in hours. If this is not satisfied, the bin will be discarded. Default = 12 h.",
     )
 
+    arg_parser.add_argument('--block-geometry', action='store_true',
+        help='Use per-block range and trailing corrections and save reference flux alongside the batch CSV.')
+
     arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
         help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
 
@@ -2459,7 +2503,7 @@ if __name__ == "__main__":
             min_tap=fb_bin_params.min_tap, min_bin_duration=fb_bin_params.min_bin_duration, 
             max_bin_duration=fb_bin_params.max_bin_duration, compute_single=fluxbatch_cml_args.single,
             metadata_dir=fluxbatch_cml_args.metadir, cpu_cores=fluxbatch_cml_args.cpucores,
-            cache_path=fluxbatch_cml_args.flux_cache)
+            cache_path=fluxbatch_cml_args.flux_cache, block_geometry=fluxbatch_cml_args.block_geometry)
 
 
     ### Print camera tally

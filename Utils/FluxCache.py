@@ -37,7 +37,7 @@ def _decode(text):
     """ Restore the public reader's tuple, including the solar, UTC and duration arrays. """
 
     rows = json.loads(text)
-    if len(rows) != 10 or not all(isinstance(r, list) for r in rows):
+    if len(rows) not in (10, 11) or not all(isinstance(r, list) for r in rows):
         raise ValueError("Invalid fixed-bin columns")
     size = len(rows[2])
     if len(rows[0]) != (size + 1 if size else 0) or len(rows[1]) != len(rows[0]) \
@@ -60,7 +60,7 @@ def loadCachedBins(cache_path, dir_path, file_name, reader):
         reader: [callable] Normal ECSV reader.
 
     Return:
-        [tuple] The same ten columns returned by the normal reader.
+        [tuple] The same columns returned by the normal reader.
     """
 
     path = os.path.abspath(os.path.join(dir_path, file_name))

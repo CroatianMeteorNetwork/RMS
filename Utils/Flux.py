@@ -95,6 +95,9 @@ class FluxConfig(object):
         # See: Molau & Barentsen (2013) - Meteoroid stream flux densities and the zenith exponent
         self.gamma = 1.5
 
+        # Opt in only when using a separate set of flux products.
+        self.block_geometry = False
+
         # Minimum distance of the end of the meteor to the radiant (deg)
         self.rad_dist_min = 15
 
@@ -167,6 +170,7 @@ class FluxMeasurements(object):
         self.time_bin_data = []
         self.stellar_lm_data = []
         self.meteor_lm_data = []
+        self.reference_mag_data = []
         self.flux_meteor_lm_data = []
         self.flux_6_5_lm_data = []
         self.flux_6_5_lm_ci_lower_data = []
@@ -175,7 +179,7 @@ class FluxMeasurements(object):
 
     def addEntry(self, sol_lon, times, meteors, rad_elev, rad_dist, ang_vel, v_init, total_corrections, \
         eff_col_area, eff_col_area_6_5_lm, time_bin, stellar_lm, meteor_lm, flux_meteor_lm, flux_6_5_lm, \
-        flux_6_5_lm_ci_lower, flux_6_5_lm_ci_upper):
+        flux_6_5_lm_ci_lower, flux_6_5_lm_ci_upper, reference_mag=np.nan):
         """ Add entry to the flux data. """
 
 
@@ -192,6 +196,7 @@ class FluxMeasurements(object):
         self.time_bin_data.append(time_bin)
         self.stellar_lm_data.append(stellar_lm)
         self.meteor_lm_data.append(meteor_lm)
+        self.reference_mag_data.append(reference_mag)
         self.flux_meteor_lm_data.append(flux_meteor_lm)
         self.flux_6_5_lm_data.append(flux_6_5_lm)
         self.flux_6_5_lm_ci_lower_data.append(flux_6_5_lm_ci_lower)
@@ -302,6 +307,16 @@ class FluxMeasurements(object):
         self.table['meteor_lm'] = meteor_lm_col
         formats['meteor_lm'] = "%.3f"
 
+        # The reference magnitude includes the index dependence of the entire collecting area.
+        #   Retain the field centre limit separately for diagnostics and the area conversion.
+        if self.table.meta.get('geometry') == 'block-v1':
+            self.table.meta['format_version'] = "1.001 (block-v1)"
+            self.table['reference_mag'] = astropy.units.Quantity(self.reference_mag_data,
+                unit=astropy.units.mag)
+            self.table['reference_mag'].info.description = "Magnitude of least local index dependence"
+            for name in ('meteor_lm', 'reference_mag', 'time_bin', 'eff_col_area', 'eff_col_area_6_5_lm'):
+                formats[name] = "%.16g"
+
         # Flux at meteor magnitude
         flux_meteor_lm_col = astropy.units.Quantity(self.flux_meteor_lm_data, \
             unit=1.0/((1000*astropy.units.km**2)*astropy.units.h))
@@ -380,6 +395,8 @@ def saveEmptyECSVTable(ecsv_file_path, shower_code, mass_index, flux_config, con
 
     # Save empty flux files
     flux_table = FluxMeasurements()
+    if flux_config.block_geometry:
+        flux_table.table.meta['geometry'] = 'block-v1'
     flux_table.initMetadata(shower_code, mass_index, calculatePopulationIndex(mass_index), \
         flux_config.gamma, 0, 0, 0, 0, 0, 0, confidence_interval)
 
@@ -417,7 +434,12 @@ def calculateZHR(flux_lm_6_5, population_index):
     if isinstance(flux_lm_6_5, list):
         flux_lm_6_5 = np.array(flux_lm_6_5)
 
-    # Compute ZHR (Rentdel & Koschak, 1990 paper 2 method)
+    # The visual conversion is undefined at and below the fractional power's singularity.
+    #   Keep the optical measurements available even when no ZHR can be reported.
+    if population_index <= 1.3:
+        return np.full_like(flux_lm_6_5, np.nan, dtype=float) if np.ndim(flux_lm_6_5) else np.nan
+
+    # Compute ZHR (Koschack & Rendtel, 1990 paper 2 method)
     zhr = flux_lm_6_5*37.2/((13.1*population_index - 16.5)*(population_index - 1.3)**0.748)
 
     return zhr
@@ -942,8 +964,11 @@ def _readForcedBinFluxData(dir_path, file_name):
     # time_list = data[:-1, 3]
     # meteor_lm_list = data[:-1, 4]
 
-    return sol_bins, dt_bins, meteor_list, area_list, time_list, meteor_lm_list, rad_elev_list, \
-        rad_dist_list, ang_vel_list, v_init_list
+    data = (sol_bins, dt_bins, meteor_list, area_list, time_list, meteor_lm_list, rad_elev_list,
+        rad_dist_list, ang_vel_list, v_init_list)
+    if flux_table.table.meta.get('geometry') == 'block-v1':
+        return data + (flux_table.table['reference_mag'].data.tolist(),)
+    return data
 
 
 
@@ -1826,22 +1851,29 @@ def getCollectingArea(dir_path, config, flux_config, platepar, mask, overwrite=F
         flux_config.ht_min, flux_config.ht_max, flux_config.dht, flux_config.elev_limit,
     )
 
-    # Check if the collection area file exists. If yes, load the data. If not, generate collection areas
-    if (col_areas_file_name in os.listdir(dir_path)) and (not overwrite):
+    # Existing area files can predate support for non-black mask values other than 255.
+    cached = not overwrite and os.path.isfile(os.path.join(dir_path, col_areas_file_name))
+    rebuild = not cached
+    if cached:
         col_areas_ht = loadRawCollectionAreas(dir_path, col_areas_file_name)
         log.info("Loaded collection areas from: {}".format(col_areas_file_name))
 
-    else:
+        # Verify all layers before treating the cache as suspect. Recompute from the same
+        #   mask and pointing, leaving both the archive and genuine zero coverage intact.
+        if not any(row[0] > 0 for layer in col_areas_ht.values() for row in layer.values()):
+            if mask is not None and mask.img is not None and np.any(mask.img > 0):
+                log.warning("Recomputing all-zero collecting areas in memory for %s", dir_path)
+                rebuild = True
 
+    if rebuild:
         # Compute the collecting areas segments per height
         col_areas_ht = collectingArea(platepar, mask=mask, side_points=flux_config.side_points, \
             ht_min=flux_config.ht_min, ht_max=flux_config.ht_max, dht=flux_config.dht, \
             elev_limit=flux_config.elev_limit)
 
-        # Save the collection areas to file
-        saveRawCollectionAreas(dir_path, col_areas_file_name, col_areas_ht)
-
-        log.info("Saved raw collection areas to: {}".format(col_areas_file_name))
+        if not cached:
+            saveRawCollectionAreas(dir_path, col_areas_file_name, col_areas_ht)
+            log.info("Saved raw collection areas to: {}".format(col_areas_file_name))
 
     ### ###
 
@@ -1963,6 +1995,52 @@ def poissonCountBounds(count, confidence):
     return lower, upper
 
 
+class _BinCalibration(object):
+    """ Match the measured widths and photometry to each bin without reparsing FF times per bin. """
+
+    def __init__(self, sensor, meteor, flux):
+        """ Use flux calibrations for empty bins, falling back to archived meteor photometry. """
+
+        self.widths = {key: row[0] for key, row in sensor.items() if np.isfinite(row[0]) and row[0] > 0}
+        self.photometry = self._zeroPoints(meteor)
+        self.nearby = self._zeroPoints(flux)
+        if not self.nearby:
+            log.warning("Missing flux photometry, using the nearest calibrated meteor FF")
+            self.nearby = self.photometry
+        self.width_times = None
+        self.mag_times = None
+
+    @staticmethod
+    def _zeroPoints(platepars):
+        """ Select finite photometric zero points from an optional calibration dictionary. """
+
+        return {key: pp.mag_lev for key, pp in (platepars or {}).items() if np.isfinite(pp.mag_lev)}
+
+    @staticmethod
+    def _times(samples):
+        """ Preserve file order to break ties in the same way as the original nearest-FF lookup. """
+
+        epochs = [datetime2JD(FFfile.filenameToDatetime(name)) for name in samples]
+        return np.asarray(epochs), np.asarray(list(samples.values()))
+
+    def measure(self, names, jd):
+        """ Average matching FFs, using the nearest observation for each unmatched quantity. """
+
+        widths = [self.widths[name] for name in names if name in self.widths]
+        magnitudes = [self.photometry[name] for name in names if name in self.photometry]
+        if not widths:
+            if self.width_times is None:
+                self.width_times = self._times(self.widths)
+            times, values = self.width_times
+            widths = [values[np.argmin(np.abs(times - jd))]]
+        if not magnitudes:
+            if self.mag_times is None:
+                self.mag_times = self._times(self.nearby)
+            times, values = self.mag_times
+            magnitudes = [values[np.argmin(np.abs(times - jd))]]
+        return np.mean(widths), np.mean(magnitudes)
+
+
 def _areaBlocks(col_areas_ht):
     """ Flatten the fixed camera geometry once, retaining the height index for each block. """
 
@@ -1975,7 +2053,8 @@ def _areaBlocks(col_areas_ht):
     return heights, layer, area, np.radians(azim), np.radians(elev), sensitivity, distance
 
 
-def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_mid, mass_index, flux_config):
+def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_mid, mass_index, flux_config,
+    centre_range=None, trail_scale=None):
     """ Compute the effective area and the legacy correction diagnostics for one time bin.
 
     Arguments:
@@ -1988,9 +2067,14 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
         mass_index: [float] Differential mass index.
         flux_config: [FluxConfig] Thresholds and zenith exponent.
 
+    Keyword arguments:
+        centre_range: [float] Centre range in metres for per-block geometry, None for legacy geometry.
+        trail_scale: [float] Trail widths per degree/second, from plate scale, FPS and stellar FWHM.
+
     Return:
         [tuple] Area in square metres, mean sensitivity, range, elevation and angular speed
-            corrections, and median total correction.
+            corrections, and median total correction. In block mode the final, additional value
+            is the reference magnitude relative to the stellar limiting magnitude.
     """
 
     # Only layers inside the height distribution enter the diagnostic averages.
@@ -2007,13 +2091,34 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
         np.degrees(ang_vel) < flux_config.ang_vel_min)
     weighted_area = weights[layer[active]]*np.where(excluded, 0.0, area[active])
 
-    # Keep the published corrections unchanged when evaluating all blocks together.
-    range_corr = (1e5/distance)**2
     elevation_corr = np.sin(np.radians(radiant_elev))**flux_config.gamma
-    speed_corr = ang_vel/ang_vel_mid
+    if centre_range is None:
+        # Preserve the existing convention for published products.
+        range_corr = (1e5/distance)**2
+        speed_corr = ang_vel/ang_vel_mid
+    else:
+        # The centre limiting magnitude already includes inverse square and trailing losses.
+        #   Replace those factors by the local ones. A sub-PSF trail gives no sensitivity gain.
+        range_corr = (centre_range/distance)**2
+        centre_trail = max(1., trail_scale*np.degrees(ang_vel_mid))
+        speed_corr = centre_trail/np.maximum(1., trail_scale*np.degrees(ang_vel))
+
     total = (sensitivity*range_corr*elevation_corr*speed_corr)**(mass_index - 1)
-    return (np.sum(weighted_area*total), np.mean(sensitivity), np.mean(range_corr),
+    contributions = weighted_area*total
+    result = (np.sum(contributions), np.mean(sensitivity), np.mean(range_corr),
         elevation_corr, np.mean(speed_corr), np.median(total))
+    if centre_range is None:
+        return result
+
+    # r = 10**((s - 1)/2.5). Differentiating log exposure with respect to log r gives
+    #   the exposure-weighted magnitude offset. Exclude zero throughput before taking logs.
+    offset = np.nan
+    if result[0] > 0:
+        valid = contributions > 0
+        absolute = sensitivity[valid]*range_corr[valid]*elevation_corr*speed_corr[valid]
+        absolute *= (1e5/centre_range)**2/centre_trail
+        offset = 2.5*np.dot(contributions[valid], np.log10(absolute))/result[0]
+    return result + (offset,)
 
 
 def computeFluxCorrectionsOnBins(
@@ -2092,11 +2197,15 @@ def computeFluxCorrectionsOnBins(
     for _, bin_ffs in bin_meteor_information:
         all_ff_files += bin_ffs
 
-    fwhm_mean = np.mean([sensor_data[ff_name][0] for ff_name in all_ff_files])
+    calibration = _BinCalibration(sensor_data, recalibrated_platepars, recalibrated_flux_platepars)
+    widths = [calibration.widths[name] for name in all_ff_files if name in calibration.widths]
+    fwhm_mean = np.mean(widths or list(calibration.widths.values()))
 
     # Init the flux measurement table (sensitivity and the raw collection area are set to None, they have to
     #   the computed below)
     flux_table = FluxMeasurements()
+    if flux_config.block_geometry:
+        flux_table.table.meta['geometry'] = 'block-v1'
     flux_table.initMetadata(shower.name, mass_index, population_index, flux_config.gamma, v_init/1000, 
         meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
 
@@ -2327,29 +2436,7 @@ def computeFluxCorrectionsOnBins(
 
             ### Compute the limiting magnitude ###
 
-            # Compute the mean star FWHM in the given bin
-            if bin_ffs:
-                fwhm_bin_mean = np.mean([sensor_data[ff_name][0] for ff_name in bin_ffs])
-                mag_lev_bin = np.mean(
-                    [
-                        recalibrated_platepars[ff_name].mag_lev
-                        for ff_name in bin_ffs
-                        if ff_name in recalibrated_platepars
-                    ]
-                )
-            else:
-                fwhm_bin_mean = min(
-                    sensor_data.items(),
-                    key=lambda x: np.abs(datetime2JD(FFfile.filenameToDatetime(x[0])) - jd_mean),
-                )[1][0]
-                # Compute the mean photometric zero point in the given bin
-                mag_lev_bin = min(
-                    recalibrated_flux_platepars.items(),
-                    key=lambda x: np.abs(datetime2JD(FFfile.filenameToDatetime(x[0])) - jd_mean),
-                )[1].mag_lev
-
-
-
+            fwhm_bin_mean, mag_lev_bin = calibration.measure(bin_ffs, jd_mean)
 
             # Use empirical LM calculation
             lm_s = stellarLMModel(mag_lev_bin)
@@ -2389,9 +2476,14 @@ def computeFluxCorrectionsOnBins(
 
 
             # Sum the contributions of all active heights and field positions.
+            geometry = {}
+            if flux_config.block_geometry:
+                geometry = dict(centre_range=r_mid, trail_scale=platepar.F_scale/(config.fps*fwhm_bin_mean))
+            area_result = _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init,
+                ang_vel_mid, mass_index, flux_config, **geometry)
             (collection_area, sensitivity_corr_avg, range_corr_avg, radiant_elev_corr_avg,
-                ang_vel_corr_avg, total_corr_avg) = _effectiveArea(blocks, weights, radiant_azim,
-                    radiant_elev, v_init, ang_vel_mid, mass_index, flux_config)
+                ang_vel_corr_avg, total_corr_avg) = area_result[:6]
+            reference_mag = lm_s + area_result[6] if geometry else np.nan
 
             if verbose:
                 log.info("Effective collection area: {:.2f} km^2".format(collection_area/1e6))
@@ -2399,13 +2491,15 @@ def computeFluxCorrectionsOnBins(
             # Compute the nominal flux at the bin LM (meteors/1000km^2/h)
             collection_area_lm_6_5 = collection_area/population_index**(6.5 - lm_m)
 
-            flux = 1e9*len(bin_meteor_list)/collection_area/bin_hours
-            flux_lm_6_5 = 1e9*len(bin_meteor_list)/collection_area_lm_6_5/bin_hours
-
-            # Compute confidence interval of the flux
-            num_ci_lower, num_ci_upper = poissonCountBounds(len(bin_meteor_list), confidence_interval)
-            flux_lm_6_5_ci_lower = 1e9*num_ci_lower/collection_area_lm_6_5/bin_hours
-            flux_lm_6_5_ci_upper = 1e9*num_ci_upper/collection_area_lm_6_5/bin_hours
+            # A fully masked field has no measurable flux, including when the count is zero.
+            if collection_area_lm_6_5 > 0 and bin_hours > 0:
+                flux = 1e9*len(bin_meteor_list)/collection_area/bin_hours
+                flux_lm_6_5 = 1e9*len(bin_meteor_list)/collection_area_lm_6_5/bin_hours
+                num_ci_lower, num_ci_upper = poissonCountBounds(len(bin_meteor_list), confidence_interval)
+                flux_lm_6_5_ci_lower = 1e9*num_ci_lower/collection_area_lm_6_5/bin_hours
+                flux_lm_6_5_ci_upper = 1e9*num_ci_upper/collection_area_lm_6_5/bin_hours
+            else:
+                flux = flux_lm_6_5 = flux_lm_6_5_ci_lower = flux_lm_6_5_ci_upper = np.nan
 
             mag_bin_median = (
                 np.median([np.min(meteor.mag_array) for meteor in bin_meteor_list])
@@ -2473,7 +2567,7 @@ def computeFluxCorrectionsOnBins(
             flux_table.addEntry(sol_entry, dt_entry, len(bin_meteor_list), radiant_elev, \
                 np.degrees(rad_dist_mid), np.degrees(ang_vel_mid), v_init/1000, total_corr_avg, \
                 collection_area/1e6, collection_area_6_5_lm/1e6, bin_hours, lm_s, lm_m, flux, flux_lm_6_5, 
-                flux_lm_6_5_ci_lower, flux_lm_6_5_ci_upper)
+                flux_lm_6_5_ci_lower, flux_lm_6_5_ci_upper, reference_mag)
 
 
         elif verbose:
@@ -2547,10 +2641,27 @@ def _durationBinIndices(meteor_date, start, step, sub_bins):
     return range(max(0, latest - sub_bins + 1), latest + 1)
 
 
+def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced_bins):
+    """ Separate block products even when the legacy filename rounds different indices together. """
+
+    # The batch grid is anchored at zero solar longitude. Record its phase and spacing for
+    #   callers with other grids. Round sub-microarcsecond noise from subtraction far from zero.
+    spacing = phase = 0.
+    if forced_bins and len(forced_bins[1]) >= 2:
+        edges = forced_bins[1]
+        spacing = round(float(edges[1] - edges[0]), 14)
+        if spacing <= 0:
+            raise ValueError("Expected increasing solar longitude edges")
+        phase = round(float(edges[0]/spacing)%1, 5)%1
+    return "block-v1_s={}_h={}_sd={}_w={}_step={}_phase={}".format(
+        float(mass_index), ref_height, ht_std_percent, default_fwhm, spacing, phase)
+
+
 def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_end, mass_index, \
     binduration=None, binmeteors=None, timebin_intdt=0.25, ref_height=None, ht_std_percent=5.0, mask=None, \
     show_plots=True, show_mags=False, save_plots=False, confidence_interval=0.95, default_fwhm=None, \
-    forced_bins=None, compute_single=True, metadata_dir=None, verbose=False, cache_path=None):
+    forced_bins=None, compute_single=True, metadata_dir=None, verbose=False, cache_path=None,
+    block_geometry=False):
     """Compute flux using measurements in the given FTPdetectinfo file.
 
     Arguments:
@@ -2593,6 +2704,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         verbose: [bool] Print additional debug information. False by default.
+        block_geometry: [bool] Use local range and trailing losses. Append a reference magnitude
+            vector to the fixed bin information and isolate the output tables in block-v1.
 
     Return:
         [tuple] sol_data, flux_lm_6_5_data, flux_lm_6_5_ci_lower_data, flux_lm_6_5_ci_upper_data, bin_information
@@ -2621,6 +2734,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
     # Init the flux configuration
     flux_config = FluxConfig()
+    flux_config.block_geometry = block_geometry
 
     # If the default FWHM is not given, use the value from the config file
     if default_fwhm is None:
@@ -2654,6 +2768,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         log.info("Using a manually specified reference height: {:.2f} km".format(ref_height))
 
 
+    # Keep existing ECSV and SQLite products isolated from the opt-in response.
+    if block_geometry:
+        metadata_dir = os.path.join(metadata_dir, _blockDirectory(mass_index, ref_height,
+            ht_std_percent, default_fwhm, forced_bins))
+        mkdirP(metadata_dir)
+
     ### Generate 5 minute bins ###
     loaded_forced_bins = False
     if forced_bins:
@@ -2679,13 +2799,17 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         if os.path.exists(os.path.join(metadata_dir, forced_bins_ecsv_file_name)):
 
             # Load previously computed collection areas and flux metadata
+            saved = loadForcedBinFluxData(metadata_dir, forced_bins_ecsv_file_name, cache_path)
+            if len(saved) != 10 + int(block_geometry):
+                raise ValueError("Incompatible flux geometry in " + forced_bins_ecsv_file_name)
+            forced_reference = saved[10:]
             (
-                sol_bins, dt_bins, 
+                sol_bins, dt_bins,
                 forced_bins_meteor_num, forced_bins_area, forced_bins_time,
                 forced_bins_lm_m, 
                 forced_radiant_elev, forced_radiant_dist,
                 forced_ang_vel, forced_v_init
-                ) = loadForcedBinFluxData(metadata_dir, forced_bins_ecsv_file_name, cache_path)
+                ) = saved[:10]
 
             log.info("    ... loaded!")
 
@@ -2782,6 +2906,10 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             log.info("Recalibrating...")
             recalibrated_platepars = applyRecalibrate(ftpdetectinfo_path, config)
 
+        if not _BinCalibration._zeroPoints(recalibrated_platepars):
+            log.warning("No calibrated meteor photometry available in %s", dir_path)
+            return None
+
         # Compute nightly mean of the photometric zero point
         mag_lev_nightly_mean = np.mean(
             [recalibrated_platepars[ff_name].mag_lev for ff_name in recalibrated_platepars]
@@ -2803,8 +2931,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         sensor_data = getSensorCharacterization(dir_path, config, flux_config, meteor_data, \
             default_fwhm=default_fwhm)
 
-        if sensor_data is None:
-            log.warning("No sensor characterization could be loaded!")
+        if not sensor_data or not any(np.isfinite(row[0]) and row[0] > 0 for row in sensor_data.values()):
+            log.warning("No valid stellar widths available in %s", dir_path)
             return None
 
         # # Compute the nightly mean FWHM
@@ -3233,6 +3361,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
             # Save the fixed bin as an ECSV table
             forced_flux_table.saveECSV(os.path.join(metadata_dir, forced_bins_ecsv_file_name))
+            forced_reference = (forced_flux_table.reference_mag_data,) if block_geometry else ()
 
             # Strip NaN values from the flux table to make it smaller
             forced_flux_table.stripNans()
@@ -3480,19 +3609,20 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
         ### Plot the ZHR on another axis ###
 
-        # Create the right axis
-        zhr_ax = ax_flux.twinx()
+        if population_index > 1.3:
+            # Create the right axis
+            zhr_ax = ax_flux.twinx()
 
-        # Set the same range on the Y axis
-        y_min, y_max = ax_flux.get_ylim()
-        zhr_min, zhr_max = calculateZHR([y_min, y_max], population_index)
-        zhr_ax.set_ylim(zhr_min, zhr_max)
+            # Set the same range on the Y axis
+            y_min, y_max = ax_flux.get_ylim()
+            zhr_min, zhr_max = calculateZHR([y_min, y_max], population_index)
+            zhr_ax.set_ylim(zhr_min, zhr_max)
 
-        # Get the flux ticks and set them to the zhr axis
-        flux_ticks = ax_flux.get_yticks()
-        zhr_ax.set_yscale('segmented', points=calculateZHR(flux_ticks, population_index))
+            # Get the flux ticks and set them to the zhr axis
+            flux_ticks = ax_flux.get_yticks()
+            zhr_ax.set_yscale('segmented', points=calculateZHR(flux_ticks, population_index))
 
-        zhr_ax.set_ylabel("ZHR")
+            zhr_ax.set_ylabel("ZHR")
 
         ### ###
 
@@ -3533,7 +3663,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             meteor_num_data,
             population_index,
             (sol_bins, dt_bins, forced_bins_meteor_num, forced_bins_area, forced_bins_time, \
-                forced_bins_lm_m, forced_radiant_elev, forced_radiant_dist, forced_ang_vel, forced_v_init),
+                forced_bins_lm_m, forced_radiant_elev, forced_radiant_dist, forced_ang_vel, forced_v_init)
+                + forced_reference,
         )
     return (
         sol_data,
