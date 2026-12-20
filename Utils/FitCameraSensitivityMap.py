@@ -234,8 +234,9 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
         # corresponds to, for the flux noise term (RMS.MeteorNoise)
         star_gate_lin_ref=([float("{:.5g}".format(v)) for v in np.median(np.array(gates_lin), axis=0)]
                            if len(gates_lin) >= MIN_GATE_FRAMES else None),
-        # ... taken at the nominal gate factor, not the station's (see RMS.MeteorNoise)
-        star_gate_ref_factor=(NOMINAL_GATE_FACTOR if len(gates_lin) >= MIN_GATE_FRAMES else None),
+        # ... taken at the nominal gate factor, not the station's (see RMS.MeteorNoise). Written even
+        # without a gate: it marks a map fitted by code that measures one (no refit to get it)
+        star_gate_ref_factor=NOMINAL_GATE_FACTOR,
         pointing=([round(float(pp_last.az_centre), 2), round(float(pp_last.alt_centre), 2)]
                   if pp_last is not None else None),
         fit_date=time.strftime("%Y-%m-%d", time.gmtime()),
