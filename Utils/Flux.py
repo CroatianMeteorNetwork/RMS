@@ -1902,7 +1902,12 @@ def getSensorCharacterization(dir_path, config, flux_config, meteor_data, defaul
 
             # If file FWHM is -1 and the default FWHM is not, override it
             for key in sensor_data:
-                fwhm = sensor_data[key][0]
+                try:
+                    fwhm = float(sensor_data[key][0])
+                except (ValueError, TypeError):
+                    fwhm = -1
+                    print("Error converting FWHM for key: {} were value is {}".format(key, sensor_data[key][0]))
+                    
                 if (fwhm < 0) and (default_fwhm is not None) and (default_fwhm > 0):
                     sensor_data[key][0] = default_fwhm
 
