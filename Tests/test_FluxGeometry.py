@@ -17,6 +17,7 @@ def test_block_response():
         np.zeros(2), np.array([1., 0.8]), np.array([1e5, 2e5]))
     cfg = Flux.FluxConfig()
     scale = 1.6/np.degrees(0.4)
+    # Vary the index and field centre while holding the two physical blocks fixed.
     for s in (1.5, 1.75, 2.):
         r = Flux.calculatePopulationIndex(s)
         assert r == pytest.approx(10**((s - 1)/2.5))
@@ -72,6 +73,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
         rows.append(('XX0001', (grid, [], np.arange(4), weight*1e9*values, values,
             4*values, 45*values, 90*values, 20*values, 6e4*values, mag*values)))
 
+    # Isolate the combination step with two cameras of unequal exposure.
     monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
@@ -80,6 +82,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     outputs = [FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0,
         min_tap=1, min_bin_duration=0., diurnal_correction=enabled, block_geometry=True,
         metadata_dir=str(tmp_path)) for enabled in (False, True)]
+    # The plot option must leave rates and confidence intervals unchanged.
     raw, filtered = outputs
     for key in ('comb_flux', 'comb_ta_prod', 'comb_flux_lower', 'comb_flux_upper', 'comb_zhr'):
         np.testing.assert_array_equal(getattr(filtered, key), getattr(raw, key))
@@ -88,6 +91,8 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     np.testing.assert_allclose(filtered.comb_reference_mag, 2.5)
     np.testing.assert_allclose(filtered.comb_reference_flux, raw.comb_flux/16.)
     assert filtered.comb_flux_upper[0] > 0
+
+    # Check the extra file produced by the per-block model.
     FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'test')
     table = np.loadtxt(str(tmp_path/'test_reference.csv'), delimiter=',', comments='#')
     np.testing.assert_allclose(table[:, 1], 2.5)
@@ -135,6 +140,8 @@ def test_reference_round_trip(tmp_path):
     table.addEntry(140., start, 0, 60., 80., 30., 60., 0.8, 0.12345678, 0.05, 0.08123456789,
         5., 3.12345678, 0., 0., 0., 10., 2.012345678)
     table.saveECSV(str(tmp_path/'test.ecsv'))
+
+    # Compare direct ECSV, first database fill and warm cache reads.
     for path in [None, str(tmp_path/'bins.sqlite'), str(tmp_path/'bins.sqlite')]:
         row = Flux.loadForcedBinFluxData(str(tmp_path), 'test.ecsv', path)
         np.testing.assert_allclose([row[i][0] for i in [3, 4, 5, 10]],
@@ -169,3 +176,26 @@ def test_zero_area_archive(tmp_path, monkeypatch, cached, unmasked, expected):
     assert total == expected
     assert areas[100000.][0, 0][0] == expected
     assert path.read_bytes() == archive
+
+
+def test_verbose_masked_bin(monkeypatch):
+    """ A fully masked bin still has count limits for logging and no measurable flux. """
+
+    import datetime
+
+    # Keep the radiant well away from the centre so only the mask removes the exposure.
+    monkeypatch.setattr(Flux, 'raDec2AltAz', lambda *args: (0., 45.))
+    shower = SimpleNamespace(name='PER', computeApparentRadiant=lambda *args, **kwargs: (0., 0., 59000.))
+    platepar = SimpleNamespace(lat=45., lon=15., F_scale=20.)
+    layers = {100000: {0: [0., 90., 45., 1., 100000.]}}
+    start = datetime.datetime(2021, 8, 13)
+    intervals = [(start, start + datetime.timedelta(minutes=5))]
+    stars = {'frame': [2.]}
+    calibration = {'frame': SimpleNamespace(mag_lev=10.)}
+
+    # Exercise the first bin so stale bounds from a preceding measurement cannot hide the error.
+    result = Flux.computeFluxCorrectionsOnBins([([], ['frame'])], intervals, 1.75, 2., shower, 5.,
+        Flux.FluxConfig(), SimpleNamespace(fps=25.), layers, 59000., 90., 45., 100000., calibration,
+        calibration, platepar, 0., stars, ref_height=100., verbose=True, fixed_bins=True)
+    assert result[7] == [0.]
+    assert np.isnan(result[2:5]).all()

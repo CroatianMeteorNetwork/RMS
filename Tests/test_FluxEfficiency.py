@@ -15,7 +15,14 @@ def test_magnitude_integral(r, slope):
     """ Compare with direct integration over the bright and faint tails. """
 
     def density(mag):
-        """ Expected detections per magnitude for unit reference flux. """
+        """ Expected detections per magnitude for unit reference flux.
+
+        Arguments:
+            mag: [float] Absolute peak magnitude.
+
+        Return:
+            [float] Detected fraction per magnitude relative to the flux at +6.5.
+        """
 
         return np.log(r)*r**(mag - 6.5)*expit(slope*(4.2 - mag))
 
@@ -53,7 +60,14 @@ def test_local_speed_and_throughput():
         np.array([1e5, 2e5, 0, 1e5]))
 
     def calibration(speed):
-        """ Verify the angular speed at each block and supply a sharp reference curve. """
+        """ Verify the angular speed at each block and supply a sharp reference curve.
+
+        Arguments:
+            speed: [ndarray] Angular speeds in degrees per second.
+
+        Return:
+            [tuple] Recovery midpoints and common slope per magnitude.
+        """
 
         np.testing.assert_allclose(speed, np.degrees([0.2, 0.1]))
         return np.array([6.5, 5.5]), 1e8

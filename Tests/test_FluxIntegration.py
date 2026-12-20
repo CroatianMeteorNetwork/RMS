@@ -18,6 +18,7 @@ def test_sensor_cache_numbers_and_missing_values(tmp_path, legacy):
     if not legacy:
         data["fwhm_definition"] = "2.355*sqrt((sigma_x^2 + sigma_y^2)/2)"
 
+    # Exercise the on-disk reader with a mixture of valid and missing widths.
     path = tmp_path/"flux_sensor_characterization.json"
     path.write_text(json.dumps(data))
     values = Flux.getSensorCharacterization(str(tmp_path), None, None, None, default_fwhm=2.1)
@@ -127,7 +128,8 @@ def test_sensor_metadata_is_not_a_frame(tmp_path):
     """ Empty meteor bins select the nearest FF, so every key must be a frame name. """
 
     name = "FF_US002W_20240812_020445_605_0000000.fits"
-    data = {name: [2.4], "fwhm_definition": "2.355*sqrt((sigma_x^2 + sigma_y^2)/2)"}
+    data = {name: [2.4], "empty": [], "info": {"units": "px"},
+            "fwhm_definition": "2.355*sqrt((sigma_x^2 + sigma_y^2)/2)"}
     (tmp_path/"flux_sensor_characterization.json").write_text(json.dumps(data))
     sensor = Flux.getSensorCharacterization(str(tmp_path), None, None, None, default_fwhm=2.1)
     assert list(sensor) == [name]
@@ -144,6 +146,7 @@ def test_vector_area_preserves_scalar_corrections():
     weights = np.array([0.4, 0.6, 0.])
     expected = 0.
     corrections = []
+    # Sum the scalar contributions independently of the vector implementation.
     for weight, blocks in zip(weights, layers.values()):
         if not weight:
             continue
@@ -225,6 +228,7 @@ def test_duration_bin_membership(sub_bins):
     end = start + 5*step + datetime.timedelta(minutes=10)
     windows = [(start + i*step, min(end, start + (i + sub_bins)*step)) for i in range(6)]
     tick = datetime.timedelta(microseconds=1)
+    # Sample both sides of each boundary at the resolution of a datetime.
     for edge, _ in windows:
         for time in (edge - tick, edge, edge + tick, end - tick):
             expected = [i for i, (a, b) in enumerate(windows) if a <= time < b]
@@ -259,8 +263,10 @@ def test_batch_csv_longitudes_and_final_edge(tmp_path):
         min_tap=15., min_bin_duration=2., max_bin_duration=24., diurnal_correction=False,
         diurnal_bandwidth=0.1, comb_sol_bins=[264.00632961, 264.44439510], comb_sol=[264.22536235],
         comb_sol_tap_weighted=[264.30741292], comb_num_meteors=[10], comb_ta_prod=[356.764e9])
+    # Supply the remaining columns in the historical order.
     for field in ('flux_nodiurnal', 'flux', 'flux_lower', 'flux_upper', 'flux_lm_m', 'flux_lm_m_lower',
-                  'flux_lm_m_upper', 'zhr', 'zhr_lower', 'zhr_upper', 'lm_m', 'rad_elev', 'rad_dist', 'ang_vel'):
+                  'flux_lm_m_upper', 'zhr', 'zhr_lower', 'zhr_upper', 'lm_m', 'rad_elev', 'rad_dist',
+                  'ang_vel'):
         setattr(data, 'comb_' + field, [1.])
     path = saveBatchFluxCSV(data, str(tmp_path), 'flux')
     with open(path) as stream:

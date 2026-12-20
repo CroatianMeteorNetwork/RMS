@@ -19,23 +19,47 @@ _TABLE = """CREATE TABLE IF NOT EXISTS flux_fixed_v1 (
 
 
 def _stamp(path):
-    """ Identify the file revision, including replacements with preserved modification times. """
+    """ Identify the file revision, including replacements with preserved modification times.
 
+    Arguments:
+        path: [str] Source ECSV path.
+
+    Return:
+        [str] File identity, size and timestamps encoded as JSON.
+    """
+
+    # File identity catches replacements that preserve size and modification time.
     st = os.stat(path)
     return json.dumps([st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
 
 
 def _encode(data):
-    """ Store numeric vectors and UTC datetimes without pickling Python objects. """
+    """ Store numeric vectors and UTC datetimes without pickling Python objects.
 
+    Arguments:
+        data: [tuple] Fixed-bin columns from the ECSV reader.
+
+    Return:
+        [str] JSON record with ISO timestamps.
+    """
+
+    # Keep the UTC edges independent of the local time zone.
     rows = [np.asarray(values).tolist() for values in data]
     rows[1] = [t.isoformat() for t in data[1]]
     return json.dumps(rows, separators=(',', ':'))
 
 
 def _decode(text):
-    """ Restore the public reader's tuple, including the solar, UTC and duration arrays. """
+    """ Restore the public reader's tuple, including the solar, UTC and duration arrays.
 
+    Arguments:
+        text: [str] Cached JSON record.
+
+    Return:
+        [tuple] Fixed-bin columns with UTC edges restored as datetime objects.
+    """
+
+    # Both edge arrays have one more entry than the data columns for a nonempty table.
     rows = json.loads(text)
     if len(rows) not in (10, 11) or not all(isinstance(r, list) for r in rows):
         raise ValueError("Invalid fixed-bin columns")
@@ -44,6 +68,7 @@ def _decode(text):
             or any(len(r) != size for r in rows[2:]):
         raise ValueError("Invalid fixed-bin lengths")
 
+    # Restore the column types exposed by the direct reader.
     rows[0] = np.asarray(rows[0], dtype=float)
     rows[1] = np.array([datetime.datetime.fromisoformat(t) for t in rows[1]], dtype=object)
     rows[4] = np.asarray(rows[4], dtype=float)
@@ -77,9 +102,9 @@ def loadCachedBins(cache_path, dir_path, file_name, reader):
                 try:
                     return _decode(row[0])
                 except (TypeError, ValueError, OverflowError):
-                    log.warning("Rebuilding unreadable flux cache entry for %s", path)
+                    log.warning("Rebuilding unreadable flux cache entry for {}".format(path))
     except sqlite3.Error as exc:
-        log.warning("Cannot read flux cache %s (%s), using ECSV", cache_path, exc)
+        log.warning("Cannot read flux cache {} ({}), using ECSV".format(cache_path, exc))
         return reader(dir_path, file_name)
 
     # Never cache a partial read from a changing file. Source errors must reach the caller.
@@ -91,6 +116,6 @@ def loadCachedBins(cache_path, dir_path, file_name, reader):
                 with db:
                     db.execute("INSERT OR REPLACE INTO flux_fixed_v1 VALUES (?,?,?)", (path, stamp, payload))
     except (sqlite3.Error, OSError, TypeError, ValueError, AttributeError) as exc:
-        log.warning("Cannot cache flux table %s (%s)", path, exc)
+        log.warning("Cannot cache flux table {} ({})".format(path, exc))
 
     return data

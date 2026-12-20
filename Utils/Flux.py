@@ -180,7 +180,30 @@ class FluxMeasurements(object):
     def addEntry(self, sol_lon, times, meteors, rad_elev, rad_dist, ang_vel, v_init, total_corrections, \
         eff_col_area, eff_col_area_6_5_lm, time_bin, stellar_lm, meteor_lm, flux_meteor_lm, flux_6_5_lm, \
         flux_6_5_lm_ci_lower, flux_6_5_lm_ci_upper, reference_mag=np.nan):
-        """ Add entry to the flux data. """
+        """ Append one observation, keeping the field-centre limit and reference magnitude separate.
+
+        Arguments:
+            sol_lon: [float] Solar longitude in degrees.
+            times: [datetime] UTC time of the observation.
+            meteors: [int] Number of detections.
+            rad_elev: [float] Radiant elevation in degrees.
+            rad_dist: [float] Radiant distance from the field centre in degrees.
+            ang_vel: [float] Angular speed in degrees per second.
+            v_init: [float] Initial speed in km/s.
+            total_corrections: [float] Median block correction.
+            eff_col_area: [float] Effective collecting area in square kilometres.
+            eff_col_area_6_5_lm: [float] Area at magnitude +6.5 in square kilometres.
+            time_bin: [float] Duration in hours.
+            stellar_lm: [float] Stellar limiting magnitude.
+            meteor_lm: [float] Meteor limiting magnitude at the field centre.
+            flux_meteor_lm: [float] Rate per 1000 square kilometre hours at the meteor limit.
+            flux_6_5_lm: [float] Rate per 1000 square kilometre hours at +6.5.
+            flux_6_5_lm_ci_lower: [float] Lower confidence limit on the rate at +6.5.
+            flux_6_5_lm_ci_upper: [float] Upper confidence limit on the rate at +6.5.
+
+        Keyword arguments:
+            reference_mag: [float] Exposure-weighted reference magnitude for per-block geometry.
+        """
 
 
         self.sol_lon_data.append(sol_lon)
@@ -899,7 +922,18 @@ def loadFluxData(dir_path, file_name):
 
 
 def loadForcedBinFluxData(dir_path, file_name, cache_path=None):
-    """ Load fixed bins from ECSV, optionally caching decoded values in a local SQLite database. """
+    """ Load fixed bins from ECSV, optionally caching decoded values in a local SQLite database.
+
+    Arguments:
+        dir_path: [str] Station metadata directory.
+        file_name: [str] Fixed-bin ECSV filename.
+
+    Keyword arguments:
+        cache_path: [str] Optional SQLite cache filename.
+
+    Return:
+        [tuple] The fixed-bin columns from _readForcedBinFluxData.
+    """
 
     if cache_path is None:
         return _readForcedBinFluxData(dir_path, file_name)
@@ -909,15 +943,15 @@ def loadForcedBinFluxData(dir_path, file_name, cache_path=None):
 
 
 def _readForcedBinFluxData(dir_path, file_name):
-    """Load solar longitude, number of meteors, collecting area and time values for fixed bins
+    """ Load the fixed-bin columns and restore the closing edges from ECSV metadata.
+
+    Arguments:
+        dir_path: [str] Station metadata directory.
+        file_name: [str] Fixed-bin ECSV filename.
 
     Return:
-        [tuple] sol, meteor_list, area_list, time_list, meteor_lm_list
-            - sol: [ndarray] Array of solar longitude bin edges (length is one more than other arrays)
-            - meteor_list: [ndarray] Number of meteors in bin
-            - area_list: [ndarray] Effective collecting area corresponding to bin
-            - time_list: [ndarray] Duration of bin (in hours)
-            - meteor_lm_list: [ndarray] Meteor limiting magnitude corresponding to bin
+        [tuple] Solar and UTC edges, counts, area in square metres, duration in hours, meteor limit,
+            radiant elevation and distance, angular and initial speeds and optional reference magnitude.
     """
 
     # Load previously computed collection areas and flux metadata
@@ -1862,7 +1896,7 @@ def getCollectingArea(dir_path, config, flux_config, platepar, mask, overwrite=F
         #   mask and pointing, leaving both the archive and genuine zero coverage intact.
         if not any(row[0] > 0 for layer in col_areas_ht.values() for row in layer.values()):
             if mask is not None and mask.img is not None and np.any(mask.img > 0):
-                log.warning("Recomputing all-zero collecting areas in memory for %s", dir_path)
+                log.warning("Recomputing all-zero collecting areas in memory for {}".format(dir_path))
                 rebuild = True
 
     if rebuild:
@@ -1918,7 +1952,11 @@ def getSensorCharacterization(dir_path, config, flux_config, meteor_data, defaul
 
             # Some archives store strings or missing widths. Convert only measured widths, since
             #   the fallback is already expressed in the current definition.
-            for key in sensor_data:
+            # Discard unknown metadata and empty rows before looking up the nearest FF.
+            for key in list(sensor_data):
+                if not isinstance(sensor_data[key], list) or not sensor_data[key]:
+                    del sensor_data[key]
+                    continue
                 try:
                     fwhm = float(sensor_data[key][0])
                 except (ValueError, TypeError):
@@ -1977,7 +2015,14 @@ def stellarLMModel(p0):
 
 
 def _referenceHeight(height):
-    """ Map the batch model sentinel to None and validate an explicit layer height in km. """
+    """ Map the batch model sentinel to None and validate an explicit layer height in km.
+
+    Arguments:
+        height: [float] Height in km, or -1 or None for the velocity model.
+
+    Return:
+        [float] Height in km or None.
+    """
 
     if height is None or height == -1:
         return None
@@ -1987,8 +2032,17 @@ def _referenceHeight(height):
 
 
 def poissonCountBounds(count, confidence):
-    """ Return equal-tailed Poisson bounds for a count, including the zero-count case. """
+    """ Return equal-tailed Poisson bounds for a count, including the zero-count case.
 
+    Arguments:
+        count: [int] Observed number of meteors.
+        confidence: [float] Central probability between zero and one.
+
+    Return:
+        [tuple] Lower and upper limits on the expected count.
+    """
+
+    # Invert the two Poisson tails using the corresponding chi-square quantiles.
     tail = (1 - confidence)/2
     lower = scipy.stats.chi2.ppf(tail, 2*count)/2 if count else 0.0
     upper = scipy.stats.chi2.ppf(1 - tail, 2*(count + 1))/2
@@ -1999,7 +2053,13 @@ class _BinCalibration(object):
     """ Match the measured widths and photometry to each bin without reparsing FF times per bin. """
 
     def __init__(self, sensor, meteor, flux):
-        """ Use flux calibrations for empty bins, falling back to archived meteor photometry. """
+        """ Use flux calibrations for empty bins, falling back to archived meteor photometry.
+
+        Arguments:
+            sensor: [dict] Star widths in pixels indexed by FF filename.
+            meteor: [dict] Meteor platepars indexed by FF filename.
+            flux: [dict] Optional clear-interval platepars indexed by FF filename.
+        """
 
         self.widths = {key: row[0] for key, row in sensor.items() if np.isfinite(row[0]) and row[0] > 0}
         self.photometry = self._zeroPoints(meteor)
@@ -2012,22 +2072,45 @@ class _BinCalibration(object):
 
     @staticmethod
     def _zeroPoints(platepars):
-        """ Select finite photometric zero points from an optional calibration dictionary. """
+        """ Select finite photometric zero points from an optional calibration dictionary.
+
+        Arguments:
+            platepars: [dict] Platepars indexed by FF filename, or None.
+
+        Return:
+            [dict] Finite photometric zero points indexed by FF filename.
+        """
 
         return {key: pp.mag_lev for key, pp in (platepars or {}).items() if np.isfinite(pp.mag_lev)}
 
     @staticmethod
     def _times(samples):
-        """ Preserve file order to break ties in the same way as the original nearest-FF lookup. """
+        """ Preserve file order to break ties in the same way as the original nearest-FF lookup.
+
+        Arguments:
+            samples: [dict] Measurements indexed by FF filename.
+
+        Return:
+            [tuple] Julian dates and measurements in matching order.
+        """
 
         epochs = [datetime2JD(FFfile.filenameToDatetime(name)) for name in samples]
         return np.asarray(epochs), np.asarray(list(samples.values()))
 
     def measure(self, names, jd):
-        """ Average matching FFs, using the nearest observation for each unmatched quantity. """
+        """ Average matching FFs, using the nearest observation for each unmatched quantity.
+
+        Arguments:
+            names: [list] FF filenames in the current bin.
+            jd: [float] Julian date at the middle of the bin.
+
+        Return:
+            [tuple] Mean stellar FWHM in pixels and photometric zero point in magnitudes.
+        """
 
         widths = [self.widths[name] for name in names if name in self.widths]
         magnitudes = [self.photometry[name] for name in names if name in self.photometry]
+        # Cache the timestamps only if a bin needs a nearest measurement.
         if not widths:
             if self.width_times is None:
                 self.width_times = self._times(self.widths)
@@ -2042,7 +2125,15 @@ class _BinCalibration(object):
 
 
 def _areaBlocks(col_areas_ht):
-    """ Flatten the fixed camera geometry once, retaining the height index for each block. """
+    """ Flatten the fixed camera geometry once, retaining the height index for each block.
+
+    Arguments:
+        col_areas_ht: [dict] Camera blocks grouped by meteor height in metres.
+
+    Return:
+        [tuple] Heights, layer indices, areas in square metres, azimuths and elevations in radians,
+            relative sensitivities and ranges in metres.
+    """
 
     # A masked image can have different numbers of usable blocks at different heights.
     heights = np.asarray(list(col_areas_ht), dtype=float)
@@ -2210,7 +2301,7 @@ def computeFluxCorrectionsOnBins(
         meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
 
 
-    ### ###
+    ### Prepare the fixed camera geometry ###
 
     # Camera geometry stays fixed as the radiant moves through the night.
     blocks = _areaBlocks(col_areas_ht)
@@ -2397,7 +2488,8 @@ def computeFluxCorrectionsOnBins(
             weights[(heights < meteor_ht - 3*meteor_ht_std) | (heights > meteor_ht + 3*meteor_ht_std)] = 0
             weight_sum = np.sum(weights)
             if not np.isfinite(weight_sum) or weight_sum <= 0:
-                raise ValueError("No collecting areas within three sigma of {:.2f} km".format(meteor_ht/1000))
+                message = "No collecting areas within three sigma of {:.2f} km"
+                raise ValueError(message.format(meteor_ht/1000))
             weights /= weight_sum
             col_area_meteor_ht_raw = np.sum(weights*area_per_height)
 
@@ -2491,11 +2583,13 @@ def computeFluxCorrectionsOnBins(
             # Compute the nominal flux at the bin LM (meteors/1000km^2/h)
             collection_area_lm_6_5 = collection_area/population_index**(6.5 - lm_m)
 
+            # Count limits remain defined for logging even when the mask removes all exposure.
+            num_ci_lower, num_ci_upper = poissonCountBounds(len(bin_meteor_list), confidence_interval)
+
             # A fully masked field has no measurable flux, including when the count is zero.
             if collection_area_lm_6_5 > 0 and bin_hours > 0:
                 flux = 1e9*len(bin_meteor_list)/collection_area/bin_hours
                 flux_lm_6_5 = 1e9*len(bin_meteor_list)/collection_area_lm_6_5/bin_hours
-                num_ci_lower, num_ci_upper = poissonCountBounds(len(bin_meteor_list), confidence_interval)
                 flux_lm_6_5_ci_lower = 1e9*num_ci_lower/collection_area_lm_6_5/bin_hours
                 flux_lm_6_5_ci_upper = 1e9*num_ci_upper/collection_area_lm_6_5/bin_hours
             else:
@@ -2633,8 +2727,16 @@ def createMetadataDir(dir_path, metadata_dir):
 def _durationBinIndices(meteor_date, start, step, sub_bins):
     """ Indices of overlapping duration bins containing a meteor in the observing interval.
 
-    Use the same timedelta as the grid. A meteor on an edge belongs to windows starting
-    there, but is excluded from a window ending there.
+    Use the grid step so that a meteor on an edge enters the window starting there.
+
+    Arguments:
+        meteor_date: [datetime] Meteor time in UTC.
+        start: [datetime] Start of the observing interval in UTC.
+        step: [timedelta] Time between successive window starts.
+        sub_bins: [int] Number of steps spanned by a complete window.
+
+    Return:
+        [range] Zero-based indices of all windows containing the meteor.
     """
 
     latest = (meteor_date - start)//step
@@ -2642,7 +2744,18 @@ def _durationBinIndices(meteor_date, start, step, sub_bins):
 
 
 def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced_bins):
-    """ Separate block products even when the legacy filename rounds different indices together. """
+    """ Separate block products even when the legacy filename rounds different indices together.
+
+    Arguments:
+        mass_index: [float] Differential mass index.
+        ref_height: [float] Reference height in km, or None for the velocity model.
+        ht_std_percent: [float] Height dispersion as a percentage of the reference height.
+        default_fwhm: [float] Fallback star width in pixels.
+        forced_bins: [tuple] UTC and solar longitude edges, or None.
+
+    Return:
+        [str] Subdirectory for this geometry and bin grid.
+    """
 
     # The batch grid is anchored at zero solar longitude. Record its phase and spacing for
     #   callers with other grids. Round sub-microarcsecond noise from subtraction far from zero.
@@ -2907,7 +3020,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             recalibrated_platepars = applyRecalibrate(ftpdetectinfo_path, config)
 
         if not _BinCalibration._zeroPoints(recalibrated_platepars):
-            log.warning("No calibrated meteor photometry available in %s", dir_path)
+            log.warning("No calibrated meteor photometry available in {}".format(dir_path))
             return None
 
         # Compute nightly mean of the photometric zero point
@@ -2932,7 +3045,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             default_fwhm=default_fwhm)
 
         if not sensor_data or not any(np.isfinite(row[0]) and row[0] > 0 for row in sensor_data.values()):
-            log.warning("No valid stellar widths available in %s", dir_path)
+            log.warning("No valid stellar widths available in {}".format(dir_path))
             return None
 
         # # Compute the nightly mean FWHM
