@@ -349,65 +349,28 @@ class FluxMeasurements(object):
 
 
     def stripNans(self):
-        """ Trims entries with NaN values for meteor meteor LM from the top and bottom of the table to 
-            conserve memory. 
-        """
+        """ Trim missing limiting magnitudes at the ends, keeping gaps inside the observation. """
 
-        # Make a copy of the table and empty it
-        table_filtered = self.table.copy()
-        table_filtered.remove_rows(range(len(table_filtered)))
+        # Slice once. Building an Astropy table one row at a time copies the accumulated columns.
+        valid = np.flatnonzero(~np.isnan(self.table['meteor_lm']))
+        if not len(valid):
+            self.table = self.table[:0]
+            return
 
-        # Go though all rows of the original table
-        data_hit = False
-        for row in self.table:
+        first, stop = valid[0], valid[-1] + 1
+        if first == 0 and stop == len(self.table):
+            return
 
-            # Skip rows from the beginning that have a NaN meteor_lm magnitude
-            if np.isnan(row['meteor_lm']) and (not data_hit):
-                continue
+        # The first removed trailing row supplies the right edge of the last retained bin.
+        trimmed = self.table[first:stop]
+        if stop < len(self.table):
+            last_dt = self.table['time'][stop]
+            if not isinstance(last_dt, datetime.datetime) and last_dt is not None:
+                last_dt = last_dt.datetime
+            trimmed.meta['time_range'] = [self.table.meta['time_range'][0], last_dt]
+            trimmed.meta['sol_range'] = [self.table.meta['sol_range'][0], self.table['sol'][stop]]
 
-            else:
-                # Add the row to the new table
-                table_filtered.add_row(row)
-                data_hit = True
-
-
-        # Keep track of the bin edges
-        first_sol = self.table.meta['sol_range'][0]
-        last_sol = self.table.meta['sol_range'][1]
-        first_dt = self.table.meta['time_range'][0]
-        last_dt  = self.table.meta['time_range'][1]
-
-        # Go though all rows of the table in reverse order
-        for row_index in reversed(range(len(table_filtered))):
-
-            # Get the row
-            row = table_filtered[row_index]
-            
-            # Skip rows from the end that have a NaN meteor_lm magnitude
-            if np.isnan(row['meteor_lm']):
-
-                # Keep track of the edge of the time bin
-                last_sol = row['sol']
-                last_dt  = row['time']
-
-                # Remove the nan row
-                table_filtered.remove_row(row_index)
-
-            else:
-                break
-
-        # Update the sol range in the metadata
-        table_filtered.meta['sol_range'] = [first_sol, last_sol]
-
-        # Update the time range in the metadata
-        if (not isinstance(last_dt, datetime.datetime)) and (last_dt is not None):
-            last_dt = last_dt.datetime
-        table_filtered.meta['time_range'] = [first_dt, last_dt]
-
-        # Replace the table with the filtered table
-        self.table = table_filtered
-
-        
+        self.table = trimmed
 
 
 
@@ -709,24 +672,21 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
     sol_beg = np.array([jd2SolLonSteyaert(datetime2JD(beg)) for beg, _ in all_time_intervals])
     sol_end = np.array([jd2SolLonSteyaert(datetime2JD(end)) for _, end in all_time_intervals])
 
-    # Even if the solar longitude wrapped around 0/360, make sure that you know what the smallest sol are
-    # The assumption here is that the interval is never longer than 180 deg sol
-    if ((np.max(sol_beg) - np.min(sol_beg)) > np.pi) or ((np.max(sol_end) - np.min(sol_end)) > np.pi):
-        start_idx = np.argmin(np.where(sol_beg > np.pi, sol_beg, 2*np.pi))
-        end_idx = np.argmax(np.where(sol_end <= np.pi, sol_beg, 0))
+    # Express the shower on one continuous arc, even if it straddles zero longitude.
+    #   The observing season is assumed to span less than half a year.
+    if np.ptp(np.concatenate((sol_beg, sol_end))) > np.pi:
+        sol_beg = np.where(sol_beg < np.pi, sol_beg + 2*np.pi, sol_beg)
+        sol_end = np.where(sol_end < np.pi, sol_end + 2*np.pi, sol_end)
 
-    else:
-        start_idx = np.argmin(sol_beg)
-        end_idx = np.argmax(sol_end)
-
+    start_idx = np.argmin(sol_beg)
     min_sol = sol_beg[start_idx]
-    max_sol = sol_end[end_idx] if sol_beg[start_idx] < sol_end[end_idx] else sol_end[end_idx] + 2*np.pi
+    max_sol = np.max(sol_end)
 
-    # Make fixed subdivisions of the solar longitude (so the time range doesn't matter, and it's fixed every
-    #   year)
-    sol_bins_all = np.arange(0, 2*np.pi, sol_delta)
-    sol_bins = sol_bins_all[(sol_bins_all >= min_sol) & (sol_bins_all <= max_sol)]
-    sol_bins = np.append(sol_bins, sol_bins[-1] + sol_delta)  # all events should be within the bins
+    # Include the bin containing the first observation, even for intervals shorter than one bin.
+    #   Keep the same fixed origin for every night without allocating a full year of edges.
+    first_bin = int(np.floor(min_sol/sol_delta))
+    last_bin = int(np.floor(max_sol/sol_delta))
+    sol_bins = np.arange(first_bin, last_bin + 2)*sol_delta
 
     # Make sure that fixed bins fit with already existing bins saved
     existing_sol = []
@@ -806,12 +766,15 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
             # filter only sol values that are inside the solar longitude
             starting_sol = comparison_sol
 
-        # adjust bins to fit existing bins
-        length = min(len(starting_sol), len(sol_bins))
-        sol_bins += np.mean(starting_sol[:length] - sol_bins[:length])%sol_delta
-
-        # make sure that sol_bins satisfies the range even with the fit
-        sol_bins = np.append(sol_bins[0] - sol_delta, sol_bins)  # assume that it doesn't wrap around
+        # Match a legacy grid phase, ignoring ECSV rounding at eight decimal places in degrees.
+        #   A tiny negative roundoff must not add an extra bin on every reload.
+        offset = (starting_sol[0] - sol_bins[0] + sol_delta/2)%sol_delta - sol_delta/2
+        if abs(offset) > 1e-10:
+            sol_bins += offset
+            if sol_bins[0] > min_sol:
+                sol_bins = np.insert(sol_bins, 0, sol_bins[0] - sol_delta)
+            if sol_bins[-1] < max_sol:
+                sol_bins = np.append(sol_bins, sol_bins[-1] + sol_delta)
 
     ## calculating datetime corresponding to sol_bins for each year
     bin_datetime_yearly = []
@@ -830,11 +793,9 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
                 for (year_start, year_end), _ in bin_datetime_yearly
             ]
         ):
-            delta_years = int(
-                np.floor(
-                    (start_time - all_time_intervals[start_idx][0]).total_seconds()/(365.24219*24*60*60)
-                )
-            )
+            # Match the nearest season. A 365-day separation can be slightly under a tropical year.
+            elapsed = start_time - all_time_intervals[start_idx][0]
+            delta_years = int(round(elapsed.total_seconds()/(365.24219*24*60*60)))
             bin_datetime = [
                 jd2Date(solLon2jdSteyaert(dt.year + delta_years, dt.month, sol), dt_obj=True)
                 for sol, dt in zip(sol_bins, bin_datetime_yearly[0][1])
@@ -1906,21 +1867,20 @@ def getSensorCharacterization(dir_path, config, flux_config, meteor_data, defaul
             #   files, larger by sqrt(2) (see CALSTARS.writeCALSTARS): it is converted, so the flux doesn't
             #   depend on whether this file existed
             fwhm_definition = sensor_data.pop('fwhm_definition', None)
-            if fwhm_definition is None:
-                for key in sensor_data:
-                    if sensor_data[key][0] > 0:
-                        sensor_data[key][0] /= np.sqrt(2)
-
-            # If file FWHM is -1 and the default FWHM is not, override it
+            # Some archives store strings or missing widths. Convert only measured widths, since
+            #   the fallback is already expressed in the current definition.
             for key in sensor_data:
                 try:
                     fwhm = float(sensor_data[key][0])
                 except (ValueError, TypeError):
                     fwhm = -1
-                    print("Error converting FWHM for key: {} were value is {}".format(key, sensor_data[key][0]))
-                    
-                if (fwhm < 0) and (default_fwhm is not None) and (default_fwhm > 0):
-                    sensor_data[key][0] = default_fwhm
+
+                if not np.isfinite(fwhm) or fwhm <= 0:
+                    fwhm = default_fwhm if default_fwhm is not None and default_fwhm > 0 else -1
+                elif fwhm_definition is None:
+                    fwhm /= np.sqrt(2)
+
+                sensor_data[key][0] = fwhm
 
 
     else:
@@ -2751,6 +2711,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
         log.info("Forced bins file: {}".format(forced_bins_ecsv_file_name))
 
+        # The calculation grid may extend past 2*pi. Keep the historical cache names above.
+        if starting_sol < sol_bins_all[0] - np.pi:
+            starting_sol += 2*np.pi
+        if ending_sol < sol_bins_all[0] - np.pi:
+            ending_sol += 2*np.pi
+
         # Load previous computed bins, if available
         if os.path.exists(os.path.join(metadata_dir, forced_bins_ecsv_file_name)):
 
@@ -2780,23 +2746,6 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             dt_bins = bin_datetime_all[bin_filter_min:bin_filter_max]
 
 
-            # Time calculated as fraction of bin time that the starting_sol end ending_sol is
-            forced_bins_time = np.array(
-                [
-                    min(
-                        max(
-                            min(sol_bins[i + 1] - starting_sol, ending_sol - sol_bins[i])
-                           /(sol_bins[i + 1] - sol_bins[i]),
-                            0,
-                        ),
-                        1,
-                    )
-                   *(dt_bins[i + 1] - dt_bins[i]).total_seconds()/3600
-                    for i in range(len(sol_bins[:-1]))
-                ]
-            )
-
-            
             forced_bin_meteor_information = [[[], []] for _ in sol_bins[:-1]]
 
             # Compute datetime intervals of forced bins
@@ -2809,6 +2758,10 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             if len(forced_bin_intervals):
                 forced_bin_intervals[0][0] = dt_beg
                 forced_bin_intervals[-1][-1] = dt_end
+
+            # Use the same clipped UTC durations here and in the saved table.
+            forced_bins_time = np.array([(end - start).total_seconds()/3600
+                                         for start, end in forced_bin_intervals])
 
 
 
@@ -2837,19 +2790,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         loaded_flux_computations = True
 
 
-    # If there are no bins to process, skip
-    if forced_bins:
-        if len(sol_bins) < 2:
-
-            # Save empty tables so this is not attempted again
-            saveEmptyECSVTable(os.path.join(metadata_dir, flux_ecsv_file_name), shower_code, mass_index, \
-                flux_config, confidence_interval, fixed_bins=False)
-
-            saveEmptyECSVTable(os.path.join(metadata_dir, forced_bins_ecsv_file_name), shower_code, \
-                mass_index, flux_config, confidence_interval, fixed_bins=True)
-
-            return None
-
+    # An empty fixed table may describe an earlier rejection. Do not overwrite a valid single
+    #   station measurement or create a persistent empty result for a grid error.
+    if forced_bins and len(sol_bins) < 2:
+        if not loaded_forced_bins:
+            log.warning("Fixed grid does not cover the observing interval")
+        return None
 
     # Compute the flux
     if (compute_single and not loaded_flux_computations) or (forced_bins and not loaded_forced_bins):
@@ -3054,6 +3000,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             if forced_bins and not loaded_forced_bins:
 
                 sol = unwrapSol(jd2SolLonSteyaert(meteor.jdt_ref), sol_bins[0], sol_bins[-1])
+                if sol < sol_bins[0] - np.pi:
+                    sol += 2*np.pi
                 indx = min(np.searchsorted(sol_bins, sol, side='right') - 1, len(sol_bins) - 2)
                 forced_bin_meteor_information[indx][0].append(meteor)
                 forced_bin_meteor_information[indx][1].append(meteor.ff_name)

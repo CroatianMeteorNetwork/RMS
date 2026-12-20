@@ -254,18 +254,15 @@ def addFixedBins(sol_bins, small_sol_bins, small_dt_bins, meteor_num_arr, collec
                 now corresponds to an index in sol_bins, padding all other values with zeros
     """
 
-    # if sol_bins wraps would wrap around but forced_bins_sol doesn't
-    if sol_bins[0] > small_sol_bins[0]:
-        i = np.argmax(sol_bins - (small_sol_bins[0] + 360) > -1e-7)
-    else:
-        i = np.argmax(sol_bins - small_sol_bins[0] > -1e-7)  # index where they are equal
+    # Both grids are in radians. Check every edge so a mismatched archive cannot silently
+    #   contribute to the first bin or to a grid with a different spacing.
+    edges = np.asarray(small_sol_bins)
+    edges = edges + 2*np.pi*round((sol_bins[0] - edges[0])/(2*np.pi))
+    i = np.searchsorted(sol_bins, edges[0] - 1e-7)
+    if i + len(edges) > len(sol_bins) or not np.allclose(
+            sol_bins[i:i + len(edges)], edges, rtol=0, atol=1e-7):
+        raise ValueError("Station and batch solar longitude grids do not align")
 
-
-    # # Sort datetime edges into bins
-    # dt_binned = np.zeros(len(sol_bins), dtype="datetime64[ms]")
-    # dt_binned[i:i + len(small_dt_bins)] = small_dt_bins
-
-    # Sort collecting area into bins
     collecting_area_binned = np.zeros(len(sol_bins) - 1)
     collecting_area_binned[i:i + len(collecting_area_arr)] = collecting_area_arr
 
@@ -368,12 +365,12 @@ def combineFixedBinsAndComputeFlux(
     if not isinstance(meteors, int):
 
         start_idx = 0
-        for end_idx in range(1, len(meteors)):
+        for end_idx in range(1, len(meteors) + 1):
 
             sl = slice(start_idx, end_idx)
 
             # Compute the total duration of the bin (convert from solar longitude)
-            bin_hours = (middle_bin_sol[end_idx] - middle_bin_sol[start_idx])/(2*np.pi)*24*365.24219
+            bin_hours = (sol_bins[end_idx] - sol_bins[start_idx])/(2*np.pi)*24*365.24219
 
             # If the number of meteors, time-area product, and duration are larger than the limits, add this  
             #   as a new bin

@@ -1,0 +1,111 @@
+""" Regression checks for flux measurements on new and archived nights. """
+
+import datetime
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from Utils import Flux
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_sensor_cache_numbers_and_missing_values(tmp_path, legacy):
+    """ Parse measurements before converting old widths and keep the fallback in current pixels. """
+
+    data = {"a": ["2.8"], "b": [None], "c": ["nan"], "d": [-1], "e": ["unknown"]}
+    if not legacy:
+        data["fwhm_definition"] = "2.355*sqrt((sigma_x^2 + sigma_y^2)/2)"
+
+    path = tmp_path/"flux_sensor_characterization.json"
+    path.write_text(json.dumps(data))
+    values = Flux.getSensorCharacterization(str(tmp_path), None, None, None, default_fwhm=2.1)
+    assert values["a"][0] == pytest.approx(2.8/np.sqrt(2) if legacy else 2.8)
+    for key in "bcde":
+        assert values[key][0] == 2.1
+
+
+@pytest.mark.parametrize("duration", [10, 15893.5])
+def test_fresh_grid_contains_first_interval(tmp_path, duration):
+    """ Cover a single short interval and the timing of the US002W observing interval. """
+
+    start = datetime.datetime(2024, 8, 12, 2, 4, 45, 605000)
+    end = start + datetime.timedelta(seconds=duration)
+    shower = SimpleNamespace(name="PER", mass_index=1.75)
+    edges, years = Flux.calculateFixedBins([(start, end)], [str(tmp_path)], shower)
+    first = Flux.jd2SolLonSteyaert(Flux.datetime2JD(start))
+    last = Flux.jd2SolLonSteyaert(Flux.datetime2JD(end))
+    assert edges[0] <= first < edges[1]
+    assert edges[-2] < last <= edges[-1]
+    assert len(years) == 1
+    assert years[0][1][0] <= start < end <= years[0][1][-1]
+
+
+def test_cached_grid_same_as_fresh(tmp_path, monkeypatch):
+    """ A saved subset must not shift or extend the grid on the next run. """
+
+    start = datetime.datetime(2024, 8, 12, 2, 4, 45, 605000)
+    intervals = [(start, start + datetime.timedelta(hours=3))]
+    shower = SimpleNamespace(name="PER", mass_index=1.75)
+    first, _ = Flux.calculateFixedBins(intervals, [str(tmp_path)], shower)
+    name = Flux.generateFluxFixedBinsName("XX0001", "PER", 1.75, first[0], first[-1])
+    (tmp_path/name).touch()
+    monkeypatch.setattr(Flux, "loadForcedBinFluxData", lambda *args: (first[3:6],))
+    cached, _ = Flux.calculateFixedBins(intervals, [str(tmp_path)], shower)
+    np.testing.assert_allclose(first, cached, rtol=0, atol=1e-12)
+
+
+def test_last_atomic_bin_counts():
+    """ A single bin meeting every threshold is a complete measurement. """
+
+    from Utils.FluxBatch import combineFixedBinsAndComputeFlux
+
+    values = np.ones(1)
+    result = combineFixedBinsAndComputeFlux(np.radians([100., 100.05]), 50*values, 2e9*values,
+        values, values, values, values, values)
+    np.testing.assert_array_equal(result[6], [50])
+    np.testing.assert_allclose(result[3], [25])
+
+
+def test_radian_alignment():
+    """ Match a bin across zero and report a grid mismatch instead of choosing index zero. """
+
+    from Utils.FluxBatch import addFixedBins
+
+    edges = np.radians([359.9, 360, 360.1, 360.2])
+    values = np.ones(1)
+    bins = addFixedBins(edges, np.radians([0.1, 0.2]), [], *([values]*8))
+    np.testing.assert_array_equal(bins[0], [0, 0, 1])
+    with pytest.raises(ValueError):
+        addFixedBins(edges, np.radians([1.1, 1.2]), [], *([values]*8))
+
+
+def test_trim_fixed_table():
+    """ Keep interior missing measurements and the UTC and solar longitude right edges. """
+
+    table = Flux.FluxMeasurements()
+    start = datetime.datetime(2024, 8, 12)
+    times = [start + datetime.timedelta(minutes=5*i) for i in range(6)]
+    table.table["time"] = Flux.astropy.time.Time(times[:-1], format="datetime")
+    table.table["sol"] = np.arange(5.)
+    table.table["meteor_lm"] = [np.nan, 5., np.nan, 6., np.nan]
+    table.table.meta["sol_range"] = [0., 5.]
+    table.table.meta["time_range"] = [start, times[-1]]
+    table.stripNans()
+    np.testing.assert_array_equal(table.table["sol"], [1., 2., 3.])
+    assert table.table.meta["time_range"][1] == times[4]
+    assert table.table.meta["sol_range"][1] == 4.
+    table.table["meteor_lm"][:] = np.nan
+    table.stripNans()
+    assert len(table.table) == 0
+
+
+def test_seasons_across_years(tmp_path):
+    """ Adjacent seasons separated by less than a tropical year still use separate UTC grids. """
+
+    starts = [datetime.datetime(year, 8, 12) for year in (2024, 2025)]
+    intervals = [(start, start + datetime.timedelta(hours=4)) for start in starts]
+    shower = SimpleNamespace(name="PER", mass_index=1.75)
+    _, years = Flux.calculateFixedBins(intervals, [str(tmp_path)], shower)
+    assert {times[0].year for _, times in years} == {2024, 2025}
