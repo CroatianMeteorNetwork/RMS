@@ -1211,11 +1211,12 @@ def getLines(img_handle, k1, j1, time_slide, time_window_size, max_lines, max_wh
 def splitCentroids(centroids, max_distance, frame_gap_multiplier=3.5):
     """ Split the centroids of a line into stretches where the object was not seen: a gap in frames longer
         than frame_gap_multiplier times the median step (as filterCentroids strips at the ends), or a jump
-        in position longer than max_distance (as filterCentroids splits its chains).
+        in position longer than max_distance per frame of the step (a fast meteor missing in one frame is
+        twice as far in the next one, and is not two objects).
 
     Arguments:
         centroids: [list] Centroids [frame, sequence number, X, Y, ...], sorted by frame.
-        max_distance: [float] Largest step in position within a stretch (px).
+        max_distance: [float] Largest step in position within a stretch per frame (px).
 
     Keyword arguments:
         frame_gap_multiplier: [float] Largest step in frames within a stretch, in median steps. 3.5 by
@@ -1236,7 +1237,7 @@ def splitCentroids(centroids, max_distance, frame_gap_multiplier=3.5):
     stretches = [[centroids[0]]]
     for centroid, frame_step, position_step in zip(centroids[1:], frame_steps, position_steps):
 
-        if (frame_step > max_frame_step) or (position_step > max_distance):
+        if (frame_step > max_frame_step) or (position_step > max_distance*max(round(frame_step), 1)):
             stretches.append([])
 
         stretches[-1].append(centroid)

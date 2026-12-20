@@ -462,3 +462,23 @@ def test_loadFRFile_reads_the_FR_file_of_the_FF_file(tmp_path):
 
     img_handle.input_type = 'video'
     assert Detection.loadFRFile(img_handle) is None
+
+
+def test_split_centroids_scales_the_jump_by_the_frames_missed():
+    """ A fast meteor at the image edge (PL000L, 2026-12-17 02:57:22 UTC): about 17 px per frame, no centroid
+        in frame 75, so the step 74 -> 76 is 37 px. Split there, the first piece kept only 3 frames after
+        filterCentroids (the clipped centroid at y = 0 bends its fit) and the meteor was lost.
+    """
+
+    centroids = [[70.0, 70, 870.0, 0.0, 23], [71.0, 71, 875.1, 6.5, 3483], [72.0, 72, 884.3, 21.5, 1566],
+        [73.1, 73, 893.2, 36.2, 563], [74.1, 74, 901.4, 49.4, 189], [76.1, 76, 920.0, 81.5, 32]]
+
+    assert Detection.splitCentroids(centroids, 30) == [centroids]
+
+    # The four frames of the meteor survive (frame 70, at the edge, is left to the edge filter)
+    kept = Detection.filterCentroids(centroids, 2, 30)
+    assert {71, 72, 73, 74} <= {int(c[1]) for c in kept}
+
+    # A jump too long for the frames in between still splits
+    far = centroids[:5] + [[76.1, 76, 990.0, 180.0, 32]]
+    assert [len(s) for s in Detection.splitCentroids(far, 30)] == [5, 1]
