@@ -275,3 +275,124 @@ def test_fireball_found_in_pieces_is_one_detection(tmp_path):
 
     assert counts[False] > 1
     assert counts[True] == 1
+
+
+def writeWideMeteorFFandFR(dir_path, amplitude=200.0, sigma=3.0, speed=1.5, seed=1):
+    """ Write an 8-bit FF file and its FR file with a meteor whose blob is wider than its motion in one frame,
+        between frames 100 and 140. The FR file has a 64 px cutout of every frame from 96 to 144.
+
+    Arguments:
+        dir_path: [str] Directory to write the files into.
+
+    Keyword arguments:
+        amplitude: [float] Peak of the meteor above the background. 200 by default.
+        sigma: [float] Width of the meteor (px). 3 by default.
+        speed: [float] Speed of the meteor (px/frame). 1.5 by default.
+        seed: [int] Seed of the random numbers. 1 by default.
+
+    Return:
+        (ff_name, truth): [tuple] Name of the FF file, and {frame: (x, y, light of the meteor)} of the frames
+            with the meteor.
+    """
+
+    from RMS.Formats import FRbin
+
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:FF_HEIGHT, 0:FF_WIDTH]
+
+    avepixel = np.full((FF_HEIGHT, FF_WIDTH), 30.0)
+    stdpixel = np.full((FF_HEIGHT, FF_WIDTH), 3.0)
+    maxpixel = np.zeros((FF_HEIGHT, FF_WIDTH))
+    maxframe = np.zeros((FF_HEIGHT, FF_WIDTH))
+
+    frame_beg, frame_end = 100, 140
+    x_beg, y_beg = 60.0, 60.0
+    vx, vy = 0.857*speed, 0.514*speed
+    size = 64
+
+    fr = FRbin.fr_struct()
+    fr.lines = 1
+    fr.t, fr.yc, fr.xc, fr.size, fr.frames = [[]], [[]], [[]], [[]], [[]]
+    truth = {}
+
+    for frame in range(256):
+
+        img = avepixel + rng.normal(0, 3, (FF_HEIGHT, FF_WIDTH))
+        frame_track = min(max(frame, frame_beg), frame_end)
+        x_cent = x_beg + vx*(frame_track - frame_beg)
+        y_cent = y_beg + vy*(frame_track - frame_beg)
+
+        if frame_beg <= frame <= frame_end:
+            meteor = amplitude*np.exp(-((xx - x_cent)**2 + (yy - y_cent)**2)/(2*sigma**2))
+            truth[frame] = (x_cent, y_cent, np.sum(np.clip(img + meteor, 0, 255) - np.clip(img, 0, 255)))
+            img = img + meteor
+
+        img = np.clip(np.round(img), 0, 255)
+
+        # The maximum of every pixel and its frame
+        brighter = img > maxpixel
+        maxpixel[brighter] = img[brighter]
+        maxframe[brighter] = frame
+
+        # The cutout of the FR file, around the meteor
+        if frame_beg - 4 <= frame <= frame_end + 4:
+            xc, yc = int(x_cent), int(y_cent)
+            fr.t[0].append(frame)
+            fr.yc[0].append(yc)
+            fr.xc[0].append(xc)
+            fr.size[0].append(size)
+            fr.frames[0].append(img[yc - size//2:yc + size//2, xc - size//2:xc + size//2].astype(np.uint8))
+
+    fr.frameNum = [len(fr.t[0])]
+
+    ff = FFStruct()
+    ff.nrows, ff.ncols = FF_HEIGHT, FF_WIDTH
+    ff.nbits, ff.nframes, ff.first, ff.camno, ff.fps = 8, 256, 256, 'XX0001', 25.0
+    ff.starttime = '2026-11-23T00:00:00.000000'
+    ff.array = np.zeros((4, FF_HEIGHT, FF_WIDTH), np.uint8)
+    for i, img in enumerate((maxpixel, maxframe, avepixel, stdpixel)):
+        ff.array[i] = np.clip(np.round(img), 0, 255)
+
+    ff_name = 'FF_XX0001_20261123_000000_000_0000256.fits'
+    FFfile.write(ff, dir_path, ff_name, fmt='fits')
+    FRbin.write(fr, dir_path, 'FR_XX0001_20261123_000000_000_0000256.bin')
+
+    return ff_name, truth
+
+
+def test_photometry_from_FR_file_keeps_light_the_FF_file_loses(tmp_path):
+    """ A meteor wider than its motion in one frame: from the FF file most of its light is lost (a pixel lit
+        in several frames counts in one of them only), from the FR file nearly all of it is measured, and the
+        centroids stay on the meteor. """
+
+    ff_name, truth = writeWideMeteorFFandFR(str(tmp_path))
+
+    results = {}
+    for fr_photometry in (False, True):
+
+        config = cr.Config()
+        config.width, config.height = FF_WIDTH, FF_HEIGHT
+        config.gamma = 1.0
+        config.fr_photometry = fr_photometry
+
+        img_handle = detectInputType(os.path.join(str(tmp_path), ff_name), config, skip_ff_dir=True,
+                                     detection=True)
+        detections = Detection.detectMeteors(img_handle, config)
+        assert len(detections) == 1
+
+        # Measured over true light, and the distance from the true position, in the frames of the meteor
+        centroids = np.array(detections[0][2])
+        ratios, errors = [], []
+        for frame, x, y, intensity in centroids[:, :4]:
+            frame = int(round(frame))
+            if frame in truth:
+                x_true, y_true, light = truth[frame]
+                ratios.append(intensity/light)
+                errors.append(np.hypot(x - x_true, y - y_true))
+
+        assert len(ratios) > 30
+        results[fr_photometry] = (np.median(ratios), np.median(errors))
+
+    assert results[False][0] < 0.5
+    assert results[True][0] > 0.8
+    assert results[True][1] < 0.3

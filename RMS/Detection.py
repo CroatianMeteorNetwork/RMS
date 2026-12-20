@@ -24,6 +24,7 @@ import traceback
 
 import numpy as np
 import cv2
+import scipy.ndimage as ndimage
 
 # Plotting
 import matplotlib.pyplot as plt
@@ -703,6 +704,165 @@ def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None):
 
     return detections
 
+
+def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, dark=None, edge_filter=None):
+    """ Centroids and photometry of a detection from the raw frames of the FR file, where it has them.
+
+    An FF file keeps one value per pixel: the maximum, and the frame it was in. A pixel lit in several frames
+    counts in one of them only, so a bright meteor whose blob is wider than its motion in one frame loses
+    most of its light in every frame, and a saturated pixel is put in the first frame it saturated in, which
+    pulls the centroid forward. The FR file has the whole frames of the cutouts. In every frame of the
+    detection with a cutout holding it, the object is the group of threshold passers (k1_det, j1_det, over
+    the avepixel and the stdpixel of the FF file) nearest to the centroid of the FF file or to the track of
+    the detection, at most merge_det_max_distance px from it. Its centroid, intensity, background, SNR and
+    saturated pixels are computed as from the FF file, on the frame calibrated (dark, flat, mask, gamma) as
+    the FF file was. Frames inside the detection without a centroid, e.g. between merged pieces, are added.
+
+    Only for 8-bit FF files (the FR frames are 8-bit) of progressive video.
+
+    Arguments:
+        centroids: [ndarray] Centroids of the detection, all columns (frame, sequence number, X, Y,
+            intensity, background, SNR, saturated pixels), sorted by frame.
+        fr: [fr_struct] FR file of the FF file.
+        img_handle: [FrameInterface instance] Input of the detection, an FF file, calibrated.
+        config: [Config] Configuration object.
+
+    Keyword arguments:
+        mask: [MaskStructure] Mask of the detection. None by default.
+        flat_struct: [FlatStruct] Flat of the detection. None by default.
+        dark: [ndarray] Dark of the detection. None by default.
+        edge_filter: [CoordinateFilter] Filter of the centroids close to the edge or the mask. None by default.
+
+    Return:
+        [ndarray] The centroids, with the frames held by the FR file computed from it.
+    """
+
+    ff = img_handle.ff
+    if (img_handle.input_type != 'ff') or (config.deinterlace_order >= 0):
+        return centroids
+
+    bit_depth = Image.effectiveBitDepth(ff.maxpixel, config.bit_depth)
+    if bit_depth != 8:
+        return centroids
+
+    line = frLineOf(centroids, fr)
+    if line is None:
+        return centroids
+
+    gamma_wp = 2**bit_depth - 1
+    saturation_threshold_report = int(round(0.98*gamma_wp))
+    nrows, ncols = ff.maxpixel.shape
+
+    avepixel = ff.avepixel.astype(np.float32)
+    stdpixel = ff.stdpixel.astype(np.float32)
+    if config.gamma != 1.0:
+        avepixel_gamma = Image.gammaCorrectionImage(avepixel, config.gamma, wp=gamma_wp, out_type=np.float32)
+        stdpixel_gamma = Image.gammaCorrectionImage(stdpixel, config.gamma, wp=gamma_wp, out_type=np.float32)
+    else:
+        avepixel_gamma, stdpixel_gamma = avepixel, stdpixel
+    stdpixel_gamma = np.where(stdpixel_gamma == 0, 1, stdpixel_gamma)
+
+    # The track of the detection, to look for the object in frames without a centroid
+    degree = 2 if len(centroids) >= 10 else 1
+    x_track = np.polyfit(centroids[:, 1], centroids[:, 2], degree)
+    y_track = np.polyfit(centroids[:, 1], centroids[:, 3], degree)
+
+    rows = {int(row[1]): row for row in centroids}
+    cutouts = {int(t): (int(yc) - int(size)//2, int(xc) - int(size)//2, frame)
+        for t, yc, xc, size, frame in zip(fr.t[line], fr.yc[line], fr.xc[line], fr.size[line], fr.frames[line])}
+
+    replaced = 0
+    for i in range(int(centroids[0, 1]), int(centroids[-1, 1]) + 1):
+
+        if i not in cutouts:
+            continue
+
+        # Where the object should be
+        if i in rows:
+            x_pred, y_pred = rows[i][2], rows[i][3]
+        else:
+            x_pred, y_pred = np.polyval(x_track, i), np.polyval(y_track, i)
+
+        # The part of the cutout on the image
+        y0, x0, cutout = cutouts[i]
+        y_a, y_b = max(y0, 0), min(y0 + cutout.shape[0], nrows)
+        x_a, x_b = max(x0, 0), min(x0 + cutout.shape[1], ncols)
+        if (y_a >= y_b) or (x_a >= x_b):
+            continue
+
+        # The raw frame on the whole image, calibrated as the FF file was
+        frame = np.zeros((nrows, ncols), np.uint8)
+        frame[y_a:y_b, x_a:x_b] = cutout[y_a - y0:y_b - y0, x_a - x0:x_b - x0]
+        frame_raw = frame[y_a:y_b, x_a:x_b].copy()
+
+        if dark is not None:
+            frame = Image.applyDark(frame, dark)
+
+        if flat_struct is not None:
+            frame = Image.applyFlat(frame, flat_struct)
+
+        if mask is not None:
+            frame = MaskImage.applyMask(frame, mask)
+
+        frame = frame[y_a:y_b, x_a:x_b].astype(np.float32)
+        ave = avepixel[y_a:y_b, x_a:x_b]
+        std = stdpixel[y_a:y_b, x_a:x_b]
+
+        # Threshold passers, grouped, and the group nearest to where the object should be
+        passers = (frame - ave) > (config.k1_det*std + config.j1_det)
+        if not passers.any():
+            continue
+
+        groups, _ = ndimage.label(passers, structure=np.ones((3, 3)))
+        ys, xs = np.nonzero(passers)
+        distances = np.hypot(xs + x_a - x_pred, ys + y_a - y_pred)
+        nearest = np.argmin(distances)
+        if distances[nearest] > config.merge_det_max_distance:
+            continue
+
+        source = groups == groups[ys[nearest], xs[nearest]]
+
+        # Background subtracted, gamma corrected light of the object
+        if config.gamma != 1.0:
+            frame = Image.gammaCorrectionImage(frame, config.gamma, wp=gamma_wp, out_type=np.float32)
+        signal = np.clip(frame - avepixel_gamma[y_a:y_b, x_a:x_b], 0, None)*source
+
+        # Centroid weighted as on the FF file, by the signal over the standard deviation
+        weights = signal/stdpixel_gamma[y_a:y_b, x_a:x_b]
+        weights_sum = np.sum(weights)
+        if weights_sum == 0:
+            continue
+
+        source_ys, source_xs = np.mgrid[y_a:y_b, x_a:x_b]
+        x_centroid = float(np.sum(weights*source_xs)/weights_sum)
+        y_centroid = float(np.sum(weights*source_ys)/weights_sum)
+
+        if edge_filter is not None:
+            _, valid = edge_filter.filterCoordinates(np.array([[x_centroid, y_centroid]]))
+            if not valid[0]:
+                continue
+
+        intensity = int(np.sum(signal))
+        background_intensity = np.median(avepixel_gamma[y_a:y_b, x_a:x_b][source])
+        source_px_count = int(np.sum(source))
+        snr = signalToNoise(intensity, source_px_count, background_intensity,
+            np.mean(ff.stdpixel[y_a:y_b, x_a:x_b][source])) if intensity > 0 else 0
+        saturated_count = int(np.sum(frame_raw[source] >= saturation_threshold_report))
+
+        # Rolling shutter correction of the frame, at the row of the new centroid
+        frame_no = i
+        if config.deinterlace_order == -1:
+            frame_no = RollingShutterCorrection.correctFrameTime(i, y_centroid, nrows, config,
+                fps=rollingShutterFPS(img_handle, config),
+                cropped=RollingShutterCorrection.croppedInput(img_handle.input_type))
+
+        rows[i] = np.array([frame_no, i, x_centroid, y_centroid, intensity, background_intensity, snr,
+            saturated_count], dtype=np.float64)
+        replaced += 1
+
+    logDebug('Centroids from the FR file: {:d} frames'.format(replaced))
+
+    return np.array([rows[i] for i in sorted(rows)])
 
 
 def checkWhiteRatio(img_thres, ff, max_white_ratio, diagnostics=None):
@@ -2098,11 +2258,19 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
 
 
     # The FR file of the FF file, with the raw frames of a fireball
-    fr = loadFRFile(img_handle) if (config.merge_detections and config.merge_det_use_fr) else None
+    fr = None
+    if meteor_detections and ((config.merge_detections and config.merge_det_use_fr) or config.fr_photometry):
+        fr = loadFRFile(img_handle)
 
     # Merge the pieces of one event found as separate detections
     meteor_detections = mergeDetections(meteor_detections, config, img_handle.ff.nrows, img_handle.ff.ncols,
         binning=(config.detection_binning_factor if (img_handle.input_type != 'ff') else 1), fr=fr)
+
+    # Centroids and photometry of the frames the FR file holds
+    if (fr is not None) and config.fr_photometry:
+        meteor_detections = [[rho_cams, theta_cams, frCentroids(centroids, fr, img_handle, config, mask=mask,
+            flat_struct=flat_struct, dark=dark, edge_filter=edge_filter)]
+            for rho_cams, theta_cams, centroids in meteor_detections]
 
     # If the FTPdetectinfo format is requested, exclude the sequence number column from centroids
     if not asgard:
