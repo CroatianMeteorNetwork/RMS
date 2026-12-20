@@ -569,6 +569,12 @@ class Config:
         self.vect_angle_thresh = 20 # angle similarity between 2 lines in a stripe to be merged
         self.frame_extension = 3 # how many frames to check during centroiding before and after the initially determined frame range
 
+        # Merging of the detections which are pieces of one event (a bright meteor found as several lines, a
+        # blinking plane found in pieces)
+        self.merge_detections = True
+        self.merge_det_max_distance = 10 # px, distance of the centroids of both pieces from one track
+        self.merge_det_max_gap = 25 # frames between the end of one piece and the start of the next
+
         # Number of pixels to dilate the centroid mask beyond the thresholded image
         self.centroid_dilation = 2
 
@@ -1781,6 +1787,15 @@ def parseMeteorDetection(config, parser):
 
     if parser.has_option(section, "frame_extension"):
         config.frame_extension = parser.getint(section, "frame_extension")
+
+    if parser.has_option(section, "merge_detections"):
+        config.merge_detections = parser.getboolean(section, "merge_detections")
+
+    if parser.has_option(section, "merge_det_max_distance"):
+        config.merge_det_max_distance = parser.getfloat(section, "merge_det_max_distance")
+
+    if parser.has_option(section, "merge_det_max_gap"):
+        config.merge_det_max_gap = parser.getint(section, "merge_det_max_gap")
 
     if parser.has_option(section, "centroid_dilation"):
         config.centroid_dilation = parser.getint(section, "centroid_dilation")

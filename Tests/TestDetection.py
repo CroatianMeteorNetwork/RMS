@@ -209,3 +209,112 @@ def test_mergeLines_compares_lines_over_the_longer_side():
     for img_w, img_h in [(1280, 720), (720, 1280)]:
         assert len(Detection.mergeLines([line, close_line], 50, img_w, img_h)) == 1
         assert len(Detection.mergeLines([line, other_line], 50, img_w, img_h)) == 2
+
+
+def test_merge3DLines_merged_line_spans_both_segments():
+    """ The merged line runs from the start of the earlier segment to the end of the later one, not along the
+    first segment only.
+    """
+
+    early = _segment((0, 0, 0), (40, 30, 10), 0, 20)
+    late = _segment((80, 60, 20), (160, 120, 40), 15, 40)
+
+    for line_list in ([early, late], [late, early]):
+        merged = Detection.merge3DLines(line_list, 20)
+        assert tuple(merged[0][0]) == (0, 0, 0)
+        assert tuple(merged[0][1]) == (160, 120, 40)
+
+
+def _mergeConfig(**kwargs):
+    """ The config values the merging of detections reads. """
+
+    values = dict(merge_detections=True, merge_det_max_distance=10, merge_det_max_gap=25, vect_angle_thresh=20)
+    values.update(kwargs)
+
+    return SimpleNamespace(**values)
+
+
+def _piece(x0, y0, vx, vy, frame_beg, frame_end, intensity=100, noise=0.0, seed=0):
+    """ Centroids of a piece of a moving object with all columns (frame, sequence number, X, Y, intensity,
+    background, SNR, saturated pixels).
+    """
+
+    rng = np.random.default_rng(seed)
+    frames = np.arange(frame_beg, frame_end + 1, dtype=np.float64)
+    x = x0 + vx*(frames - frame_beg) + rng.normal(0, noise, len(frames)) if noise else x0 + vx*(frames - frame_beg)
+    y = y0 + vy*(frames - frame_beg) + rng.normal(0, noise, len(frames)) if noise else y0 + vy*(frames - frame_beg)
+
+    return np.column_stack((frames, frames, x, y, np.full(len(frames), intensity), np.full(len(frames), 30),
+        np.full(len(frames), 10), np.zeros(len(frames))))
+
+
+def _track(frame, x0=100.0, y0=100.0, vx=8.0, vy=4.0, frame0=50):
+    """ Position of one object moving at a constant speed. """
+
+    return x0 + vx*(frame - frame0), y0 + vy*(frame - frame0)
+
+
+def _detection(centroids):
+    return [0.0, 0.0, centroids]
+
+
+def test_mergeDetections_joins_pieces_of_one_object():
+    """ Pieces of one object (found twice in the same frames, and continued after a gap of 10 frames) end up as
+    one detection holding every frame once.
+    """
+
+    x0, y0 = _track(50)
+    whole = _piece(x0, y0, 8, 4, 50, 80, noise=0.5, seed=1)
+
+    # The same frames found again with a little offset, and the continuation after a gap
+    x55, y55 = _track(55)
+    twice = _piece(x55 + 1, y55 + 1, 8, 4, 55, 70, intensity=50, noise=0.5, seed=2)
+    x1, y1 = _track(91)
+    later = _piece(x1, y1, 8, 4, 91, 110, noise=0.5, seed=3)
+
+    merged = Detection.mergeDetections([_detection(c) for c in (later, twice, whole)], _mergeConfig(), 720, 1280)
+
+    assert len(merged) == 1
+    centroids = merged[0][2]
+    assert list(centroids[:, 0]) == list(range(50, 81)) + list(range(91, 111))
+
+    # The centroids of the brighter piece are kept where both had one
+    assert np.all(centroids[:, 4] == 100)
+
+
+def test_mergeDetections_keeps_pieces_too_far_apart_in_time():
+    """ A gap longer than merge_det_max_gap keeps the pieces apart, even on one track. """
+
+    x0, y0 = _track(50)
+    x1, y1 = _track(110)
+    pieces = [_piece(x0, y0, 8, 4, 50, 80), _piece(x1, y1, 8, 4, 110, 130)]
+
+    assert len(Detection.mergeDetections([_detection(c) for c in pieces], _mergeConfig(), 720, 1280)) == 2
+
+
+def test_mergeDetections_keeps_simultaneous_meteors_apart():
+    """ Two meteors at the same time in different places, also parallel, are not merged. """
+
+    pieces = [_piece(100, 100, 8, 4, 50, 80), _piece(100, 160, 8, 4, 52, 84), _piece(600, 100, -3, 9, 60, 90)]
+
+    assert len(Detection.mergeDetections([_detection(c) for c in pieces], _mergeConfig(), 720, 1280)) == 3
+
+
+def test_mergeDetections_keeps_different_speeds_apart():
+    """ Two long pieces where one would continue the other in place but at twice the speed stay apart. """
+
+    x0, y0 = _track(50)
+    slow = _piece(x0, y0, 4, 2, 50, 80)
+    fast = _piece(x0 + 4*31, y0 + 2*31, 12, 6, 81, 100)
+
+    assert len(Detection.mergeDetections([_detection(c) for c in (slow, fast)], _mergeConfig(), 720, 1280)) == 2
+
+
+def test_mergeDetections_can_be_turned_off():
+    """ With merge_detections off the detections are returned as they are. """
+
+    x0, y0 = _track(50)
+    pieces = [_piece(x0, y0, 8, 4, 50, 80), _piece(x0, y0, 8, 4, 50, 80)]
+
+    config = _mergeConfig(merge_detections=False)
+    assert len(Detection.mergeDetections([_detection(c) for c in pieces], config, 720, 1280)) == 2

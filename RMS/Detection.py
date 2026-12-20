@@ -377,8 +377,11 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0, max_distance=None):
 
                     found_pair = True
 
-                    # Add merged line to the list
-                    final_list.append([line1[0], line1[1], max(line1[2], line2[2]), max(line1[3], line2[3]), frame_min, frame_max])
+                    # Add merged line to the list, running from the earliest to the latest end point of the
+                    #   two (with the end points of the first segment only, the line of a long meteor stopped
+                    #   where its first segment did)
+                    final_list.append([ends[0], ends[-1], max(line1[2], line2[2]), max(line1[3], line2[3]),
+                        frame_min, frame_max])
 
                     break
 
@@ -435,6 +438,173 @@ def countNonIsolated(xs, ys, nrows, ncols):
             has_neighbour[np.flatnonzero(inside)[found]] = True
 
     return int(np.count_nonzero(has_neighbour | (ys == 0) | (xs == 0)))
+
+
+# Pieces slower than this (px/frame) have no direction to compare when merging detections
+MERGE_MIN_SPEED = 0.5
+
+# Pieces with fewer centroids have no reliable direction or speed: a few centroids of a saturated blob can
+#   point 30 deg off the track they lie on, so only the fit of one track through both decides for them
+MERGE_MIN_CENTROIDS_DIRECTION = 10
+
+# The largest ratio of the speeds of two pieces of one event (a fireball slows down, not by half)
+MERGE_MAX_SPEED_RATIO = 2.0
+
+
+def trackVelocity(centroids):
+    """ Velocity of a detection from a line fitted to its centroids in time.
+
+    Arguments:
+        centroids: [ndarray] Centroids with all columns (frame, sequence number, X, Y, ...).
+
+    Return:
+        [ndarray] (vx, vy) in pixels per frame.
+    """
+
+    return np.array([np.polyfit(centroids[:, 0], centroids[:, 2], 1)[0],
+        np.polyfit(centroids[:, 0], centroids[:, 3], 1)[0]])
+
+
+def sameEvent(centroids1, centroids2, config):
+    """ Check if two detections in one image are pieces of one moving object: a bright meteor found as two
+        or three lines, or a plane broken up by its blinking lights.
+
+        The pieces must be close in time (overlapping, or apart by at most merge_det_max_gap frames) and lie
+        on one track: one fit of X and Y in time through the centroids of both (quadratic from 10 centroids
+        on, so a fireball may slow down) must pass within merge_det_max_distance pixels of 90% of them. Two
+        meteors at the same time are in different places, so the fit through both misses most of their
+        centroids. Pieces long enough to have a direction must also move in the same direction
+        (vect_angle_thresh) at a similar speed.
+
+    Arguments:
+        centroids1: [ndarray] Centroids of the first detection, all columns (frame, sequence number, X, Y,
+            ...), sorted by frame.
+        centroids2: [ndarray] Centroids of the second detection, the same way.
+        config: [Config] Configuration object.
+
+    Return:
+        [bool] True if the detections are one object.
+    """
+
+    # Frames between the end of one piece and the start of the other, negative if they overlap
+    gap = max(centroids2[0, 0] - centroids1[-1, 0], centroids1[0, 0] - centroids2[-1, 0])
+    if gap > config.merge_det_max_gap:
+        return False
+
+    # The same direction and a similar speed, when both pieces are long enough and move enough to have one
+    v1, v2 = trackVelocity(centroids1), trackVelocity(centroids2)
+    speed1, speed2 = np.hypot(*v1), np.hypot(*v2)
+    if (min(len(centroids1), len(centroids2)) >= MERGE_MIN_CENTROIDS_DIRECTION) \
+            and (min(speed1, speed2) >= MERGE_MIN_SPEED):
+
+        angle = np.degrees(np.arccos(np.clip(np.dot(v1, v2)/(speed1*speed2), -1, 1)))
+        if angle > config.vect_angle_thresh:
+            return False
+
+        if max(speed1, speed2)/min(speed1, speed2) > MERGE_MAX_SPEED_RATIO:
+            return False
+
+    # One track through the centroids of both
+    centroids = np.vstack((centroids1, centroids2))
+    degree = 2 if len(centroids) >= 10 else 1
+    frames = centroids[:, 0]
+    x_fit = np.polyval(np.polyfit(frames, centroids[:, 2], degree), frames)
+    y_fit = np.polyval(np.polyfit(frames, centroids[:, 3], degree), frames)
+    residuals = np.hypot(x_fit - centroids[:, 2], y_fit - centroids[:, 3])
+
+    return np.percentile(residuals, 90) <= config.merge_det_max_distance
+
+
+def joinCentroids(centroids1, centroids2):
+    """ Centroids of two pieces of one event as one detection, sorted by frame. Where both pieces have a
+        centroid in the same frame (the same pixels found twice), the one with the larger intensity is kept.
+
+    Arguments:
+        centroids1: [ndarray] Centroids of the first piece, all columns (frame, sequence number, X, Y,
+            intensity, ...).
+        centroids2: [ndarray] Centroids of the second piece, the same way.
+
+    Return:
+        [ndarray] The joined centroids.
+    """
+
+    rows = np.vstack((centroids1, centroids2))
+    rows = rows[np.argsort(rows[:, 0], kind='stable')]
+
+    joined = []
+    for row in rows:
+
+        # The same frame: the rolling shutter correction moves a frame by less than this for a small
+        #   difference in the row, and the half-frames of interlaced video are 0.5 apart
+        if joined and (abs(row[0] - joined[-1][0]) < 0.25):
+            if row[4] > joined[-1][4]:
+                joined[-1] = row
+            continue
+
+        joined.append(row)
+
+    return np.array(joined)
+
+
+def mergeDetections(detections, config, nrows, ncols, binning=1):
+    """ Merge the detections which are pieces of one event (see sameEvent).
+
+    The detection finds lines in windows of time_window_size frames and checks every line on its own, so
+    a bright meteor (whose halo, flare or train makes several lines) or a plane (whose lights blink, so it
+    is found in pieces) can come out as several detections. merge3DLines joins only lines which overlap in
+    frames, and nothing compared the detections after centroiding.
+
+    Arguments:
+        detections: [list] Detections as [rho_cams, theta_cams, centroids], the centroids with all columns
+            (frame, sequence number, X, Y, intensity, background, SNR, saturated pixels).
+        config: [Config] Configuration object.
+        nrows: [int] Number of rows of the image the detection ran on.
+        ncols: [int] Number of columns of the image the detection ran on.
+
+    Keyword arguments:
+        binning: [int] Binning factor of that image: the centroids are in the pixels of the unbinned
+            image, the CAMS line coordinates in the binned one. 1 by default.
+
+    Return:
+        [list] The detections, merged ones as one.
+    """
+
+    if (not config.merge_detections) or (len(detections) < 2):
+        return detections
+
+    detections = sorted(detections, key=lambda detection: detection[2][0, 0])
+
+    merged = True
+    while merged:
+        merged = False
+
+        for i in range(len(detections)):
+            for j in range(i + 1, len(detections)):
+
+                if not sameEvent(detections[i][2], detections[j][2], config):
+                    continue
+
+                logDebug('Merging the detection at frames {:.1f} - {:.1f} into the one at frames {:.1f} - '
+                    '{:.1f}'.format(detections[j][2][0, 0], detections[j][2][-1, 0], detections[i][2][0, 0],
+                    detections[i][2][-1, 0]))
+
+                centroids = joinCentroids(detections[i][2], detections[j][2])
+
+                # The CAMS line from the first to the last centroid (flipped Y axis), in the binned image
+                x1, y1 = centroids[0, 2]/binning, centroids[0, 3]/binning
+                x2, y2 = centroids[-1, 2]/binning, centroids[-1, 3]/binning
+                rho_cams, theta_cams = getPolarLine(x1, nrows - y1, x2, nrows - y2, nrows, ncols)
+
+                detections[i] = [rho_cams, theta_cams, centroids]
+                del detections[j]
+
+                merged = True
+                break
+
+            if merged:
+                break
+
+    return detections
 
 
 
@@ -1790,11 +1960,6 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                 continue
 
 
-            # If the FTPdetectinfo format is requested, exclude the sequence number column from centroids
-            if not asgard:
-                centroids = np.delete(centroids, 1, axis=1)
-
-
             # Append the result to the meteor detections
             meteor_detections.append([rho_cams, theta_cams, centroids])
 
@@ -1834,7 +1999,16 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             # plt.show()
 
 
-    
+
+    # Merge the pieces of one event found as separate detections
+    meteor_detections = mergeDetections(meteor_detections, config, img_handle.ff.nrows, img_handle.ff.ncols,
+        binning=(config.detection_binning_factor if (img_handle.input_type != 'ff') else 1))
+
+    # If the FTPdetectinfo format is requested, exclude the sequence number column from centroids
+    if not asgard:
+        meteor_detections = [[rho_cams, theta_cams, np.delete(centroids, 1, axis=1)]
+            for rho_cams, theta_cams, centroids in meteor_detections]
+
     return meteor_detections
 
 

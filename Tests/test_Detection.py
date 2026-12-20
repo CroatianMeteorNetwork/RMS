@@ -1,5 +1,6 @@
 """
-Tests of the gamma white point of the meteor detection at the bit depth of the image data (Detection).
+Tests of the meteor detection (Detection): the gamma white point at the bit depth of the image data, and a
+bright fireball found in pieces reported as one detection.
 
 With a gamma other than 1, the detection linearizes the images with a white point of 2**bit_depth - 1. FF
 files from live capture are always 8-bit, so the white point has to follow the data: an 8-bit FF file must
@@ -197,3 +198,80 @@ def test_saturated_count_uses_maxpixel_as_recorded(tmp_path):
     # A flat field does not change the count of the saturating meteor
     flat_struct = FlatStruct(np.full((FF_HEIGHT, FF_WIDTH), 200.0))
     assert np.all(saturatedCounts('flat', 230.0, flat_struct=flat_struct) > 0)
+
+
+def writeFireballFF(dir_path, height=720, width=1280, seed=1):
+    """ Write an 8-bit FF file with a bright fireball with a wide halo, saturating, between frames 60 and 120.
+        The halo makes several lines, so the detection finds the fireball in pieces.
+
+    Arguments:
+        dir_path: [str] Directory to write the FF file into.
+
+    Keyword arguments:
+        height: [int] Height of the image. 720 by default.
+        width: [int] Width of the image. 1280 by default.
+        seed: [int] Seed of the random numbers. 1 by default.
+
+    Return:
+        [str] Name of the FF file.
+    """
+
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:height, 0:width]
+
+    avepixel = np.full((height, width), 30.0) + rng.normal(0, 1, (height, width))
+    stdpixel = np.full((height, width), 3.0)
+    maxpixel = avepixel + 2*np.abs(rng.normal(0, 3, (height, width)))
+    maxframe = rng.integers(0, 256, (height, width)).astype(np.float64)
+
+    x_beg, y_beg, x_end, y_end = 200.0, 150.0, 1000.0, 550.0
+    frame_beg, frame_end = 60, 120
+    for frame in range(frame_beg, frame_end + 1):
+        t = (frame - frame_beg)/(frame_end - frame_beg)
+        x_cent = x_beg + t*(x_end - x_beg)
+        y_cent = y_beg + t*(y_end - y_beg)
+        level = avepixel + 600.0*np.exp(-((xx - x_cent)**2 + (yy - y_cent)**2)/(2*8.0**2))
+
+        brighter = level > maxpixel
+        maxpixel[brighter] = level[brighter]
+        maxframe[brighter] = frame
+
+    ff = FFStruct()
+    ff.nrows, ff.ncols = height, width
+    ff.nbits, ff.nframes, ff.first, ff.camno, ff.fps = 8, 256, 256, 'XX0001', 25.0
+    ff.starttime = '2026-11-23T00:00:00.000000'
+    ff.array = np.zeros((4, height, width), np.uint8)
+    for i, img in enumerate((maxpixel, maxframe, avepixel, stdpixel)):
+        ff.array[i] = np.clip(np.round(img), 0, 255)
+
+    ff_name = 'FF_XX0001_20261123_000000_000_0000256.fits'
+    FFfile.write(ff, dir_path, ff_name, fmt='fits')
+
+    return ff_name
+
+
+def test_fireball_found_in_pieces_is_one_detection(tmp_path):
+    """ A fireball whose halo the detection finds as several lines is reported as one detection, with every
+        frame once, and as several without the merging of detections. """
+
+    ff_name = writeFireballFF(str(tmp_path))
+
+    counts = {}
+    for merge in (False, True):
+
+        config = cr.Config()
+        config.width, config.height = 1280, 720
+        config.merge_detections = merge
+
+        img_handle = detectInputType(os.path.join(str(tmp_path), ff_name), config, skip_ff_dir=True,
+                                     detection=True)
+        detections = Detection.detectMeteors(img_handle, config)
+        counts[merge] = len(detections)
+
+        if merge:
+            centroids = np.array(detections[0][2])
+            assert len(np.unique(centroids[:, 0])) == len(centroids)
+            assert len(centroids) > 30
+
+    assert counts[False] > 1
+    assert counts[True] == 1
