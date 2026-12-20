@@ -202,3 +202,18 @@ def test_partial_station_coverage():
         min_meteors=40, diagnostic_weights=weights)
     assert result[12][0] == (10 + 20 + 3*30)/5
     assert result[3][0] == 5
+
+
+@pytest.mark.parametrize("sub_bins", [1, 2, 3])
+def test_duration_bin_membership(sub_bins):
+    """ Compare all overlapping windows to explicit UTC bounds, including a clipped last window. """
+
+    start = datetime.datetime(2024, 8, 12, 23, 30)
+    step = datetime.timedelta(minutes=30, microseconds=7)
+    end = start + 5*step + datetime.timedelta(minutes=10)
+    windows = [(start + i*step, min(end, start + (i + sub_bins)*step)) for i in range(6)]
+    tick = datetime.timedelta(microseconds=1)
+    for edge, _ in windows:
+        for time in (edge - tick, edge, edge + tick, end - tick):
+            expected = [i for i, (a, b) in enumerate(windows) if a <= time < b]
+            assert list(Flux._durationBinIndices(time, start, step, sub_bins)) == expected

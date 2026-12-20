@@ -2531,6 +2531,17 @@ def createMetadataDir(dir_path, metadata_dir):
     return metadata_dir
 
 
+def _durationBinIndices(meteor_date, start, step, sub_bins):
+    """ Indices of overlapping duration bins containing a meteor in the observing interval.
+
+    Use the same timedelta as the grid. A meteor on an edge belongs to windows starting
+    there, but is excluded from a window ending there.
+    """
+
+    latest = (meteor_date - start)//step
+    return range(max(0, latest - sub_bins + 1), latest + 1)
+
+
 def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_end, mass_index, \
     binduration=None, binmeteors=None, timebin_intdt=0.25, ref_height=None, ht_std_percent=5.0, mask=None, \
     show_plots=True, show_mags=False, save_plots=False, confidence_interval=0.95, default_fwhm=None, \
@@ -2886,6 +2897,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
             curr_bin_start = dt_beg
             dt = datetime.timedelta(hours=(binduration/flux_config.sub_time_bins))
+            if dt <= datetime.timedelta(0):
+                raise ValueError("Bin duration must give a positive time step")
 
             while curr_bin_start < dt_end:
 
@@ -2952,15 +2965,9 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             # Sort meteors into bins by bin duration
             if binduration is not None:
 
-                bin_num = min(
-                    int(
-                        ((meteor_date - dt_beg).total_seconds()/3600)/binduration*flux_config.sub_time_bins
-                    ),
-                    len(bin_intervals) - 1,
-                )
-                for i in range(min(flux_config.sub_time_bins, bin_num)):
-                    bin_meteor_information[bin_num - i][0].append(meteor)
-                    bin_meteor_information[bin_num - i][1].append(meteor.ff_name)
+                for i in _durationBinIndices(meteor_date, dt_beg, dt, flux_config.sub_time_bins):
+                    bin_meteor_information[i][0].append(meteor)
+                    bin_meteor_information[i][1].append(meteor.ff_name)
 
             # Sort meteors into bins by meteor count
             else: 
