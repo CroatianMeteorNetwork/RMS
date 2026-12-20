@@ -39,6 +39,7 @@ from RMS.Formats.AsgardEv import writeEv
 from RMS.Formats.AST import xyToRaDecAST
 from RMS.Formats import FFfile
 from RMS.Formats import FTPdetectinfo
+from RMS.Formats import FRbin
 from RMS.Formats.FrameInterface import detectInputType
 from RMS.Formats.AST import loadAST
 from RMS.Logger import LoggingManager, getLogger
@@ -465,7 +466,76 @@ def trackVelocity(centroids):
         np.polyfit(centroids[:, 0], centroids[:, 3], 1)[0]])
 
 
-def sameEvent(centroids1, centroids2, config):
+# Share of the centroids of a detection which must lie in the cutouts of an FR line to be on that line
+FR_LINE_MIN_SHARE = 0.8
+
+
+def loadFRFile(img_handle):
+    """ Load the FR file which the fireball detection of the capture saved for the FF file being detected on.
+
+    Arguments:
+        img_handle: [FrameInterface instance] Input of the detection.
+
+    Return:
+        [fr_struct] The FR file, or None if the input is not an FF file, or it has no readable FR file.
+    """
+
+    if img_handle.input_type != 'ff':
+        return None
+
+    ff_name = img_handle.name()
+    fr_name = 'FR_' + ff_name[3:].rsplit('.', 1)[0] + '.bin'
+    if not os.path.isfile(os.path.join(img_handle.dir_path, fr_name)):
+        return None
+
+    try:
+        return FRbin.read(img_handle.dir_path, fr_name)
+
+    except Exception as e:
+        log.warning('The FR file {:s} could not be read: {:s}'.format(fr_name, repr(e)))
+        return None
+
+
+def frLineOf(centroids, fr):
+    """ Find the FR line which holds a detection: the fireball detection of the capture followed the object
+        with its cutouts, and the centroids of the detection lie in them.
+
+    Arguments:
+        centroids: [ndarray] Centroids of the detection, all columns (frame, sequence number, X, Y, ...). The
+            sequence number is the frame in the FF file.
+        fr: [fr_struct] The FR file of the FF file, or None.
+
+    Return:
+        [int] Index of the line in the FR file which holds at least FR_LINE_MIN_SHARE of the centroids at
+            their frames, or None.
+    """
+
+    if fr is None:
+        return None
+
+    for line in range(fr.lines):
+
+        cutouts = {int(t): (yc, xc, size) for t, yc, xc, size in zip(fr.t[line], fr.yc[line], fr.xc[line],
+            fr.size[line])}
+
+        inside = 0
+        for row in centroids:
+            cutout = cutouts.get(int(row[1]))
+            if cutout is None:
+                continue
+
+            # The cutout starts half its size before its centre (see RMS.Formats.FrameInterface)
+            yc, xc, size = cutout
+            if (0 <= row[2] - (xc - size//2) < size) and (0 <= row[3] - (yc - size//2) < size):
+                inside += 1
+
+        if inside >= FR_LINE_MIN_SHARE*len(centroids):
+            return line
+
+    return None
+
+
+def sameEvent(centroids1, centroids2, config, fr_lines=(None, None)):
     """ Check if two detections in one image are pieces of one moving object: a bright meteor found as two
         or three lines, or a plane broken up by its blinking lights.
 
@@ -476,19 +546,31 @@ def sameEvent(centroids1, centroids2, config):
         centroids. Pieces long enough to have a direction must also move in the same direction
         (vect_angle_thresh) at a similar speed.
 
+        If both detections lie in the cutouts of one FR line (see frLineOf), the fireball detection of the
+        capture followed them as one object, and that is enough instead of the gap and the track: a bright
+        meteor which flares or saturates can leave pieces too far apart or off a smooth track. The direction
+        and the speed are still compared.
+
     Arguments:
         centroids1: [ndarray] Centroids of the first detection, all columns (frame, sequence number, X, Y,
             ...), sorted by frame.
         centroids2: [ndarray] Centroids of the second detection, the same way.
         config: [Config] Configuration object.
 
+    Keyword arguments:
+        fr_lines: [tuple] FR lines holding the two detections (see frLineOf), None for a detection in none.
+            (None, None) by default.
+
     Return:
         [bool] True if the detections are one object.
     """
 
+    # Followed as one object by the fireball detection of the capture
+    one_fr_line = (fr_lines[0] is not None) and (fr_lines[0] == fr_lines[1])
+
     # Frames between the end of one piece and the start of the other, negative if they overlap
     gap = max(centroids2[0, 0] - centroids1[-1, 0], centroids1[0, 0] - centroids2[-1, 0])
-    if gap > config.merge_det_max_gap:
+    if (gap > config.merge_det_max_gap) and (not one_fr_line):
         return False
 
     # The same direction and a similar speed, when both pieces are long enough and move enough to have one
@@ -503,6 +585,9 @@ def sameEvent(centroids1, centroids2, config):
 
         if max(speed1, speed2)/min(speed1, speed2) > MERGE_MAX_SPEED_RATIO:
             return False
+
+    if one_fr_line:
+        return True
 
     # One track through the centroids of both
     centroids = np.vstack((centroids1, centroids2))
@@ -546,7 +631,7 @@ def joinCentroids(centroids1, centroids2):
     return np.array(joined)
 
 
-def mergeDetections(detections, config, nrows, ncols, binning=1):
+def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None):
     """ Merge the detections which are pieces of one event (see sameEvent).
 
     The detection finds lines in windows of time_window_size frames and checks every line on its own, so
@@ -564,6 +649,8 @@ def mergeDetections(detections, config, nrows, ncols, binning=1):
     Keyword arguments:
         binning: [int] Binning factor of that image: the centroids are in the pixels of the unbinned
             image, the CAMS line coordinates in the binned one. 1 by default.
+        fr: [fr_struct] FR file of the FF file, used if merge_det_use_fr is on (see sameEvent). None by
+            default.
 
     Return:
         [list] The detections, merged ones as one.
@@ -574,6 +661,11 @@ def mergeDetections(detections, config, nrows, ncols, binning=1):
 
     detections = sorted(detections, key=lambda detection: detection[2][0, 0])
 
+    # The FR line holding every detection, if any
+    if not config.merge_det_use_fr:
+        fr = None
+    fr_lines = [frLineOf(detection[2], fr) for detection in detections]
+
     merged = True
     while merged:
         merged = False
@@ -581,7 +673,8 @@ def mergeDetections(detections, config, nrows, ncols, binning=1):
         for i in range(len(detections)):
             for j in range(i + 1, len(detections)):
 
-                if not sameEvent(detections[i][2], detections[j][2], config):
+                if not sameEvent(detections[i][2], detections[j][2], config,
+                        fr_lines=(fr_lines[i], fr_lines[j])):
                     continue
 
                 logDebug('Merging the detection at frames {:.1f} - {:.1f} into the one at frames {:.1f} - '
@@ -597,6 +690,10 @@ def mergeDetections(detections, config, nrows, ncols, binning=1):
 
                 detections[i] = [rho_cams, theta_cams, centroids]
                 del detections[j]
+
+                if fr_lines[i] is None:
+                    fr_lines[i] = frLineOf(centroids, fr)
+                del fr_lines[j]
 
                 merged = True
                 break
@@ -2000,9 +2097,12 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
 
 
 
+    # The FR file of the FF file, with the raw frames of a fireball
+    fr = loadFRFile(img_handle) if (config.merge_detections and config.merge_det_use_fr) else None
+
     # Merge the pieces of one event found as separate detections
     meteor_detections = mergeDetections(meteor_detections, config, img_handle.ff.nrows, img_handle.ff.ncols,
-        binning=(config.detection_binning_factor if (img_handle.input_type != 'ff') else 1))
+        binning=(config.detection_binning_factor if (img_handle.input_type != 'ff') else 1), fr=fr)
 
     # If the FTPdetectinfo format is requested, exclude the sequence number column from centroids
     if not asgard:

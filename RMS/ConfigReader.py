@@ -574,6 +574,7 @@ class Config:
         self.merge_detections = True
         self.merge_det_max_distance = 10 # px, distance of the centroids of both pieces from one track
         self.merge_det_max_gap = 25 # frames between the end of one piece and the start of the next
+        self.merge_det_use_fr = True # pieces in the cutouts of one line of the FR file are one event
 
         # Number of pixels to dilate the centroid mask beyond the thresholded image
         self.centroid_dilation = 2
@@ -1796,6 +1797,9 @@ def parseMeteorDetection(config, parser):
 
     if parser.has_option(section, "merge_det_max_gap"):
         config.merge_det_max_gap = parser.getint(section, "merge_det_max_gap")
+
+    if parser.has_option(section, "merge_det_use_fr"):
+        config.merge_det_use_fr = parser.getboolean(section, "merge_det_use_fr")
 
     if parser.has_option(section, "centroid_dilation"):
         config.centroid_dilation = parser.getint(section, "centroid_dilation")

@@ -228,7 +228,8 @@ def test_merge3DLines_merged_line_spans_both_segments():
 def _mergeConfig(**kwargs):
     """ The config values the merging of detections reads. """
 
-    values = dict(merge_detections=True, merge_det_max_distance=10, merge_det_max_gap=25, vect_angle_thresh=20)
+    values = dict(merge_detections=True, merge_det_max_distance=10, merge_det_max_gap=25, merge_det_use_fr=True,
+        vect_angle_thresh=20)
     values.update(kwargs)
 
     return SimpleNamespace(**values)
@@ -318,3 +319,87 @@ def test_mergeDetections_can_be_turned_off():
 
     config = _mergeConfig(merge_detections=False)
     assert len(Detection.mergeDetections([_detection(c) for c in pieces], config, 720, 1280)) == 2
+
+
+def _frFollowing(frame_beg, frame_end, size=100, line_track=_track):
+    """ An FR file with one line whose cutouts follow the object of _track() over the given frames. """
+
+    from RMS.Formats.FRbin import fr_struct
+
+    fr = fr_struct()
+    fr.lines = 1
+    frames = list(range(frame_beg, frame_end + 1))
+    positions = [line_track(frame) for frame in frames]
+    fr.t = [frames]
+    fr.xc = [[int(round(x)) for x, _ in positions]]
+    fr.yc = [[int(round(y)) for _, y in positions]]
+    fr.size = [[size]*len(frames)]
+    fr.frameNum = [len(frames)]
+    fr.frames = [[np.zeros((size, size), np.uint8) for _ in frames]]
+
+    return fr
+
+
+def test_mergeDetections_joins_pieces_in_one_FR_line():
+    """ Pieces too far apart in time to be merged on their own are merged when the cutouts of one FR line
+    hold both: the fireball detection of the capture followed them as one object.
+    """
+
+    x0, y0 = _track(50)
+    x1, y1 = _track(120)
+    pieces = [_piece(x0, y0, 8, 4, 50, 80), _piece(x1, y1, 8, 4, 120, 140)]
+
+    # 39 frames apart: kept apart without the FR file
+    assert len(Detection.mergeDetections([_detection(c) for c in pieces], _mergeConfig(), 720, 1280)) == 2
+
+    fr = _frFollowing(45, 145)
+    merged = Detection.mergeDetections([_detection(c) for c in pieces], _mergeConfig(), 720, 1280, fr=fr)
+    assert len(merged) == 1
+    assert len(merged[0][2]) == len(pieces[0]) + len(pieces[1])
+
+    # Not with merge_det_use_fr off
+    config = _mergeConfig(merge_det_use_fr=False)
+    assert len(Detection.mergeDetections([_detection(c) for c in pieces], config, 720, 1280, fr=fr)) == 2
+
+
+def test_mergeDetections_FR_line_must_hold_both_pieces():
+    """ An FR line following only one of the pieces does not merge them. """
+
+    x0, y0 = _track(50)
+    x1, y1 = _track(120)
+    pieces = [_piece(x0, y0, 8, 4, 50, 80), _piece(x1, y1, 8, 4, 120, 140)]
+
+    fr = _frFollowing(45, 85)
+    assert len(Detection.mergeDetections([_detection(c) for c in pieces], _mergeConfig(), 720, 1280, fr=fr)) == 2
+
+
+def test_mergeDetections_FR_line_does_not_join_other_directions():
+    """ Long pieces in one FR line moving in different directions are not merged. """
+
+    x0, y0 = _track(50)
+    along = _piece(x0, y0, 8, 4, 50, 80)
+    across = _piece(x0, y0, 4, -8, 50, 80)
+
+    # Cutouts large enough to hold both
+    fr = _frFollowing(45, 85, size=600)
+    assert len(Detection.mergeDetections([_detection(c) for c in (along, across)], _mergeConfig(), 720, 1280,
+        fr=fr)) == 2
+
+
+def test_loadFRFile_reads_the_FR_file_of_the_FF_file(tmp_path):
+    """ The FR file of the FF file is found by its name, and its absence or another input type gives None. """
+
+    from RMS.Formats import FRbin
+
+    ff_name = 'FF_XX0001_20261123_000000_000_0000256.fits'
+    img_handle = SimpleNamespace(input_type='ff', dir_path=str(tmp_path), name=lambda: ff_name)
+
+    assert Detection.loadFRFile(img_handle) is None
+
+    FRbin.write(_frFollowing(50, 60), str(tmp_path), 'FR_XX0001_20261123_000000_000_0000256.bin')
+    fr = Detection.loadFRFile(img_handle)
+    assert fr.lines == 1
+    assert list(fr.t[0]) == list(range(50, 61))
+
+    img_handle.input_type = 'video'
+    assert Detection.loadFRFile(img_handle) is None
