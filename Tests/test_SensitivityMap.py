@@ -250,9 +250,17 @@ def testNightPhotometryAndStaleness(tmp_path):
 
     base = _mapDict([[4.0, 4.5], [4.2, 4.0]], mag_lev_ref=6.5, depth_ref=4.8,
                     fingerprint=configFingerprint(cfg, pp), fit_date="2099-01-01")
+    base["star_gate_ref_factor"] = 3.0
 
     # Consistent night: fresh
     assert mapStaleness(base, cfg, platepar=pp, night_dir=night) == ([], [])
+
+    # Fitted before the flux noise term (no star gate reference, no marker): soft. A map fitted since
+    # without a gate (its FFs were gone) is not refitted for it
+    legacy = {k: v for k, v in base.items() if k != "star_gate_ref_factor"}
+    hard, soft = mapStaleness(legacy, cfg, platepar=pp, night_dir=night)
+    assert hard == [] and any("star gate" in s for s in soft)
+    assert mapStaleness(dict(legacy, star_gate_lin_ref=[1.0]*4), cfg, platepar=pp, night_dir=night) == ([], [])
 
     # Zero point an intensity epoch away: hard. Camera clearly deeper: soft
     _writeRecalibrated(night, zp=9.8, depth=4.9)
