@@ -579,6 +579,9 @@ class Config:
         # Centroids and photometry of a detection from the raw frames of the FR file, where it has them
         self.fr_photometry = True
 
+        # Add the frames of a detection the thresholds missed, at its ends and inside it (FF files)
+        self.extend_track = True
+
         # Number of pixels to dilate the centroid mask beyond the thresholded image
         self.centroid_dilation = 2
 
@@ -1806,6 +1809,9 @@ def parseMeteorDetection(config, parser):
 
     if parser.has_option(section, "fr_photometry"):
         config.fr_photometry = parser.getboolean(section, "fr_photometry")
+
+    if parser.has_option(section, "extend_track"):
+        config.extend_track = parser.getboolean(section, "extend_track")
 
     if parser.has_option(section, "centroid_dilation"):
         config.centroid_dilation = parser.getint(section, "centroid_dilation")

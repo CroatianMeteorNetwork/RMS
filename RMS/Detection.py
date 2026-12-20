@@ -947,6 +947,154 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
     return np.array([rows[i] for i in sorted(rows)])
 
 
+# Track extension on FF files: threshold in standard deviations over the avepixel (no j1_det: the end of a meteor
+#   on a dark sky is lost to the fixed offset), smallest group of pixels, missed frames in a row which end it, and
+#   the most frames added at either end
+EXTEND_TRACK_K = 3.0
+EXTEND_TRACK_MIN_PIXELS = 3
+EXTEND_TRACK_MAX_MISSES = 2
+EXTEND_TRACK_MAX_FRAMES = 50
+
+
+def extendTrack(centroids, img_handle, config, edge_filter=None, maxpixel_raw=None):
+    """ Add the frames of a detection the thresholds missed: the faint start and end of a meteor, and frames
+        inside it without a centroid. Along the track of the detection, frame after frame outwards from both
+        ends and in the gaps, the object is the group of pixels which peaked in that frame (maxframe) at least
+        EXTEND_TRACK_K standard deviations over the avepixel, of EXTEND_TRACK_MIN_PIXELS pixels or more, nearest
+        to where the track puts it and at most merge_det_max_distance px (or half the motion in one frame) from
+        it. Noise rarely makes such a group: in a random 17x17 px box of an FF file, 99% hold at most one pixel
+        of a given frame above 3 sigma. An end stops after EXTEND_TRACK_MAX_MISSES frames in a row without it.
+        Centroid and photometry as on the FF file in detectMeteors.
+
+        Only for FF files of progressive video.
+
+    Arguments:
+        centroids: [ndarray] Centroids of the detection, all columns (frame, sequence number, X, Y,
+            intensity, background, SNR, saturated pixels), sorted by frame.
+        img_handle: [FrameInterface instance] Input of the detection, an FF file, calibrated.
+        config: [Config] Configuration object.
+
+    Keyword arguments:
+        edge_filter: [CoordinateFilter] Filter of the centroids close to the edge or the mask. None by default.
+        maxpixel_raw: [ndarray] The maxpixel image as recorded, before the dark, the flat and the mask, for the
+            saturated pixel count. None counts them on the calibrated maxpixel.
+
+    Return:
+        [ndarray] The centroids with the frames found added.
+    """
+
+    ff = img_handle.ff
+    if (img_handle.input_type != 'ff') or (config.deinterlace_order >= 0) or (len(centroids) < 3):
+        return centroids
+
+    nrows, ncols = ff.maxpixel.shape
+    if maxpixel_raw is None:
+        maxpixel_raw = ff.maxpixel
+    gamma_wp = 2**Image.effectiveBitDepth(ff.maxpixel, config.bit_depth) - 1
+    saturation_threshold_report = int(round(0.98*gamma_wp))
+
+    # The track, in sequence numbers
+    degree = 2 if len(centroids) >= 10 else 1
+    x_track = np.polyfit(centroids[:, 1], centroids[:, 2], degree)
+    y_track = np.polyfit(centroids[:, 1], centroids[:, 3], degree)
+    first, last = int(centroids[0, 1]), int(centroids[-1, 1])
+    speed = np.hypot(centroids[-1, 2] - centroids[0, 2], centroids[-1, 3] - centroids[0, 3])/max(last - first, 1)
+    radius = max(config.merge_det_max_distance, 0.5*speed)
+    n_frames = int(getattr(ff, 'nframes', 0) or 0) or (int(ff.maxframe.max()) + 1)
+
+    def _find(i):
+        """ Centroid row of the object in frame i, None if it is not there. """
+
+        x_pred, y_pred = np.polyval(x_track, i), np.polyval(y_track, i)
+        y_a, y_b = max(int(y_pred - radius), 0), min(int(y_pred + radius) + 2, nrows)
+        x_a, x_b = max(int(x_pred - radius), 0), min(int(x_pred + radius) + 2, ncols)
+        if (y_a >= y_b) or (x_a >= x_b):
+            return None
+
+        maxpixel = ff.maxpixel[y_a:y_b, x_a:x_b].astype(np.float32)
+        avepixel = ff.avepixel[y_a:y_b, x_a:x_b].astype(np.float32)
+        stdpixel = np.maximum(ff.stdpixel[y_a:y_b, x_a:x_b].astype(np.float32), 1)
+        passers = (ff.maxframe[y_a:y_b, x_a:x_b] == i) & (maxpixel - avepixel > EXTEND_TRACK_K*stdpixel)
+        if np.count_nonzero(passers) < EXTEND_TRACK_MIN_PIXELS:
+            return None
+
+        groups, _ = ndimage.label(passers, structure=np.ones((3, 3)))
+        ys, xs = np.nonzero(passers)
+        distances = np.hypot(xs + x_a - x_pred, ys + y_a - y_pred)
+        nearest = np.argmin(distances)
+        if distances[nearest] > radius:
+            return None
+
+        source = groups == groups[ys[nearest], xs[nearest]]
+        if np.count_nonzero(source) < EXTEND_TRACK_MIN_PIXELS:
+            return None
+
+        # Gamma corrected light over the background, and the centroid weighted by it over the deviation
+        maxpixel_gamma = Image.gammaCorrectionImage(maxpixel, config.gamma, wp=gamma_wp, out_type=np.float32)
+        avepixel_gamma = Image.gammaCorrectionImage(avepixel, config.gamma, wp=gamma_wp, out_type=np.float32)
+        stdpixel_gamma = Image.gammaCorrectionImage(stdpixel, config.gamma, wp=gamma_wp, out_type=np.float32)
+        stdpixel_gamma[stdpixel_gamma == 0] = 1
+        signal = np.clip(maxpixel_gamma - avepixel_gamma, 0, None)*source
+        weights = signal/stdpixel_gamma
+        weights_sum = np.sum(weights)
+        if weights_sum == 0:
+            return None
+
+        source_ys, source_xs = np.mgrid[y_a:y_b, x_a:x_b]
+        x_centroid = float(np.sum(weights*source_xs)/weights_sum)
+        y_centroid = float(np.sum(weights*source_ys)/weights_sum)
+
+        if edge_filter is not None:
+            _, valid = edge_filter.filterCoordinates(np.array([[x_centroid, y_centroid]]))
+            if not valid[0]:
+                return None
+
+        intensity = int(np.sum(signal))
+        background_intensity = np.median(avepixel_gamma[source])
+        source_px_count = int(np.sum(source))
+        snr = signalToNoise(intensity, source_px_count, background_intensity,
+            np.mean(stdpixel[source])) if intensity > 0 else 0
+        saturated_count = int(np.sum(maxpixel_raw[y_a:y_b, x_a:x_b][source] >= saturation_threshold_report))
+
+        frame_no = i
+        if config.deinterlace_order == -1:
+            frame_no = RollingShutterCorrection.correctFrameTime(i, y_centroid, nrows, config,
+                fps=rollingShutterFPS(img_handle, config),
+                cropped=RollingShutterCorrection.croppedInput(img_handle.input_type))
+
+        return np.array([frame_no, i, x_centroid, y_centroid, intensity, background_intensity, snr,
+            saturated_count], dtype=np.float64)
+
+    rows = {int(row[1]): row for row in centroids}
+
+    # Gaps inside the detection
+    for i in range(first, last + 1):
+        if i not in rows:
+            row = _find(i)
+            if row is not None:
+                rows[i] = row
+
+    # Outwards from both ends
+    for step, start in ((-1, first), (1, last)):
+        misses = 0
+        i = start + step
+        while (0 <= i < n_frames) and (abs(i - start) <= EXTEND_TRACK_MAX_FRAMES):
+            row = _find(i)
+            if row is None:
+                misses += 1
+                if misses >= EXTEND_TRACK_MAX_MISSES:
+                    break
+            else:
+                rows[i] = row
+                misses = 0
+            i += step
+
+    added = len(rows) - len(centroids)
+    logDebug('Track extension: {:d} frames added'.format(added))
+
+    return np.array([rows[i] for i in sorted(rows)])
+
+
 def checkWhiteRatio(img_thres, ff, max_white_ratio, diagnostics=None):
     """ Checks if there are too many threshold passers on an image.
 
@@ -2425,6 +2573,13 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
     if (fr is not None) and config.fr_photometry:
         meteor_detections = [[rho_cams, theta_cams, frCentroids(centroids, fr, img_handle, config, mask=mask,
             flat_struct=flat_struct, dark=dark, edge_filter=edge_filter)]
+            for rho_cams, theta_cams, centroids in meteor_detections]
+
+    # Frames of the detections the thresholds missed, at their ends and inside them. After the FR photometry,
+    #   which finds the FR line of a detection by its centroids: the frames added outside the cutouts would hide it
+    if config.extend_track:
+        meteor_detections = [[rho_cams, theta_cams, extendTrack(centroids, img_handle, config,
+            edge_filter=edge_filter, maxpixel_raw=(ff_maxpixel_raw if (img_handle.input_type == 'ff') else None))]
             for rho_cams, theta_cams, centroids in meteor_detections]
 
     # If the FTPdetectinfo format is requested, exclude the sequence number column from centroids

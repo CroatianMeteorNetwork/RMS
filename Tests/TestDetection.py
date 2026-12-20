@@ -482,3 +482,58 @@ def test_split_centroids_scales_the_jump_by_the_frames_missed():
     # A jump too long for the frames in between still splits
     far = centroids[:5] + [[76.1, 76, 990.0, 180.0, 32]]
     assert [len(s) for s in Detection.splitCentroids(far, 30)] == [5, 1]
+
+
+def makeTrackFF(levels, nrows=200, ncols=300, seed=0):
+    """ FF stand-in with noise (avepixel 40, std 4) and a 3x3 px object moving 10 px per frame from (50, 100),
+        in frame i at the level levels[i] over the background (0 = not there).
+    """
+
+    rng = np.random.default_rng(seed)
+    avepixel = np.full((nrows, ncols), 40, np.uint8)
+    stdpixel = np.full((nrows, ncols), 4, np.uint8)
+    maxpixel = (40 + np.clip(rng.normal(4, 2, (nrows, ncols)), 0, None)).astype(np.uint8)
+    maxframe = rng.integers(0, 256, (nrows, ncols)).astype(np.uint8)
+    for i, level in levels.items():
+        if level:
+            x, y = 50 + 10*(i - 100), 100
+            maxpixel[y - 1:y + 2, x - 1:x + 2] = 40 + level
+            maxframe[y - 1:y + 2, x - 1:x + 2] = i
+
+    ff = SimpleNamespace(maxpixel=maxpixel, avepixel=avepixel, stdpixel=stdpixel, maxframe=maxframe, nframes=256)
+    return SimpleNamespace(ff=ff, input_type='ff')
+
+
+def test_extend_track_adds_the_faint_ends_and_gaps():
+    """ The frames of a meteor below the detection threshold (k1_det*std + j1_det = 26 over the background) but
+        clearly above the noise are added at both ends and in a gap; noise around the track is not.
+    """
+
+    import RMS.ConfigReader as cr
+
+    config = cr.Config()
+    config.deinterlace_order = -2
+    config.gamma = 1.0
+
+    # Faint 102-103, detected 104-110 without 107, faint 111-112, nothing after
+    levels = {102: 16, 103: 18, 104: 60, 105: 80, 106: 80, 107: 20, 108: 80, 109: 60, 110: 40, 111: 18, 112: 16}
+    img_handle = makeTrackFF(levels)
+    detected = [i for i in range(104, 111) if i != 107]
+    centroids = np.array([[i, i, 50 + 10*(i - 100), 100, 100, 40, 10, 0] for i in detected], dtype=np.float64)
+
+    extended = Detection.extendTrack(centroids, img_handle, config)
+    assert [int(c[1]) for c in extended] == list(range(102, 113))
+    assert np.allclose(extended[:, 2], 50 + 10*(extended[:, 1] - 100), atol=0.5)
+    assert np.all(extended[:, 7] == 0)
+
+    # Saturated pixels are counted on the maxpixel as recorded, which a dark may have brought below the
+    #   saturation level: the object of frame 111 saturated before the dark was subtracted
+    raw = np.copy(img_handle.ff.maxpixel)
+    raw[99:102, 159:162] = 255
+    extended = Detection.extendTrack(centroids, img_handle, config, maxpixel_raw=raw)
+    assert int(extended[extended[:, 1] == 111][0, 7]) == 9
+    assert np.all(extended[extended[:, 1] != 111][:, 7] == 0)
+
+    # Only noise around the same track: nothing added
+    img_handle = makeTrackFF({i: levels[i] for i in detected})
+    assert [int(c[1]) for c in Detection.extendTrack(centroids, img_handle, config)] == detected
