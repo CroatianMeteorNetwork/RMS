@@ -33,12 +33,42 @@ BACKUP_MASK="$RMSBACKUPDIR/mask.bmp"    # Mutable - can change to alt locations
 BACKUP_CAMERA_SETTINGS="$RMSBACKUPDIR/camera_settings.json"  # Mutable - can change to alt locations
 readonly SYSTEM_PACKAGES="$RMSSOURCEDIR/system_packages.txt"
 readonly BACKUP_STATE_FILE=$RMSBACKUPDIR/backup_state
+# The commit from which the compiled (Cython) modules were last built, written after a successful build. It
+#   lives outside the repository, so no git operation removes it
+readonly BUILD_STAMP_FILE=$RMSBACKUPDIR/build_sha
 readonly LOCKFILE="/tmp/rms_update.$(printf '%s' "$RMSSOURCEDIR" | sha1sum | cut -c1-8).lock"
 readonly MIN_SPACE_MB=200  # Minimum required space in MB
 readonly RETRY_LIMIT=3  # Retries for critical file operations
 readonly GIT_RETRY_LIMIT=5
 
 readonly GIT_RETRY_DELAY=15  # Seconds between git operation retries
+
+# Hard timeout for any git operation which touches the network [s]
+readonly GIT_NET_TIMEOUT=${GIT_NET_TIMEOUT:-300}
+
+# Disable every interactive prompt git or ssh might produce. Without these, a git operation against
+# an unhealthy server (e.g. GitHub answering an anonymous HTTPS request with a 401) asks for a user
+# name on the terminal and blocks this script forever. That is especially damaging here, because
+# RMS_FirstRun.sh runs this script unattended at boot, before capture is started.
+export GIT_TERMINAL_PROMPT=0   # git >= 2.3: fail with an error instead of asking for credentials
+export GIT_ASKPASS=/bin/echo   # never pop up a helper, /bin/echo returns an empty string at once
+export SSH_ASKPASS=/bin/echo
+export SSH_ASKPASS_REQUIRE=never                         # OpenSSH >= 8.4
+export GIT_SSH_COMMAND="ssh -oBatchMode=yes -oConnectTimeout=10"
+export GCM_INTERACTIVE=Never                             # Git Credential Manager, if installed
+
+# Run a git command which touches the network, with a hard timeout and with stdin closed, so that
+# it can never hang. The credential helper list is cleared, so that a configured helper cannot
+# block either, and a transfer which stalls below 1 kB/s for 30 s is aborted by git itself.
+git_net() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 10 "$GIT_NET_TIMEOUT" git -c credential.helper= \
+            -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 "$@" < /dev/null
+    else
+        git -c credential.helper= \
+            -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 "$@" < /dev/null
+    fi
+}
 
 # Remote/branch tracking inferred at runtime (initialized to avoid -u unbound errors)
 BRANCH_REMOTE=""
@@ -121,7 +151,11 @@ usage() {
     print_status "info" "  --switch <branch>  Interactively switch or switch to a specific branch"
     print_status "info" "  --force            Force update even if repository is up-to-date"
     print_status "info" "  --help             Show usage info"
-    exit 1
+    print_status "info" ""
+    print_status "info" "Environment:"
+    print_status "info" "  RMS_BRANCH=<branch>  Switch to <branch> (same as --switch <branch>,"
+    print_status "info" "                       ignored when --switch is given)"
+    exit "${1:-1}"
 }
 
 parse_args() {
@@ -143,7 +177,7 @@ parse_args() {
                 shift 1
                 ;;
             --help|-h)
-                usage
+                usage 0
                 ;;
             *)
                 print_status "error" "Unknown argument: $1"
@@ -279,7 +313,7 @@ check_git_setup() {
     
     # Verify we can reach the RMS repository
     print_status "info" "Verifying connection to RMS remote..."
-    if ! git ls-remote --exit-code "$RMS_REMOTE" >/dev/null 2>&1; then
+    if ! git_net ls-remote --exit-code "$RMS_REMOTE" >/dev/null 2>&1; then
         print_status "error" "Cannot reach RMS repository. Please check your internet connection"
         exit 1
     else
@@ -304,7 +338,7 @@ resolve_branch_remote() {
 
     # Else, try to find a remote that has this branch
     for r in $(git remote); do
-        if git ls-remote --exit-code --heads "$r" "refs/heads/$branch" >/dev/null 2>&1; then
+        if git_net ls-remote --exit-code --heads "$r" "refs/heads/$branch" >/dev/null 2>&1; then
             BRANCH_REMOTE="$r"
             UPSTREAM_BRANCH="$branch"
             return
@@ -386,7 +420,7 @@ switch_branch_interactive() {
             fi
             return
         else
-            ((attempts++))
+            attempts=$((attempts + 1))
             if (( attempts < max_attempts )); then
                 print_status "error" "Invalid selection. Please try again (attempt $attempts/$max_attempts)."
                 interactive_sleep 1
@@ -810,7 +844,7 @@ git_with_retry() {
                         return 1
                     fi
 
-                    if git clone --config http.version=HTTP/1.1 --config http.sslverify=false https://github.com/CroatianMeteorNetwork/RMS.git "$RMSSOURCEDIR"; then
+                    if git_net clone --config http.version=HTTP/1.1 --config http.sslverify=false https://github.com/CroatianMeteorNetwork/RMS.git "$RMSSOURCEDIR"; then
                         print_status "success" "Repository successfully recloned using HTTP/1.1"
                         cd "$RMSSOURCEDIR" || exit 1
 
@@ -844,7 +878,7 @@ git_with_retry() {
         # Ensure Git Fails Properly Before Retrying
         case $cmd in
             "fetch")
-                if ! git "${git_config_args[@]}" fetch --all --prune --force --quiet $depth_arg; then
+                if ! git_net "${git_config_args[@]}" fetch --all --prune --force --quiet $depth_arg; then
                     print_status "warning" "Git fetch failed, retrying..."
                 else
                     return 0
@@ -933,7 +967,7 @@ switch_to_branch() {
     # If no explicit remote, try to find any remote carrying this branch
     if [ -z "$remote_candidate" ]; then
         for r in $(git remote); do
-            if git ls-remote --exit-code --heads "$r" "refs/heads/$target_branch" >/dev/null 2>&1; then
+            if git_net ls-remote --exit-code --heads "$r" "refs/heads/$target_branch" >/dev/null 2>&1; then
                 remote_candidate="$r"
                 break
             fi
@@ -1158,7 +1192,7 @@ main() {
             [[ -z "$RMS_BRANCH" ]] && RMS_BRANCH=$(git rev-parse --abbrev-ref HEAD)
             resolve_branch_remote "$RMS_BRANCH"
 
-            REMOTE_SHA=$(git ls-remote --quiet --heads "$BRANCH_REMOTE" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+            REMOTE_SHA=$(git_net ls-remote --quiet --heads "$BRANCH_REMOTE" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
             LOCAL_SHA=$(git rev-parse HEAD)
 
             if [[ -z "$REMOTE_SHA" ]]; then
@@ -1168,10 +1202,18 @@ main() {
             # Check for modified tracked files (excluding allowed config/template/mask files)
             MODIFIED_FILES=$(git diff --name-only | grep -v -E '^(\.config|camera_settings\.json|\.configTemplate|camera_settings_template\.json|mask\.bmp)$' || true)
             
-            if [[ "$REMOTE_SHA" == "$LOCAL_SHA" && -z "$MODIFIED_FILES" ]]; then
+            # The commit the compiled modules were built from. A branch changed with git directly (e.g.
+            #   'git checkout prerelease') is already at the remote commit, but its modules are still those of
+            #   the old branch, and RMS then fails to import them
+            BUILT_SHA=$(cat "$BUILD_STAMP_FILE" 2>/dev/null || true)
+
+            if [[ "$REMOTE_SHA" == "$LOCAL_SHA" && -z "$MODIFIED_FILES" && "$BUILT_SHA" == "$LOCAL_SHA" ]]; then
                 print_status "success" "Nothing new on $RMS_BRANCH and no tracked file modifications - exiting."
                 print_status "info" "Use './Scripts/RMS_Update.sh --force' to force rebuild and reinstall."
                 exit 0
+            elif [[ "$REMOTE_SHA" == "$LOCAL_SHA" && -z "$MODIFIED_FILES" ]]; then
+                print_status "info" "Repository up to date, but the compiled modules were not built from $LOCAL_SHA"
+                print_status "info" "Proceeding with update to rebuild them"
             elif [[ "$REMOTE_SHA" == "$LOCAL_SHA" && -n "$MODIFIED_FILES" ]]; then
                 print_status "info" "Repository up to date but tracked files modified:"
                 echo "$MODIFIED_FILES" | sed 's/^/  /'
@@ -1436,6 +1478,10 @@ main() {
     # Perform cleanup operations before updating
     print_header "Cleaning Build Environment"
 
+    # Forget the commit of the previous build before anything installed is removed, so an update that fails or
+    #   is interrupted from here on (cleanup, dependencies, build) is not taken as built by the next one
+    rm -f "$BUILD_STAMP_FILE" 2>/dev/null || true
+
     # Remove any stale global or egg installs of RMS before we rebuild
     print_status "info" "Clearing old RMS installs from site-packages…"
     python -m pip uninstall -y RMS 2>/dev/null || true
@@ -1508,7 +1554,7 @@ PY
 
     print_header "Running Setup"
     print_status "info" "Building RMS (this may take a while)..."
-    
+
     # Try build with multiple recovery attempts
     local build_attempts=0
     local max_build_attempts=2
@@ -1519,7 +1565,7 @@ PY
             build_success=true
             break
         else
-            ((build_attempts++))
+            build_attempts=$((build_attempts + 1))
             if (( build_attempts < max_build_attempts )); then
                 print_status "warning" "Build failed (attempt $build_attempts/$max_build_attempts). Cleaning and retrying..."
                 # Clean build artifacts and try again
@@ -1549,7 +1595,12 @@ PY
     fi
     
     print_status "success" "Build completed successfully"
-    
+
+    # Record the commit the compiled modules were built from, for the early check of the next update
+    if ! { mkdir -p "$RMSBACKUPDIR" && git rev-parse HEAD > "$BUILD_STAMP_FILE"; } 2>/dev/null; then
+        print_status "warning" "Could not record the built commit in $BUILD_STAMP_FILE"
+    fi
+
     # Print the update report
     print_update_report
     print_status "success" "Update process completed successfully!"
