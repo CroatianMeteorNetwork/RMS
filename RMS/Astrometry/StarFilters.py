@@ -12,6 +12,7 @@ These functions are used by both SkyFit2 and AutoPlatepar.
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from RMS.Astrometry.StarClasses import PairedStars
 from RMS.Astrometry.ApplyAstrometry import extinctionCorrectionTrueToApparent, raDecToXYPP, xyToRaDecPP
@@ -247,18 +248,24 @@ def filterBlendedStars(paired_stars, catalog_stars, platepar, jd, lim_mag,
             np.array(matched_ra_list), np.array(matched_dec_list), jd, platepar)
         blend_radii = np.array(blend_radii)
 
-        # Compute distance from each matched star to all bright catalog stars using broadcasting
-        # Shape: (n_matched, n_catalog)
-        dx = all_matched_x[:, np.newaxis] - catalog_x[np.newaxis, :]
-        dy = all_matched_y[:, np.newaxis] - catalog_y[np.newaxis, :]
-        dist_matrix = np.sqrt(dx**2 + dy**2)
+        # Leave out positions which are not finite, they have no neighbours and cannot be searched
+        catalog_xy = np.column_stack([catalog_x, catalog_y])
+        catalog_xy = catalog_xy[np.all(np.isfinite(catalog_xy), axis=1)]
+        matched_xy = np.column_stack([all_matched_x, all_matched_y])
+        searchable = np.all(np.isfinite(matched_xy), axis=1) & np.isfinite(blend_radii) & (blend_radii > 0)
 
-        # Check for neighbors within each star's blend radius (excluding self)
-        has_neighbor = np.any(
-            (dist_matrix < blend_radii[:, np.newaxis]) & (dist_matrix > 0.1), axis=1)
+        # Find the catalog stars within the blend radius of every matched star. The tree only returns the
+        #   close ones, while a table of all distances takes gigabytes with a deep catalog
+        neighbours = [[] for _ in check_indices]
+        if (len(catalog_xy) > 0) and np.any(searchable):
+            found = cKDTree(catalog_xy).query_ball_point(matched_xy[searchable], blend_radii[searchable])
+            for k, neighbour_indices in zip(np.where(searchable)[0], found):
+                neighbours[k] = neighbour_indices
 
+        # A star is blended if any of them is not the star itself (its own catalog entry is within 0.1 px)
         for k, idx in enumerate(check_indices):
-            if has_neighbor[k]:
+            dist = np.sqrt(np.sum((catalog_xy[neighbours[k]] - matched_xy[k])**2, axis=1))
+            if np.any((dist > 0.1) & (dist < blend_radii[k])):
                 blended_indices.add(idx)
 
     if len(blended_indices) > 0:
