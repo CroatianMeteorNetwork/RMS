@@ -219,12 +219,145 @@ def dropFileCache(file_path):
         pass
 
 
+# Size of a FITS block: headers and data units are padded to a multiple of it
+FITS_BLOCK = 2880
+
+
+def _prefetchPlanes(fd, planes, residuals=True):
+    """ Prefetch an FF file from its start to the end of the last of the given planes
+        (POSIX_FADV_WILLNEED), including the residual plane of the average and of the standard
+        deviation when residuals is set, the plane they belong to is among those given and the
+        file has them.
+
+        The end is found by walking the HDU headers. The walk itself must not cost one disk
+        request per header, so after the first plane's header the following HDUs are assumed to be
+        as large as the first and that range is prefetched; the next headers are then served from
+        the page cache. A final prefetch up to the end actually found covers files whose HDUs
+        differ in size. A file with a tile-compressed plane (a binary table, of a size that varies
+        from one HDU to the next) is prefetched whole.
+
+    Arguments:
+        fd: [int] File descriptor.
+        planes: [iterable of str] Names of the wanted planes, out of FF_PLANES.
+
+    Keyword arguments:
+        residuals: [bool] Include the residual planes that go with the wanted planes.
+
+    Return:
+        [int] Byte after the data of the last wanted HDU, i.e. the number of bytes prefetched.
+    """
+
+    file_size = os.fstat(fd).st_size
+    willneed = getattr(os, 'POSIX_FADV_WILLNEED', None)
+
+    def prefetch(length):
+        length = min(length, file_size)
+        if (willneed is not None) and (length > 0):
+            os.posix_fadvise(fd, 0, length, willneed)
+
+    # The first read takes the primary header and the header of the first plane in one request
+    chunk = os.pread(fd, 4*FITS_BLOCK, 0)
+
+    def readBlock(offset):
+        if offset + FITS_BLOCK <= len(chunk):
+            return chunk[offset:offset + FITS_BLOCK]
+        return os.pread(fd, FITS_BLOCK, offset)
+
+    def readHeader(offset):
+        """ Cards of the header at the offset as {keyword: value string}, and the header size. """
+
+        cards = {}
+        size = 0
+        while True:
+            block = readBlock(offset + size)
+            if len(block) < FITS_BLOCK:
+                raise ValueError('Truncated FITS header')
+            size += FITS_BLOCK
+
+            for i in range(0, FITS_BLOCK, 80):
+                card = block[i:i + 80].decode('ascii', 'replace')
+                key = card[:8].strip()
+                if key == 'END':
+                    return cards, size
+                if card[8:10] == '= ':
+                    cards[key] = card[10:].split('/')[0].strip().strip("'").strip()
+
+    def dataSize(cards):
+        """ Size of the data unit that follows a header, padded to whole blocks. """
+
+        naxis = int(cards['NAXIS'])
+        if naxis == 0:
+            return 0
+        n_elements = 1
+        for i in range(1, naxis + 1):
+            n_elements *= int(cards['NAXIS{:d}'.format(i)])
+        size = abs(int(cards['BITPIX']))//8*int(cards.get('GCOUNT', 1)) \
+            *(int(cards.get('PCOUNT', 0)) + n_elements)
+        return -(-size//FITS_BLOCK)*FITS_BLOCK
+
+    # HDU indices of the wanted legacy planes, and for every wanted residual plane (found by name
+    # past the legacy planes, known once the primary header is read) the names it may have
+    plane_indices = set(i for i, plane in enumerate(FF_PLANES, start=1) if plane in planes)
+    extra_names = []
+
+    end = 0
+    offset = 0
+    hdu_index = 0
+    while offset < file_size:
+
+        cards, header_size = readHeader(offset)
+        hdu_end = offset + header_size + dataSize(cards)
+
+        if hdu_index == 0:
+            if residuals:
+                if ('avepixel' in planes) and int(float(cards.get('AVEFRAC', 0) or 0)):
+                    extra_names.append(AVERESID_NAMES)
+                if ('stdpixel' in planes) and int(float(cards.get('STDFRAC', 0) or 0)):
+                    extra_names.append(STDRESID_NAMES)
+
+        # Tile-compressed plane: take the whole file
+        elif cards.get('XTENSION') == 'BINTABLE':
+            prefetch(file_size)
+            return file_size
+
+        if hdu_index in plane_indices:
+            plane_indices.discard(hdu_index)
+            end = hdu_end
+
+        elif hdu_index > len(FF_PLANES):
+            for names in extra_names:
+                if cards.get('EXTNAME') in names:
+                    extra_names.remove(names)
+                    end = hdu_end
+                    break
+
+        if not (plane_indices or extra_names):
+            break
+
+        # Prefetch up to the last wanted HDU, if all are as large as the first plane and the
+        # residual planes directly follow the legacy ones
+        if hdu_index == 1:
+            n_expected = (len(FF_PLANES) + len(extra_names)) if extra_names else max(plane_indices)
+            prefetch(offset + n_expected*(hdu_end - offset))
+
+        offset = hdu_end
+        hdu_index += 1
+
+    prefetch(end)
+
+    return end
+
+
 @contextlib.contextmanager
-def _fitsSource(file_path, random_access=False, drop_cache=False):
-    """ Yield what fits.open should open: the file path, or with random_access a file object whose
-        kernel readahead is turned off (POSIX_FADV_RANDOM), so that only the bytes asked for are
-        read from the disk. On exit the file object is closed if astropy did not close it, and with
-        drop_cache the file is dropped from the page cache.
+def _fitsSource(file_path, random_access=False, drop_cache=False, planes=(), residuals=True):
+    """ Yield what fits.open should open: the file path, or with random_access a file object
+        prepared for reading only the given planes. Its kernel readahead is turned off
+        (POSIX_FADV_RANDOM), so that nothing past the wanted planes is read from the disk, and the
+        bytes from the start of the file to the end of the last wanted plane are prefetched in one
+        go (POSIX_FADV_WILLNEED), so that the many small reads of astropy (every header block and
+        every plane) are served from the page cache instead of each being a disk request. On exit
+        the file object is closed if astropy did not close it, and with drop_cache the file is
+        dropped from the page cache.
     """
 
     file_obj = None
@@ -233,10 +366,20 @@ def _fitsSource(file_path, random_access=False, drop_cache=False):
         if random_access:
             # Unbuffered, or Python's own read buffer fetches past every header it reads
             file_obj = open(file_path, 'rb', buffering=0)
+            fd = file_obj.fileno()
             try:
-                os.posix_fadvise(file_obj.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
             except OSError:
                 pass
+
+            try:
+                _prefetchPlanes(fd, planes, residuals)
+            except (OSError, ValueError, KeyError):
+                # Layout not understood: prefetch the whole file
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+                except (OSError, AttributeError):
+                    pass
 
         yield file_path if file_obj is None else file_obj
 
@@ -290,9 +433,10 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
     # When only some planes are wanted, turn off the kernel readahead on the file and read it
     # without memory mapping (mapped reads ignore the advice). The readahead of a data HDD can be
     # larger than the whole FF (8 MB vs 5.55 MB), so the first read would otherwise pull every
-    # plane from the disk, wanted or not: measured 5.55 MB -> 1.86 MB read per FF for
-    # maxpixel + avepixel without the residuals (2.80 MB with AVERESID). A plain read also handles
-    # the BZERO scaling of 16-bit planes
+    # plane from the disk, wanted or not. With the readahead off, every header block and plane
+    # astropy reads would be a disk request of its own, and an HDD is bound by seeks, not bytes,
+    # so the file is prefetched in one go from its start to the end of the last wanted plane
+    # (see _fitsSource). A plain read also handles the BZERO scaling of 16-bit planes
     random_access = (not load_all) and hasattr(os, 'posix_fadvise')
     if random_access:
         memmap = False
@@ -313,7 +457,8 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
     # file is closed. Without the copy, returning memmap-backed views keeps a file handle
     # open per FF; reading many FFs in sequence and retaining the arrays then exhausts the
     # process file descriptor limit ("too many open files"). See issue #406.
-    with _fitsSource(file_path, random_access=random_access, drop_cache=drop_cache) as fits_source, \
+    with _fitsSource(file_path, random_access=random_access, drop_cache=drop_cache,
+            planes=(planes or ()), residuals=residuals) as fits_source, \
             fits.open(fits_source, memmap=memmap) as hdulist:
 
         # Read the header
