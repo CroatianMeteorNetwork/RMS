@@ -20,12 +20,94 @@ auxiliary files in a station directory. Use scratch copies for reprocessing.
   the plotted overlay. The companion `_reference.csv` gives a reference magnitude and corresponding flux
   for each combined bin. The field-centre meteor limit is retained separately.
 
-## Hourly peaks
+## Archived GMN peak windows
+
+The archive column below comes directly from the annual GMN flux CSV files. We selected the maximum
+reported ZHR and kept its solar longitude boundaries for both revised calculations. For the 2021
+Perseids we also selected a separate annual maximum within 0.60° of 140.05°. No annual 2019 Perseid
+CSV was available for this comparison.
+
+| Shower | Solar longitude (°) | Archived ZHR | Revised default | Per-block ZHR | Archived / revised counts |
+|---|---:|---:|---:|---:|---:|
+| Perseids 2020 | 140.530–140.670 | 131.9 | 171.1 | 82.9 | 1,330 / 1,330 |
+| Perseids 2021, annual | 140.328–140.448 | 123.8 | 160.6 | 80.0 | 1,259 / 1,258 |
+| Perseids 2021, outburst | 141.451–141.533 | 221.6 | 287.9 | 165.8 | 2,849 / 2,850 |
+| Geminids 2020 | 261.772–262.066 | 146.9 | 185.5 | 103.3 | 2,333 / 2,333 |
+| Geminids 2021 | 261.789–262.035 | 106.1 | 133.2 | 86.1 | 6,551 / 6,552 |
+| Orionids 2020 | 208.598–209.094 | 58.0 | 79.3 | 33.2 | 2,078 / 2,079 |
+| Orionids 2021 | 210.388–210.881 | 45.4 | 61.4 | 21.8 | 1,734 / 1,776 |
+
+Both revised calculations include all recovered observations. Only the difference between the two
+revised columns isolates the geometry change. Restricting the 2021 Perseid outburst to camera intervals
+shared with the legacy replay gives 209.4 for the legacy code and 163.5 for the per-block model
+(2,077 and 2,078 detections). Including recovered observations gives 165.8 for the per-block model.
+
+## Ten largest 2025 peaks in the GMN archive
+
+We ranked 27 annual shower files by maximum reported ZHR. Each row holds the archived solar longitude
+boundaries and catalogue $r$ fixed. The revised values measure activity in that window. A full season
+could peak elsewhere. The raw archive column converts the unfiltered +6.5 flux to ZHR. Eight archive
+curves included a diurnal filter. Rounding the stored flux can affect the last decimal.
+
+| Shower | Archive | Raw archive | Revised default | Per-block | Detections, archive / revised | Catalogue r | Fitted r (95% range) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Geminids | 149.30 | 155.91 | 197.73 | 110.23 | 6290 / 6316 | 1.90 | 1.75 (1.58–1.90) |
+| Perseids | 118.14 | 128.22 | 166.54 | 79.69 | 4087 / 4087 | 2.00 | 2.01 (1.85–2.19) |
+| eta Aquariids | 109.33 | 118.39 | 157.66 | 59.95 | 447 / 447 | 2.10 | 2.59 (1.96–3.07) |
+| Quadrantids | 70.78 | 70.78 | 92.05 | 50.47 | 550 / 550 | 2.10 | 1.72 (1.22–2.02) |
+| Ursids | 33.72 | 33.73 | 40.41 | 25.44 | 863 / 867 | 1.70 | 2.12 (1.87–2.46) |
+| Orionids | 31.54 | 30.68 | 41.32 | 16.91 | 479 / 479 | 2.20 | 2.42 (2.04–2.74) |
+| Leonids | 29.58 | 34.57 | 51.74 | 14.81 | 1427 / 1427 | 2.90 | 1.58 (1.41–1.74) |
+| Southern delta Aquariids | 26.96 | 28.25 | 37.87 | 18.12 | 779 / 788 | 2.30 | 2.73 (2.45–2.98) |
+| April Lyrids | 12.47 | 19.01 | 25.38 | 12.41 | 966 / 977 | 2.10 | 1.76 (1.48–2.07) |
+| sigma Hydrids | 12.07 | 11.63 | 17.22 | 5.11 | 354 / 357 | 3.00 | 1.88 (1.57–2.41) |
+
+![GMN peak ZHR and exploratory population indices](media/flux_2025.png)
+
+On Leonid 2 we found time-interval records for 13,435 of 13,469 candidate nights. Of 2,453 with clear
+time overlapping the windows, one Lyrid night lacked a configuration file. The remaining 2,452 yielded
+21,273 contributing camera intervals and 16,295 detections. We recomputed both exposures for the same
+accepted intervals, using the catalogue height and the archived grid phase. For each bin we divided
+total detections by total exposure before converting to ZHR. The per-block calculation reduced rates
+by 37–71% relative to the revised default. This difference concerns the exposure model alone.
+
+### Estimating the population index
+
+Following Molau, Barentsen and Crivello (2014), we used the relative numbers of detections from
+cameras with different sensitivity. We recomputed exposure for each trial $r$ from 1.05 to 4.50
+in steps of 0.05 and interpolated around the likelihood maximum. For each camera $i$ and simultaneous
+five-minute cell $t$, the conditional probability and log likelihood are
+
+$$
+p_{it}(r) = \frac{E_{it}(r)}{\sum_j E_{jt}(r)}, \qquad
+\ell(r) = \sum_{it} n_{it} \log p_{it}(r).
+$$
+
+Conditioning on the total count in each cell lets the incident flux change freely with time.
+Cameras with exposure and zero detections contribute to the denominator. The ranges are the
+2.5th and 97.5th percentiles of 300 resamples of 1° geographic groups. They exclude systematic
+errors in the response model, shower membership and peak selection. A meteor can reach several
+cameras, including cameras in neighbouring groups.
+
+For the Leonids, the fitted $r$ was 1.58 against a catalogue value of 2.90. Requiring radiant elevation
+above 30° gave 1.56. In five folds split by geographic group, the fitted model gained 55.9 log likelihood
+units over the catalogue for held-out Leonid counts. The Perseid fit lost 6.2 units. The Orionid estimate
+changed from 2.42 to 2.04 when the elevation exponent was held independent of $r$. These estimates can
+absorb camera response errors. We kept them out of the ZHR calculations.
+
+An independent check would fit the distribution of instrumental magnitudes within camera response
+groups using [Moorhead et al. (2026)](https://arxiv.org/abs/2602.16614). Comparing flux at the
+[reference magnitude](https://arxiv.org/abs/2405.07874) reduces sensitivity to the assumed index.
+The optical relation $s=1+2.5\log_{10}r$ gives a model-dependent mass index. Absolute masses still
+require a luminosity calibration.
+
+## Hourly peaks from reprocessing
 
 ![Three unfiltered hourly activity profiles](media/flux_peaks.png)
 
-The original calculation uses `841f6fad`. The revised default includes the prerelease merge, star-width
-normalization, height and bin fixes. Per-block geometry changes only the exposure calculation relative to
+“Original” in the figure and table means a replay of `841f6fad` in one-hour bins. The revised default
+includes the prerelease merge, star-width normalization, height and bin fixes. Per-block geometry
+changes only the exposure calculation relative to
 that default. The two revised models use identical counts. We intersected the original and revised data
 by station night and solar longitude. A few associations differ between versions.
 
@@ -58,21 +140,6 @@ The intervals invert the two Poisson tails conditional on the measured exposure 
 They omit peak selection, correlated detections, calibration, population index and coverage uncertainty.
 The 2019 Perseid maximum has only 5.53 camera hours of coverage. The 2021 Orionid maximum has 49
 detections. Both are especially sensitive to the sampling rule.
-
-### Previously reported GMN peaks
-
-We also used the highest archived GMN ZHR bin within each analysis window, retaining its original solar
-longitude boundaries. The archived bins differ in duration from the hourly bins above. Reprocessing uses
-all currently available observations in each window, so station coverage and counts can change.
-
-| Shower | Solar longitude (°) | Archived ZHR | Revised default | Per-block ZHR | Archived / revised counts |
-|---|---:|---:|---:|---:|---:|
-| Perseids 2020 | 140.530–140.670 | 131.9 | 171.1 | 82.9 | 1,330 / 1,330 |
-| Perseids 2021 | 141.451–141.533 | 221.6 | 287.9 | 165.8 | 2,849 / 2,850 |
-| Geminids 2020 | 261.772–262.066 | 146.9 | 185.5 | 103.3 | 2,333 / 2,333 |
-| Geminids 2021 | 261.789–262.035 | 106.1 | 133.2 | 86.1 | 6,551 / 6,552 |
-| Orionids 2020 | 208.598–209.094 | 58.0 | 79.3 | 33.2 | 2,078 / 2,079 |
-| Orionids 2021 | 209.399–209.892 | 41.8 | 56.9 | 22.0 | 1,371 / 1,417 |
 
 ## What produces the daily variation?
 
