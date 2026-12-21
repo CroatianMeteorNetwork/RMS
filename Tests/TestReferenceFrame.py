@@ -172,7 +172,7 @@ def test_ground_reference_direction_against_erfa():
 
     pp = _templatePlatepar(False)
     rng = np.random.default_rng(1)
-    obs = np.array(latLonAlt2ECEF(np.radians(LAT), np.radians(LON), ELEV))
+    obs = np.array(latLonAlt2ECEF(np.radians(LAT), np.radians(LON), pp.height_wgs84))
 
     for jd in (date2JD(2021, 3, 1, 3, 0, 0), JD, date2JD(2029, 6, 1, 3, 0, 0)):
         gast = erfa.gst06a(jd, 0.0, jd + TT_MINUS_UT, 0.0)
