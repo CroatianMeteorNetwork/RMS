@@ -1224,7 +1224,7 @@ def fluxBatch(
             0.05 by default.
 
     Returns:
-        fbr: [FluxBatchResult] A FluxBatchResult object containing the computed flux and other information.
+        fbr: [FluxBatchResults] Computed flux and diagnostics, or None without observing intervals.
     """
 
     # Make the metadata directory, if given
@@ -1264,6 +1264,10 @@ def fluxBatch(
         metadata_dir=metadata_dir, cache_path=cache_path
         )
 
+
+    # Without a clear interval there is no grid on which to accumulate station measurements.
+    if not len(sol_bins):
+        return None
 
     # Compute the batch flux using multiple CPU cores
     print("Computing flux...")
@@ -2570,6 +2574,10 @@ if __name__ == "__main__":
             metadata_dir=fluxbatch_cml_args.metadir, cpu_cores=fluxbatch_cml_args.cpucores,
             cache_path=fluxbatch_cml_args.flux_cache, block_geometry=fluxbatch_cml_args.block_geometry)
 
+
+    # Do not replace earlier products when the requested interval has no measurements.
+    if fbr is None or not len(fbr.comb_flux):
+        sys.exit("No flux bins met the observing and binning criteria.")
 
     ### Print camera tally
     print()

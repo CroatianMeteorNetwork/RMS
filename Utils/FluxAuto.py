@@ -458,7 +458,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
     metadata_dir=None, output_dir=None, csv_dir=None, index_dir=None, generate_website=False, 
     website_plot_url=None, shower_code=None, forced_mass_index=None, shower_suffix_filename=None, 
     custom_binning_dict=None, cpu_cores=1, excluded_stations_file="excluded_stations.txt",
-    skip_allyear=False, publication_quality=False, cache_path=None):
+    skip_allyear=False, publication_quality=False, cache_path=None, block_geometry=False):
     """ Given the reference time, automatically identify active showers and produce the flux graphs and
         CSV files.
 
@@ -475,8 +475,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
         cache_path: [str] Optional local SQLite file for decoded fixed-bin tables.
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
-        output_dir: [str] Directory where the final data products will be saved. If None, data_path directory
-            will be used.
+        output_dir: [str] Destination for plots and tallies. Defaults to data_path for the original
+            geometry and its block-v1 subdirectory for per-block geometry.
         csv_dir: [str] Directory where the CSV files will be save. If None, output_dir will be used.
         index_dir: [str] Directory where index.html will be placed. If None, output_dir will be used.
         generate_website: [bool] Generate HTML code for the website. It will be saved in the output dir.
@@ -492,15 +492,16 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             directory.
         skip_allyear: [bool] Skip computing the flux with all years.
         publication_quality: [bool] Produce plots in publication quality. False by default.
+        block_geometry: [bool] Apply per-block range and trailing corrections and export reference flux.
     """
 
 
+    # Keep trial products separate when no explicit destination was requested.
     if output_dir is None:
-        output_dir = data_path
+        output_dir = os.path.join(data_path, "block-v1") if block_geometry else data_path
 
-    else:
-        if not os.path.exists(output_dir):
-            mkdirP(output_dir)
+    if not os.path.exists(output_dir):
+        mkdirP(output_dir)
 
 
     if csv_dir is None:
@@ -771,13 +772,16 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
     # Process batch fluxes for all showers
     #   2 sets of plots and CSV files will be saved: one set with all years combined, and one set with the
     #   reference year
-    for shower_dir_dict, time_extent_flag, fb_bin_params in shower_params:
+    for shower_dir_dict, time_extent_flag, default_bin_params in shower_params:
         
         for shower_code in shower_dir_dict:
 
             shower = active_showers_dict[shower_code]
             dir_list = shower_dir_dict[shower_code]
 
+            # An active shower may have observations only in earlier years.
+            if not dir_list:
+                continue
 
             # Skip all-year fluxes if a one-year outburst way given
             if time_extent_flag == "ALL":
@@ -801,7 +805,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 shower_flux_binning_params = shower.flux_binning_params
 
 
-            # Load the binning parameters if given
+            # A shower without an override uses the defaults for this time range.
+            fb_bin_params = default_bin_params
             if shower_flux_binning_params is not None:
 
                 # Select multi-year plotting options
@@ -835,10 +840,15 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 metadata_dir=metadata_dir,
                 cpu_cores=cpu_cores,
                 cache_path=cache_path,
+                block_geometry=block_geometry,
                 diurnal_correction=fb_bin_params.diurnal_correction,
                 diurnal_bandwidth=fb_bin_params.diurnal_bandwidth,
                 )
 
+
+            # Keep the previous products until the data support at least one measured bin.
+            if fbr is None or not len(fbr.comb_flux):
+                continue
 
             if time_extent_flag == "ALL":
                 plot_suffix = "all_years"
@@ -964,6 +974,9 @@ if __name__ == "__main__":
     arg_parser.add_argument('-t', '--time', nargs=1, metavar='TIME', type=str,
         help="Give the time in the YYYYMMDD_hhmmss.uuuuuu format at which the flux will be computed (instead of now).")
 
+    arg_parser.add_argument('--block-geometry', action='store_true',
+        help="Use per-block range and trailing corrections and export reference flux for each shower.")
+
     arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
         help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
 
@@ -971,7 +984,7 @@ if __name__ == "__main__":
         help="Path to a directory with flux metadata (ECSV files). If not given, the data directory will be used.")
 
     arg_parser.add_argument('-o', '--outdir', metavar='OUTPUT_DIRECTORY', type=str,
-        help="Path to a directory where the plots will be saved. If not given, the data directory will be used.")
+        help="Plot directory. Defaults to the data directory or its block-v1 subdirectory with --block-geometry.")
 
     arg_parser.add_argument('-c', '--csvdir', metavar='CSV_DIRECTORY', type=str,
         help="Path to a directory where the CSV files will be saved. If not given, the output directory will be used.")
@@ -1082,6 +1095,7 @@ if __name__ == "__main__":
             shower_suffix_filename=cml_args.suffix, custom_binning_dict=custom_binning_dict,
             cpu_cores=cml_args.cpucores,
             cache_path=cml_args.flux_cache,
+            block_geometry=cml_args.block_geometry,
             skip_allyear=cml_args.skipallyear,
             publication_quality=cml_args.publication
             )

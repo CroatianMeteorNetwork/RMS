@@ -1177,6 +1177,22 @@ def loadFluxActivity(config):
     return shower_models
 
 
+def _activityFiles(csv_path):
+    """ List the main flux tables available for activity fitting.
+
+    Arguments:
+        csv_path: [str] Directory containing batch products.
+
+    Return:
+        [list] Sorted absolute paths to CSV and ECSV tables.
+    """
+
+    # Reference magnitudes have a different schema and can outlive the main table.
+    directory = os.path.abspath(csv_path)
+    return [os.path.join(directory, name) for name in sorted(os.listdir(directory))
+        if name.lower().endswith(('.csv', '.ecsv')) and not name.lower().endswith('_reference.csv')]
+
+
 def loadFluxCSV(file_path):
     # Parse metadata manually from comments
     meta = {}
@@ -1901,8 +1917,7 @@ if __name__ == "__main__":
 
 
     # Load files in the CSV directory
-    csv_files = [os.path.join(os.path.abspath(csv_path), file_name) 
-        for file_name in sorted(os.listdir(csv_path)) if (file_name.lower().endswith('.ecsv') or file_name.lower().endswith('.csv'))]
+    csv_files = _activityFiles(csv_path)
 
 
     # Go through all shower codes

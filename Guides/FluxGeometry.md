@@ -20,6 +20,29 @@ auxiliary files in a station directory. Use scratch copies for reprocessing.
   the plotted overlay. The companion `_reference.csv` gives a reference magnitude and corresponding flux
   for each combined bin. The field-centre meteor limit is retained separately.
 
+### Automatic reprocessing
+
+Use separate output and metadata directories when running the trial alongside the usual calculation.
+For example, from the RMS directory with the environment active and a writable scratch directory,
+run the following command on copies of the station nights.
+
+```bash
+python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower GEM \
+    --block-geometry --metadir /scratch/geometry/meta --outdir /scratch/geometry/plots \
+    --csvdir /scratch/geometry/csv --flux-cache /scratch/geometry/flux.sqlite --cpucores 2
+```
+
+The time is UTC. Omit `--shower GEM` for automatic shower selection. Both the reference year and
+all-year results use the chosen geometry. Add `--skipallyear` to compute only the reference year.
+Keep the same station exclusions in both metadata directories. Use a separate index directory and
+plot URL if generating a trial website. The annual activity model and its dial are loaded separately.
+
+With no explicit output path, per-block FluxAuto products go under `block-v1` in the data directory.
+Explicit output, CSV and index paths are used as given. Sharing them can overwrite earlier products.
+Check for `# Geometry = block-v1` in each main CSV. The activity fitter ignores `_reference.csv` files.
+If there is no eligible combined bin, FluxAuto leaves existing shower tables and plots untouched.
+Check product timestamps before treating an earlier file as a new measurement.
+
 ## Archived GMN peak windows
 
 The archive column below comes directly from the annual GMN flux CSV files. We selected the maximum
@@ -100,6 +123,35 @@ groups using [Moorhead et al. (2026)](https://arxiv.org/abs/2602.16614). Compari
 [reference magnitude](https://arxiv.org/abs/2405.07874) reduces sensitivity to the assumed index.
 The optical relation $s=1+2.5\log_{10}r$ gives a model-dependent mass index. Absolute masses still
 require a luminosity calibration.
+
+### Population index over the activity period
+
+![Population index estimates in ten showers](media/flux_population_profiles.png)
+
+These profiles use the available 2019–22 observations for seven showers and a separate 2025 sample
+for the Leonids, Ursids and sigma Hydrids. We drew 245 station codes at random from the archive.
+Of these, 175 had nights in the three search windows. Coverage varies with solar longitude.
+The earlier peak table used a larger 2025 network and different time windows.
+
+The fit pools years within each plotted bin and conditions on simultaneous counts separately by year
+and time. We retained cells with at least three 1° geographic groups. Each plotted point requires
+100 detections, eight groups and a 95% resampling interval inside the search limits. These cuts leave
+294,101 camera detections in 171 bins. The dotted lines mark the catalogue peaks. The fitted indices
+are diagnostics only. FluxAuto continues to use the catalogue index unless explicitly overridden.
+
+For the Geminids, a 0.75° window centred on 262° gave $r=2.07$ (1.90–2.29). Equal windows centred
+on 261° and 263° each gave 2.33. The late minus central difference was +0.26 (+0.02 to +0.48).
+Restricting both windows to common locations gave +0.25 (−0.02 to +0.47). This is suggestive
+evidence for a dip. Shorter fluctuations may reflect changes in the mix of cameras.
+
+For the 2021 Perseids, the two archived maximum windows gave 2.06 at the annual peak and 1.57 in the
+outburst. The difference was −0.49 (−0.87 to −0.19) using all locations and −0.39 (−1.44 to +0.13)
+at common locations. These paired ranges use 500 geographic resamples and exclude selection effects.
+
+The 2025 Leonid sample gave 1.45 (1.15–1.88) within 1.5° of 235.27°. The estimate fell to 1.27
+with a fixed elevation exponent. The visual ZHR conversion is undefined for $r \leq 1.3$.
+Independent magnitude fits did not reproduce the camera-count estimates. Camera completeness,
+saturation and calibration still need validation before using these indices for absolute rates.
 
 ## Hourly peaks from reprocessing
 

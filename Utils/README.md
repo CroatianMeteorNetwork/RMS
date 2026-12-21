@@ -76,7 +76,7 @@ Detailed atmospheric and orbital analysis tools, particularly for computing mete
 - **`SaturationSimulation.py`**: Simulates pixel saturation given a moving Gaussian meteor profile.
 - **`RecomputeCollectionAreas.py`**: Recomputes the atmospheric collection area (`.json` files) across directories.
 
-FluxBatch uses the original geometry by default. Add `--block-geometry` to apply local range
+FluxBatch and FluxAuto use the original geometry by default. Add `--block-geometry` to apply local range
 and trailing losses and export the reference magnitude and flux alongside the batch CSV.
 The optional daily filter now affects only the plot. See the [geometry and ZHR comparison](../Guides/FluxGeometry.md)
 for the equations, observing windows and limits of the model.
