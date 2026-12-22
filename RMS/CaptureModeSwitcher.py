@@ -147,7 +147,7 @@ def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger):
             raise KeyError("Mode '{}' not defined in {}.".format(mode_name, mode_path))
 
         try:
-            cc.cameraControlV2(config, "SwitchMode", mode_name)
+            cc.cameraControlV2(config, "SwitchMode", mode_name, raise_errors=True)
         except Exception as e:
             raise RuntimeError("Failed to switch camera mode: {}".format(e))
 

@@ -65,6 +65,8 @@ import argparse
 import json
 import pprint
 import re
+import struct
+import time
 
 import RMS.ConfigReader as cr
 from RMS.Logger import LoggingManager, getLogger
@@ -83,6 +85,229 @@ else:
 log = getLogger("rmslogger")
 
 
+# Time limits (s) of the control connection for the unattended use: to connect, to wait for one answer, and for
+#   everything done with one connection. The capture process waits for it, so it has to be short
+CONNECT_TIMEOUT = 3.0
+ANSWER_TIMEOUT = 5.0
+SESSION_TIME_LIMIT = 20.0
+
+# The same for a list of commands of any length, e.g. the one-time setup of the camera with its video encoder
+COMMANDS_TIME_LIMIT = 90.0
+
+# Additional time (s) if the camera is rebooted, for the wait in rebootCamera
+REBOOT_TIME = 30.0
+
+# Answers of the camera to a written setting which mean that it was taken: OK, upgrade OK, and the two which ask
+#   for a restart of the application or of the camera
+SETTING_TAKEN_CODES = (100, 515, 602, 603)
+
+
+class CameraControlError(Exception):
+    """ A command for the camera could not be carried out. """
+
+
+class CameraDeviceError(CameraControlError):
+    """ The device of the station is not an IP camera with an address, so it cannot be controlled. """
+
+
+class CameraConnectionError(CameraControlError):
+    """ The camera did not answer on the control port, or the connection was lost. """
+
+
+class CameraLoginError(CameraControlError):
+    """ The camera refused the user name and the password. """
+
+
+class CameraCommandError(CameraControlError):
+    """ The camera refused a command, or some of the commands of a list. """
+
+
+class BoundedCamera(dvr.DVRIPCam):
+    def __init__(self, camera_ip, time_limit=SESSION_TIME_LIMIT, **kwargs):
+        """ Camera connection for the unattended use in RMS. In contrast to the class of the library, no step waits
+            longer than the given time, and every failure is raised as a CameraControlError.
+
+        Arguments:
+            camera_ip: [str] IP address of the camera.
+
+        Keyword arguments:
+            time_limit: [float] Longest time (s) for everything done with this connection.
+            **kwargs: The arguments of DVRIPCam (user, password, port).
+        """
+
+        super(BoundedCamera, self).__init__(camera_ip, **kwargs)
+
+        self.deadline = time.monotonic() + time_limit
+
+        # Code of the last answer of the camera
+        self.last_code = None
+
+
+    def stepTimeout(self, longest):
+        """ Time which the next step may take, so that the connection stays within its time limit.
+
+        Arguments:
+            longest: [float] Longest time for this step (s).
+
+        Return:
+            [float] Time for the step (s).
+        """
+
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise CameraConnectionError("the camera took too long to answer")
+
+        return min(longest, remaining)
+
+
+    def connect(self, timeout=ANSWER_TIMEOUT):
+        """ Connect to the control port. The library sets its timeout only after the connection was made, so a
+            camera which is switched off would block for minutes.
+
+        Keyword arguments:
+            timeout: [float] Longest wait for one answer (s).
+        """
+
+        self.socket_send = self.tcp_socket_send
+        self.socket_recv = self.tcp_socket_recv
+        self.timeout = timeout
+
+        try:
+            self.socket = socket.create_connection((self.ip, self.port), timeout=self.stepTimeout(CONNECT_TIMEOUT))
+        except (OSError, socket.error) as e:
+            self.socket = None
+            raise CameraConnectionError("no connection to the control port {} of the camera ({})".format(self.port, e))
+
+
+    def close(self):
+        """ Close the connection. """
+
+        if self.socket is not None:
+            try:
+                self.socket.close()
+            except (OSError, socket.error):
+                pass
+
+        self.socket = None
+
+
+    def keep_alive(self):
+        """ The library keeps the connection alive with a timer thread. The connections here only last for seconds,
+            and they must not leave a thread behind. """
+
+
+    def receive_with_timeout(self, length):
+        """ Receive an answer of the given length.
+
+        Arguments:
+            length: [int] Number of bytes.
+
+        Return:
+            [bytearray] The answer.
+        """
+
+        answer = bytearray()
+        while len(answer) < length:
+
+            self.socket.settimeout(self.stepTimeout(self.timeout))
+            data = self.socket_recv(length - len(answer))
+
+            # None is a time-out, and an empty answer a connection closed by the camera
+            if not data:
+                raise CameraConnectionError("the connection to the camera was lost")
+
+            answer.extend(data)
+
+        return answer
+
+
+    def send(self, msg, data={}, wait_response=True):
+        """ Send a message and return the answer, see DVRIPCam.send. A missing answer is raised as an error.
+
+        Arguments:
+            msg: [int] Code of the message.
+
+        Keyword arguments:
+            data: [dict] Content of the message.
+            wait_response: [bool] Wait for the answer. True by default.
+
+        Return:
+            [dict] The answer of the camera.
+        """
+
+        if self.socket is None:
+            raise CameraConnectionError("there is no connection to the camera")
+
+        self.socket.settimeout(self.stepTimeout(self.timeout))
+
+        try:
+            answer = super(BoundedCamera, self).send(msg, data, wait_response)
+
+        # An answer which is not what the protocol defines
+        except (ValueError, struct.error) as e:
+            raise CameraConnectionError("the answer of the camera was not understood ({})".format(e))
+
+        if wait_response:
+            if (not isinstance(answer, dict)) or ("Ret" not in answer):
+                raise CameraConnectionError("the camera did not answer")
+
+            self.last_code = answer["Ret"]
+
+        return answer
+
+
+    def login(self):
+        """ Connect and log in. Raises CameraConnectionError or CameraLoginError if it does not work.
+
+        Return:
+            [bool] True.
+        """
+
+        try:
+            logged_in = super(BoundedCamera, self).login()
+
+        except (KeyError, TypeError, ValueError) as e:
+            raise CameraConnectionError("the answer of the camera to the login was not understood ({})".format(e))
+
+        if not logged_in:
+            raise CameraLoginError("the camera refused the login, check the user name and the password in the "
+                "device URL (answer {})".format(self.last_code))
+
+        return True
+
+
+    def reboot(self):
+        """ Reboot the camera. The time until it is back does not count for the time limit of the connection. """
+
+        self.deadline += REBOOT_TIME
+
+        # The camera may go down before it answers
+        try:
+            super(BoundedCamera, self).reboot()
+        except CameraConnectionError:
+            self.close()
+
+
+    def set_info(self, command, data):
+        """ Write settings, see DVRIPCam.set_info. Settings which the camera refuses are raised as an error.
+
+        Arguments:
+            command: [str] Name of the settings, e.g. "Camera.Param.[0]".
+            data: [object] The values.
+
+        Return:
+            [dict] The answer of the camera.
+        """
+
+        answer = super(BoundedCamera, self).set_info(command, data)
+
+        code = answer.get("Ret")
+        if code not in SETTING_TAKEN_CODES:
+            raise CameraCommandError("the camera refused {} (answer {})".format(command, code))
+
+        return answer
+
+
 def rebootCamera(cam):
     """Reboot the Camera
 
@@ -94,8 +319,13 @@ def rebootCamera(cam):
     retry = 0
     while retry < 5:
         sleep(5) # wait while camera starts
-        if cam.login():
-            break
+        try:
+            if cam.login():
+                break
+
+        # The camera is not back yet
+        except CameraControlError:
+            pass
         retry += 1
     if retry < 5: 
         log.info('Camera reboot successful')
@@ -782,6 +1012,9 @@ def switchMode(cam, mode_name, path='./camera_settings.json'):
     Switch the camera to a named mode by executing the commands in the JSON file.
     Filters out any "SwitchMode" entries to avoid recursion.
 
+    A command which fails does not stop the list, as the camera would stay between two modes. The failed commands
+    are raised together as a CameraCommandError after the last one.
+
     Args:
         cam: An authenticated camera object.
         mode_name (str): The name of the mode to switch to ("day", "night", etc.).
@@ -797,18 +1030,45 @@ def switchMode(cam, mode_name, path='./camera_settings.json'):
         raise ValueError("Mode '{}' not found in '{}'. Available modes: {}"
                          .format(mode_name, path, list(modes.keys())))
 
-    # Loop over each command array in the specified mode
-    for param in modes[mode_name]:
-        cmd = param[0]
-        opts = param[1:]
+    failed = runCommands(cam, modes[mode_name])
+    if failed:
+        raise CameraCommandError("{} of {} commands of the mode '{}' failed: {}".format(len(failed),
+            len(modes[mode_name]), mode_name, ", ".join(failed)))
 
-        # Avoid calling "SwitchMode" from within switchMode
-        if cmd == "SwitchMode":
-            log.warning("Ignoring SwitchMode command inside JSON to prevent recursion.")
-            continue
 
-        # Pass everything else directly to dvripCall
-        dvripCall(cam, cmd, opts)
+def runCommands(cam, commands):
+    """ Execute a list of commands of the camera settings file. A command which fails is logged, and the next ones
+        are still executed.
+
+    Arguments:
+        cam: [DVRIPCam] The logged in camera.
+        commands: [list] Commands, each a list with the name of the command and its options.
+
+    Return:
+        [list] The commands which failed, as text.
+    """
+
+    failed = []
+    for param in commands:
+
+        try:
+            # Avoid calling "SwitchMode" from within switchMode
+            if param[0] == "SwitchMode":
+                log.warning("Ignoring SwitchMode command inside JSON to prevent recursion.")
+                continue
+
+            # Pass everything else directly to dvripCall
+            dvripCall(cam, param[0], param[1:])
+
+        # Without a connection the other commands cannot work either
+        except CameraConnectionError:
+            raise
+
+        except Exception as e:
+            log.error("The camera command {} failed: {}".format(param, repr(e)))
+            failed.append(" ".join(str(entry) for entry in param) if isinstance(param, list) else str(param))
+
+    return failed
 
 
 def dvripCall(cam, cmd, opts, camera_settings_path='./camera_settings.json'):
@@ -964,7 +1224,8 @@ def dvripCall(cam, cmd, opts, camera_settings_path='./camera_settings.json'):
         return
 
 
-def cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts='', camera_settings_path='./camera_settings.json'):
+def cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts='', camera_settings_path='./camera_settings.json',
+    raise_errors=False):
     """CameraControl - main entry point to the module
 
     Args:
@@ -973,7 +1234,22 @@ def cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts='', camera_setti
         camera_pwd: password of user
         cmd (string): Command to be executed
         opts (array of strings): Optional array of field, subfield and value for the SetParam command
+        camera_settings_path (string): Path to the file with the camera modes, for the SwitchMode command
+        raise_errors (bool): Raise a CameraControlError if the camera cannot be reached or if the command fails, and
+            limit the time of every step. False by default: a failure is only logged, as on the command line.
     """
+
+    # Unattended use: the caller has to know if the command worked, and must not wait for long
+    if raise_errors:
+        cam = BoundedCamera(camera_ip, time_limit=COMMANDS_TIME_LIMIT, user=camera_user, password=camera_pwd)
+        try:
+            cam.login()
+            dvripCall(cam, cmd, opts, camera_settings_path)
+        finally:
+            cam.close()
+
+        return
+
     # Process the IP camera control command
     cam = dvr.DVRIPCam(camera_ip, user=camera_user, password=camera_pwd)
     if cam.login():
@@ -987,19 +1263,30 @@ def cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts='', camera_setti
     cam.close()
 
 
-def cameraControlV2(config, cmd, opts='', camera_user=None, camera_pwd=None):
-    """High-level entry point that uses config to figure out IP and path.
+def cameraAccess(config, camera_user=None, camera_pwd=None):
+    """ Get the address and the credentials of the camera from the device in the config.
 
-    The camera credentials are taken from the device URL in the config by default
-    (e.g. rtsp://192.168.42.10:554/user=admin&password=&channel=1&stream=0.sdp).
-    The camera_user/camera_pwd arguments, if given, override the config values.
+    Arguments:
+        config: [Config] RMS config object.
+
+    Keyword arguments:
+        camera_user: [str] User name to use instead of the one in the config. None by default.
+        camera_pwd: [str] Password to use instead of the one in the config. None by default.
+
+    Return:
+        (camera_ip, camera_user, camera_pwd): [tuple of str]
     """
 
-    if str(config.deviceID).isdigit():
-        log.info('Error: this utility only works with IP cameras')
-        exit(1)
-    # extract IP from config file
-    camera_ip = re.findall(r"[0-9]+(?:\.[0-9]+){3}", config.deviceID)[0]
+    device = str(config.deviceID)
+
+    # Video devices of the computer are given by their number or by their path
+    if device.isdigit() or device.startswith('/dev/'):
+        raise CameraDeviceError("the device is not an IP camera")
+
+    # Extract the IP address from the device URL
+    addresses = re.findall(r"[0-9]+(?:\.[0-9]+){3}", device)
+    if not addresses:
+        raise CameraDeviceError("the device in the config has no IP address (a host name cannot be used)")
 
     # Extract credentials from the device URL, falling back to DVRIPCam's defaults
     # (admin / empty password) when the URL does not contain them
@@ -1008,12 +1295,37 @@ def cameraControlV2(config, cmd, opts='', camera_user=None, camera_pwd=None):
         return matches[0] if matches else default
 
     if camera_user is None:
-        camera_user = extractField(r'user=([^&]*)', config.deviceID, 'admin')
+        camera_user = extractField(r'user=([^&]*)', device, 'admin')
     if camera_pwd is None:
-        camera_pwd = extractField(r'password=([^&]*)', config.deviceID, '')
+        camera_pwd = extractField(r'password=([^&]*)', device, '')
+
+    return addresses[0], camera_user, camera_pwd
+
+
+def cameraControlV2(config, cmd, opts='', camera_user=None, camera_pwd=None, raise_errors=False):
+    """High-level entry point that uses config to figure out IP and path.
+
+    The camera credentials are taken from the device URL in the config by default
+    (e.g. rtsp://192.168.42.10:554/user=admin&password=&channel=1&stream=0.sdp).
+    The camera_user/camera_pwd arguments, if given, override the config values.
+
+    With raise_errors, every failure is raised as a CameraControlError (see cameraControl). Without it (the default,
+    for the command line) failures are only logged, and the program ends if the device is not an IP camera.
+    """
+
+    try:
+        camera_ip, camera_user, camera_pwd = cameraAccess(config, camera_user=camera_user, camera_pwd=camera_pwd)
+
+    except CameraDeviceError as e:
+        if raise_errors:
+            raise
+
+        log.info('Error: this utility only works with IP cameras, %s', e)
+        sys.exit(1)
 
     # camera_settings_path is sanity checked in ConfigReader so no checks needed here
-    cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts, camera_settings_path=config.camera_settings_path)
+    cameraControl(camera_ip, camera_user, camera_pwd, cmd, opts, camera_settings_path=config.camera_settings_path,
+        raise_errors=raise_errors)
 
 
 if __name__ == '__main__':

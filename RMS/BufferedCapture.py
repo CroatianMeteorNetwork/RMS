@@ -61,6 +61,9 @@ log = getLogger("rmslogger")
 # stuck teardown be abandoned so capture keeps its heartbeat and is never force-killed.
 GST_TEARDOWN_TIMEOUT = 10
 
+# Tries of the one-time camera setup by one capture process, one at every connection of the camera
+CAMERA_INIT_ATTEMPTS = 3
+
 if sys.version_info[0] < 3:
     # py2
     from urlparse import urlparse
@@ -255,6 +258,9 @@ class BufferedCapture(Process):
         # Frame deficit since the start of the capture, measured only with the OpenCV backend (-1 otherwise),
         #   whose frame times are the read times. Same shared Value rules as dropped_frames
         self.late_frames = Value('i', -1, lock=False)
+
+        # Number of times the one-time camera setup was tried by this process
+        self.camera_init_attempts = 0
 
         # Flag for process control
         self.exit = AtomicFlag()
@@ -1429,8 +1435,12 @@ class BufferedCapture(Process):
                     # e.g.  "XX0001.camera_init.done"
                     flag_file = os.path.join(root_dir, "{}.camera_init.done".format(self.config.stationID))
 
-                    if self.config.initialize_camera and not os.path.exists(flag_file):
+                    # A camera which does not take the commands is not sent them at every reconnection
+                    if self.config.initialize_camera and not os.path.exists(flag_file) \
+                        and (self.camera_init_attempts < CAMERA_INIT_ATTEMPTS):
+
                         log.info("Running camera init sequence ...")
+                        self.camera_init_attempts += 1
                         reprobe = True
                         try:
                             mode_name = "init"
@@ -1446,7 +1456,13 @@ class BufferedCapture(Process):
                                 raise KeyError("Mode '{}' not defined in {}.".format(mode_name, mode_path))
 
                             try:
-                                cc.cameraControlV2(self.config, "SwitchMode", mode_name)
+                                try:
+                                    cc.cameraControlV2(self.config, "SwitchMode", mode_name, raise_errors=True)
+
+                                # The camera was reached but does not know some of the settings: sending them
+                                #   again at the next start would not change that
+                                except cc.CameraCommandError as e:
+                                    log.warning("Camera init: {}".format(e))
 
                                 # create empty sentinel file
                                 open(flag_file, "a").close()
