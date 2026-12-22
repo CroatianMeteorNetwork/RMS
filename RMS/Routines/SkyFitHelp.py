@@ -1076,6 +1076,10 @@ def _topic_mr_annotations(gui):
         "on each frame and right click removes it; the main picks are not changed. Select 0 again to "
         "pick the main fragment. Each fragment has its own colour, and other fragments are drawn "
         "with smaller markers.</li>"
+        "<li><b>Photometry of a fragment</b> &ndash; with fragment 1-8 selected, " + _key("SHIFT") + " + click "
+        "colours the photometry of that fragment's point on the frame (pick it first). The coloured "
+        "pixels of the other fragments on the frame are shown in their colours, those of the selected "
+        "fragment brighter; the main fragment is green.</li>"
         "<li><b>Great circles</b> &ndash; from its second point on, a fragment has its own great-circle "
         "fit, drawn in its colour. While there are points of other fragments, the fit of the main "
         "fragment is red instead of purple, the colour of its picks.</li>"
@@ -1106,6 +1110,9 @@ def _topic_mr_annotations(gui):
              "empty and the time is that of the frame. A fragment number not used has its position columns "
              "empty on every row. The fragments are observational labels, not a physical fragmentation "
              "model (e.g. MetSim)."),
+            ("integrated_pixel_value1, ..., snr1",
+             "Photometry of fragment 1, and so on, with the same columns as the main fragment. Written only "
+             "if the photometry of a fragment was coloured."),
         ])
         + _callout("FTPdetectinfo files only contain the main fragment picks, without annotations.",
                    kind="note")

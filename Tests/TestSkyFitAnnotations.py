@@ -684,6 +684,9 @@ class Gui(object):
     def updateLeftLabels(self):
         pass
 
+    def drawPhotometryColoring(self):
+        pass
+
 
 @pytest.fixture(scope='module')
 def qapp():
