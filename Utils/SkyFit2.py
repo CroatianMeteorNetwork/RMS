@@ -11314,7 +11314,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Keep the beginning time given by the user. The filter above removes it (a datetime inherits from a date), and
         #   an input without a time in its name could not be opened again without it
-        dic['beginning_time'] = self.beginning_time
+        dic['beginning_time'] = getattr(self, 'beginning_time', None)
 
         # Save the FF file name if the input type is FF
         if self.img_handle.input_type == 'ff':
