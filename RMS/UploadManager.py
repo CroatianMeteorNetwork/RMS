@@ -1061,8 +1061,9 @@ class UploadManager(multiprocessing.Process):
             self.upload_window = UploadWindow()
 
         # Urgent files which failed to upload and are now in the regular queue, they still do not wait for the window.
-        #   Used only in the upload process
+        #   Used only in the upload process, and kept in a file so that they are known after a restart too
         self.urgent_fallback_files = set()
+        self.no_window_file_path = base_queue_path + '.no_window'
 
         # State of the window at the last check (None before the first one), and the files left when it closed last
         self.window_was_open = None
@@ -1203,8 +1204,53 @@ class UploadManager(multiprocessing.Process):
             file_list: [list] Paths of the files.
         """
 
+        # Saved before the files are in the regular queue, so they are never there without their urgent status
         self.urgent_fallback_files.update(file_list)
+        self._saveUrgentFallbackFiles()
+
         self._enqueueNormal(file_list, wake=False)
+
+
+    def _saveUrgentFallbackFiles(self):
+        """ Save the names of the urgent files in the regular queue to disk. The file is removed if there are none, and it
+            is not written if the uploads have no time window, as it is not needed then.
+        """
+
+        try:
+            if self.urgent_fallback_files and self.upload_window.isSet():
+
+                mkdirP(self.config.data_dir)
+
+                # Replace the file in one step, so it is complete also if the power is lost
+                tmp_path = '{:s}.{:d}.tmp'.format(self.no_window_file_path, os.getpid())
+                with open(tmp_path, 'w') as f:
+                    for file_name in sorted(self.urgent_fallback_files):
+                        f.write(file_name + '\n')
+                os.replace(tmp_path, self.no_window_file_path)
+
+            elif os.path.exists(self.no_window_file_path):
+                os.remove(self.no_window_file_path)
+
+        # Without the file they only wait for the window after a restart
+        except OSError as e:
+            log.warning("Could not save the list of the urgent files in the upload queue: {}".format(e))
+
+
+    def _loadUrgentFallbackFiles(self):
+        """ Load the names of the urgent files in the regular queue, saved before a restart. """
+
+        if not os.path.exists(self.no_window_file_path):
+            return
+
+        try:
+            with open(self.no_window_file_path) as f:
+                saved_files = set(line.rstrip('\r\n') for line in f)
+        except OSError as e:
+            log.warning("Could not read the list of the urgent files in the upload queue: {}".format(e))
+            return
+
+        # Files which were uploaded in the meantime are left out
+        self.urgent_fallback_files.update(saved_files & set(self.getFileList()))
 
 
     def addFiles(self, file_list):
@@ -1626,6 +1672,9 @@ class UploadManager(multiprocessing.Process):
                 for fn in to_enqueue:
                     self.file_queue.put(fn)
 
+        # The urgent files among them do not wait for the upload window
+        self._loadUrgentFallbackFiles()
+
         # Recover any pending frame-request fallback files if upload_enabled was turned back on
         self._migrateUrgentFallbackQueue()
 
@@ -1762,6 +1811,7 @@ class UploadManager(multiprocessing.Process):
         # Forget the urgent files which are not in the queue any more
         if next_file is None:
             self.urgent_fallback_files.clear()
+            self._saveUrgentFallbackFiles()
 
         return next_file
 

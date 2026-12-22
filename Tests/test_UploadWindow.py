@@ -328,6 +328,37 @@ def testUrgentFilesDoNotWait(tmp_path, clock, manager, uploads):
     assert not manager.urgent_fallback_files
 
 
+def testUrgentFilesDoNotWaitAfterARestart(tmp_path, clock, manager, uploads):
+    """ An urgent file which failed to upload does not wait for the window after a restart of the station either, while
+        the regular files do.
+    """
+
+    night, urgent = makeFiles(tmp_path, "night.tar.bz2", "urgent.tar")
+    manager.addFiles([night])
+
+    uploads.on_upload = lambda name: False
+    manager.addUrgentFiles([urgent])
+    manager.uploadUrgentData(jitter_s=0)
+    assert os.path.exists(manager.no_window_file_path)
+
+    restarted = makeManager(tmp_path)
+    try:
+        restarted.loadQueue()
+        assert restarted.urgent_fallback_files == set([urgent])
+
+        uploads.on_upload = lambda name: True
+        restarted.uploadData()
+        assert uploads.names == ["urgent.tar", "urgent.tar"]
+        assert queuedOnDisk(tmp_path) == ["night.tar.bz2"]
+
+        # Nothing is remembered when the urgent file is uploaded
+        restarted.uploadData()
+        assert not restarted.urgent_fallback_files
+        assert not os.path.exists(restarted.no_window_file_path)
+    finally:
+        restarted._shutdownManager()
+
+
 def testNoWindowWithoutRegularUploads(tmp_path, clock, uploads):
     """ With upload_enabled: false all files in the queue are urgent ones, so there is no window. """
 
