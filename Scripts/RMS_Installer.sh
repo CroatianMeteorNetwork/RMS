@@ -77,7 +77,5 @@ python -m pip install -r ~/source/RMS/requirements.txt
 cd ~/source/RMS
 python -m pip install -e . --no-deps --no-build-isolation
 
-# Create desktop shortcuts if running in desktop environment
-if [ -d "$HOME/Desktop" ]; then
-    ~/source/RMS/Scripts/GenerateDesktopLinks.sh
-fi
+# Create desktop shortcuts if running in desktop environment (nothing is done if there is no Desktop)
+~/source/RMS/Scripts/GenerateDesktopLinks.sh
