@@ -6022,6 +6022,10 @@ class PlateTool(QtWidgets.QMainWindow):
         elif ff_name in self.calstars:
             star_data = np.array(self.calstars[ff_name])
 
+        # An image without any detections has the columns too, so the positions can be read from every list
+        if (star_data is not None) and (len(star_data) == 0):
+            star_data = np.empty((0, 8))
+
         # Leave out the detections removed by the user and add the stars they marked
         star_data, is_marked = self.correctDetectedStars(ff_name, star_data, self.markedStars(ff_name))
 

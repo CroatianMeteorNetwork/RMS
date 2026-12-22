@@ -294,3 +294,29 @@ def testBestFrameIsChosenFromTheCorrectedStars(tool, monkeypatch):
     monkeypatch.setattr(SF, "selectBestFrame", selectBestFrame)
     pt.findBestFrame()
     assert counts == {FF_NAME: 5, FF_NAME_2: 2}
+
+
+@pytest.mark.parametrize("override", [False, True])
+def testMarkOnImageWithoutDetections(tool, override):
+    """ A star can be marked and unmarked on an image on which no stars were detected, neither by the extractor nor in
+        the re-detection. """
+
+    pt, rows = tool
+    pt.calstars = {FF_NAME: []}
+    if override:
+        pt.star_detection_override_data = {FF_NAME: []}
+        pt.star_detection_override_enabled = True
+    pt.updateCalstars()
+
+    # A right click where nothing is does nothing
+    pointAt(pt, *STARS[0][:2])
+    pt.unmarkStar()
+    assert len(pt.getDetectedStars()) == 0
+
+    pt.markStar()
+    stars = pt.getDetectedStars()
+    assert len(stars) == 1
+    np.testing.assert_allclose(stars[0, :2], rows[0, :2], atol=0.01)
+
+    pt.unmarkStar()
+    assert len(pt.getDetectedStars()) == 0
