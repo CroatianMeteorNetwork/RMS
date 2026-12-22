@@ -43,6 +43,10 @@ log = logging.getLogger(__name__)
 PLATEPAR_DISTORTION_TYPES = ("poly3+radial", "poly3+radial3", "poly3+radial5", "radial3-all", "radial4-all",
                              "radial5-all", "radial3-odd", "radial5-odd", "radial7-odd", "radial9-odd")
 
+# Allowed range of timelapse_gamma, outside of it the timelapse is nearly white or black
+TIMELAPSE_GAMMA_MIN = 0.2
+TIMELAPSE_GAMMA_MAX = 5.0
+
 
 # Used to determine if ML filtering is available
 TFLITE_AVAILABLE = False
@@ -364,7 +368,8 @@ class Config:
         # Enable/disable showing maxpixel on the screen (off by default)
         self.live_maxpixel_enable = False
 
-        # Enable/disable saving a live.jpg file in the data directory with the latest image
+        # Enable/disable saving a live.jpg file in the data directory with the latest image (the maxpixel at
+        #   night, the latest saved frame by day in the continuous capture)
         self.live_jpg = False
 
         # location of ffmpeg if available - default is to assume it is in the path
@@ -445,6 +450,12 @@ class Config:
         # Delay upload after files are added to the queue by the given number of minutes
         self.upload_delay = 0
 
+        # Daily time window of the uploads, e.g. "22:00-06:00". Empty for any time (see RMS/UploadWindow.py)
+        self.upload_window = ""
+
+        # Time zone of the upload window: "local" (of the computer), "utc", or a name such as America/Toronto
+        self.upload_window_timezone = "local"
+
         # Address of the upload server
         self.hostname = ''
 
@@ -478,6 +489,9 @@ class Config:
         self.event_monitor_remote_dir = "files/event_monitor"
         self.event_monitor_check_interval = 30
         self.event_monitor_check_interval_fast = 5
+
+        # Days for which the uploaded event archives stay on the station, 0 deletes them after the upload
+        self.event_monitor_keep_days = 0
 
 
 
@@ -712,6 +726,9 @@ class Config:
         ##### Timelapse
         self.timelapse_generate_captured = True
         self.timelapse_generate_from_frames = True
+
+        # Gamma of the timelapse of the FF files, below 1 makes the video brighter
+        self.timelapse_gamma = 0.77
 
 
         #### Shower association
@@ -1430,6 +1447,13 @@ def parseUpload(config, parser):
     if parser.has_option(section, "upload_enabled"):
         config.upload_enabled = parser.getboolean(section, "upload_enabled")
 
+    # Time window of the uploads and its time zone, checked by the upload manager when it starts
+    if parser.has_option(section, "upload_window"):
+        config.upload_window = parser.get(section, "upload_window").strip()
+
+    if hasNonEmptyOption(parser, section, "upload_window_timezone"):
+        config.upload_window_timezone = parser.get(section, "upload_window_timezone").strip()
+
     # Enable uploading images in one archive and data derived from images in another
     if parser.has_option(section, "upload_split"):
         config.upload_split = parser.getboolean(section, "upload_split")
@@ -1501,6 +1525,17 @@ def parseUpload(config, parser):
 
     if parser.has_option(section, "event_monitor_check_interval_fast"):
         config.event_monitor_check_interval_fast = parser.getint(section, "event_monitor_check_interval_fast")
+
+    # Days for which the uploaded event archives are kept, a value which is not usable keeps the default
+    if hasNonEmptyOption(parser, section, "event_monitor_keep_days"):
+
+        keep_days_text = parser.get(section, "event_monitor_keep_days").strip()
+        if keep_days_text.isdigit():
+            config.event_monitor_keep_days = int(keep_days_text)
+
+        else:
+            log.warning("The event_monitor_keep_days '{:s}' is not a number of days, using {:d}!".format(
+                keep_days_text, config.event_monitor_keep_days))
 
 
 def parseBuildArgs(config, parser):
@@ -2075,6 +2110,23 @@ def parseTimelapse(config, parser):
 
     if parser.has_option(section, "timelapse_generate_from_frames"):
         config.timelapse_generate_from_frames = parser.getboolean(section, "timelapse_generate_from_frames")
+
+    # Gamma of the timelapse of the FF files, a value which is not usable keeps the default
+    if hasNonEmptyOption(parser, section, "timelapse_gamma"):
+
+        gamma_text = parser.get(section, "timelapse_gamma").strip()
+        try:
+            gamma = float(gamma_text)
+        except ValueError:
+            gamma = None
+
+        # A NaN fails the comparison too
+        if (gamma is not None) and (TIMELAPSE_GAMMA_MIN <= gamma <= TIMELAPSE_GAMMA_MAX):
+            config.timelapse_gamma = gamma
+
+        else:
+            log.warning("The timelapse_gamma '{:s}' is not a number between {} and {}, using {}!".format(
+                gamma_text, TIMELAPSE_GAMMA_MIN, TIMELAPSE_GAMMA_MAX, config.timelapse_gamma))
 
 
 def parseColors(config, parser):

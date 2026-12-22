@@ -220,6 +220,37 @@ def saveImage(img_path, img, add_timestamp=False):
         my_image.save(img_path)
 
 
+def saveLiveImage(data_dir, station_id, image, timestamp, daytime=False):
+    """ Save live.jpg in the data directory, the latest image of the camera with the station and the time on it. The
+        file is replaced at once, so a program which reads it never gets a part of an image.
+
+    Arguments:
+        data_dir: [str] Data directory of the station.
+        station_id: [str] Station code.
+        image: [ndarray] Grayscale image, or a colour image with the BGR order of OpenCV. It is not changed.
+        timestamp: [float] Unix time of the image (s).
+
+    Keyword arguments:
+        daytime: [bool] True for the image of a saved frame by day, False (default) for the maxpixel at night. The
+            two are written by different processes, so each has its own temporary file.
+    """
+
+    # A copy in memory order, which OpenCV needs to draw on, with the RGB order in which images are saved
+    if len(image.shape) == 3:
+        image = image[:, :, ::-1]
+    image = np.array(image, order='C')
+
+    # Draw the station and the time on the image
+    text = station_id + " " + time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(timestamp)) + " UTC"
+    cv2.putText(image, text, (10, image.shape[0] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1,
+        cv2.LINE_AA)
+
+    # Write the whole image under another name first, and then replace the last image with it
+    temp_path = os.path.join(data_dir, 'live_tmp_{:s}.jpg'.format('day' if daytime else 'night'))
+    saveImage(temp_path, image)
+    os.replace(temp_path, os.path.join(data_dir, 'live.jpg'))
+
+
 def binImage(img, bin_factor, method='avg'):
     """ Bin the given image. The binning has to be a factor of 2, e.g. 2, 4, 8, etc.
     This is just a wrapper function for a cythonized function that does the binning.
