@@ -6,7 +6,7 @@ import shutil
 import datetime
 
 import numpy as np
-from astropy.table import MaskedColumn, Table
+from astropy.table import MaskedColumn, QTable, Table
 
 import RMS.Formats.Platepar
 from RMS.Astrometry.Conversions import trueRaDec2ApparentAltAz, trueOfDateRaDec2ApparentAltAz
@@ -157,6 +157,11 @@ def applyAstrometryECSV(dir_path, ecsv_file, platepar_file, platepar=None, time_
             data['mag_data' + suffix] = MaskedColumn(mag_data, mask=no_photometry) if np.any(no_photometry) \
                 else mag_data
 
+
+    # Without fragments, the units of the image coordinates are described in the header like they always were (a QTable
+    #   cannot have empty values)
+    if len(suffixes) == 1:
+        data = QTable(data)
 
     # Save the updated ECSV file to disk
     data.write(os.path.join(dir_path, ecsv_file), format='ascii.ecsv', delimiter=',', overwrite=True)
