@@ -185,7 +185,7 @@ from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDic
 import numpy as np
 
 # This needs to be first to set the proper matplotlib backend it needs
-from Utils.LiveViewer import LiveViewer
+from Utils.LiveViewer import LiveViewer, CaptureWindows
 
 import RMS.ConfigReader as cr
 from RMS.Logger import LoggingManager, getLogger, checkLoggingHealth
@@ -218,6 +218,9 @@ STOP_CAPTURE = False
 #   which runCapture leaves running while the main loop waits to reboot, None if there is none (see
 #   stopPendingCapture)
 REBOOT_PENDING_CAPTURE = None
+
+# Continuous mode: the windows on the screen, open day and night
+CAPTURE_WINDOWS = CaptureWindows()
 
 # True once stopPendingCapture is registered to run at the program exit
 _pending_capture_atexit = False
@@ -1143,6 +1146,18 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         config.fov_h = platepar.fov_v
         
 
+    # Continuous mode: open the windows, new ones if the capture starts again. Before the frame buffers are made, as
+    #   a window opened later would keep their memory. The live window needs live.jpg, and the capture gets a copy of
+    #   the config when it starts
+    if config.continuous_capture:
+
+        if config.live_maxpixel_enable:
+            config.live_jpg = True
+
+        CAPTURE_WINDOWS.close()
+        CAPTURE_WINDOWS.open(config)
+
+
     log.info('Initializing frame buffers...')
     ### For some reason, the RPi 3 does not like memory chunks which size is the multiplier of its L2
     ### cache size (512 kB). When such a memory chunk is provided, the compression becomes 10x slower
@@ -1212,6 +1227,10 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
     # Loop to handle both continuous and standard capture modes
     while True:
+
+        # Continuous mode: open a window again which was closed by an error
+        if config.continuous_capture:
+            CAPTURE_WINDOWS.open(config)
 
         # Time of the session split handled in this iteration (polar day/night), None if there was no split
         session_cut_utc = None
@@ -1317,15 +1336,16 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         
             log.info('Capturing in nighttime mode...')
 
-            # Initialize the live image viewer
-            if config.live_maxpixel_enable:
+            # Initialize the live image viewer, with the default name of the window (in the continuous mode it is open
+            #   already)
+            if config.live_maxpixel_enable and (not config.continuous_capture):
 
                 # Enable showing the live JPG
                 config.live_jpg = True
 
                 live_jpg_path = os.path.join(config.data_dir, 'live.jpg')
 
-                live_view = LiveViewer(live_jpg_path, image=True, slideshow=False, banner_text="Live")
+                live_view = LiveViewer(live_jpg_path, image=True, slideshow=False)
                 live_view.start()
 
             else:
@@ -1532,6 +1552,9 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 log.debug(repr(traceback.format_exception(*sys.exc_info())))
 
             log.debug('Compression buffers freed')
+
+            # Continuous mode: there are no new images any more
+            CAPTURE_WINDOWS.close()
 
 
         # Continuous OR standard mode: uploading and post-processing after night capture
@@ -2365,6 +2388,9 @@ if __name__ == "__main__":
             log.info('Starting continuous capture now...')
         
         else:
+
+            # The continuous capture may have been turned off, its windows are not used then
+            CAPTURE_WINDOWS.close()
 
             # Calculate when and how should the capture run
             start_time, duration = captureDuration(config.latitude, config.longitude, config.elevation)

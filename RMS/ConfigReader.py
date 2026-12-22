@@ -365,7 +365,8 @@ class Config:
         #   into account
         self.extra_space_gb = 6
 
-        # Enable/disable showing maxpixel on the screen (off by default)
+        # Enable/disable showing maxpixel on the screen, in the continuous capture also the latest saved frame by
+        #   day (off by default)
         self.live_maxpixel_enable = False
 
         # Enable/disable saving a live.jpg file in the data directory with the latest image (the maxpixel at
@@ -396,7 +397,8 @@ class Config:
         # Set whether to delete, archive, or leave saved frames after making timelapse ('delete', 'tar', 'none')
         self.frame_cleanup = 'delete'
 
-        # Enable/disable showing a slideshow of last night's meteor detections on the screen during the day
+        # Enable/disable showing a slideshow of last night's meteor detections on the screen during the day, in the
+        #   continuous capture also at night
         self.slideshow_enable = False
 
         # Automatically reprocess broken capture directories
