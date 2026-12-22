@@ -32,6 +32,9 @@ log = getLogger("rmslogger")
 #   as the frames of the last night may still wait for the timelapse
 RAW_FRAME_DAYS_MIN = 2
 
+# Directory in the data directory with the uploaded event archives which are kept (see event_monitor_keep_days)
+EVENT_ARCHIVE_DIR = "EventMonitorArchive"
+
 
 # Python 2 doesn't have the timestamp function, so make one
 if (sys.version_info[0] < 3) or (sys.version_info[1] < 4):
@@ -492,6 +495,65 @@ def isKept(path, keep):
     """
 
     return bool(keep) and (os.path.realpath(path) in keep)
+
+
+def getEventArchives(data_dir, station_id):
+    """ Find the uploaded event archives which were kept on the station (see event_monitor_keep_days).
+
+    Arguments:
+        data_dir: [str] Path to the RMS data directory.
+        station_id: [str] Station code, only the archives of this station are returned.
+
+    Return:
+        [list] Pairs (modification time, path) of the archives, sorted from the oldest to the newest.
+    """
+
+    archives = []
+    pattern = os.path.join(glob.escape(data_dir), EVENT_ARCHIVE_DIR, "{:s}_*.tar.bz2".format(station_id))
+    for path in glob.glob(pattern):
+
+        # Skip an archive which was deleted meanwhile
+        try:
+            archives.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+
+    return sorted(archives)
+
+
+def deleteEventArchives(data_dir, config, space_needed=None):
+    """ Delete the kept event archives which are too old, or the oldest ones until there is enough free space.
+
+    Arguments:
+        data_dir: [str] Path to the RMS data directory.
+        config: [Config] Station configuration.
+
+    Keyword arguments:
+        space_needed: [float] Free space needed (bytes): the oldest archives are deleted until it is free. None
+            by default, the archives older than event_monitor_keep_days are deleted. When this option is 0, the
+            archives kept before it was changed stay until the space is needed.
+    """
+
+    oldest_time = time.time() - 86400*config.event_monitor_keep_days
+
+    n_deleted = 0
+    for modified, path in getEventArchives(data_dir, config.stationID):
+
+        # Stop at the first archive which can stay, the rest is newer
+        if space_needed is not None:
+            if availableSpace(data_dir) > space_needed:
+                break
+        elif (config.event_monitor_keep_days <= 0) or (modified >= oldest_time):
+            break
+
+        try:
+            os.remove(path)
+            n_deleted += 1
+        except OSError as e:
+            log.warning("The event archive {:s} could not be deleted: {}".format(path, e))
+
+    if n_deleted:
+        log.info("Deleted {:d} kept event archives".format(n_deleted))
 
 
 def getNightDirs(dir_path, stationID):
@@ -1172,6 +1234,10 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
     log.info("Need {:.2f} GB for next night".format(next_night_bytes/1024/1024/1024))
 
 
+    # The kept event archives are copies of uploaded files, so they go before any other data
+    if availableSpace(data_dir) <= next_night_bytes:
+        deleteEventArchives(data_dir, config, space_needed=next_night_bytes)
+
     # If there's enough free space, don't do anything
     if availableSpace(data_dir) > next_night_bytes:
         return True
@@ -1400,6 +1466,10 @@ def deleteOldDirs(data_dir, config, keep=None):
                 break
         final_count = len(captdir_list)
     log.info('Purged {} older folders from CapturedFiles'.format(orig_count - final_count))
+
+
+    # Deleting old kept event archives
+    deleteEventArchives(data_dir, config)
 
 
     # Deleting old frame dir files

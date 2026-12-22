@@ -483,6 +483,9 @@ class Config:
         self.event_monitor_check_interval = 30
         self.event_monitor_check_interval_fast = 5
 
+        # Days for which the uploaded event archives stay on the station, 0 deletes them after the upload
+        self.event_monitor_keep_days = 0
+
 
 
 
@@ -1508,6 +1511,17 @@ def parseUpload(config, parser):
 
     if parser.has_option(section, "event_monitor_check_interval_fast"):
         config.event_monitor_check_interval_fast = parser.getint(section, "event_monitor_check_interval_fast")
+
+    # Days for which the uploaded event archives are kept, a value which is not usable keeps the default
+    if hasNonEmptyOption(parser, section, "event_monitor_keep_days"):
+
+        keep_days_text = parser.get(section, "event_monitor_keep_days").strip()
+        if keep_days_text.isdigit():
+            config.event_monitor_keep_days = int(keep_days_text)
+
+        else:
+            log.warning("The event_monitor_keep_days '{:s}' is not a number of days, using {:d}!".format(
+                keep_days_text, config.event_monitor_keep_days))
 
 
 def parseBuildArgs(config, parser):
