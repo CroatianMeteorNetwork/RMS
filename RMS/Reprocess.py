@@ -1052,7 +1052,7 @@ if __name__ == "__main__":
         help='Path to the folder with FF files.')
 
     arg_parser.add_argument('-c', '--config', nargs=1, metavar='CONFIG_PATH', type=str, 
-        help="Path to a config file which will be used instead of the default one.")
+        help="Path to a config file which will be used instead of the default one. To load the .config file in the given data directory, write '.' (dot).")
     
     arg_parser.add_argument('--num_cores', metavar='NUM_CORES', type=int, default=None, 
         help="Number of cores to use for detection. Default is what is specific in the config file. " 
