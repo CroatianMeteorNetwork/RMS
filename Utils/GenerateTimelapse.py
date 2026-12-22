@@ -29,7 +29,7 @@ log = getLogger("rmslogger")
 # --------------------------------------------------------------------
 #  Timelapse generation from FF files (meteors)
 # --------------------------------------------------------------------
-def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, hires=False):
+def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, hires=False, gamma=0.77):
     """Generate a high-quality MP4 movie from FF files.
 
     Arguments:
@@ -43,6 +43,8 @@ def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, h
             *dir_path* is used. None by default.
         hires: [bool] Produce a higher-resolution movie (lower CRF). False by
             default.
+        gamma: [float] Gamma of the video, values below 1 make it brighter.
+            0.77 by default.
 
     Return:
         None
@@ -167,7 +169,7 @@ def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, h
             '-crf', str(crf),
             '-g','15',
             '-movflags', 'faststart',
-            '-vf', '"hqdn3d=4:3:6:4.5,lutyuv=y=gammaval(0.77)"',
+            '-vf', '"hqdn3d=4:3:6:4.5,lutyuv=y=gammaval({})"'.format(gamma),
             mp4_path]
 
     log.info("")

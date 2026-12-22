@@ -43,6 +43,10 @@ log = logging.getLogger(__name__)
 PLATEPAR_DISTORTION_TYPES = ("poly3+radial", "poly3+radial3", "poly3+radial5", "radial3-all", "radial4-all",
                              "radial5-all", "radial3-odd", "radial5-odd", "radial7-odd", "radial9-odd")
 
+# Allowed range of timelapse_gamma, outside of it the timelapse is nearly white or black
+TIMELAPSE_GAMMA_MIN = 0.2
+TIMELAPSE_GAMMA_MAX = 5.0
+
 
 # Used to determine if ML filtering is available
 TFLITE_AVAILABLE = False
@@ -712,6 +716,9 @@ class Config:
         ##### Timelapse
         self.timelapse_generate_captured = True
         self.timelapse_generate_from_frames = True
+
+        # Gamma of the timelapse of the FF files, below 1 makes the video brighter
+        self.timelapse_gamma = 0.77
 
 
         #### Shower association
@@ -2075,6 +2082,23 @@ def parseTimelapse(config, parser):
 
     if parser.has_option(section, "timelapse_generate_from_frames"):
         config.timelapse_generate_from_frames = parser.getboolean(section, "timelapse_generate_from_frames")
+
+    # Gamma of the timelapse of the FF files, a value which is not usable keeps the default
+    if hasNonEmptyOption(parser, section, "timelapse_gamma"):
+
+        gamma_text = parser.get(section, "timelapse_gamma").strip()
+        try:
+            gamma = float(gamma_text)
+        except ValueError:
+            gamma = None
+
+        # A NaN fails the comparison too
+        if (gamma is not None) and (TIMELAPSE_GAMMA_MIN <= gamma <= TIMELAPSE_GAMMA_MAX):
+            config.timelapse_gamma = gamma
+
+        else:
+            log.warning("The timelapse_gamma '{:s}' is not a number between {} and {}, using {}!".format(
+                gamma_text, TIMELAPSE_GAMMA_MIN, TIMELAPSE_GAMMA_MAX, config.timelapse_gamma))
 
 
 def parseColors(config, parser):

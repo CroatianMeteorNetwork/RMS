@@ -504,7 +504,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
             timelapse_file_name = night_data_dir_name.replace("_detected", "") + "_timelapse.mp4"
 
             # Generate the timelapse
-            generateTimelapse(night_data_dir, output_file=timelapse_file_name)
+            generateTimelapse(night_data_dir, output_file=timelapse_file_name, gamma=config.timelapse_gamma)
 
             timelapse_path = os.path.join(night_data_dir, timelapse_file_name)
 
