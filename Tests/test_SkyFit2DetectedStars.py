@@ -111,6 +111,7 @@ def _settingsTool(override_enabled, override_data):
     pt.override_gamma = 0.8
     pt.getDetectedStars = lambda: skyfit2.PlateTool.getDetectedStars(pt)
     pt.activeStarFitSettings = lambda: skyfit2.PlateTool.activeStarFitSettings(pt)
+    pt.redetectedStarFitSettings = lambda ff_name: skyfit2.PlateTool.redetectedStarFitSettings(pt, ff_name)
     pt.calstarsStarFitSettings = lambda: skyfit2.PlateTool.calstarsStarFitSettings(pt)
     pt.limitingMagnitudeRawImage = lambda img: (None, None, None)
     pt.limitingMagnitudeMaskKey = lambda img: skyfit2.PlateTool.limitingMagnitudeMaskKey(pt, img)

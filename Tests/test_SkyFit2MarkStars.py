@@ -320,6 +320,43 @@ def testBestFrameIsChosenFromTheCorrectedStars(tool, monkeypatch):
     assert counts == {FF_NAME: 5, FF_NAME_2: 2}
 
 
+def testFindBestFrameUsesTheSettingsOfTheDetections(tool, monkeypatch):
+    """ The marked stars of an image which is not shown are taken as measured with the settings of its detections, also
+        if they were measured with other settings after that. """
+
+    pt, rows = tool
+    pointAt(pt, *STARS[0][:2])
+    pt.markStar()
+
+    # Look at the image with a re-detection with another gamma, and then without it
+    pt.star_detection_override_data[FF_NAME] = rows[2:].tolist()
+    pt.star_detection_override_settings[FF_NAME] = (pt.config.segment_radius, pt.config.roundness_threshold,
+        pt.config.max_feature_ratio, 0.5)
+    pt.star_detection_override_enabled = True
+    intensity_gamma = pt.getDetectedStars()[-1, 2]
+    assert abs(intensity_gamma/rows[0, 2] - 1) > 0.2
+    pt.star_detection_override_enabled = False
+
+    # The search only looks at the marked star
+    found = []
+    def selectBestFrame(calstars, *args, **kwargs):
+        found.append(np.array(calstars[FF_NAME])[-1, 2])
+        return None, None, {}
+
+    monkeypatch.setattr(SF, "selectBestFrame", selectBestFrame)
+    monkeypatch.setattr(SF.QtWidgets.QMessageBox, "warning", lambda *args: None)
+
+    # Search from the other image, with the re-detected stars and then with those of the CALSTARS file
+    pt.nextImg()
+    assert pt.img_handle.name() == FF_NAME_2
+    pt.star_detection_override_snr_version[FF_NAME] = pt.calstarsSNRVersion()
+    pt.findBestFrame()
+    del pt.star_detection_override_data[FF_NAME]
+    pt.findBestFrame()
+
+    assert found == pytest.approx([intensity_gamma, rows[0, 2]], rel=0.005)
+
+
 @pytest.mark.parametrize("override", [False, True])
 def testMarkOnImageWithoutDetections(tool, override):
     """ A star can be marked and unmarked on an image on which no stars were detected, neither by the extractor nor in

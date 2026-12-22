@@ -6075,13 +6075,17 @@ class PlateTool(QtWidgets.QMainWindow):
         return star_data, is_marked
 
 
-    def markedStars(self, ff_name):
+    def markedStars(self, ff_name, settings=None):
         """ The measurements of the stars marked by the user on an image. The ones of the current image are
             measured with the settings of the star fit of its detections, and again when these change (another
             gamma or segment radius after a re-detection), so they are always on the scale of the detections.
 
         Arguments:
             ff_name: [str] Name of the FF file.
+
+        Keyword arguments:
+            settings: [tuple] Settings of the star fit which the detections of the image were measured with. None
+                by default, the ones of the current image are used (activeStarFitSettings).
 
         Return:
             [list] One row per star in the CALSTARS columns, without the stars which could not be fitted.
@@ -6091,16 +6095,18 @@ class PlateTool(QtWidgets.QMainWindow):
         if len(positions) == 0:
             return []
 
+        settings = tuple(self.activeStarFitSettings() if settings is None else settings)
+
         # Measure the stars of the current image if they were not yet measured with these settings. A placeholder
         #   shows no stars, it only carries the measurements of its FF file
         measured = self.star_detection_marked_data.setdefault(ff_name, {})
         if (ff_name == convertFRNameToFF(self.img_handle.name())) and ("_placeholder" not in ff_name):
-            settings = tuple(self.activeStarFitSettings())
             if settings not in measured:
                 measured[settings] = [self.measureStar(x, y, settings) for x, y in positions]
-            rows = measured[settings]
 
-        # The last measurements of any other image
+        # Any other image is not loaded, so without measurements with these settings the last ones have to do
+        if settings in measured:
+            rows = measured[settings]
         else:
             rows = list(measured.values())[-1] if len(measured) else []
 
@@ -9258,14 +9264,29 @@ class PlateTool(QtWidgets.QMainWindow):
         ff_name = convertFRNameToFF(self.img_handle.name())
         if getattr(self, 'star_detection_override_enabled', False) \
                 and (ff_name in getattr(self, 'star_detection_override_data', {})):
-            settings = getattr(self, 'star_detection_override_settings', {}).get(ff_name)
-            if settings is not None:
-                return tuple(settings)
-            return (self.override_segment_radius, self.override_roundness_threshold,
-                    self.override_max_feature_ratio, self.override_gamma)
+            return self.redetectedStarFitSettings(ff_name)
 
         # The CALSTARS stars
         return self.calstarsStarFitSettings()
+
+
+    def redetectedStarFitSettings(self, ff_name):
+        """ The settings of the star fit an image was re-detected with in the Star Detection tab, or the current
+            override values for a re-detection of a state saved before they were kept.
+
+        Arguments:
+            ff_name: [str] Name of the FF file.
+
+        Return:
+            (segment_radius, roundness_threshold, max_feature_ratio, gamma): [tuple]
+        """
+
+        settings = getattr(self, 'star_detection_override_settings', {}).get(ff_name)
+        if settings is not None:
+            return tuple(settings)
+
+        return (self.override_segment_radius, self.override_roundness_threshold, self.override_max_feature_ratio,
+            self.override_gamma)
 
 
     def calstarsSNRVersion(self):
@@ -15943,16 +15964,23 @@ class PlateTool(QtWidgets.QMainWindow):
         #   the S/N on the scale of the CALSTARS (re-detections of states saved before the S/N against the sky
         #   have the S/N of the CCD equation, and their images keep the CALSTARS stars here)
         merged_calstars = dict(self.calstars) if has_calstars else {}
+        redetected = set()
         if has_overrides:
             calstars_version = self.calstarsSNRVersion()
             for ff_name, star_data in self.star_detection_override_data.items():
                 if self.star_detection_override_snr_version.get(ff_name, 1) == calstars_version:
                     merged_calstars[ff_name] = star_data
+                    redetected.add(ff_name)
 
-        # Apply the corrections of the user, so a frame is chosen by the stars which the fit will use
+        # Apply the corrections of the user, so a frame is chosen by the stars which the fit will use. The marked stars
+        #   are taken as measured with the settings of the detections of the image
         for ff_name in set(self.star_detection_marked) | set(self.star_detection_removed):
             star_data = np.array(merged_calstars[ff_name]) if ff_name in merged_calstars else None
-            star_data, _ = self.correctDetectedStars(ff_name, star_data, self.markedStars(ff_name))
+            if ff_name in redetected:
+                settings = self.redetectedStarFitSettings(ff_name)
+            else:
+                settings = self.calstarsStarFitSettings()
+            star_data, _ = self.correctDetectedStars(ff_name, star_data, self.markedStars(ff_name, settings))
             if star_data is not None:
                 merged_calstars[ff_name] = star_data
 
