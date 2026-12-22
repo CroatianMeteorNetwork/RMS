@@ -185,7 +185,7 @@ def mergeLines(line_list, min_distance, img_w, img_h, last_count=0):
 
 
             # Check if the points are close enough
-            if compareLines(rho1, theta1, rho2, theta2, img_w, img_h) < min_distance:
+            if compareLines(rho1, theta1, rho2, theta2, img_h, img_w) < min_distance:
 
                 # Remove old lines
                 paired_indices.append(i)
