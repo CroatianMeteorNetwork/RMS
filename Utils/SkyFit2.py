@@ -685,7 +685,8 @@ from RMS.Math import angularSeparation, angularSeparationDeg, RMSD, vectNorm
 from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
-from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator, FRAGMENT_COLORS
+from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
+from RMS.Routines.CustomPyqtgraphClasses import FRAGMENT_COLORS
 from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
@@ -740,9 +741,20 @@ SIDEREAL_DAY_S = 86164.0905
 GREAT_CIRCLE_COLOR = (138, 43, 226)
 
 # Keys which select the fragment to pick in manual reduction (0 is the main fragment)
-FRAGMENT_KEYS = [QtCore.Qt.Key.Key_0, QtCore.Qt.Key.Key_1, QtCore.Qt.Key.Key_2, QtCore.Qt.Key.Key_3,
-                 QtCore.Qt.Key.Key_4, QtCore.Qt.Key.Key_5, QtCore.Qt.Key.Key_6, QtCore.Qt.Key.Key_7,
-                 QtCore.Qt.Key.Key_8]
+FRAGMENT_KEYS = [getattr(QtCore.Qt.Key, 'Key_{:d}'.format(i)) for i in range(len(FRAGMENT_COLORS))]
+
+# Columns of a measured point in the ECSV files, as (name, unit, type). Fragment k has the same ones with the suffix k
+ECSV_POINT_COLUMNS = [
+    ('datetime', None, 'string'), ('ra', 'deg', 'float64'), ('dec', 'deg', 'float64'),
+    ('azimuth', None, 'float64'), ('altitude', None, 'float64'),
+    ('x_image', 'pix', 'float64'), ('y_image', 'pix', 'float64'),
+    ('integrated_pixel_value', None, 'int64'), ('background_pixel_value', None, 'int64'),
+    ('saturated_pixels', None, 'bool'), ('mag_data', None, 'float64'),
+    ('err_minus_mag', None, 'float64'), ('err_plus_mag', None, 'float64'), ('snr', None, 'float64')]
+
+# Columns with the frame of the row and the annotations of the main fragment, only written if they are used
+ECSV_ANNOTATION_COLUMNS = [
+    ('frame_number', None, 'int64'), ('flare', None, 'bool'), ('trajectory_use', None, 'bool')]
 
 
 ##############################################################################################################
@@ -3403,7 +3415,8 @@ class PlateTool(QtWidgets.QMainWindow):
         self.paired_stars = PairedStars()
         self.residuals = None
 
-        # Manual reduction points of additional fragments (fragment ID > 0), as {frame: {fragment_id: pick}}
+        # Picks of the additional fragments, as {fragment number: picks}, with the picks of every fragment like
+        #   those of the main one (fragment 0) in self.pick_list
         self.fragment_picks = {}
 
         # Autopan coordinates
@@ -4198,11 +4211,23 @@ class PlateTool(QtWidgets.QMainWindow):
         # pick markers (manual reduction)
         self.pick_marker = pg.ScatterPlotItem()
         self.pick_marker.setSymbol(Plus())
-
-        # Plus symbol for the annotated picks, which can have dotted lines
-        self.annotated_pick_symbol = Plus(dotted=True)
         self.pick_marker.setZValue(5)
         self.img_frame.addItem(self.pick_marker)
+
+        # Plus symbol for the annotated picks, whose lines can be dotted
+        self.dotted_pick_symbol = Plus(dotted=True)
+
+        # Numbers of the additional fragments next to their picks on the shown frame, as the colours alone are
+        #   hard to tell apart for many people
+        self.fragment_labels = {}
+        for fragment_id in range(1, len(FRAGMENT_COLORS)):
+            label = TextItem(str(fragment_id), color=FRAGMENT_COLORS[fragment_id], anchor=(-0.3, 1.0),
+                             interaction=False)
+            label.hide()
+
+            # The labels are shown and hidden with the markers
+            label.setParentItem(self.pick_marker)
+            self.fragment_labels[fragment_id] = label
 
         # pick marker (manual reduction - zoom window)
         self.pick_marker2 = pg.ScatterPlotItem()
@@ -4269,12 +4294,12 @@ class PlateTool(QtWidgets.QMainWindow):
         self.great_circle_line.setZValue(1)
         self.img_frame.addItem(self.great_circle_line)
 
-        # Great circle fits of the additional fragments, in the colours of their markers
+        # Great circle fits of the additional fragments, in the colours of their markers. They are shown and hidden
+        #   with the line of the main fragment
         self.fragment_great_circle_lines = {}
         for fragment_id in range(1, len(FRAGMENT_COLORS)):
             line = pg.PlotCurveItem(pen=pg.mkPen(FRAGMENT_COLORS[fragment_id], style=QtCore.Qt.PenStyle.DotLine))
-            line.setZValue(1)
-            self.img_frame.addItem(line)
+            line.setParentItem(self.great_circle_line)
             self.fragment_great_circle_lines[fragment_id] = line
 
 
@@ -4359,8 +4384,9 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.detectInputType(load=True, beginning_time=beginning_time)
 
                 # If picks were made, change the frame to the first pick
-                if len(self.pick_list):
-                    self.img_handle.setFrame(min(self.pick_list.keys()))
+                picked_frames = [frame for picks in self.allPicks().values() for frame in picks]
+                if len(picked_frames):
+                    self.img_handle.setFrame(min(picked_frames))
 
 
         # adding img
@@ -4657,7 +4683,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.onSkyFit()
             self.pick_marker.hide()
             self.pick_marker2.hide()
-            self.setGreatCirclesVisible(False)
+            self.great_circle_line.hide()
             self.region.hide()
             if hasattr(self, "region_zoom"):
                 self.region_zoom.hide()
@@ -4753,7 +4779,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             self.pick_marker.show()
             self.pick_marker2.show()
-            self.setGreatCirclesVisible(True)
+            self.great_circle_line.show()
             self.region.show()
             if hasattr(self, "region_zoom"):
                 self.region_zoom.show()
@@ -4921,6 +4947,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.updatePairedStars()
             self.pick_list = {}
             self.fragment_picks = {}
+            self.tab.annotations.selectFragment(0)
             self.residuals = None
             self.updateFitResiduals()
             self.updatePicks()
@@ -5019,7 +5046,7 @@ class PlateTool(QtWidgets.QMainWindow):
         'mask_brush_stroke_history', 'mask_brush_redo_history', 'startup_mask',
         'catalog_stars', 'cat_lim_mag', 'calstars',
         'platepar', 'platepar_file', 'platepar_fmt', 'platepar_modified',
-        'paired_stars', 'pick_list', 'residuals'
+        'paired_stars', 'pick_list', 'fragment_picks', 'residuals'
     )
 
 
@@ -5400,17 +5427,12 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.img_handle.currentFrameTime(dt_obj=True).strftime("%Y/%m/%d %H:%M:%S.%f")[:-3])
             text_str += 'Frame = {:d}\n'.format(self.img.getFrame())
 
-            # Show the fragment being picked, and the annotations of the main fragment pick on this frame
-            if hasattr(self, 'tab'):
-                fragment_id = self.tab.annotations.fragment.currentIndex()
-                pick = self.tab.annotations.currentPick()
-                notes = []
-                if (fragment_id == 0) and (pick is not None):
-                    notes += ['flare'] if pick.get('flare', False) else []
-                    notes += ['not used'] if not pick.get('trajectory_use', True) else []
-
-                text_str += 'Fragment = {:s}{:s}\n'.format('Main' if fragment_id == 0 else str(fragment_id),
-                                                           ' ({:s})'.format(', '.join(notes)) if notes else '')
+            # Show the fragment being picked, and the annotations of its pick on this frame
+            fragment_id = self.selectedFragment()
+            pick = self.getCurrentPick(fragment_id) or {}
+            notes = ['flare']*pick.get('flare', False) + ['not used']*(not pick.get('trajectory_use', True))
+            text_str += 'Fragment = {:s}'.format(str(fragment_id) if fragment_id else 'Main')
+            text_str += ' ({:s})\n'.format(', '.join(notes)) if notes else '\n'
 
             if self.img_handle.input_type == "ff":
                 if self.use_fr_files:
@@ -8579,24 +8601,8 @@ class PlateTool(QtWidgets.QMainWindow):
         data1 = []
         data2 = []
 
-        # Markers drawn with their own pen (annotated main picks and points of additional fragments)
+        # Picks drawn with their own pens: the annotated ones of the main fragment, and the additional fragments
         spots = []
-
-        # Draw flares with thicker lines and picks not used in the main trajectory with dotted lines
-        annotated_pens = {}
-        for flare in (False, True):
-            for use in (False, True):
-                width = 2 if flare else 1
-                pen = pg.mkPen((255, 0, 0), width=width)
-                if not use:
-
-                    # Dots as long as the line is wide and 2 px apart (the pattern is in units of the width),
-                    #   flat caps keep the dots from growing
-                    pen.setDashPattern([1, 2/width])
-                    pen.setCapStyle(QtCore.Qt.PenCapStyle.FlatCap)
-
-                annotated_pens[(flare, use)] = pen
-        fragment_pens = [pg.mkPen(color) for color in FRAGMENT_COLORS]
 
         # Sort picks by frame
         sorted_picks = collections.OrderedDict(sorted(self.pick_list.items(), key=lambda t: t[0]))
@@ -8605,13 +8611,20 @@ class PlateTool(QtWidgets.QMainWindow):
         for frame, pick in sorted_picks.items():
             if pick['x_centroid'] is not None:
 
-                # Annotated main fragment picks
-                annotation = (pick.get('flare', False), pick.get('trajectory_use', True))
-                if (pick['mode'] == 1) and (annotation != (False, True)):
-                    spots.append({'pos': (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5),
+                # Flares are drawn with thicker lines, and picks not used in the main trajectory with dotted lines
+                flare, used = pick.get('flare', False), pick.get('trajectory_use', True)
+                if (pick['mode'] == 1) and (flare or (not used)):
+
+                    pen = pg.mkPen((255, 0, 0), width=(3 if flare else 1))
+
+                    # Dots 2 px apart (the pattern is in units of the width). Flat caps keep them from growing
+                    if not used:
+                        pen.setDashPattern([2/pen.widthF(), 2/pen.widthF()])
+                        pen.setCapStyle(QtCore.Qt.PenCapStyle.FlatCap)
+
+                    spots.append({'pos': (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5), 'pen': pen,
                                   'size': 30 if (self.img.getFrame() == frame) else 10,
-                                  'pen': annotated_pens[annotation],
-                                  'symbol': self.annotated_pick_symbol})
+                                  'symbol': self.dotted_pick_symbol})
 
                 # Get the color of the current pick
                 elif self.img.getFrame() == frame:
@@ -8652,19 +8665,30 @@ class PlateTool(QtWidgets.QMainWindow):
         self.pick_marker2.addPoints(pos=data1, size=10, pen=pick_color)
         self.pick_marker2.addPoints(pos=data2, size=10, pen=gap_color)
 
-        # Draw the points of additional fragments with smaller markers in the color of each fragment (even
-        #   sizes keep the lines 1 px wide)
-        for frame, fragments in self.fragment_picks.items():
-            for fragment_id, pick in fragments.items():
-                spots.append({'pos': (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5),
-                              'size': 20 if (self.img.getFrame() == frame) else 8,
-                              'pen': fragment_pens[fragment_id]})
+        # Draw the picks of the additional fragments with smaller markers in their colours, with the number of the
+        #   fragment next to those on this frame
+        for label in self.fragment_labels.values():
+            label.hide()
+
+        for fragment_id, picks in self.fragment_picks.items():
+            for frame, pick in picks.items():
+
+                if pick['x_centroid'] is None:
+                    continue
+
+                current = (self.img.getFrame() == frame)
+                pos = (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5)
+                spots.append({'pos': pos, 'size': 20 if current else 8,
+                              'pen': pg.mkPen(FRAGMENT_COLORS[fragment_id])})
+
+                if current:
+                    self.fragment_labels[fragment_id].setPos(*pos)
+                    self.fragment_labels[fragment_id].show()
 
         self.pick_marker.addPoints(spots)
         self.pick_marker2.addPoints(spots)
 
-        # Show the annotations of the picks on the current frame (the tabs might not be created yet when a
-        #   state is loaded)
+        # Show the annotations of the pick on this frame in the tab, which does not exist yet while a state is loaded
         if hasattr(self, 'tab'):
             self.tab.annotations.updateAnnotations()
 
@@ -11185,6 +11209,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Reset paired stars
             self.pick_list = {}
             self.fragment_picks = {}
+            self.tab.annotations.selectFragment(0)
             self.paired_stars = PairedStars()
             self.unsuitable_stars = PairedStars()
             self.residuals = None
@@ -11229,15 +11254,18 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 change_allowed = True
 
+                # Frames with a pick of any fragment
+                picked_frames = [frame for picks in self.allPicks().values() for frame in picks]
+
                 # If the pick list is empty, don't allow changing the frame
-                if not len(self.pick_list):
+                if not len(picked_frames):
                     change_allowed = False
 
                 else:
 
                     # Get a range of frames
-                    max_frame = max(self.pick_list.keys())
-                    min_frame = min(self.pick_list.keys())
+                    max_frame = max(picked_frames)
+                    min_frame = min(picked_frames)
                     next_frame = self.img.getFrame() + n
 
                     # Only allow changing frames to adjacent ones to the max/min
@@ -12138,8 +12166,13 @@ class PlateTool(QtWidgets.QMainWindow):
         if not hasattr(self, "pick_list"):
             self.pick_list = {}
 
-        if not hasattr(self, "fragment_picks"):
+        # The fragments of this session do not belong to a state which was saved without them (older versions)
+        if 'fragment_picks' not in variables:
             self.fragment_picks = {}
+
+        # The older versions only kept the picks of the main fragment for reverting them
+        self.previous_picks = [entry if isinstance(entry, tuple) else (entry, {})
+                               for entry in variables.get('previous_picks', [])]
 
         # If SNR and saturation flags are missing in the pick list, add them
         for _, pick in self.pick_list.items():
@@ -12686,30 +12719,19 @@ class PlateTool(QtWidgets.QMainWindow):
                             self.img.img_handle.input_type == 'dfn':
                         mode = 0
 
-                    # Pick the point of an additional fragment instead of the main pick, if one is selected
-                    fragment_id = self.tab.annotations.fragment.currentIndex()
-                    if fragment_id > 0:
-                        self.addFragmentPoint(self.img.getFrame(), fragment_id, self.x_centroid, self.y_centroid,
-                                              snr=self.snr_centroid, saturated=self.saturated_centroid)
-                        self.updatePicks()
-                        self.updateGreatCircle()
-
-                        # Add photometry coloring if single-click photometry is turned on
-                        if self.single_click_photometry:
-                            self.changePhotometry(self.img.getFrame(), self.photometryColoring(),
-                                                  add_photometry=True)
-                            self.drawPhotometryColoring()
-
-                        return
+                    # Pick the selected fragment. The gaps of the DFN shutter belong to the main fragment
+                    fragment_id = self.selectedFragment() if (mode == 1) else 0
 
                     self.addCentroid(self.img.getFrame(), self.x_centroid, self.y_centroid, mode=mode,
-                                     snr=self.snr_centroid, saturated=self.saturated_centroid)
+                                     snr=self.snr_centroid, saturated=self.saturated_centroid,
+                                     fragment_id=fragment_id)
 
                     self.updatePicks()
                     self.updateLeftLabels()
 
-                    # Add photometry coloring if single-click photometry is turned on
-                    if self.single_click_photometry:
+                    # Add photometry coloring if single-click photometry is turned on (the pixels go to the selected
+                    #   fragment, so not with a gap marked while an additional fragment is selected)
+                    if self.single_click_photometry and (fragment_id == self.selectedFragment()):
 
                         self.changePhotometry(self.img.getFrame(), self.photometryColoring(),
                                           add_photometry=True)
@@ -12723,15 +12745,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             elif button == QtCore.Qt.MouseButton.RightButton:
                 if self.cursor.mode == 0:
-
-                    # Remove the point of the selected additional fragment, or the main pick
-                    fragment_id = self.tab.annotations.fragment.currentIndex()
-                    if fragment_id > 0:
-                        self.removeFragmentPoint(self.img.getFrame(), fragment_id)
-                        self.updateGreatCircle()
-                    else:
-                        self.removeCentroid(self.img.getFrame())
-
+                    self.removeCentroid(self.img.getFrame(), fragment_id=self.selectedFragment())
                     self.updatePicks()
                     self.updateLeftLabels()
                 elif self.cursor.mode == 2:
@@ -13705,6 +13719,11 @@ class PlateTool(QtWidgets.QMainWindow):
         # Handle key presses in the manual reduction mode
         elif self.mode == 'manualreduction':
 
+            # CTRL and ALT with a key are other shortcuts than the key alone. SHIFT is not checked for the numbers,
+            #   as some keyboards only give them with it
+            command_key = bool(modifiers & (QtCore.Qt.KeyboardModifier.ControlModifier
+                                            | QtCore.Qt.KeyboardModifier.AltModifier))
+
             # Set photometry mode
             if (qmodifiers & QtCore.Qt.KeyboardModifier.ShiftModifier):
                 self.cursor.setMode(2)
@@ -13737,16 +13756,16 @@ class PlateTool(QtWidgets.QMainWindow):
                     print('Current line: {}'.format(self.img.img_handle.current_line))
                     self.img.nextLine()
 
-            # Select the fragment to pick. Holding Num0 to mark a DFN gap also selects the main fragment, which
-            #   the gaps belong to
-            elif event.key() in FRAGMENT_KEYS:
-                self.tab.annotations.fragment.setCurrentIndex(FRAGMENT_KEYS.index(event.key()))
+            # Select the fragment to pick. Holding Num0 to mark a DFN gap also selects the main fragment, which the
+            #   gaps belong to
+            elif (event.key() in FRAGMENT_KEYS) and (not command_key):
+                self.tab.annotations.selectFragment(FRAGMENT_KEYS.index(event.key()))
 
             # Toggle the flare and the main trajectory use of the main fragment pick on this frame
-            elif (event.key() == QtCore.Qt.Key.Key_B) and self.tab.annotations.flare.isEnabled():
+            elif (event.key() == QtCore.Qt.Key.Key_B) and (not command_key):
                 self.tab.annotations.flare.click()
 
-            elif (event.key() == QtCore.Qt.Key.Key_X) and self.tab.annotations.trajectory_use.isEnabled():
+            elif (event.key() == QtCore.Qt.Key.Key_X) and (not command_key):
                 self.tab.annotations.trajectory_use.click()
 
             # Launch ASTRA GUI
@@ -13781,13 +13800,22 @@ class PlateTool(QtWidgets.QMainWindow):
         self.astra_dialog = None
 
     def clearAllPicks(self):
-        """Clears the pick_list, and updates the GUI."""
+        """Clears the picks of all fragments, and updates the GUI."""
 
         # Clear all picks
         self.pick_list = {}
+        self.fragment_picks = {}
 
         # Update GUI to remove drawn picks
         self.updatePicks()
+
+    def keepPicksForRevert(self):
+        """ Keep a copy of the picks of all fragments before they are replaced, for reverseASTRAPicks. """
+
+        if any(pick['x_centroid'] is not None for picks in self.allPicks().values() for pick in picks.values()):
+
+            # Deep copy to avoid storing references to mutable objects
+            self.previous_picks.append(copy.deepcopy((self.pick_list, self.fragment_picks)))
 
     def openAstraGUI(self):
         """Opens the ASTRA dialog box on another thread to ensure SkyFit2 responsiveness."""
@@ -13824,21 +13852,15 @@ class PlateTool(QtWidgets.QMainWindow):
         # DetApp picks in a ev*.txt files
         if os.path.basename(file_path).startswith('ev') and os.path.basename(file_path).endswith('.txt'):
             
-            # Create a temp pick_list
-            pick_list = {}
-
-            # Load all picks and indices from loadEvTxt
-            pick_list = self.loadEvTxt(file_path)
+            # Load all picks and indices from loadEvTxt. These files only have the main fragment
+            pick_list, fragment_picks = self.loadEvTxt(file_path), {}
 
         # Open ECSV file (even if it doesn't have an .ecsv extension)
         else:
 
-            # Create a temp pick_list
-            pick_list = {}
-
             # Load the picks and indices from loadECSV
             try:
-                pick_list = self.loadECSV(file_path)
+                pick_list, fragment_picks = self.loadECSV(file_path)
 
             except Exception as e:
                 
@@ -13856,7 +13878,7 @@ class PlateTool(QtWidgets.QMainWindow):
             return # Warning was raised in loadEvTxt/loadECSV
 
         # Check if the pick list is empty
-        if pick_list == {}:
+        if (not pick_list) and (not fragment_picks):
             qmessagebox(
                 title='Pick Load Error',
                 message=f'No picks loaded from {file_path}',
@@ -13864,23 +13886,14 @@ class PlateTool(QtWidgets.QMainWindow):
             )
             return
 
-        # Add previous picks to list, if the pick is non-empty
-        if np.array(
-            sorted(
-            k for k in self.pick_list.keys()
-            if (
-                self.pick_list[k].get('x_centroid') is not None
-                or self.pick_list[k].get('y_centroid') is not None
-            )
-            ),
-            dtype=int
-        ).size > 0:
-            # Deep copy to avoid storing references to mutable objects
-            self.previous_picks.append(copy.deepcopy(self.pick_list))
+        # Keep the picks, so they can be reverted
+        self.keepPicksForRevert()
 
         # Update the main pick list & GUI
         self.clearAllPicks()
         self.pick_list = pick_list
+        self.fragment_picks = fragment_picks
+        self.tab.annotations.selectFragment(0)
         self.updateGreatCircle()
 
         # Print out added centroids
@@ -13899,6 +13912,8 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Send console and GUI updates
         print(f'Loaded {len(pick_list.keys())} picks from {file_path}!')
+        for fragment_id, picks in fragment_picks.items():
+            print('Loaded {:d} picks of fragment {:d}'.format(len(picks), fragment_id))
 
     def checkKalmanCanRun(self):
         """Checks if kalman filter can be run, updates astra GUI"""
@@ -13936,22 +13951,16 @@ class PlateTool(QtWidgets.QMainWindow):
         # Only revert if picks are non-empty
         if not self.previous_picks == []:
 
-            # Pop newest pick off stack
-            old_picks = self.previous_picks.pop()
-
-            # Clear old picks
+            # Pop the newest picks off the stack and restore them
             self.clearAllPicks()
-
-            # Restore old picks
-            for frame_num in old_picks.keys():
-                self.pick_list[frame_num] = old_picks[frame_num]
+            self.pick_list, self.fragment_picks = self.previous_picks.pop()
 
             # Update picks in GUI
             self.updateGreatCircle()
             self.updatePicks()
 
             # Print out reverted picks confirmation
-            print(f'Reverted picks to previous state with {len(old_picks.keys())} picks.')
+            print(f'Reverted picks to previous state with {len(self.pick_list)} picks.')
         
         # Update if picks can be reverted again
         self.checkASTRACanRun()
@@ -14098,25 +14107,16 @@ class PlateTool(QtWidgets.QMainWindow):
     def integrateASTRAResults(self, astra):
         """Integrates ASTRA results into the SkyFit2 instance."""
 
-        # Add previous picks to list
-        if np.array(
-            sorted(
-            k for k in self.pick_list.keys()
-            if (
-                self.pick_list[k].get('x_centroid') is not None
-                or self.pick_list[k].get('y_centroid') is not None
-            )
-            ),
-            dtype=int
-        ).size > 0:
-            # Deep copy to avoid storing references to mutable objects
-            self.previous_picks.append(copy.deepcopy(self.pick_list))
+        # Keep the picks, so they can be reverted
+        self.keepPicksForRevert()
 
-        # Add ASTRA picks to the pick list
-        self.clearAllPicks()  # Clear previous picks
-
-        # Get and set pick_list from ASTRA
+        # Replace the main fragment by the picks of ASTRA. The flares and the picks left out of the trajectory stay
+        #   marked, and the additional fragments are not touched
+        annotations = {frame: {key: pick[key] for key in ('flare', 'trajectory_use') if key in pick}
+                       for frame, pick in self.pick_list.items()}
         self.pick_list = astra.getResults(skyfit_format=True)
+        for frame, pick in self.pick_list.items():
+            pick.update(annotations.get(frame, {}))
 
         # Print added message
         for pick_frame, pick in self.pick_list.items():
@@ -14202,19 +14202,8 @@ class PlateTool(QtWidgets.QMainWindow):
         xypicks = kalman_result.get('xypicks', [])
         save_results = kalman_result.get('save_results', 'false')
 
-        # Add previous picks to list
-        if np.array(
-            sorted(
-                k for k in self.pick_list.keys()
-                if (
-                    self.pick_list[k].get('x_centroid') is not None
-                    or self.pick_list[k].get('y_centroid') is not None
-                )
-            ),
-            dtype=int
-        ).size > 0:
-            # Deep copy to avoid storing references to mutable objects
-            self.previous_picks.append(copy.deepcopy(self.pick_list))
+        # Keep the picks, so they can be reverted
+        self.keepPicksForRevert()
 
         # Print message to show Kalman has been applied
         print(f'Kalman filter applied to {len(xypicks)} picks!')
@@ -14326,165 +14315,164 @@ class PlateTool(QtWidgets.QMainWindow):
 
     def loadECSV(self, ECSV_file_path):
         """
-        Loads the ECSV file and adds the relevant info to pick_list
-        Args:
-            ECSV_file_path (str): Path to the ECSV file to load
-        Returns:
-            picks (dict): (N : [8]) dict following same format as self.pick_list 
+        Load the picks of all fragments from an ECSV file.
+
+        Arguments:
+            ECSV_file_path: [str] Path to the ECSV file to load.
+
+        Return:
+            pick_list, fragment_picks: [dict, dict] Picks in the format of self.pick_list and self.fragment_picks,
+                (None, None) if the file could not be loaded.
         """
 
-        # Instantiate arrays to be populated
-        picks = []  # N x args_dict array for addCentroid
-        pick_frame_indices = []  # (N,) array of frame indices
-        pick_frame_times = []  # (N,) array of frame times
-        pick_frame_numbers = []  # (N,) frames of the picks, in the files which have them
-        fragment_points = []  # (frame, fragment_id, x, y) of the points of additional fragments
+        def readPick(row, suffix=''):
+            """ Read the pick of one fragment from a row of the file.
+
+            Arguments:
+                row: [dict] Values of the row as strings, by the name of the column.
+
+            Keyword arguments:
+                suffix: [str] Suffix of the columns of the fragment. None by default (the main fragment).
+
+            Return:
+                [dict] The pick, or None if the fragment was not picked on this frame.
+            """
+
+            # The position is empty if the fragment was not picked
+            if (not row.get('x_image' + suffix)) or (not row.get('y_image' + suffix)):
+                return None
+
+            # Use the defaults for the values which are not in the file
+            pick = {
+                'x_centroid': float(row['x_image' + suffix]),
+                'y_centroid': float(row['y_image' + suffix]),
+                'mode': 1,
+                'intensity_sum': 1,
+                'photometry_pixels': None,
+                'background_intensity': float(row.get('background_pixel_value' + suffix) or 0),
+                'snr': float(row.get('snr' + suffix) or 1),
+                'saturated': row.get('saturated_pixels' + suffix, '').lower() == 'true',
+            }
+
+            # Some programs write NaN for the missing positions
+            if not np.all(np.isfinite([pick['x_centroid'], pick['y_centroid']])):
+                return None
+
+            return pick
+
 
         # wrap in try except to catch unknown errors
         try:
-            # Opens and parses the ECSV file
+
+            # Opens and parses the ECSV file, without the header and empty lines
             with open(ECSV_file_path, 'r') as file:
+                lines = [[part.strip() for part in line.split(',')] for line in file
+                         if line.strip() and (not line.startswith('#'))]
 
-                # Read the file contents
-                contents = file.readlines()
-        
-                # Temp bool to get the column names
-                first_bool = False
+            # The first line are the column names. The values can be empty, if a fragment was not picked on a frame
+            column_names = lines[0]
+            rows = [dict(zip(column_names, line)) for line in lines[1:]]
 
-                # Process the contents
-                for line in contents:
+            # Ensure essential values are in the ECSV
+            if not all(name in column_names for name in ('x_image', 'y_image', 'datetime')):
+                qmessagebox(title="ECSV File Format Error", 
+                            message="ECSV file must contain 'x_image', 'y_image', "
+                            "and 'datetime' columns.",
+                            message_type="error")
+                return None, None
 
-                    # Clean the line (keeping the empty values of the fragments not picked on a frame)
-                    line = [part.strip() for part in line.split(',')]
-
-                    # Skip header lines
-                    if line[0].startswith('#'):
-                        continue
-
-                    if first_bool == False:
-                        # Set first bool to True so header is not unpacked twice
-                        first_bool = True
-
-                        # Unpack column names
-                        column_names = line
-
-                        # Map column names to their indices
-                        pick_frame_times_idx = column_names.index('datetime') if 'datetime' in column_names \
-                                                                                        else None
-                        x_ind = column_names.index('x_image') if 'x_image' in column_names \
-                                                                                        else None
-                        y_ind = column_names.index('y_image') if 'y_image' in column_names \
-                                                                                        else None
-                        background_ind = column_names.index('background_pixel_value') \
-                                                        if 'background_pixel_value' in column_names else None
-                        sat_ind = column_names.index('saturated_pixels') if 'saturated_pixels' in column_names \
-                                                                                        else None
-                        snr_ind = column_names.index('snr') if 'snr' in column_names else None
-                        frame_ind = column_names.index('frame_number') if 'frame_number' in column_names \
-                                                                                        else None
-                        flare_ind = column_names.index('flare') if 'flare' in column_names else None
-                        traj_ind = column_names.index('trajectory_use') if 'trajectory_use' in column_names \
-                                                                                        else None
-
-                        # Columns of additional fragments, with the fragment ID as their suffix
-                        frag_inds = [(k, column_names.index('x_image' + str(k)),
-                                      column_names.index('y_image' + str(k)))
-                                     for k in range(1, len(FRAGMENT_COLORS)) if ('x_image' + str(k)) in column_names]
-
-                        # Ensure essential values are in the ECSV
-                        if x_ind is None or y_ind is None or pick_frame_times_idx is None:
-                            qmessagebox(title="ECSV File Format Error", 
-                                        message="ECSV file must contain 'x_image', 'y_image', "
-                                        "and 'datetime' columns.",
-                                        message_type="error")
-                            return None
-
-                        continue
-
-                    else:
-                        # Points of additional fragments, placed by their frame number
-                        for fragment_id, fx_ind, fy_ind in frag_inds:
-                            if line[fx_ind]:
-                                fragment_points.append((int(line[frame_ind]), fragment_id,
-                                                        float(line[fx_ind]), float(line[fy_ind])))
-
-                        # Skip the frames without a main fragment pick
-                        if not line[x_ind]:
-                            continue
-
-                        # Unpack line
-
-                        # Populate arrays
-                        cx, cy = float(line[x_ind]), float(line[y_ind])
-                        background = float(line[background_ind]) if background_ind is not None else 0
-                        saturated = (line[sat_ind].lower() == 'true') if sat_ind is not None else False
-                        snr = float(line[snr_ind]) if snr_ind is not None else 1
-                        pick_frame_times.append(datetime.datetime.strptime(line[pick_frame_times_idx], 
-                                                                           '%Y-%m-%dT%H:%M:%S.%f'))
-
-                        if frame_ind is not None:
-                            pick_frame_numbers.append(int(line[frame_ind]))
-
-                        # Load in pick parameters, use default for other values 
-                        picks.append({
-                            'x_centroid': cx,
-                            'y_centroid': cy,
-                            'mode': 1,
-                            'intensity_sum': 1,
-                            'photometry_pixels': None,
-                            'background_intensity': background,
-                            'snr': snr,
-                            'saturated': saturated,
-                            'flare': (line[flare_ind] == 'True') if flare_ind is not None else False,
-                            'trajectory_use': (line[traj_ind] == 'True') if traj_ind is not None else True,
-                        })
-
-            frame_count = self.img_handle.total_frames
-
-            # Files with annotations have the frame of every pick. Their times can't give it, as they include the
-            #   rolling shutter correction. Frames that the input doesn't have mean it's the wrong file, which
-            #   the times show for the other files
-            if frame_ind is not None:
-                pick_frame_indices = [frame for frame in pick_frame_numbers if 0 <= frame < frame_count]
-
-            # Converts times into frame indices, accounting for floating-point errors
+            # Find the frame of every row
+            row_times = [datetime.datetime.strptime(row['datetime'], '%Y-%m-%dT%H:%M:%S.%f') for row in rows]
+            if 'frame_number' in column_names:
+                row_frames = self.checkFrameNumbers([int(row['frame_number']) for row in rows], row_times)
             else:
-                pick_frame_indices = []
-                time_idx = 0
-                for i in range(frame_count):
-                    frame_time = self.img_handle.currentFrameTime(frame_no=i, dt_obj=True)
-                    time = pick_frame_times[time_idx]
-                    if frame_time == time or \
-                        frame_time == time + datetime.timedelta(microseconds=1) or \
-                        frame_time == time - datetime.timedelta(microseconds=1):
-                        pick_frame_indices.append(i)
-                        time_idx += 1
-                    if time_idx >= len(pick_frame_times):
-                        break
+                row_frames = self.findFramesOfTimes(row_times)
 
-            # if arrays are different dimensions raise error
-            if len(picks) != len(pick_frame_indices):
+            # The frames have to be found for all rows
+            if len(row_frames) != len(rows):
                 qmessagebox(title="Pick/Frame Index Mismatch",
                             message="Mismatch between number of picks and frame indices. " \
                             "Please check the ECSV file for frame-time mismatch errors.",
                             message_type="error")
-                return None
-            pick_list = {frame: pick for frame, pick in zip(pick_frame_indices, picks)}
+                return None, None
 
-            # Files which have annotations replace the points of additional fragments
-            if frame_ind is not None:
-                self.fragment_picks = {}
-                for frame, fragment_id, x, y in fragment_points:
-                    self.addFragmentPoint(frame, fragment_id, x, y)
+            # Load the main fragment, with its annotations if the file has them
+            pick_list = {}
+            for frame, row in zip(row_frames, rows):
+                pick = readPick(row)
+                if pick is not None:
+                    pick['flare'] = row.get('flare', '').lower() == 'true'
+                    pick['trajectory_use'] = row.get('trajectory_use', '').lower() != 'false'
+                    pick_list[frame] = pick
 
-            return pick_list
+            # Load the additional fragments, which have their number after the names of the columns
+            fragment_picks = {}
+            for fragment_id in range(1, len(FRAGMENT_COLORS)):
+                picks = {frame: readPick(row, str(fragment_id)) for frame, row in zip(row_frames, rows)}
+                picks = {frame: pick for frame, pick in picks.items() if pick is not None}
+                if picks:
+                    fragment_picks[fragment_id] = picks
+
+            # Say if a file of another program has more fragments than can be shown
+            if 'x_image{:d}'.format(len(FRAGMENT_COLORS)) in column_names:
+                qmessagebox(title="Too many fragments",
+                            message="Only the fragments up to {:d} were loaded, the others are left out. Do not save "
+                            "over this file.".format(len(FRAGMENT_COLORS) - 1),
+                            message_type="warning")
+
+            return pick_list, fragment_picks
         
         # Raise error box
         except Exception as e:
             qmessagebox(title='File Read Error',
                         message=f"Unknown Error reading ECSV file, check correct file loaded.: {str(e)}",
                         message_type="error")
-            return None
+            return None, None
+
+
+    def findFramesOfTimes(self, times):
+        """ Find the frames which were taken at the given times, accounting for floating-point errors.
+
+        Arguments:
+            times: [list] Times (datetime), sorted.
+
+        Return:
+            [list] Frames. The list is shorter than the given one if there is no frame at one of the times.
+        """
+
+        frames = []
+        for i in range(self.img_handle.total_frames):
+
+            # All times are found
+            if len(frames) >= len(times):
+                break
+
+            frame_time = self.img_handle.currentFrameTime(frame_no=i, dt_obj=True)
+            if abs(frame_time - times[len(frames)]) <= datetime.timedelta(microseconds=1):
+                frames.append(i)
+
+        return frames
+
+
+    def checkFrameNumbers(self, frames, times):
+        """ Keep the frame numbers of an ECSV file which belong to the loaded images. The times in the file differ
+            from the times of the frames by the rolling shutter delay of the row, so they are not exact, but a
+            larger difference means that the file is from another recording.
+
+        Arguments:
+            frames: [list] Frame numbers.
+            times: [list] Times (datetime) in the rows of the frames.
+
+        Return:
+            [list] The frames which exist and have the given time within 1.5 frames.
+        """
+
+        # The rolling shutter delay is up to one frame of the camera, also if the images are farther apart
+        fps_list = [fps for fps in (self.img_handle.fps, getattr(self, 'camera_fps', None)) if fps]
+        max_diff = 1.5/min(fps_list)
+
+        return [frame for frame, time in zip(frames, times) if (0 <= frame < self.img_handle.total_frames)
+            and abs((self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True) - time).total_seconds()) < max_diff]
 
 
     def keyReleaseEvent(self, event):
@@ -15082,19 +15070,13 @@ class PlateTool(QtWidgets.QMainWindow):
             self.pick_marker.show()
             self.pick_marker2.show()
 
-    def setGreatCirclesVisible(self, visible):
-        """ Show or hide the great circle lines of all fragments. """
-
-        self.great_circle_line.setVisible(visible)
-
-        for line in self.fragment_great_circle_lines.values():
-            line.setVisible(visible)
-
-
     def toggleShowGreatCircle(self):
-        """ Toggle the visibility of the great circle lines. """
-
-        self.setGreatCirclesVisible(not self.great_circle_line.isVisible())
+        """ Toggle the visibility of the great circle line. """
+        
+        if self.great_circle_line.isVisible():
+            self.great_circle_line.hide()
+        else:
+            self.great_circle_line.show()
 
 
     def toggleShowRegion(self):
@@ -17694,9 +17676,9 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def addCentroid(self, frame, x_centroid, y_centroid, mode=1, 
-                    background_intensity=0, snr=1, saturated=False):
+                    background_intensity=0, snr=1, saturated=False, fragment_id=0):
         """
-        Adds or modifies a pick marker at given frame to self.pick_list with given information
+        Adds or modifies the pick of a fragment at given frame with given information
 
         Arguments:
             frame: [int] Frame to add/modify pick to.
@@ -17708,11 +17690,13 @@ class PlateTool(QtWidgets.QMainWindow):
             background_intensity: [float] Background intensity of the pick.
             snr: [float] Signal to noise ratio of the pick.
             saturated: [bool] Whether the pick is saturated.
+            fragment_id: [int] Number of the fragment. 0 by default (the main fragment).
 
         """
-        print('Added centroid at ({:.2f}, {:.2f}) on frame {:d}'.format(x_centroid, y_centroid, frame))
+        print('Added centroid{:s} at ({:.2f}, {:.2f}) on frame {:d}'.format(
+            ' of fragment {:d}'.format(fragment_id) if fragment_id else '', x_centroid, y_centroid, frame))
 
-        pick = self.getCurrentPick()
+        pick = self.getCurrentPick(fragment_id)
         if pick:
             pick['x_centroid'] = x_centroid
             pick['y_centroid'] = y_centroid
@@ -17727,9 +17711,11 @@ class PlateTool(QtWidgets.QMainWindow):
                     'background_intensity': background_intensity,
                     'snr': snr,
                     'saturated': saturated}
-            self.pick_list[frame] = pick
+            self.fragmentPicks(fragment_id)[frame] = pick
 
-        self.tab.debruijn.modifyRow(frame, mode)
+        # The sequence of the DFN shutter is read from the main fragment
+        if fragment_id == 0:
+            self.tab.debruijn.modifyRow(frame, mode)
 
         self.updateGreatCircle()
 
@@ -17738,24 +17724,33 @@ class PlateTool(QtWidgets.QMainWindow):
             self.checkASTRACanRun()
             self.checkKalmanCanRun()
 
-    def removeCentroid(self, frame):
+    def removeCentroid(self, frame, fragment_id=0):
         """
         Removes the pick from given frame if it is there
 
         Arguments:
             frame: [int] frame to remove pick from
 
-        """
-        pick = self.getCurrentPick()
-        if pick and pick['x_centroid']:
-            print('Removed centroid at ({:.2f}, {:.2f}) on frame {:d}'.format(pick['x_centroid'],
-                                                                              pick['y_centroid'],
-                                                                              self.img.getFrame()))
+        Keyword arguments:
+            fragment_id: [int] Number of the fragment. 0 by default (the main fragment).
 
-            self.pick_list[self.img.getFrame()]['x_centroid'] = None
-            self.pick_list[self.img.getFrame()]['y_centroid'] = None
-            self.pick_list[self.img.getFrame()]['mode'] = None
-            self.tab.debruijn.removeRow(frame)
+        """
+        pick = self.getCurrentPick(fragment_id)
+        if pick and pick['x_centroid']:
+            print('Removed centroid{:s} at ({:.2f}, {:.2f}) on frame {:d}'.format(
+                ' of fragment {:d}'.format(fragment_id) if fragment_id else '', pick['x_centroid'],
+                pick['y_centroid'], self.img.getFrame()))
+
+            pick['x_centroid'] = None
+            pick['y_centroid'] = None
+            pick['mode'] = None
+
+            # The annotations belong to the removed pick
+            pick.pop('flare', None)
+            pick.pop('trajectory_use', None)
+
+            if fragment_id == 0:
+                self.tab.debruijn.removeRow(frame)
 
             self.updateGreatCircle()
 
@@ -17763,53 +17758,6 @@ class PlateTool(QtWidgets.QMainWindow):
         if hasattr(self, 'astra_dialog') and self.astra_dialog is not None:
             self.checkASTRACanRun()
             self.checkKalmanCanRun()
-
-
-    def addFragmentPoint(self, frame, fragment_id, x_centroid, y_centroid, snr=1, saturated=False):
-        """
-        Adds or moves the point of an additional fragment on the given frame. The main pick on that frame
-        is not changed, and there is at most one point per fragment and frame.
-
-        Arguments:
-            frame: [int] Frame to add/modify the point to.
-            fragment_id: [int] Fragment ID, 1-8 (0 is the main fragment in self.pick_list).
-            x_centroid: [float] x coordinate of the point.
-            y_centroid: [float] y coordinate of the point.
-
-        Keyword arguments:
-            snr: [float] Signal to noise ratio of the point.
-            saturated: [bool] Whether the point is saturated.
-
-        """
-        print('Added fragment {:d} point at ({:.2f}, {:.2f}) on frame {:d}'.format(fragment_id, x_centroid,
-                                                                                    y_centroid, frame))
-
-        fragments = self.fragment_picks.setdefault(frame, {})
-
-        if fragment_id in fragments:
-            fragments[fragment_id]['x_centroid'] = x_centroid
-            fragments[fragment_id]['y_centroid'] = y_centroid
-
-        else:
-            fragments[fragment_id] = {'x_centroid': x_centroid,
-                                      'y_centroid': y_centroid,
-                                      'mode': 1,
-                                      'intensity_sum': 1,
-                                      'photometry_pixels': None,
-                                      'background_intensity': 0,
-                                      'snr': snr,
-                                      'saturated': saturated}
-
-
-    def removeFragmentPoint(self, frame, fragment_id):
-        """ Removes the point of the given additional fragment from the given frame, if it is there. """
-
-        fragments = self.fragment_picks.get(frame, {})
-        if fragments.pop(fragment_id, None) is not None:
-            print('Removed fragment {:d} point on frame {:d}'.format(fragment_id, frame))
-
-        if not fragments:
-            self.fragment_picks.pop(frame, None)
 
 
     def centroid(self, prev_x_cent=None, prev_y_cent=None):
@@ -18097,24 +18045,19 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def updateGreatCircle(self):
-        """ Fits great circles to the picks of the main fragment and of each additional fragment. """
-
-        # Extract picked points, without the picks not used in the main trajectory
-        good_picks = collections.OrderedDict((frame, pick) for frame, pick in self.pick_list.items() 
-                                             if (pick['mode'] == 1) and (pick['x_centroid'] is not None)
-                                             and pick.get('trajectory_use', True))
+        """ Fits a great circle to the picks of every fragment. """
 
         # Once there are other fragments, tell the main fragment line from theirs with the colour of its markers
-        main_color = FRAGMENT_COLORS[0] if self.fragment_picks else GREAT_CIRCLE_COLOR
+        additional_picks = {fragment_id: self.goodPicks(fragment_id) for fragment_id in self.fragment_picks}
+        main_color = FRAGMENT_COLORS[0] if any(additional_picks.values()) else GREAT_CIRCLE_COLOR
         self.great_circle_line.setPen(pg.mkPen(main_color, style=QtCore.Qt.PenStyle.DotLine))
 
-        self.drawGreatCircle(self.great_circle_line, good_picks)
+        # The picks of the main fragment marked as not used in its trajectory are left out of the fit
+        self.drawGreatCircle(self.great_circle_line, {frame: pick for frame, pick in self.goodPicks(0).items()
+                                                      if pick.get('trajectory_use', True)})
 
-        # Draw the line of each additional fragment which has enough points
         for fragment_id, line in self.fragment_great_circle_lines.items():
-            fragment_points = {frame: fragments[fragment_id] for frame, fragments in self.fragment_picks.items()
-                               if fragment_id in fragments}
-            self.drawGreatCircle(line, fragment_points)
+            self.drawGreatCircle(line, additional_picks.get(fragment_id, {}))
 
 
     def drawGreatCircle(self, line, good_picks):
@@ -19051,24 +18994,36 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.fig_astrometry.canvas.draw_idle()
 
 
-    def computeIntensitySum(self, star_mask_coeff=3, pick=None):
-        """ Compute the background subtracted sum of intensity of colored pixels. The background is estimated
-            as the median of near pixels that are not colored.
-            args:
-                star_mask_coeff (float): Mask out parts of the image with stars by masking out a region 
-                    where star_mask_coeff x stddev > average.
-                pick (dict): The pick to measure. None by default, which measures the main pick and the picks
-                    of the additional fragments on the current frame.
+    def computeIntensitySum(self, star_mask_coeff=3):
+        """ Measure the photometry of the picks of all fragments on the current frame.
+
+        Keyword arguments:
+            star_mask_coeff: [float] See measurePick.
         """
 
-        if pick is None:
+        # The main pick first, then the additional fragments
+        frame_picks = [picks[self.img.getFrame()] for picks in self.allPicks().values()
+                       if self.img.getFrame() in picks]
 
-            # Measure the picks of the additional fragments on the current frame
-            for fragment_pick in self.fragment_picks.get(self.img.getFrame(), {}).values():
-                self.computeIntensitySum(star_mask_coeff=star_mask_coeff, pick=fragment_pick)
+        for pick in frame_picks:
 
-            # Find the pick done on the current frame
-            pick = self.getCurrentPick()
+            # The coloured pixels of the other fragments are not a part of the background
+            other_pixels = [px for other in frame_picks if other is not pick for px in self.pickPixels(other)]
+            self.measurePick(pick, star_mask_coeff=star_mask_coeff, other_pixels=other_pixels)
+
+
+    def measurePick(self, pick, star_mask_coeff=3, other_pixels=None):
+        """ Compute the background subtracted sum of intensity of the colored pixels of a pick on the current frame,
+            and its S/N. The background is estimated as the median of near pixels that are not colored.
+
+        Arguments:
+            pick: [dict] The pick, which gets the measured values.
+
+        Keyword arguments:
+            star_mask_coeff: [float] Mask out parts of the image with stars by masking out a region 
+                where star_mask_coeff x stddev > average.
+            other_pixels: [list] Pixels (x, y) of the other fragments, which are left out of the background.
+        """
 
         if pick:
             photom_pixels_raw = pick.get('photometry_pixels')
@@ -19175,6 +19130,15 @@ class PlateTool(QtWidgets.QMainWindow):
             # Mask out the colored in pixels
             mask_img_bg = np.zeros(img_data.shape, dtype=bool)
             mask_img_bg[x_arr_global, y_arr_global] = True
+
+            # Leave out the light of the other fragments too, unless they cover all of the surroundings
+            if other_pixels:
+                x_other, y_other = np.array(other_pixels, dtype=np.int64).T
+                inside = (x_other < img_data.shape[0]) & (y_other < img_data.shape[1])
+                mask_others = mask_img_bg.copy()
+                mask_others[x_other[inside], y_other[inside]] = True
+                if not np.all(mask_others[x_min:x_max, y_min:y_max]):
+                    mask_img_bg = mask_others
 
             # Take the image where the colored part is masked out and crop the surroundings
             masked_img_bg = np.ma.masked_array(img_data, mask_img_bg)
@@ -19501,23 +19465,24 @@ class PlateTool(QtWidgets.QMainWindow):
         # Compute the intensity sum done on the previous frame
         self.computeIntensitySum()
 
-        # Create the list of picks for saving
-        centroids = []
-        for frame, pick in self.pick_list.items():
+        # Get the light curves of all fragments, as [frame, x, y, intensity, S/N, saturated]
+        curves = {}
+        for fragment_id in self.allPicks():
+            curves[fragment_id] = [[frame, pick['x_centroid'], pick['y_centroid'],
+                                    pick['intensity_sum'], pick['snr'], pick['saturated']]
+                                   for frame, pick in self.goodPicks(fragment_id).items()]
 
-            # Skip None entries
-            if (pick['x_centroid'] is None) or (pick['y_centroid'] is None):
-                continue
+        n_centroids = len(curves[0])
 
-            # Only show real picks, and not gaps
-            if pick['mode'] == 0:
-                continue
-
-            centroids.append([frame, pick['x_centroid'], pick['y_centroid'],
-                              pick['intensity_sum'], pick['snr'], pick['saturated']])
+        # Only take the points with intensities. The additional fragments are shown where their pixels were
+        #   coloured (the intensity is 1 without them)
+        curves = {fragment_id: [line for line in curve if line[3] > (1 if fragment_id else 0)]
+                  for fragment_id, curve in curves.items()}
+        curves = {fragment_id: curve for fragment_id, curve in curves.items() if len(curve)}
+        only_main = not any(fragment_id > 0 for fragment_id in curves)
 
         # If there are less than 3 points, don't show the lightcurve
-        if len(centroids) < 3:
+        if (n_centroids < 3) and only_main:
             
             qmessagebox(title='Lightcurve info',
                         message='Less than 3 centroids!',
@@ -19525,14 +19490,8 @@ class PlateTool(QtWidgets.QMainWindow):
 
             return 1
 
-        # Sort by frame number
-        centroids = sorted(centroids, key=lambda x: x[0])
-
-        # Extract frames and intensities
-        fr_intens = [line for line in centroids if line[3] > 0]
-
         # If there are less than 3 points, don't show the lightcurve
-        if len(fr_intens) < 3:
+        if (len(curves.get(0, [])) < 3) and only_main:
 
             qmessagebox(title='Lightcurve info',
                         message='Less than 3 points have intensities!',
@@ -19540,38 +19499,59 @@ class PlateTool(QtWidgets.QMainWindow):
 
             return 1
 
-        # Extract frames and intensities
-        frames, x_centroids, y_centroids, intensities, snr, saturated = np.array(fr_intens).T
-
-        # Convert the saturated array to bool where >0.5 is saturated
-        saturated = saturated > 0.5
-
         # Init plot
         fig_p = plt.figure(facecolor=None)
         ax_p = fig_p.add_subplot(1, 1, 1)
 
-        # If the platepar is available, compute the magnitudes, otherwise show the instrumental magnitude
-        if self.platepar is not None:
+        for fragment_id, curve in curves.items():
 
-            time_data = [self.img.img_handle.currentFrameTime(fr) for fr in frames]
+            # Extract frames and intensities
+            frames, x_centroids, y_centroids, intensities, snr, saturated = np.array(curve, dtype=float).T
 
-            # Compute the magnitudes
-            _, _, _, mag_data = xyToRaDecPP(time_data, x_centroids, y_centroids, intensities, self.platepar)
+            # Convert the saturated array to bool where >0.5 is saturated
+            saturated = saturated > 0.5
+
+            # If the platepar is available, compute the magnitudes, otherwise show the instrumental magnitude
+            if self.platepar is not None:
+
+                time_data = [self.img.img_handle.currentFrameTime(fr) for fr in frames]
+                _, _, _, mag_data = xyToRaDecPP(time_data, x_centroids, y_centroids, intensities, self.platepar)
+
+            else:
+                mag_data = -2.5*np.log10(intensities)
 
             # Compute the total magnitude error from background-limited SNR, per-frame flux floor, and
             #   zero-point scatter
             mag_err_total = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME,
-                systematic=self.platepar.mag_lev_stddev)
+                systematic=(self.platepar.mag_lev_stddev if self.platepar is not None else 0))
 
             # Apply exposure ratio correction
             mag_data += self.computeExposureRatioCorrection()
 
-            # Plot the magnitudes
-            ax_p.errorbar(frames, mag_data, yerr=mag_err_total, capsize=5, color='k')
+            # Plot the magnitudes, the main fragment in black and the others in their colours (darker, as the
+            #   background is white) with their numbers as the markers
+            style = {'color': 'k'}
+            if fragment_id > 0:
+                style = {'color': 0.7*np.array(FRAGMENT_COLORS[fragment_id])/255, 'linewidth': 1,
+                         'marker': '${:d}$'.format(fragment_id), 'markersize': 8}
+
+            ax_p.errorbar(frames, mag_data, yerr=mag_err_total, capsize=(2 if fragment_id else 5),
+                          label=('Fragment {:d}'.format(fragment_id) if fragment_id else 'Main fragment'), **style)
 
             # Mark saturated points in red
             if np.any(saturated):
                 ax_p.scatter(frames[saturated], mag_data[saturated], color='r', zorder=3, alpha=0.5)
+
+            # Mark the flares of the main fragment
+            flares = [bool(self.allPicks()[fragment_id][int(fr)].get('flare', False)) for fr in frames]
+            if np.any(flares):
+                ax_p.scatter(frames[flares], mag_data[flares], marker='*', s=150, color='orange', edgecolor='k',
+                             zorder=4, label='Flare')
+
+        if len(ax_p.get_legend_handles_labels()[0]) > 1:
+            ax_p.legend()
+
+        if self.platepar is not None:
 
             if 'BSC' in self.config.star_catalog_file:
                 mag_str = "V"
@@ -19595,21 +19575,6 @@ class PlateTool(QtWidgets.QMainWindow):
 
         else:
 
-            # Compute the instrumental magnitude
-            inst_mag = -2.5*np.log10(intensities)
-
-            # Apply exposure ratio correction
-            inst_mag += self.computeExposureRatioCorrection()
-
-            # Compute the random magnitude error from background-limited SNR and per-frame flux floor
-            mag_err_random = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME)
-
-            # Plot the magnitudes
-            ax_p.errorbar(frames, inst_mag, yerr=mag_err_random, capsize=5, color='k')
-
-            # Mark saturated points in red
-            ax_p.scatter(frames[saturated], inst_mag[saturated], color='r', zorder=3, alpha=0.5)
-
             ax_p.set_ylabel("Instrumental magnitude")
 
         ax_p.set_xlabel("Frame")
@@ -19625,16 +19590,14 @@ class PlateTool(QtWidgets.QMainWindow):
     def changePhotometry(self, frame, photometry_pixels, add_photometry):
         """ Add/remove photometry pixels of the pick of the selected fragment. """
 
-        # The pixels of an additional fragment go to its point on the frame, which has to be picked first
-        fragment_id = self.tab.annotations.fragment.currentIndex()
-        if fragment_id > 0:
-            pick = self.fragment_picks.get(frame, {}).get(fragment_id)
-            if pick is None:
-                print("Pick fragment {:d} on this frame before colouring its photometry".format(fragment_id))
-                return
+        fragment_id = self.selectedFragment()
+        pick = self.getCurrentPick(fragment_id)
 
-        else:
-            pick = self.getCurrentPick()
+        # The light of a pixel is only counted once: the pixels of the other fragments stay with them
+        if add_photometry:
+            taken = {px for other_id, picks in self.allPicks().items() if other_id != fragment_id
+                     for px in self.pickPixels(picks.get(frame))}
+            photometry_pixels = [px for px in photometry_pixels if px not in taken]
 
         if pick:
             if pick['photometry_pixels'] is None:
@@ -19659,14 +19622,92 @@ class PlateTool(QtWidgets.QMainWindow):
                     'saturated': False,
                     'photometry_pixels': photometry_pixels}
 
-            self.pick_list[frame] = pick
+            self.fragmentPicks(fragment_id)[frame] = pick
 
 
-    def getCurrentPick(self):
-        try:
-            return self.pick_list[self.img.getFrame()]
-        except KeyError:
-            return None
+    def selectedFragment(self):
+        """ Number of the fragment selected in the Annotations tab, 0 for the main one. """
+
+        return self.tab.annotations.fragment.currentIndex() if hasattr(self, 'tab') else 0
+
+
+    @staticmethod
+    def pickPixels(pick):
+        """ The coloured pixels of a pick.
+
+        Arguments:
+            pick: [dict] The pick, None if there is none.
+
+        Return:
+            [list] Pixels as (x, y), empty if there are none.
+        """
+
+        # The pixels are a list in the picks made by hand and can be an array in the picks of ASTRA
+        pixels = pick.get('photometry_pixels') if pick else None
+        return [] if (pixels is None) else [tuple(px) for px in np.reshape(pixels, (-1, 2)).tolist()]
+
+
+    def allPicks(self):
+        """ The picks of all fragments, as {fragment number: {frame: pick}}, the main fragment (0) first. """
+
+        return dict([(0, self.pick_list)] + sorted(self.fragment_picks.items()))
+
+
+    def fragmentPicks(self, fragment_id):
+        """ The picks of a fragment, to add or change them.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 0 for the main one.
+
+        Return:
+            [dict] Picks, as {frame: pick}.
+        """
+
+        return self.pick_list if (fragment_id == 0) else self.fragment_picks.setdefault(fragment_id, {})
+
+
+    def changeFragmentNumber(self, old, new):
+        """ Give the picks of an additional fragment another number. If it is taken, the fragments change places.
+
+        Arguments:
+            old: [int] Number of the fragment, 1 or more.
+            new: [int] New number, 1 or more.
+        """
+
+        picks = {new: self.fragment_picks.pop(old, {}), old: self.fragment_picks.pop(new, {})}
+        self.fragment_picks.update({fragment_id: fragment for fragment_id, fragment in picks.items() if fragment})
+
+        # Redraw everything which has the colours of the fragments
+        self.updatePicks()
+        self.updateGreatCircle()
+        self.drawPhotometryColoring()
+
+
+    def goodPicks(self, fragment_id):
+        """ The picks of a fragment with a position, without the gaps of the DFN shutter, sorted by frame.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 0 for the main one.
+
+        Return:
+            [dict] Picks, as {frame: pick}.
+        """
+
+        return {frame: pick for frame, pick in sorted(self.allPicks().get(fragment_id, {}).items())
+                if (pick['x_centroid'] is not None) and (pick['mode'] != 0)}
+
+
+    def getCurrentPick(self, fragment_id=0):
+        """ The pick of a fragment on the current frame.
+
+        Keyword arguments:
+            fragment_id: [int] Number of the fragment. 0 by default (the main fragment).
+
+        Return:
+            [dict] The pick, or None if there is none.
+        """
+
+        return self.allPicks().get(fragment_id, {}).get(self.img.getFrame())
 
 
     def resetPickFrames(self, new_initial_frame, reverse=False):
@@ -19700,6 +19741,10 @@ class PlateTool(QtWidgets.QMainWindow):
             temp[f(frame)] = self.pick_list[frame]
 
         self.pick_list = temp
+
+        # The additional fragments were picked on the same images, so they move with the main one
+        self.fragment_picks = {fragment_id: {f(frame): pick for frame, pick in picks.items()}
+                               for fragment_id, picks in self.fragment_picks.items()}
         self.updatePicks()
 
         return f
@@ -19752,7 +19797,7 @@ class PlateTool(QtWidgets.QMainWindow):
             if hasattr(self, "region_zoom"):
                 self.region_zoom.setImage(image, levels=(0, 255))
 
-        def valid_pixels(pick):
+        def validPixels(pick):
             """ The photometry pixels of the pick inside the image, or None. """
 
             if not pick:
@@ -19789,16 +19834,16 @@ class PlateTool(QtWidgets.QMainWindow):
 
             return photom_pixels[valid_mask]
 
-        # The picks of the additional fragments and the main pick on the current frame
-        picks = dict(self.fragment_picks.get(self.img.getFrame(), {}))
-        picks[0] = self.getCurrentPick()
-        selected = self.tab.annotations.fragment.currentIndex()
+        # The picks of all fragments on the current frame, the selected fragment drawn last
+        selected = self.selectedFragment()
+        picks = [(fragment_id, self.getCurrentPick(fragment_id))
+                 for fragment_id in sorted(self.allPicks(), key=lambda k: k == selected)]
 
-        # Create a coloring mask with the colour index of every pixel, the selected fragment drawn last
+        # Create a coloring mask with the colour index of every pixel
         mask_img = None
-        for fragment_id, pick in sorted(picks.items(), key=lambda item: item[0] == selected):
+        for fragment_id, pick in picks:
 
-            photom_pixels = valid_pixels(pick)
+            photom_pixels = validPixels(pick)
             if photom_pixels is None:
                 continue
 
@@ -20423,7 +20468,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.computeIntensitySum()
 
         # If no picks, save nothing and send no-picks to FTPDetectionInfo save
-        if [key for key, val in self.pick_list.items() if (val['x_centroid'] is not None)] == []:
+        if not any(pick['x_centroid'] is not None for picks in self.allPicks().values() for pick in picks.values()):
             return False
 
         isodate_format_file = "%Y-%m-%dT%H_%M_%S"
@@ -20457,18 +20502,17 @@ class PlateTool(QtWidgets.QMainWindow):
         else:
             n_stars = 0
 
-        # Main fragment picks (fragment ID 0) and the points of additional fragments. Following the GDEF
-        #   standard, fragment k is written to the columns with the suffix k (e.g. ra1, dec1, ...), numbered
-        #   from 0 to no_frags - 1. The columns of a number without points are written empty instead of
-        #   renumbering the others, as the numbers identify the fragments across the stations of an event
-        observations = [(frame, 0, pick) for frame, pick in self.pick_list.items()]
-        observations += [(frame, fragment_id, pick) for frame, fragments in self.fragment_picks.items()
-                         for fragment_id, pick in fragments.items()]
-        fragment_ids = list(range(1, max(obs[1] for obs in observations) + 1)) if observations else []
+        # Picks of all fragments, as {fragment number: {frame: pick}}
+        good_picks = {fragment_id: self.goodPicks(fragment_id) for fragment_id in self.allPicks()}
 
-        # The annotation columns are only written if the annotations are used
-        annotated = bool(fragment_ids) or any(pick.get('flare', False) or not pick.get('trajectory_use', True)
-                                              for pick in self.pick_list.values())
+        # Following the GFE standard (Appendix 4), fragment k is in the columns with the suffix k (e.g. ra1, dec1),
+        #   and the fragments are numbered from 0 to no_frags - 1. A number which was not picked gets empty columns
+        #   and the others are not renumbered, as the same number is the same fragment at all stations of an event
+        fragment_ids = range(1, max(k for k in good_picks if (k == 0) or good_picks[k]) + 1)
+
+        # The annotation columns are only written if there are fragments or annotated picks
+        annotated = (len(fragment_ids) > 0) or any(pick.get('flare', False) or (not pick.get('trajectory_use', True))
+                                                   for pick in good_picks[0].values())
 
         # Write the meta header
         meta_dict = {
@@ -20484,7 +20528,7 @@ class PlateTool(QtWidgets.QMainWindow):
             'isodate_start_obs': str(dt_ref.strftime(isodate_format_entry)), # The date and time of the start of the video or exposure
             'astrometry_number_stars' : n_stars,                      # The number of stars identified and used in the astrometric calibration
             'mag_label': 'mag_data',                                  # The label of the Magnitude column in the Point Observation data
-            'no_frags': max(fragment_ids, default=0) + 1,             # The number of meteoroid fragments described in this data
+            'no_frags': len(fragment_ids) + 1,                        # The number of meteoroid fragments described in this data
             'obs_az': azim,                                           # The azimuth of the centre of the field of view in decimal degrees. North = 0, increasing to the East
             'obs_ev': elev,                                           # The elevation of the centre of the field of view in decimal degrees. Horizon =0, Zenith = 90
             'obs_rot': rotationWrtHorizon(self.platepar),             # Rotation of the field of view from horizontal, decimal degrees. Clockwise is positive
@@ -20504,50 +20548,20 @@ class PlateTool(QtWidgets.QMainWindow):
         out_str = """# %ECSV 0.9
 # ---
 # datatype:
-# - {name: datetime, datatype: string}
-# - {name: ra, unit: deg, datatype: float64}
-# - {name: dec, unit: deg, datatype: float64}
-# - {name: azimuth, datatype: float64}
-# - {name: altitude, datatype: float64}
-# - {name: x_image, unit: pix, datatype: float64}
-# - {name: y_image, unit: pix, datatype: float64}
-# - {name: integrated_pixel_value, datatype: int64}
-# - {name: background_pixel_value, datatype: int64}
-# - {name: saturated_pixels, datatype: bool}
-# - {name: mag_data, datatype: float64}
-# - {name: err_minus_mag, datatype: float64}
-# - {name: err_plus_mag, datatype: float64}
-# - {name: snr, datatype: float64}
 """
 
-        # Declare the annotation columns and the time and position columns of additional fragments
-        column_names = "datetime,ra,dec,azimuth,altitude,x_image,y_image,integrated_pixel_value,background_pixel_value,saturated_pixels,mag_data,err_minus_mag,err_plus_mag,snr"
-        extra_columns = []
-        if annotated:
-            extra_columns += [('frame_number', '', 'int64'), ('flare', '', 'bool'), ('trajectory_use', '', 'bool')]
-
-        # The photometry of the additional fragments is written if any of their pixels were coloured
-        fragment_photometry = any(pick.get('photometry_pixels') for _, fragment_id, pick in observations
-                                  if fragment_id > 0)
-
+        # Declare the columns: the main fragment, its annotations, and the same columns for every additional fragment
+        columns = ECSV_POINT_COLUMNS + (ECSV_ANNOTATION_COLUMNS if annotated else [])
         for fragment_id in fragment_ids:
-            extra_columns += [(name + str(fragment_id), unit, datatype) for name, unit, datatype in [
-                ('datetime', '', 'string'), ('ra', 'deg', 'float64'), ('dec', 'deg', 'float64'),
-                ('azimuth', '', 'float64'), ('altitude', '', 'float64'), ('x_image', 'pix', 'float64'),
-                ('y_image', 'pix', 'float64')]]
+            columns = columns + [(name + str(fragment_id), unit, datatype)
+                                 for name, unit, datatype in ECSV_POINT_COLUMNS]
 
-            if fragment_photometry:
-                extra_columns += [(name + str(fragment_id), '', datatype) for name, datatype in [
-                    ('integrated_pixel_value', 'int64'), ('background_pixel_value', 'int64'),
-                    ('saturated_pixels', 'bool'), ('mag_data', 'float64'), ('err_minus_mag', 'float64'),
-                    ('err_plus_mag', 'float64'), ('snr', 'float64')]]
+        for name, unit, datatype in columns:
+            out_str += "# - {" + "name: {:s}, {:s}datatype: {:s}".format(name, "unit: {:s}, ".format(unit)
+                                                                          if unit else "", datatype) + "}\n"
 
-        for name, unit, datatype in extra_columns:
-            out_str += "# - {name: " + name + (", unit: " + unit if unit else "") + ", datatype: " + datatype + "}\n"
-            column_names += "," + name
+        out_str += "# delimiter: ','\n# meta: !!omap\n"
 
-        out_str += "# delimiter: ','\n"
-        out_str += "# meta: !!omap\n"
         # Add the meta information
         for key in meta_dict:
 
@@ -20562,141 +20576,21 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
         out_str += "# schema: astropy-2.0\n"
-        out_str += column_names + "\n"
+        out_str += ",".join(name for name, _, _ in columns) + "\n"
 
-        # Determine whether to save the raw times that came with in the data
-        save_raw_times = False
-        if (self.img_handle.input_type == "vid") or (self.img_handle.input_type == "dfn"):
-            save_raw_times = True
+        # Add the data, one row per frame on which any fragment was picked
+        for frame in sorted(set(frame for picks in good_picks.values() for frame in picks)):
 
-        if self.img_handle.input_type == "images":
-            if self.img_handle.fripon_mode or self.img_handle.uwo_png_mode:
-                save_raw_times = True
-
-
-        def frameTime(frame, pick=None):
-            """ Time of a frame in the ECSV, at the image row of the given pick if there is one. """
-
-            # Normalize the frame number to the actual time
-            frame_dt = self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)
-            frame_no = (frame_dt - dt_ref).total_seconds()*self.img_handle.fps
-
-            # Get the rolling shutter corrected (or not, depending on the config) frame number
-            if (pick is not None) and (self.config.deinterlace_order == -1):
-                frame_no = self.getRollingShutterCorrectedFrameNo(frame_no, pick)
-
-            # If the global shutter is used, the frame number can only be an integer
-            if self.config.deinterlace_order == -2:
-                frame_no = round(frame_no, 0)
-
-            # With the times of the frames, the time of the frame of the pick (and its row). This comes before the
-            #   raw times, so a UWO PNG or FRIPON sequence given a frame time file gets the rolling shutter delay of
-            #   the row like in FTPdetectinfo
-            if self.perFrameTimes():
-                return self.pickTime(frame, pick) if (pick is not None) else frame_dt
-
-            # For UWO .vid files DFN data, don't normalize the time to the FPS, as the time is GPS-synced
-            if save_raw_times:
-                return frame_dt
-
-            # Compute the datetime of the point, from the time relative to the reference JD
-            return dt_ref + datetime.timedelta(seconds=frame_no/self.img_handle.fps)
-
-
-        # Entries of every frame, as {frame: {fragment_id: entry}}
-        rows = {}
-
-        # Compute the data
-        for frame, fragment_id, pick in observations:
-
-            # Make sure to centroid is picked and is not just the photometry
-            if pick['x_centroid'] is None:
-                continue
-
-            # Only store real picks, and not gaps
-            if pick['mode'] == 0:
-                continue
-            
-            # Read the SNR and make sure it is finite and positive
-            snr = pick['snr']
-            if (snr is None) or (not np.isfinite(snr)) or (snr <= 0):
-
-                # If SNR is missing or non-positive, report 0 and only the systematic magnitude error
-                snr = 0.0
-                mag_err_total = float(self.platepar.mag_lev_stddev)
-
-            else:
-
-                # Compute total magnitude error from background-limited SNR, per-frame flux floor, and
-                #   photometric zero-point scatter
-                mag_err_total = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME,
-                    systematic=self.platepar.mag_lev_stddev)
-
-            # Use a modified platepar if ground points are being picked
-            pp_tmp = copy.deepcopy(self.platepar)
-            if self.meas_ground_points:
-                pp_tmp.switchToGroundPicks()
-
-            time_data = [self.img_handle.currentFrameTime(frame_no=frame)]
-
-            # Compute measured RA/Dec from image coordinates
-            jd_data, ra_data, dec_data, mag_data = xyToRaDecPP(time_data, [pick['x_centroid']],
-                [pick['y_centroid']], [pick['intensity_sum']], pp_tmp, measurement=True)
-
-            jd = jd_data[0]
-            ra = ra_data[0]
-            dec = dec_data[0]
-            mag = mag_data[0]
-
-            # Apply exposure ratio correction
-            mag += self.computeExposureRatioCorrection()
-
-            # Compute alt/az (topocentric, i.e. without refraction)
-            azim, alt = trueRaDec2ApparentAltAz(ra, dec, jd, pp_tmp.lat, pp_tmp.lon, refraction=False)
-
-            # Add an entry to the ECSV file (only the time and position of additional fragments)
-            entry = [
-                frameTime(frame, pick).strftime(isodate_format_entry),
-                "{:10.6f}".format(ra), "{:+10.6f}".format(dec),
-                "{:10.6f}".format(azim), "{:+10.6f}".format(alt),
-                "{:9.3f}".format(pick['x_centroid']), "{:9.3f}".format(pick['y_centroid'])
-                ]
-
-            # The photometry, of the main fragment and of the others if theirs was measured
-            photometry = [
-                "{:10d}".format(int(pick['intensity_sum'])),
-                "{:10d}".format(int(pick['background_intensity'])),
-                "{:5s}".format(str(pick['saturated'])),
-                "{:+7.2f}".format(mag), "{:+6.2f}".format(-mag_err_total), "{:+6.2f}".format(mag_err_total),
-                "{:10.2f}".format(snr)
-                ]
-
-            if fragment_id == 0:
-                entry += photometry + [
-                    "{:5s}".format(str(pick.get('flare', False))),
-                    "{:5s}".format(str(pick.get('trajectory_use', True)))
-                    ]
-
-            elif fragment_photometry:
-                entry += photometry
-
-            rows.setdefault(frame, {})[fragment_id] = entry
-
-
-        # Write one row per frame. The columns of the fragments not picked on that frame are left empty, except
-        #   their time, which the GFE standard requires on every row: it is the time of the frame
-        for frame, entries in sorted(rows.items()):
-
-            row_time = frameTime(frame).strftime(isodate_format_entry)
-
-            main_entry = entries.get(0, [row_time] + [''] * 15)
-            entry = main_entry[:14]
+            pick = good_picks[0].get(frame)
+            entry = self.ecsvPoint(frame, pick)
 
             if annotated:
-                entry += ["{:6d}".format(frame)] + main_entry[14:]
+                entry.append("{:6d}".format(frame))
+                entry += ["", ""] if (pick is None) else ["{:5s}".format(str(pick.get('flare', False))),
+                                                          "{:5s}".format(str(pick.get('trajectory_use', True)))]
 
             for fragment_id in fragment_ids:
-                entry += entries.get(fragment_id, [row_time] + [''] * (13 if fragment_photometry else 6))
+                entry += self.ecsvPoint(frame, good_picks.get(fragment_id, {}).get(frame), additional=True)
 
             out_str += ",".join(entry) + "\n"
 
@@ -20714,6 +20608,137 @@ class PlateTool(QtWidgets.QMainWindow):
         return True
 
 
+    def ecsvPoint(self, frame, pick, additional=False):
+        """ The values of a fragment on one frame for the ECSV file, in the order of ECSV_POINT_COLUMNS.
+
+        Arguments:
+            frame: [int] Frame of the row.
+            pick: [dict] Pick of the fragment on this frame, None if it was not picked.
+
+        Keyword arguments:
+            additional: [bool] The pick is of an additional fragment, which gets no magnitude if its photometry was
+                not measured. The main fragment always had one then (intensity 1), which the readers of the files
+                know. False by default.
+
+        Return:
+            [list] Strings. Only the time, which the GFE standard wants on every row, if there is no pick.
+        """
+
+        isodate_format_entry = "%Y-%m-%dT%H:%M:%S.%f"
+        time_str = self.ecsvTime(frame, pick).strftime(isodate_format_entry)
+
+        if pick is None:
+            return [time_str] + [""]*(len(ECSV_POINT_COLUMNS) - 1)
+
+        # Read the SNR and make sure it is finite and positive
+        snr = pick['snr']
+        if (snr is None) or (not np.isfinite(snr)) or (snr <= 0):
+
+            # If SNR is missing or non-positive, report 0 and only the systematic magnitude error
+            snr = 0.0
+            mag_err_total = float(self.platepar.mag_lev_stddev)
+
+        else:
+
+            # Compute total magnitude error from background-limited SNR, per-frame flux floor, and
+            #   photometric zero-point scatter
+            mag_err_total = snrMagnitudeError(snr, flux_floor=FLUX_FLOOR_FRAME,
+                systematic=self.platepar.mag_lev_stddev)
+
+        # Use a modified platepar if ground points are being picked
+        pp_tmp = copy.deepcopy(self.platepar)
+        if self.meas_ground_points:
+            pp_tmp.switchToGroundPicks()
+
+        time_data = [self.img_handle.currentFrameTime(frame_no=frame)]
+
+        # Compute measured RA/Dec from image coordinates
+        jd_data, ra_data, dec_data, mag_data = xyToRaDecPP(time_data, [pick['x_centroid']],
+            [pick['y_centroid']], [pick['intensity_sum']], pp_tmp, measurement=True)
+
+        jd = jd_data[0]
+        ra = ra_data[0]
+        dec = dec_data[0]
+        mag = mag_data[0]
+
+        # Apply exposure ratio correction
+        mag += self.computeExposureRatioCorrection()
+
+        # Compute alt/az (topocentric, i.e. without refraction)
+        azim, alt = trueRaDec2ApparentAltAz(ra, dec, jd, pp_tmp.lat, pp_tmp.lon, refraction=False)
+
+        entry = [
+            time_str,
+            "{:10.6f}".format(ra), "{:+10.6f}".format(dec),
+            "{:10.6f}".format(azim), "{:+10.6f}".format(alt),
+            "{:9.3f}".format(pick['x_centroid']), "{:9.3f}".format(pick['y_centroid']),
+            "{:10d}".format(int(pick['intensity_sum'])),
+            "{:10d}".format(int(pick['background_intensity'])),
+            "{:5s}".format(str(pick['saturated'])),
+            "{:+7.2f}".format(mag), "{:+6.2f}".format(-mag_err_total), "{:+6.2f}".format(mag_err_total),
+            "{:10.2f}".format(snr)
+            ]
+
+        # Without photometry, leave the intensity, the background, the magnitude and its errors empty
+        if additional and (pick['intensity_sum'] <= 1):
+            entry = ["" if name in ('integrated_pixel_value', 'background_pixel_value', 'mag_data', 'err_minus_mag',
+                                    'err_plus_mag') else value
+                     for (name, _, _), value in zip(ECSV_POINT_COLUMNS, entry)]
+
+        return entry
+
+
+    def ecsvTime(self, frame, pick):
+        """ The time of a frame in the ECSV file.
+
+        Arguments:
+            frame: [int] Frame.
+            pick: [dict] Pick on this frame, which gives the image row for the rolling shutter correction. None for
+                the time of the frame itself.
+
+        Return:
+            [datetime] The time.
+        """
+
+        # Reference time
+        dt_ref = self.img_handle.beginning_datetime
+
+        # Normalize the frame number to the actual time
+        frame_dt = self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)
+        frame_no = (frame_dt - dt_ref).total_seconds()*self.img_handle.fps
+
+        # Get the rolling shutter corrected (or not, depending on the config) frame number
+        if (pick is not None) and (self.config.deinterlace_order == -1):
+            frame_no = self.getRollingShutterCorrectedFrameNo(frame_no, pick)
+
+        # If the global shutter is used, the frame number can only be an integer
+        if self.config.deinterlace_order == -2:
+            frame_no = round(frame_no, 0)
+
+        # Compute the time relative to the reference JD
+        t_rel = frame_no/self.img_handle.fps
+
+        # Determine whether to save the raw times that came with in the data
+        save_raw_times = False
+        if (self.img_handle.input_type == "vid") or (self.img_handle.input_type == "dfn"):
+            save_raw_times = True
+
+        if self.img_handle.input_type == "images":
+            if self.img_handle.fripon_mode or self.img_handle.uwo_png_mode:
+                save_raw_times = True
+
+        # With the times of the frames, the time of the frame of the pick (and its row). This comes before the
+        #   raw times, so a UWO PNG or FRIPON sequence given a frame time file gets the rolling shutter delay of
+        #   the row like in FTPdetectinfo
+        if self.perFrameTimes() and (pick is not None):
+            return self.pickTime(frame, pick)
+
+        # For UWO .vid files DFN data, don't normalize the time to the FPS, as the time is GPS-synced
+        elif self.perFrameTimes() or save_raw_times:
+            return frame_dt
+
+        # Compute the datetime of the point
+        return dt_ref + datetime.timedelta(seconds=t_rel)
 
 
     def perFrameTimes(self):

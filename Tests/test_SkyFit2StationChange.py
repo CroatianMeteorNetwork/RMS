@@ -62,6 +62,7 @@ def _makeStationTool(skyfit2, dir_a):
     pt.platepar_fmt = "json"
     pt.platepar_modified = True
     pt.pick_list = {"frame_a": [(1, 2)]}
+    pt.fragment_picks = {1: {"frame_a": [(3, 4)]}}
     pt.residuals = [0.25]
     pt.saturation_mask_img = np.zeros((320, 180, 4), dtype=np.uint8)
     pt.catalog_lm_tuned = True
@@ -122,6 +123,7 @@ def _makeStationTool(skyfit2, dir_a):
         settings=SimpleNamespace(populateCatalogList=lambda: None),
         debruijn=SimpleNamespace(updateTable=lambda: None),
         mask=mask_tab,
+        annotations=SimpleNamespace(selectFragment=lambda k: None),
         star_detection=SimpleNamespace(
             use_override_checkbox=SimpleNamespace(setChecked=lambda v: checkbox_states.append(v)),
             updateStatus=lambda v: status_states.append(v),
@@ -136,6 +138,7 @@ def _makeStationTool(skyfit2, dir_a):
     pt.updatePairedStars = lambda: None
     pt.updateFitResiduals = lambda: None
     pt.updatePicks = lambda: None
+    pt.updateGreatCircle = lambda: None
     pt.drawPhotometryColoring = lambda: None
     pt.photometry = lambda: None
     pt.updateStars = lambda: None
@@ -290,6 +293,7 @@ def testChangeStationFailureRestoresCurrentStationState(skyfit2, monkeypatch, tm
     assert pt.platepar_fmt == "json"
     assert pt.platepar_modified is True
     assert pt.pick_list == {"frame_a": [(1, 2)]}
+    assert pt.fragment_picks == {1: {"frame_a": [(3, 4)]}}
     assert pt.residuals == [0.25]
     assert pt.mask_source_path == "/a/mask.bmp"
     assert pt.tab.mask.unsaved is True
