@@ -2970,7 +2970,7 @@ class GeoPoints(object):
 
         self.geo_points_input = geo_points_input
 
-        # Geo coordinates (degrees, meters)
+        # Geo coordinates (degrees, meters above sea level, as the elevation of the station)
         self.names = []
         self.lat_data = []
         self.lon_data = []
@@ -3028,7 +3028,8 @@ class GeoPoints(object):
         self.ra_data = []
         self.dec_data = []
 
-        # Compute ECI coordinates of the observer's location
+        # Compute ECI coordinates of the observer's location. The heights of the points and of the station are
+        #   both above sea level, so the height of the geoid cancels out
         ref_eci = geo2Cartesian(platepar.lat, platepar.lon, platepar.elev, jd)
 
         for name, lat, lon, elev in zip(self.names, self.lat_data, self.lon_data, self.ele_data):
@@ -19547,7 +19548,7 @@ class PlateTool(QtWidgets.QMainWindow):
         # Get location from Platepar
         lat = self.platepar.lat
         lon = self.platepar.lon
-        elev = self.platepar.elev
+        elev = self.platepar.height_wgs84
         
         # Determine time range
         t_start = None
@@ -20540,7 +20541,8 @@ if __name__ == '__main__':
 
     arg_parser.add_argument('-p', '--geopoints', metavar='GEO_POINTS_PATH', type=str,
                             help="Path to a file with a list of geo coordinates which will be projected on "
-                                 "the image as seen from the perspective of the observer.")
+                                 "the image as seen from the perspective of the observer. One point per line: "
+                                 "name, latitude (deg), longitude (deg), height above sea level (m).")
     
     arg_parser.add_argument('-n', '--nobg', action="store_true", \
                             help="Do not subtract the background when doing photometry. This is useful when "
