@@ -256,6 +256,28 @@ def computeSolarSystemMagnitude(body_name, body, sun, time):
     return float(mag)
 
 
+def setFigureWindowTitle(fig, title):
+    """ Set the window title of a matplotlib figure, whatever the matplotlib version and backend.
+
+    Arguments:
+        fig: [Figure] Matplotlib figure.
+        title: [str] Window title.
+    """
+
+    try:
+        # matplotlib >= 3.4 (a no-op on a non-interactive backend such as Agg)
+        fig.canvas.manager.set_window_title(title)
+
+    except AttributeError:
+
+        try:
+            # Older matplotlib
+            fig.canvas.set_window_title(title)
+
+        except AttributeError:
+            print("Warning: Could not set the window title of the {:s} plot.".format(title))
+
+
 def solarSystemBodiesRaDec(obs_time, lat, lon, elev):
     """ Directions and magnitudes of the Sun, the Moon and the planets seen from the station, in the frame of
         the star catalog, so that the plate projects them (as the overlay and as fit references) the way it
@@ -2195,6 +2217,18 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                 try:
                     pt.config = cr.parse(path)
                     pt.initStarDetectionOverrides()
+
+                    # The platepar in memory carries the location, resolution, gamma and station
+                    # ID of the config that was active when it was loaded. Re-sync it so a fit
+                    # and save after a config switch use the new config's values.
+                    if pt.platepar is not None:
+                        if pt.syncPlateparFromConfig(pt.platepar):
+                            pt.platepar_modified = True
+                        if hasattr(pt, 'tab'):
+                            pt.updateStars()
+                            pt.tab.param_manager.updatePlatepar()
+                            pt.updateLeftLabels()
+
                     result = "Config loaded from: " + path
                 except Exception as e:
                     result = "Config load failed: " + repr(e)
@@ -9808,14 +9842,7 @@ class PlateTool(QtWidgets.QMainWindow):
             ax_m = fig_p.add_subplot(gs[2, 1])
 
             # Set photometry window title
-            try:
-                fig_p.canvas.set_window_title('Photometry')
-
-            except AttributeError:
-                fig_p.canvas.manager.window.setWindowTitle('Photometry')
-            
-            except Exception:
-                print("Warning: Could not set window title for photometry plot.")
+            setFigureWindowTitle(fig_p, 'Photometry')
 
             # Plot catalog magnitude vs. raw logsum of pixel intensities
             lsp_arr = np.log10(np.array(px_intens_list))
@@ -11210,7 +11237,7 @@ class PlateTool(QtWidgets.QMainWindow):
     def showFRBox(self):
         """ On manual reduction, call this and a red rectangle will be drawn around the FR cutout """
 
-        if self.img.img_handle.name().startswith('FR'):
+        if validFRName(self.img.img_handle.name()):
 
             fr = self.img_handle.loadChunk()
 
@@ -17105,6 +17132,44 @@ class PlateTool(QtWidgets.QMainWindow):
         return None
 
 
+    def syncPlateparFromConfig(self, platepar):
+        """ Copy the station-specific values (location, resolution, gamma, station ID) from the
+            current config into the given platepar and recompute the derived reference values.
+
+        Arguments:
+            platepar: [Platepar] Platepar to update in place.
+
+        Return:
+            [bool] True if any of the copied values changed.
+        """
+
+        # The values copied from the config, as they were before
+        copied = ['lat', 'lon', 'elev', 'X_res', 'Y_res', 'gamma', 'station_code']
+        values_before = [getattr(platepar, name) for name in copied]
+
+        # Update the location from the config file
+        platepar.lat = self.config.latitude
+        platepar.lon = self.config.longitude
+        platepar.elev = self.config.elevation
+
+        platepar.X_res = self.config.width
+        platepar.Y_res = self.config.height
+
+        # Set the camera gamma from the config file
+        platepar.gamma = self.config.gamma
+
+        # Set station ID
+        platepar.station_code = self.config.stationID
+
+        # Compute the rotation w.r.t. horizon
+        platepar.rotation_from_horiz = rotationWrtHorizon(platepar)
+
+        # Update reference alt/az
+        platepar.updateRefAltAz()
+
+        return [getattr(platepar, name) for name in copied] != values_before
+
+
     def loadPlatepar(self, update=False, platepar_file=None):
         """
         Open a file dialog and ask user to open the platepar file, changing self.platepar and self.platepar_file
@@ -17156,26 +17221,7 @@ class PlateTool(QtWidgets.QMainWindow):
             print("FOV: {:.2f} x {:.2f} deg".format(*computeFOVSize(platepar)))
 
             # Set geo location and gamma from config, if they were updated
-
-            # Update the location from the config file
-            platepar.lat = self.config.latitude
-            platepar.lon = self.config.longitude
-            platepar.elev = self.config.elevation
-
-            platepar.X_res = self.config.width
-            platepar.Y_res = self.config.height
-
-            # Set the camera gamma from the config file
-            platepar.gamma = self.config.gamma
-
-            # Set station ID
-            platepar.station_code = self.config.stationID
-
-            # Compute the rotation w.r.t. horizon
-            platepar.rotation_from_horiz = rotationWrtHorizon(platepar)
-
-            # Update reference alt/az
-            platepar.updateRefAltAz()
+            self.syncPlateparFromConfig(platepar)
 
             self.first_platepar_fit = False
 
@@ -18556,17 +18602,7 @@ class PlateTool(QtWidgets.QMainWindow):
         fig_a = self.fig_astrometry
 
         # Set figure title
-        try:
-            fig_a.canvas.set_window_title("Astrometry fit")
-
-        except AttributeError:
-
-            fig_a.canvas.manager.window.setWindowTitle("Astrometry fit")
-
-        except Exception:
-
-            # Handle FigureCanvasQTAgg error on some versions of Qt
-            print("Failed to set the window title!")
+        setFigureWindowTitle(fig_a, "Astrometry fit")
 
         # Wrap azimuths so a cluster straddling the 0/360 boundary is plotted contiguously instead of being
         #   split between the left and right edges. Find the widest empty arc; if it is not at the 0/360 seam,

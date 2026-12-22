@@ -1,5 +1,6 @@
 from __future__ import print_function
 
+import math
 import os
 import sys
 import traceback
@@ -159,7 +160,8 @@ class QueuedPool(object):
             cores: [int] Number of CPU cores to use. None by default. If negative, then the number of cores 
                 to be used will be the total number available, minus the given number.
             log: [logging handle] A logger object which will be used for logging.
-            delay_start: [float] Number of seconds to wait after init before the workers start workings.
+            delay_start: [float] Number of seconds to wait after init before the workers start working. It can
+                be shortened later, see limitStartDelay.
             worker_timeout: [int] Number of seconds to wait before the queue is killed due to a worker getting 
                 stuck.
             backup_dir: [str] Path to the directory where result backups will be held.
@@ -211,7 +213,11 @@ class QueuedPool(object):
         self.logging_queue = getLoggingQueue()
 
         self.start_time = time.time()
-        self.delay_start = delay_start
+
+        # Start delay in whole seconds after start_time. It is shared with the workers, so it can be shortened
+        #   while they wait (limitStartDelay). Lock-free, as the workers may be killed at any time
+        self.delay_start = multiprocessing.Value('i', int(math.ceil(delay_start)), lock=False)
+
         self.worker_timeout = worker_timeout
         self.low_priority = low_priority
         self.func_extra_args = func_extra_args
@@ -405,8 +411,13 @@ class QueuedPool(object):
                 self.printAndLog('Setting niceness failed with message:\n' + repr(e))
 
 
-        # Wait until delay has passed
-        while (self.start_time + self.delay_start) > time.time():
+        # Wait until the delay has passed, it may be shortened in the meantime
+        while self.startDelayLeft() > 0:
+
+            # The pool is being closed or restarted with a different number of workers
+            if self.kill_workers.is_set():
+                return
+
             time.sleep(0.1)
 
         self.active_workers.increment()
@@ -501,6 +512,28 @@ class QueuedPool(object):
 
         self.active_workers.decrement()
 
+
+
+    def startDelayLeft(self):
+        """ Get the time left until the workers start working.
+
+        Return:
+            [float] Seconds until the end of the start delay, 0 if it has passed.
+        """
+
+        return max(0.0, self.start_time + self.delay_start.value - time.time())
+
+
+    def limitStartDelay(self, max_wait):
+        """ Shorten the start delay, so the workers start working at most the given time from now. A delay which
+            ends sooner is left as it is.
+
+        Arguments:
+            max_wait: [float] Longest time to wait from now (s), 0 to start right away.
+        """
+
+        if self.startDelayLeft() > max_wait:
+            self.delay_start.value = int(math.ceil(time.time() + max_wait - self.start_time))
 
 
     def startPool(self, cores=None):
@@ -633,7 +666,9 @@ class QueuedPool(object):
 
 
     def closePool(self):
-        """ Wait until all jobs are done and close the pool. """
+        """ Wait until all jobs are done and close the pool. If the start delay is not over yet, the jobs are done
+            after it.
+        """
 
         if self.pool is not None:
 
@@ -665,7 +700,7 @@ class QueuedPool(object):
                 # If the output queue size is zero, meaning no jobs are done, increase the time by the delay
                 #   time
                 if prev_output_qsize == 0:
-                    worker_timeout = self.worker_timeout + self.delay_start
+                    worker_timeout = self.worker_timeout + self.delay_start.value
 
                 else:
                     worker_timeout = self.worker_timeout
@@ -686,8 +721,12 @@ class QueuedPool(object):
 
 
 
-                # If all workers are idle, set the last idle time
-                if all_workers_idle_time is None:
+                # If all workers are idle, set the last idle time. Workers which still wait for the start delay to
+                #   pass are not idle, their jobs are yet to be done
+                if self.startDelayLeft() > 0:
+                    all_workers_idle_time = None
+
+                elif all_workers_idle_time is None:
                     if self.available_workers.value() >= self.cores.value():
                         all_workers_idle_time = time.time()
                         self.printAndLog('All workers are idle!')
