@@ -1168,6 +1168,10 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             logDebug("FF file could not be loaded, skipping it...")
             return []
 
+        # Save the maxpixel image as recorded, before the dark, the flat and the mask are applied to it,
+        #   for the saturated pixel count of the centroids (the mask is applied to the maxpixel in place)
+        ff_maxpixel_raw = np.copy(img_handle.ff.maxpixel)
+
         # Apply mask and flat to FF
         img_handle = preprocessFF(img_handle, mask, flat_struct, dark)
 
@@ -1562,8 +1566,9 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                         # If the FF file is used, set the sequence number to the current frame number
                         seq_num = i
 
-                        # Extract the raw frame if FF file is used, used for saturation check
-                        fr_img_raw = img_thres
+                        # Check the saturation on the maxpixel image as recorded, the thresholded image
+                        #   only holds 0 and 1
+                        fr_img_raw = ff_maxpixel_raw
 
 
                     # Calculate intensity as the sum of threshold passer pixels on the stripe
