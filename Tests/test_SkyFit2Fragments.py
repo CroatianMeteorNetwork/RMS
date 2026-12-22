@@ -591,6 +591,19 @@ def test_new_position_has_its_own_snr(pt, fragment_id):
     assert float(snr[1]) < 0.9*float(snr[0])
 
 
+def test_markers_keep_their_pens(pt):
+    """ Drawing the picks again takes the same pens. New ones filled the cache of the markers, and SkyFit2 failed after
+        some hundred picks. """
+
+    pickFragment(pt, 0, FRAMES[:3])
+    pressKey(pt, QtCore.Qt.Key.Key_X)
+    pickFragment(pt, 1, FRAMES[:3])
+
+    pens = {id(pen) for pen in pt.pick_marker.data['pen']}
+    pt.updatePicks()
+    assert {id(pen) for pen in pt.pick_marker.data['pen']} == pens
+
+
 def test_great_circles(pt):
     """ Every fragment has its own great circle. A pick which is not used in the trajectory is not used in the circle,
         and it is fitted again when a pick is removed. """
