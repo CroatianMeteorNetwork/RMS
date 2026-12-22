@@ -259,6 +259,9 @@ class BufferedCapture(Process):
         #   whose frame times are the read times. Same shared Value rules as dropped_frames
         self.late_frames = Value('i', -1, lock=False)
 
+        # Tries to switch the camera between its day and night settings, see switchCameraMode
+        self.camera_switch_state = {}
+
         # Number of times the one-time camera setup was tried by this process
         self.camera_init_attempts = 0
 
@@ -1479,8 +1482,13 @@ class BufferedCapture(Process):
                     # -------------------------------------------
                     if self.config.continuous_capture and self.config.switch_camera_modes:
                         if self.camera_mode_switch_trigger.value:
-                            reprobe = True
-                            switchCameraMode(self.config, self.daytime_mode, self.camera_mode_switch_trigger)
+
+                            # The switch can take most of a minute, after the probe and the setup above
+                            self.heartbeat.value = time.time()
+
+                            if switchCameraMode(self.config, self.daytime_mode, self.camera_mode_switch_trigger,
+                                state=self.camera_switch_state):
+                                reprobe = True
 
             if reprobe:
                 # Wait 5 seconds for the camera to register all commands after mode switching / reboot
@@ -2184,7 +2192,8 @@ class BufferedCapture(Process):
                 if self.camera_mode_switch_trigger.value:
                     
                     # If the camera mode switch trigger is set, switch the camera mode
-                    switchCameraMode(self.config, self.daytime_mode, self.camera_mode_switch_trigger)
+                    switchCameraMode(self.config, self.daytime_mode, self.camera_mode_switch_trigger,
+                        state=self.camera_switch_state)
 
 
             log.info('Grabbing a new block of {:d} frames...'.format(block_frames))

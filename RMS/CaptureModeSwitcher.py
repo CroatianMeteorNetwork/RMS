@@ -1,13 +1,13 @@
 from __future__ import print_function, division, absolute_import
 
 import os
-import json
 import time
 from datetime import datetime, timedelta
 import ephem
 import Utils.CameraControl as cc
 from RMS.Logger import getLogger
 from RMS.Misc import RmsDateTime
+from RMS.CameraModeSupport import applyMode, loadModeSections, SettingsFileError, CONFIRMED, NOT_CONFIRMED, REBOOTING
 
 # The Sun altitudes of the mode switch and of the capture start/stop are defined once, in CaptureDuration
 from RMS.CaptureDuration import SWITCH_HORIZON_DEG, CAPTURE_HORIZON_DEG
@@ -31,6 +31,23 @@ MIN_SESSION_SECONDS = 12*3600
 # During polar day or night a capture session is split at the latest this long after the last split (at the
 # pole the culmination is not defined, and a polar day may turn into a polar night with a single switch)
 MAX_POLAR_SESSION_SECONDS = 25*3600
+
+# Time limit (s) of one try to switch the camera. It has to stay well below the time after which the watchdog of
+#   StartCapture takes the capture for hung, as the capture process waits for it
+SWITCH_TIME_LIMIT = 40
+
+# Time (s) after a reboot of the camera after which its settings are read back. Before that a camera which is slow to
+#   go down could still answer
+REBOOT_CHECK_DELAY = 60
+
+# Times (s) between the tries to switch the camera: after a failed connection, and if the camera refuses the login or
+#   does not take the settings, which will hardly change by itself. The last one is repeated
+RETRY_CONNECTION = (60, 120, 300, 600)
+RETRY_SLOW = (60, 600, 3600)
+
+# Tries to switch the camera to the day mode. With the night settings the images of the day are too bright, but no
+#   data of the night are lost
+MAX_DAY_TRIES = 5
 
 
 def captureModeAt(config, when_utc):
@@ -123,43 +140,138 @@ def polarSessionBoundary(config, when_utc, polar):
     return boundary
 
 
-def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger):
-    """
-    Attempt to switch the camera to 'day' or 'night' using external JSON-based mode definitions.
+def finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime):
+    """ Clear the trigger of the camera switch, unless the capture mode has changed in the meantime.
 
     Arguments:
-        config: RMS config object
-        daytime_mode: multiprocessing.Value(bool) indicating day/night
-        camera_mode_switch_trigger: multiprocessing.Value(bool) flag to trigger switching
+        daytime_mode: [multiprocessing.Value] Shared bool, True = daytime, False = nighttime.
+        camera_mode_switch_trigger: [multiprocessing.Value] Shared bool, True if the camera has to be switched.
+        daytime: [bool] The mode to which the camera was switched.
     """
-    mode_name = "day" if daytime_mode.value else "night"
 
-    mode_path = config.camera_settings_path
+    # The switcher sets the mode before the trigger, so a change is seen here or it sets the trigger again after this
+    camera_mode_switch_trigger.value = False
+    if bool(daytime_mode.value) != daytime:
+        camera_mode_switch_trigger.value = True
+
+
+def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger, state=None, now_func=time.monotonic):
+    """ Switch the camera to its day or night settings, and check that it has them.
+
+    This is called in the capture process, and frames are not read while it runs, so one try takes at most about
+    SWITCH_TIME_LIMIT seconds. It never raises an error, the capture goes on in any case. If the mode is not confirmed
+    the trigger stays on, and later calls try again, with a growing time in between. The night mode is tried until it
+    is confirmed, as the night would be lost in the day mode; the day mode only MAX_DAY_TRIES times.
+
+    After a reboot of the camera the settings are read again before the switch counts as done.
+
+    Arguments:
+        config: [Config] RMS config object.
+        daytime_mode: [multiprocessing.Value] Shared bool, True = daytime, False = nighttime.
+        camera_mode_switch_trigger: [multiprocessing.Value] Shared bool, True if the camera has to be switched.
+
+    Keyword arguments:
+        state: [dict] State kept between the calls, start with an empty dict. None by default: the call does not know
+            of the earlier tries.
+        now_func: [function] Returns a time in seconds. Used for testing.
+
+    Return:
+        [bool] True if something was sent to the camera, so that its video may be interrupted.
+    """
+
+    if state is None:
+        state = {}
+
+    daytime = bool(daytime_mode.value)
+    mode_name = "day" if daytime else "night"
+
+    # A new change of the mode starts from the beginning
+    if state.get('mode') != mode_name:
+        state.clear()
+        state.update({'mode': mode_name, 'tries': 0, 'next_try': None, 'camera': {}})
+
+    # Wait until the next try is due
+    if (state['next_try'] is not None) and (now_func() < state['next_try']):
+        return False
+
+    written = False
+    retry_intervals = RETRY_SLOW
 
     try:
-        if not os.path.exists(mode_path):
-            raise FileNotFoundError("Mode file {} not found.".format(mode_path))
+        camera_ip, camera_user, camera_pwd = cc.cameraAccess(config)
+        commands = loadModeSections(config.camera_settings_path, names=(mode_name,))[mode_name]
 
-        with open(mode_path, 'r') as f:
-            modes = json.load(f)
-
-        if mode_name not in modes:
-            raise KeyError("Mode '{}' not defined in {}.".format(mode_name, mode_path))
-
+        cam = cc.BoundedCamera(camera_ip, time_limit=SWITCH_TIME_LIMIT, user=camera_user, password=camera_pwd)
         try:
-            cc.cameraControlV2(config, "SwitchMode", mode_name, raise_errors=True)
-        except Exception as e:
-            raise RuntimeError("Failed to switch camera mode: {}".format(e))
+            cam.login()
+            result, reason, written = applyMode(cam, commands, state['camera'])
+        finally:
+            cam.close()
 
-        # After successful camera mode switching, don't keep trying
-        camera_mode_switch_trigger.value = False
-        log.info("Successfully switched camera mode to %s", mode_name)
+    # Another try would not help
+    except cc.CameraDeviceError as e:
+        log.warning("The camera cannot be switched to its %s mode: %s", mode_name, e)
+        state.clear()
+        finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime)
+        return False
+
+    # The camera is not there or the connection was lost, it may be back soon
+    except cc.CameraConnectionError as e:
+        result, reason = NOT_CONFIRMED, str(e)
+        written = state['camera'].get('reboot_due', False)
+        retry_intervals = RETRY_CONNECTION
+
+    except (cc.CameraControlError, SettingsFileError) as e:
+        result, reason = NOT_CONFIRMED, str(e)
 
     except Exception as e:
-        log.warning("Camera switch to %s mode failed: %s. Will retry later.", mode_name, e)
+        log.debug("Switching the camera mode failed", exc_info=True)
+        result, reason = NOT_CONFIRMED, repr(e)
 
-        # After failure, retry on next opportunity
-        camera_mode_switch_trigger.value = True
+
+    if result == CONFIRMED:
+
+        if reason:
+            log.warning("Camera %s mode: %s", mode_name, reason)
+        log.info("Successfully switched camera mode to %s, the settings were read back", mode_name)
+
+        state.clear()
+        finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime)
+
+        return written
+
+    if result == REBOOTING:
+
+        log.info("The camera reboots with its %s settings, they will be checked when it is back", mode_name)
+        state['next_try'] = now_func() + REBOOT_CHECK_DELAY
+
+        return True
+
+
+    ### The mode is not confirmed ###
+
+    wait = retry_intervals[min(state['tries'], len(retry_intervals) - 1)]
+    state['tries'] += 1
+    state['next_try'] = now_func() + wait
+
+    if daytime and (state['tries'] >= MAX_DAY_TRIES):
+        log.warning("The camera is not confirmed to be in its day mode after %d tries, giving up: %s", state['tries'],
+            reason)
+        state.clear()
+        finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime)
+
+    elif daytime:
+        log.warning("The camera is not confirmed to be in its day mode (try %d), next try in %.0f min: %s",
+            state['tries'], wait/60, reason)
+
+    else:
+        log.error("THE CAMERA IS NOT CONFIRMED TO BE IN ITS NIGHT MODE (try %d), this night may be lost! The capture "
+            "goes on, next try in %.0f min: %s", state['tries'], wait/60, reason)
+
+    ### ###
+
+    return written
+
 
 def switcherStep(config, state, daytime_mode, camera_mode_switch_trigger, session_cut=None,
     session_cut_time=None, now_func=RmsDateTime.utcnow, sleep_func=time.sleep):
@@ -217,13 +329,15 @@ def switcherStep(config, state, daytime_mode, camera_mode_switch_trigger, sessio
             if not is_first_switch:
                 sleep_func(config.capture_wait_seconds)
 
-            camera_mode_switch_trigger.value = True
-
         # A night -> day switch ends the capture session
         if (not is_first_switch) and daytime:
             state['last_session_end'] = now
 
         daytime_mode.value = daytime
+
+        # The trigger is set after the mode, otherwise the capture process could switch the camera to the old mode
+        if config.switch_camera_modes:
+            camera_mode_switch_trigger.value = True
 
         # Refresh the current time after the stagger wait
         now = now_func()

@@ -214,6 +214,9 @@ def connectCamera(monkeypatch, config, times):
         monkeypatch: [object] The pytest fixture.
         config: [object] See makeConfig.
         times: [int] Number of times the camera is connected.
+
+    Return:
+        [int] Number of times the camera was probed.
     """
 
     bc = BufferedCapture.__new__(BufferedCapture)
@@ -221,13 +224,20 @@ def connectCamera(monkeypatch, config, times):
     bc.video_file = None
     bc.device = None
     bc.camera_init_attempts = 0
+    bc.camera_switch_state = {}
+    bc.heartbeat = flag(0)
+    bc.daytime_mode = flag(False)
+    bc.camera_mode_switch_trigger = flag(True)
 
-    monkeypatch.setattr(bc, "probeRtspService", lambda: (True, RtspProbeResult.SUCCESS))
+    probes = []
+    monkeypatch.setattr(bc, "probeRtspService", lambda: (probes.append(True) or True, RtspProbeResult.SUCCESS))
     monkeypatch.setattr(bufferedcapture.time, "sleep", lambda seconds: None)
 
     for _ in range(times):
         with pytest.raises(VideoOpened):
             bc.initVideoDevice()
+
+    return len(probes)
 
 
 def test_setup_is_not_done_if_the_camera_refused_the_login(standIn, monkeypatch, tmp_path):

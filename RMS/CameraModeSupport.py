@@ -40,6 +40,16 @@ READABLE_COMMANDS = ('SetParam', 'SetColor', 'SetOSD', 'SetAutoReboot', 'CloudCo
 INACTIVE_IF_OFF = {'Camera.ClearFog.[0].level': 'Camera.ClearFog.[0].enable'}
 
 
+# Results of one try to switch the camera. After a reboot the settings are read again before the switch counts
+CONFIRMED = 'confirmed'
+NOT_CONFIRMED = 'not confirmed'
+REBOOTING = 'rebooting'
+
+# Reboots of the camera for one change of the mode, at most. The second one is for a camera which lost the settings, or
+#   whose connection was lost in the middle of the first try
+MAX_REBOOTS = 2
+
+
 class SettingsFileError(Exception):
     """ The camera settings file has no usable day and night sections. """
 
@@ -384,14 +394,17 @@ def commandText(command):
     return " ".join(str(entry) for entry in command)
 
 
-def loadModeSections(settings_path):
-    """ Read the day and night sections of the camera settings file. Raises SettingsFileError if there is a problem.
+def loadModeSections(settings_path, names=('day', 'night')):
+    """ Read sections of the camera settings file. Raises SettingsFileError if there is a problem.
 
     Arguments:
         settings_path: [str] Path to the camera_settings.json.
 
+    Keyword arguments:
+        names: [tuple] Names of the sections, the day and the night section by default.
+
     Return:
-        [dict] The lists of commands of the sections 'day' and 'night'.
+        [dict] The list of commands of every section.
     """
 
     try:
@@ -403,7 +416,7 @@ def loadModeSections(settings_path):
         raise SettingsFileError("the camera settings file {} cannot be read ({})".format(settings_path, e))
 
     sections = {}
-    for name in ('day', 'night'):
+    for name in names:
 
         commands = modes.get(name) if isinstance(modes, dict) else None
 
@@ -580,3 +593,70 @@ def checkStationCamera(config, camera_user=None, camera_pwd=None):
         return CameraModeCheck(NOT_SUPPORTED, 'no_ip_camera', str(e))
 
     return checkCamera(camera_ip, camera_user, camera_pwd, config.camera_settings_path)
+
+
+def applyMode(cam, commands, state):
+    """ Write a section of the camera settings file to the camera, and read the settings back.
+
+    Nothing is written, and the camera is not rebooted, if it already has the settings.
+
+    Arguments:
+        cam: [BoundedCamera] The logged in camera.
+        commands: [list] The commands of the section.
+        state: [dict] What was done for this change of the mode, kept between the tries: 'reboots', 'reboot_due' and
+            'sent'. Start with an empty dict.
+
+    Return:
+        (result, reason, written): [tuple]
+            - result: [str] CONFIRMED, NOT_CONFIRMED or REBOOTING.
+            - reason: [str] Text for the log, None if there is nothing to say.
+            - written: [bool] Something was written to the camera.
+    """
+
+    plan = planCommands(cam, commands)
+
+    # What cannot be compared is only sent once
+    not_comparable = plan.missing + plan.invalid + plan.unreadable
+    written = bool(plan.differences() or (not_comparable and (not state.get('sent'))))
+
+    if written:
+
+        # If the connection is lost on the way, the reboot at the end of the section is still due
+        reboot_due = state.get('reboot_due', False)
+        state['sent'] = True
+        state['reboot_due'] = True
+
+        cc.runCommands(cam, [command for command in commands if command[0] != 'reboot'])
+
+        # The camera did not change anything: a reboot would not help
+        present_before = plan.present
+        plan = planCommands(cam, commands)
+        if (plan.present == present_before) and (not not_comparable):
+            state['reboot_due'] = reboot_due
+
+    # The camera has the settings, only set its clock
+    else:
+        cc.runCommands(cam, [command for command in commands if command[0] == 'CameraTime'])
+
+    if plan.reboot and state.get('reboot_due') and (state.get('reboots', 0) < MAX_REBOOTS):
+
+        state['reboots'] = state.get('reboots', 0) + 1
+        state['reboot_due'] = False
+        cam.reboot()
+
+        return REBOOTING, None, written
+
+    differences = plan.differences()
+    if differences:
+        return NOT_CONFIRMED, "the camera did not take the settings: {}".format(plan.describe(differences)), written
+
+    if not plan.wanted:
+        return NOT_CONFIRMED, "none of the settings can be read from the camera ({})".format(
+            ", ".join(not_comparable)), written
+
+    # The camera has everything that it can have
+    if not_comparable:
+        return CONFIRMED, "not checked, as the camera does not have it or it cannot be read: {}".format(
+            ", ".join(not_comparable)), written
+
+    return CONFIRMED, None, written
