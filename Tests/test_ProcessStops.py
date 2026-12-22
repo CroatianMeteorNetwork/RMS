@@ -387,6 +387,12 @@ class _UploadLoopStandIn(object):
         """ No urgent uploads. """
 
 
+    def _checkWindow(self):
+        """ No upload window. """
+
+        return True
+
+
     def uploadData(self):
         """ Count the uploads instead of uploading. """
 

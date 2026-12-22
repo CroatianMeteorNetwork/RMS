@@ -28,9 +28,15 @@ import numpy as np
 
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
 from RMS.Misc import mkdirP, setParentDeathSignal, AtomicFlag, stableDoubleRead, FRAME_DIR_FORMAT
+from RMS.Routines.Image import saveLiveImage
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
+
+
+# Shortest time between two updates of live.jpg by day (s), a bit less than the 10 s of an FF file at night, so
+#   blocks of frames which come every 10 s all update it
+LIVE_JPG_INTERVAL = 9.0
 
 
 class RawFrameSaver(multiprocessing.Process):
@@ -79,6 +85,9 @@ class RawFrameSaver(multiprocessing.Process):
         self.total_saved_frames = 0
         self.day_of_year = time.strftime("%j", time.gmtime())
 
+        # Time of the last update of live.jpg (monotonic, s), None before the first one
+        self.live_jpg_time = None
+
         # Lock-free flags: this process is terminated/SIGKILLed in the normal disconnect
         # path, and a killed process must not be able to orphan an Event lock (see AtomicFlag)
         self.exit = AtomicFlag()
@@ -95,6 +104,59 @@ class RawFrameSaver(multiprocessing.Process):
         # force-kill), so an orphan can never linger and leak its buffer. Start-method- and
         # platform-agnostic, so it works across Python 3.6-3.14.
         self.parent_pid = os.getpid()
+
+
+    def lumaIfTwoChannels(self, frame):
+        """ Take the luma of a frame with two channels (yuyv/uyvy), as OpenCV only supports 1, 3, or 4 channels.
+
+        Arguments:
+            frame: [ndarray] Raw frame.
+
+        Return:
+            [ndarray] The luma channel, or the frame itself if it does not have two channels.
+        """
+
+        if (len(frame.shape) == 3) and (frame.shape[2] == 2):
+
+            # In a UYVY image the luma (Y) is the channel 1, otherwise take the first available channel
+            return frame[:, :, 1 if self.config.uyvy_pixelformat else 0]
+
+        return frame
+
+
+    def updateLiveJPG(self, frametimes):
+        """ Save the newest frame of the block as live.jpg by day, when the option live_jpg is on. At night the
+            compression saves the maxpixel there. A failure is only logged, the frames are saved anyway.
+
+        Arguments:
+            frametimes: [list] Pairs (frame, timestamp), a timestamp of 0 marks the end of the frames.
+        """
+
+        if not (self.config.live_jpg and self.daytime_mode):
+            return
+
+        # Limit the number of updates when the frames are saved often
+        now = time.monotonic()
+        if (self.live_jpg_time is not None) and (now - self.live_jpg_time < LIVE_JPG_INTERVAL):
+            return
+
+        try:
+            # The frames after the first zero timestamp are left over from an earlier block
+            newest = None
+            for frame, timestamp in frametimes:
+                if timestamp == 0:
+                    break
+                newest = (frame, timestamp)
+
+            if newest is None:
+                return
+
+            self.live_jpg_time = now
+            saveLiveImage(self.config.data_dir, self.config.stationID, self.lumaIfTwoChannels(newest[0]), newest[1],
+                daytime=True)
+
+        except Exception as e:
+            log.warning("Could not save live.jpg to disk: {}".format(e))
 
 
     def saveFramesToDisk(self, frametimes, daytime_mode=False):
@@ -127,16 +189,7 @@ class RawFrameSaver(multiprocessing.Process):
             if timestamp == 0:
                 break
 
-            # Handle when frame has only two channels (yuyv/uyvy)
-            # OpenCV only supports 1, 3, or 4 color channels
-            if (len(frame.shape) == 3) and (frame.shape[2] == 2):
-                # If UYVY image given, luma (Y) channel is channel 1
-                if self.config.uyvy_pixelformat:
-                    frame = frame[:, :, 1]
-                
-                # Otherwise, take the first available channel
-                else:
-                    frame = frame[:, :, 0]
+            frame = self.lumaIfTwoChannels(frame)
 
             # In case the timestamp day changes mid-block
             if self.day_of_year != time.strftime("%j", time.gmtime(timestamp)):
@@ -370,6 +423,9 @@ class RawFrameSaver(multiprocessing.Process):
 
                 # Run the frame block save
                 self.saveFramesToDisk(frametimes, self.daytime_mode)
+
+                # Show the newest frame in live.jpg. The capture fills the other buffer meanwhile
+                self.updateLiveJPG(frametimes)
 
                 # Once the frame saving is done, tell the capture thread to keep filling the buffer
                 if raw_buffer_one:

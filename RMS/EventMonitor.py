@@ -69,6 +69,7 @@ from RMS.Astrometry.Conversions import latLonAlt2ECEF, AER2LatLonAlt, AEH2Range,
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
 from RMS.Math import angularSeparationVect, angularSeparationDeg
+from RMS.DeleteOldObservations import EVENT_ARCHIVE_DIR, availableSpace, nextNightSpaceNeeded
 from RMS.Formats.FFfile import convertFRNameToFF
 from RMS.Formats.Platepar import Platepar
 from RMS.UploadManager import uploadSFTP
@@ -1066,6 +1067,34 @@ class EventContainer(object):
         start_pt, end_pt = np.array([x1, y1, z1]), np.array([x2, y2, z2])
         end_start_az, end_start_el = ECEF2AltAz(end_pt, start_pt)
         return revAz(end_start_az), end_start_el
+
+def keepEventArchive(archive_path, syscon):
+    """ Move the archive of an uploaded event into the directory of the kept event archives, from which the clean-up
+        of the old data deletes it later. It is not kept if the disk space could be needed for the next night. A
+        failure is only logged, the event is uploaded already.
+
+    Arguments:
+        archive_path: [str] Path of the uploaded archive.
+        syscon: [Config] Configuration of the station.
+    """
+
+    try:
+        # The clean-up only runs before a night starts, so the space of a whole night (12 h) has to stay free
+        if availableSpace(syscon.data_dir) <= nextNightSpaceNeeded(syscon, 12*3600):
+            log.warning("The event archive {:s} is not kept, the disk space could be needed for the next night".format(
+                os.path.basename(archive_path)))
+            return
+
+        # Both directories are in the data directory, so the archive is only renamed and takes no more space
+        keep_dir = os.path.join(syscon.data_dir, EVENT_ARCHIVE_DIR)
+        mkdirP(keep_dir)
+        kept_path = os.path.join(keep_dir, os.path.basename(archive_path))
+        os.replace(archive_path, kept_path)
+        log.info("The event archive is kept for {:d} days: {:s}".format(syscon.event_monitor_keep_days, kept_path))
+
+    except Exception:
+        log.warning("The event archive {:s} could not be kept".format(archive_path), exc_info=True)
+
 
 class EventMonitor(multiprocessing.Process):
 
@@ -2436,6 +2465,11 @@ class EventMonitor(multiprocessing.Process):
                 self.uploads_deferred.add(event.uuid)
         else:
             upload_status = False
+
+        # Keep a copy of the uploaded archive on the station if the config asks for it
+        if upload_status and (not keep_files) and (getattr(self.syscon, 'event_monitor_keep_days', 0) > 0):
+            keepEventArchive(os.path.join(event_monitor_directory, "{}.tar.bz2".format(upload_filename)),
+                self.syscon)
 
         # Remove the directory - even if the upload was not successful
         if not keep_files:

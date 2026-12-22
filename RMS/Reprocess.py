@@ -107,7 +107,9 @@ def getPlatepar(config, night_data_dir):
             if config.stationID != platepar.station_code:
 
                 # If they don't match, don't use this platepar
-                log.info("The station code in the platepar doesn't match the station code in config file! Not using the platepar...")
+                log.warning("The station code in the platepar ({:s}) doesn't match the station code in the config "
+                    "file ({:s})! Not using the platepar...".format(str(platepar.station_code),
+                    str(config.stationID)))
 
                 platepar = None
                 platepar_fmt = None
@@ -135,7 +137,9 @@ def getPlatepar(config, night_data_dir):
             if (fov_ratio < 0.5) or (fov_ratio > 2):
                     
                 # If they don't match, don't use this platepar
-                log.info("The FOV in the platepar is not within a factor of 2 of the FOV in the config file! Not using the platepar...")
+                log.warning("The FOV in the platepar ({:.1f} x {:.1f} deg) is not within a factor of 2 of the FOV in "
+                    "the config file ({:.1f} x {:.1f} deg)! Not using the platepar...".format(platepar.fov_h,
+                    platepar.fov_v, config.fov_w, config.fov_h))
 
                 platepar = None
                 platepar_fmt = None
@@ -146,7 +150,9 @@ def getPlatepar(config, night_data_dir):
         if (int(config.width) != int(platepar.X_res)) or (int(config.height) != int(platepar.Y_res)):
 
             # If they don't match, don't use this platepar
-            log.info("The image resolution in config and platepar don't match! Not using the platepar...")
+            log.warning("The image resolution in the config file ({:d}x{:d}) and the platepar ({:d}x{:d}) don't "
+                "match! Not using the platepar...".format(int(config.width), int(config.height),
+                int(platepar.X_res), int(platepar.Y_res)))
 
             platepar = None
             platepar_fmt = None
@@ -498,7 +504,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
             timelapse_file_name = night_data_dir_name.replace("_detected", "") + "_timelapse.mp4"
 
             # Generate the timelapse
-            generateTimelapse(night_data_dir, output_file=timelapse_file_name)
+            generateTimelapse(night_data_dir, output_file=timelapse_file_name, gamma=config.timelapse_gamma)
 
             timelapse_path = os.path.join(night_data_dir, timelapse_file_name)
 
@@ -1046,7 +1052,7 @@ if __name__ == "__main__":
         help='Path to the folder with FF files.')
 
     arg_parser.add_argument('-c', '--config', nargs=1, metavar='CONFIG_PATH', type=str, 
-        help="Path to a config file which will be used instead of the default one.")
+        help="Path to a config file which will be used instead of the default one. To load the .config file in the given data directory, write '.' (dot).")
     
     arg_parser.add_argument('--num_cores', metavar='NUM_CORES', type=int, default=None, 
         help="Number of cores to use for detection. Default is what is specific in the config file. " 
