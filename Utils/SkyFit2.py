@@ -3841,7 +3841,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.image_navigation_slider.setValue(1)
         self.image_navigation_slider.setMinimumWidth(200)
         self.image_navigation_slider.setMaximumWidth(400)
-        self.image_navigation_slider.setToolTip("Drag or click to navigate through images")
+        self.image_navigation_slider.setToolTip("Drag or click to navigate through images (frames in manual reduction)")
         self.image_navigation_slider.valueChanged.connect(self.jumpToImage)
         self.status_bar.addPermanentWidget(self.image_navigation_slider)
 
@@ -4736,6 +4736,9 @@ class PlateTool(QtWidgets.QMainWindow):
         #   its entering logic again (hide the picks and the fit overlays, show the flat if it is the background)
         if (not first_time) and self.isMaskTabCurrent():
             self.onTabChanged(-1, self.tab.indexOf(self.tab.mask))
+
+        # The navigation slider moves through the images in SkyFit, and through the frames in manual reduction
+        self.updateImageNavigationDisplay()
 
         # Check the panning lock again, now that the tabs of the new mode decide which tab is open
         self.updatePanningEnabled()
@@ -11216,11 +11219,19 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def jumpToImage(self, image_num):
-        """ Jump directly to a specific image number (1-indexed).
+        """ Jump directly to a specific image number (1-indexed), or to a frame in manual reduction.
 
         Arguments:
-            image_num: [int] Target image number (1-indexed, 1 to total_images)
+            image_num: [int] Target image number (1-indexed, 1 to total_images), or the frame number (from 0) in
+                manual reduction.
         """
+
+        # In manual reduction the slider moves through the frames
+        if self.mode == 'manualreduction':
+            if self.hasData() and (image_num != self.img.getFrame()):
+                self.nextImg(n=(image_num - self.img.getFrame()))
+            return
+
         # Only works in skyfit mode with multiple images
         if self.mode != 'skyfit':
             return
@@ -11243,9 +11254,31 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def updateImageNavigationDisplay(self):
-        """ Update the image navigation slider and label to show current position. """
+        """ Update the image navigation slider and label to show current position: the image in SkyFit mode, the
+            frame in manual reduction. """
 
         if not self.hasData():
+            return
+
+        # In manual reduction a drag only shows the frame where the slider is released, as reading every frame on
+        #   the way is slow on long videos
+        self.image_navigation_slider.setTracking(self.mode != 'manualreduction')
+
+        if self.mode == 'manualreduction':
+
+            # On DFN and single images the frame can only change next to the picks, so there is nothing to slide
+            show_slider = (self.img_handle.input_type != 'dfn') and (self.img_handle.total_frames > 1) \
+                and not getattr(self.img_handle, 'single_image_mode', False)
+            self.image_navigation_slider.setVisible(show_slider)
+            self.image_navigation_label.setVisible(show_slider)
+
+            last_frame = self.img_handle.total_frames - 1
+            self.image_navigation_slider.blockSignals(True)
+            self.image_navigation_slider.setRange(0, last_frame)
+            self.image_navigation_slider.setValue(self.img.getFrame())
+            self.image_navigation_slider.blockSignals(False)
+            self.image_navigation_label.setText('Frame: {:d} / {:d}'.format(self.img.getFrame(), last_frame))
+
             return
 
         # Only update if we have a multi-image handle with ff_list
@@ -11263,7 +11296,7 @@ class PlateTool(QtWidgets.QMainWindow):
         current_index = self.img_handle.current_ff_index
 
         self.image_navigation_slider.blockSignals(True)
-        self.image_navigation_slider.setMaximum(total_images)
+        self.image_navigation_slider.setRange(1, total_images)
         self.image_navigation_slider.setValue(current_index + 1)  # 1-indexed display
         self.image_navigation_slider.blockSignals(False)
 

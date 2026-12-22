@@ -923,7 +923,8 @@ def _topic_mr_overview(gui):
         "<li>Load a platepar with " + _key(c + " + P") + " so positions get sky coordinates.</li>"
         "<li>Press " + _key(c + " + R") + " to start picking (see "
         "<a href=\"topic:mr_picking\">picking</a>).</li>"
-        "<li>Step through frames with " + _key("Left / Right") + " and mark the meteor.</li>"
+        "<li>Go to the meteor with the slider at the bottom, step through frames with " + _key("Left / Right")
+        + " and mark the meteor.</li>"
         "<li>Colour the meteor on each frame with " + _key("SHIFT + Left click") + " to measure its "
         "brightness (see <a href=\"topic:mr_picking\">photometry</a>).</li>"
         "<li>Press " + _key("P") + " for the <a href=\"topic:mr_lightcurve\">light curve</a>.</li>"
