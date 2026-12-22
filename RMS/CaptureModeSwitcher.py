@@ -458,8 +458,8 @@ def lastNightToDaySwitch(config, whenUtc=None):
         whenUtc = RmsDateTime.utcnow()
 
     # Use different horizon based on capture mode:
-    # - Continuous capture: mode switches at -9 degrees
-    # - Standard capture: capture ends at -5:26 degrees
+    # - Continuous capture: the mode switches at SWITCH_HORIZON_DEG
+    # - Standard capture: the capture ends at CAPTURE_HORIZON_DEG
     if config.continuous_capture:
         horizon = SWITCH_HORIZON_DEG
     else:

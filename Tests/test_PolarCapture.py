@@ -224,10 +224,12 @@ def test_no_splits_at_mid_and_low_latitudes(yearly_runs):
 
 
 def test_high_latitude_summer(yearly_runs):
-    """ Above ~57.6 deg the Sun stays above the -9 deg switching horizon around the summer solstice, so the
-        session is split daily there too (not only at polar stations). Only polar day, no polar night. """
+    """ In Tromso the Sun stays above the switching horizon in the summer, so the session is split daily. Only
+        polar day, no polar night. Helsinki has a night on every day of the year, as in the standard capture. """
 
-    for name in ('FI_Helsinki', 'NO_Tromso'):
+    assert yearly_runs['FI_Helsinki'][3] == []
+
+    for name in ('NO_Tromso',):
 
         config = siteConfig(name)
         _, _, _, cuts = yearly_runs[name]
@@ -244,7 +246,7 @@ def test_high_latitude_summer(yearly_runs):
 
 
 def test_aq000a_polar_periods(yearly_runs):
-    """ AQ000A: polar day (Sun above -9 deg) from Sep 30 to mid March, polar night around the June
+    """ AQ000A: polar day (Sun above -4 deg) from Oct 12 to the start of March, polar night around the June
         solstice. One split a day during each. """
 
     _, _, _, cuts = yearly_runs['AQ000A_ArrivalHeights']
@@ -255,9 +257,9 @@ def test_aq000a_polar_periods(yearly_runs):
 
     assert day_cuts and night_cuts
 
-    # Polar day of 2026 starts at the end of September, the first split is on Sep 30 or Oct 1
+    # Polar day of 2026 starts on Oct 12, the first split is on that day or on the next one
     oct_cuts = [c for c in day_cuts if c.month >= 9]
-    assert datetime(2026, 9, 29) <= oct_cuts[0] <= datetime(2026, 10, 2)
+    assert datetime(2026, 10, 11) <= oct_cuts[0] <= datetime(2026, 10, 14)
 
     # Solar midnight at Arrival Heights is around 12:50 UTC
     for c in day_cuts:
@@ -283,9 +285,9 @@ def test_capture_mode_at_last_night_before_polar_day():
     config = siteConfig('AQ000A_ArrivalHeights')
 
     # Find the middle of the last night before the polar day
-    t = datetime(2026, 9, 29, 0, 0)
+    t = datetime(2026, 10, 11, 0, 0)
     nights = []
-    while t < datetime(2026, 9, 30, 12):
+    while t < datetime(2026, 10, 12, 0, 0):
         if not sunIsUp(config, t):
             nights.append(t)
         t += timedelta(minutes=5)
