@@ -2268,7 +2268,11 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                 try:
                     flat = loadFlat(*os.path.split(path), dtype=pt.img.data.dtype,
                                     byteswap=pt.img_handle.byteswap)
+
+                    # The raw flat too, as the flat is made from it again when a dark is applied (flatbiassub)
                     flat.flat_img = np.swapaxes(flat.flat_img, 0, 1)
+                    flat.flat_img_raw = np.swapaxes(flat.flat_img_raw, 0, 1)
+
                     if pt.img.data.shape != flat.flat_img.shape:
                         result = "Flat size mismatch: " + path
                     else:
@@ -6270,7 +6274,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Keep its position, the marked stars of the image are measured again
         self.star_detection_marked.setdefault(ff_name, []).append((star[1], star[0]))
-        self.star_detection_marked_data.pop(ff_name, None)
+        self.star_detection_marked_data.setdefault(ff_name, {}).clear()
         self.updateCalstars()
 
 
@@ -17794,7 +17798,10 @@ class PlateTool(QtWidgets.QMainWindow):
             # Load the flat, byteswap the flat if vid file is used or UWO png
             flat = loadFlat(*os.path.split(flat_file), dtype=self.img.data.dtype,
                       byteswap=self.img_handle.byteswap)
+
+            # The raw flat too, as the flat is made from it again when a dark is applied (flatbiassub)
             flat.flat_img = np.swapaxes(flat.flat_img, 0, 1)
+            flat.flat_img_raw = np.swapaxes(flat.flat_img_raw, 0, 1)
 
             print("Flat loaded successfully!")
             

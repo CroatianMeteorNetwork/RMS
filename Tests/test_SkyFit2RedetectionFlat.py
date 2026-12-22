@@ -85,3 +85,31 @@ def testNoiseOfTheNightIsMeasuredAgainWithAnotherFlat(calibratedTool, monkeypatc
     pt.flat_struct = FlatStruct(flat.T + 20)
     pt.redetectionNoiseFactor(settings)
     assert len(shapes) == 2
+
+
+def testRedetectionAppliesTheFlatWithTheDarkSubtracted(tool, tmp_path, monkeypatch):
+    """ With flatbiassub the dark is also taken off the loaded flat, which stays in the orientation of the image. """
+
+    import cv2
+    import Utils.SkyFit2 as SF
+
+    pt, rows = tool
+
+    # Load a flat from a file, and take a dark off it as the program does with flatbiassub
+    flat = np.where(np.indices((HEIGHT, WIDTH))[1] < 150, 100, 130).astype(np.uint8)
+    flat_file = str(tmp_path/"flat.png")
+    cv2.imwrite(flat_file, flat)
+    monkeypatch.setattr(SF.QtWidgets.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (flat_file, ""))
+    _, pt.flat_struct = pt.loadFlat(force_dialog=True)
+    dark = np.full((HEIGHT, WIDTH), 10, dtype=np.uint8)
+    pt.flat_struct.applyDark(dark.T)
+
+    assert pt.flat_struct.flat_img.shape == pt.img.data.shape
+    np.testing.assert_allclose(pt.flat_struct.flat_img, flat.T - 10.0)
+
+    # The first star is in the darker part of the flat, the third one is not
+    pt.redetectStars()
+    stars = np.array(pt.star_detection_override_data[FF_NAME])
+    ratios = [stars[np.argmin(np.hypot(stars[:, 1] - row[1], stars[:, 0] - row[0])), 2]/row[2]
+        for row in (rows[0], rows[2])]
+    assert ratios[0]/ratios[1] == pytest.approx(120/90, rel=0.05)
