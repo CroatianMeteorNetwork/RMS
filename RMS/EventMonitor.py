@@ -104,9 +104,13 @@ EVENT_MONITOR_DOWNLOAD_DEADLINE = 120
 EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK = 3
 
 # Number of checks which may try one event (its upload failed, or the check itself did) before the monitor gives up
-#   on it, so an event which can not be uploaded is not assembled again and again. Files which can not be
-#   assembled, e.g. on a full disk, are tried only once
-EVENT_MONITOR_MAX_TRIES = 10
+#   on it, so an event which can not be uploaded is not assembled again and again. With the delays between the
+#   upload attempts and the default check interval of 30 min this is about 33 hours, so an event outlasts a night
+#   without internet. Files which can not be assembled, e.g. on a full disk, are tried only once
+EVENT_MONITOR_MAX_TRIES = 48
+
+# Seconds to wait for the upload server to accept a connection, before the files of an event are assembled
+EVENT_MONITOR_CONNECT_TIMEOUT = 30
 
 # Heartbeat of the monitor process: updated at every step of a check and every EVENT_MONITOR_HEARTBEAT_INTERVAL s
 #   of a wait. SupervisedEventMonitor restarts a monitor whose heartbeat is older than twice the check interval
@@ -1635,8 +1639,14 @@ class EventMonitor(multiprocessing.Process):
             self.db_conn.cursor().execute(sql_statement)
             self.db_conn.commit()
             log.info("Event at {} marked as processed".format(event.dt))
-        except:
-            log.info("Database error")
+        except Exception as e:
+            log.warning("Could not mark the event at {} as processed: {}".format(event.dt, e))
+
+            # A database which can not be written (e.g. a full disk or a lock) is not damaged. It is kept, as
+            #   recreating it would lose all waiting events
+            if isinstance(e, sqlite3.OperationalError) and ("no such" not in str(e)):
+                return
+
             self.recoverFromDatabaseError()
 
     def eventTries(self, event):
@@ -1715,6 +1725,87 @@ class EventMonitor(multiprocessing.Process):
         self.events_given_up.add(event.uuid)
         self.uploads_deferred.discard(event.uuid)
         self.markEventAsProcessed(event)
+
+    def deferOrGiveUp(self, event):
+
+        """ Leave an event whose upload failed to the next check, or give up on it if it failed in too many checks.
+
+        Arguments:
+            event: [event] Event whose upload failed
+
+        Return:
+            None
+        """
+
+        # An upload which ended because the monitor was stopped is not given up
+        if (self.eventTries(event) >= EVENT_MONITOR_MAX_TRIES) and (not self.exit.is_set()):
+            self.giveUpOnEvent(event, "its upload failed in {:d} checks".format(EVENT_MONITOR_MAX_TRIES))
+
+        # The event stays unprocessed until the next check
+        else:
+            log.info("The upload of the event at {} is left to the next check".format(event.dt))
+            self.uploads_deferred.add(event.uuid)
+
+    def waitBeforeRetry(self, retry):
+
+        """ Wait after a failed upload attempt, longer after every failure and with some random element. A stop
+            ends the wait.
+
+        Arguments:
+            retry: [int] Number of failed attempts so far
+
+        Return:
+            None
+        """
+
+        retry_delay = (retry*180*(1 + random.random()))
+        log.error("Upload failed on attempt {}. Retry after {:.1f} seconds.".format(retry, retry_delay))
+        waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), retry_delay)
+
+    def serverReachable(self):
+
+        """ Check if the upload server accepts connections.
+
+        Return:
+            [bool] True if a connection could be made.
+        """
+
+        try:
+            socket.create_connection((self.syscon.hostname, self.config.host_port),
+                                     timeout=EVENT_MONITOR_CONNECT_TIMEOUT).close()
+            return True
+
+        except (OSError, ValueError) as e:
+            log.warning("The upload server {} can not be reached: {}".format(self.syscon.hostname, e))
+            return False
+
+    def waitForServer(self, event):
+
+        """ Wait until the upload server can be reached. Every failed connection takes one of the upload attempts
+            of this check.
+
+        Arguments:
+            event: [event] Event to be uploaded
+
+        Return:
+            [bool] True if the server can be reached, False if no attempts are left or the monitor was stopped.
+        """
+
+        retry = 0
+        while (self.upload_attempts_left > 0) and (not self.exit.is_set()):
+
+            beatHeartbeat(getattr(self, 'heartbeat', None))
+            if self.serverReachable():
+                return True
+
+            retry += 1
+            self.upload_attempts_left -= 1
+            self.upload_tried_at[event.uuid] = self.check_number
+
+            if self.upload_attempts_left > 0:
+                self.waitBeforeRetry(retry)
+
+        return False
 
     def eventProcessed(self, uuid):
 
@@ -2508,6 +2599,12 @@ class EventMonitor(multiprocessing.Process):
 
             self.countEventTry(event)
 
+        # Assemble the files only when they can be uploaded, so nothing is written to the disk while the internet
+        #   is down
+        if (not no_upload) and (not test_mode) and (not self.waitForServer(event)):
+            self.deferOrGiveUp(event)
+            return False
+
         # Assemble the files only once: a failure such as a full disk would repeat at every check, and every try
         #   writes all the files again
         try:
@@ -2573,23 +2670,15 @@ class EventMonitor(multiprocessing.Process):
                     break
 
                 elif self.upload_attempts_left > 0:
-                    retry_delay = (retry*180*(1 + random.random()))
-                    log.error("Upload failed on attempt {}. Retry after {:.1f} seconds.".format(retry, retry_delay))
-                    waitWithHeartbeat(self.exit, getattr(self, 'heartbeat', None), retry_delay)
+                    self.waitBeforeRetry(retry)
                     log.info("Retrying upload of {}. This is retry {}".format(event_monitor_directory, retry))
 
                 else:
                     log.error("Upload failed on attempt {}. No upload attempts left in this check".format(retry))
 
-            # Give up on an upload which failed in too many checks, but not because the monitor was stopped
-            if (not upload_status) and (self.eventTries(event) >= EVENT_MONITOR_MAX_TRIES) \
-                and (not self.exit.is_set()):
-                self.giveUpOnEvent(event, "its upload failed in {:d} checks".format(EVENT_MONITOR_MAX_TRIES))
-
-            # A failed upload is tried again at the next check, the event stays unprocessed until then
-            elif not upload_status:
-                log.info("The upload of the event at {} is left to the next check".format(event.dt))
-                self.uploads_deferred.add(event.uuid)
+            # A failed upload is tried again at the next check, unless it failed in too many of them
+            if not upload_status:
+                self.deferOrGiveUp(event)
         else:
             upload_status = False
 

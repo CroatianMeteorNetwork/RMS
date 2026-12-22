@@ -317,6 +317,9 @@ def makeUploadMonitor(em, tmp_path, event, more_events=()):
         def searchByTime(self, ev):
             return []
 
+        def serverReachable(self):
+            return True
+
         def eventTries(self, ev):
             return self.event_tries.get(ev.uuid, 0)
 
@@ -794,6 +797,62 @@ def testFailingUploadIsGivenUp(em, tmp_path, monkeypatch, requested_event, no_pr
 
 
 
+def testNothingAssembledWithoutServer(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ The files are not assembled while the upload server can not be reached. The event is uploaded once the
+        server is back, and given up if it stays away.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    uploader = _Uploader(failures=0)
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
+    made = []
+    monkeypatch.setattr(em, 'stackFFs', lambda *args, **kwargs: made.append(True))
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    # Every failed connection takes an upload attempt of the check
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    connections = []
+    monitor.serverReachable = lambda: connections.append(True)
+    em.EventMonitor.checkEvents(monitor, ev_con)
+    assert len(connections) == UPLOAD_ATTEMPTS_PER_CHECK
+    assert requested_event.uuid not in monitor.processed
+    assert not made
+    assert not os.path.exists(str(tmp_path/"EventMonitor"))
+
+    # The server is back
+    monitor.serverReachable = lambda: True
+    em.EventMonitor.checkEvents(monitor, ev_con)
+    assert len(made) == 1
+    assert requested_event.uuid in monitor.uploaded
+
+    # A server which stays away
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    monitor.serverReachable = lambda: False
+    for _ in range(em.EVENT_MONITOR_MAX_TRIES + 5):
+        em.EventMonitor.checkEvents(monitor, ev_con)
+    assert requested_event.uuid in monitor.events_given_up
+    assert len(made) == 1
+    assert uploader.calls == 1
+
+
+
+def testServerReachable(em):
+    """ A listening server is reachable, a closed port is not. """
+
+    import socket
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    stand_in = SimpleNamespace(syscon=SimpleNamespace(hostname="127.0.0.1"), config=SimpleNamespace(host_port=port))
+
+    assert em.EventMonitor.serverReachable(stand_in)
+    server.close()
+    assert not em.EventMonitor.serverReachable(stand_in)
+
+
+
 def testFailingCheckIsGivenUp(em, tmp_path, monkeypatch, requested_event, no_products):
     """ An event whose check always fails before its upload is tried in a limited number of checks. """
 
@@ -853,7 +912,9 @@ def testTriesSurviveRestart(em, tmp_path):
 
 
 def testTriesCountedWithoutDatabase(em, tmp_path):
-    """ The tries are counted also when the database can not be written, and the database is not deleted. """
+    """ The tries are counted and an event can be given up on also when the database can not be written, and the
+        database with the waiting events is not deleted.
+    """
 
     monitor = makeDatabaseMonitor(em, tmp_path)
     assert monitor.addEvent(em.EventContainer("20261201_030000", 45.0, -80.0, 100.0))
@@ -869,7 +930,11 @@ def testTriesCountedWithoutDatabase(em, tmp_path):
         monitor.countEventTry(event)
         assert monitor.eventTries(event) == expected
 
-    assert os.path.isfile(monitor.event_monitor_db_path)
+    monitor.giveUpOnEvent(event, "test")
+    assert event.uuid in monitor.events_given_up
+
+    # The event is still in the database
+    assert len(makeDatabaseMonitor(em, tmp_path).getUnprocessedEventsfromDB()) == 1
 
 
 
