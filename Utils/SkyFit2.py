@@ -17702,6 +17702,12 @@ class PlateTool(QtWidgets.QMainWindow):
             pick['y_centroid'] = y_centroid
             pick['mode'] = mode
 
+            # Without coloured pixels, the S/N and the saturation are those of the click. With them, they are
+            #   measured on the pixels
+            if not self.pickPixels(pick):
+                pick['snr'] = snr
+                pick['saturated'] = saturated
+
         else:
             pick = {'x_centroid': x_centroid,
                     'y_centroid': y_centroid,

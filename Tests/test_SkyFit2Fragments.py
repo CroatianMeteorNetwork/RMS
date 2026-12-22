@@ -574,6 +574,23 @@ def test_rolling_shutter_times_of_the_fragments(pt):
     assert save(pt)[2:] == (names, rows)
 
 
+@pytest.mark.parametrize("fragment_id", [0, 1])
+def test_new_position_has_its_own_snr(pt, fragment_id):
+    """ A pick which is moved to another position gets the S/N of that position, not of the first click. """
+
+    select(pt, fragment_id)
+    goTo(pt, FRAMES[0])
+    snr = []
+
+    # The additional fragment is fainter than the main one
+    for k in (0, 1, 0):
+        click(pt, *position(FRAMES[0], k), modifiers=NO_KEY)
+        snr.append(save(pt)[3][0]['snr' + (str(fragment_id) if fragment_id else '')])
+
+    assert snr[0] == snr[2]
+    assert float(snr[1]) < 0.9*float(snr[0])
+
+
 def test_great_circles(pt):
     """ Every fragment has its own great circle. A pick which is not used in the trajectory is not used in the circle,
         and it is fitted again when a pick is removed. """
