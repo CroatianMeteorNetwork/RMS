@@ -69,6 +69,7 @@ def _makeStationTool(skyfit2, dir_a):
     pt.tuned_cat_lim_mag = 8.4
     pt.star_detection_override_enabled = True
     pt.star_detection_override_data = {"FF_A": [1, 2]}
+    pt.star_detection_marked = {"FF_A": [(3.0, 4.0)]}
     pt.calstars_star_fit_settings = (4, 0.5, 0.8, 0.45)
     pt.first_platepar_fit = False
     pt.flat_struct = SimpleNamespace(tag="flat_a")
@@ -126,6 +127,7 @@ def _makeStationTool(skyfit2, dir_a):
         annotations=SimpleNamespace(selectFragment=lambda k: None),
         star_detection=SimpleNamespace(
             use_override_checkbox=SimpleNamespace(setChecked=lambda v: checkbox_states.append(v)),
+            mark_stars_checkbox=SimpleNamespace(setChecked=lambda v: None),
             updateStatus=lambda v: status_states.append(v),
         ),
     )
@@ -192,6 +194,7 @@ def testChangeStationResetsStationState(skyfit2, monkeypatch, tmp_path):
     assert not hasattr(pt, 'tuned_cat_lim_mag')
     assert pt.star_detection_override_enabled is False
     assert pt.star_detection_override_data == {}
+    assert pt.star_detection_marked == {}
     assert pt.calstars_star_fit_settings is None
     assert pt.first_platepar_fit is True
     assert pt.flat_struct is None and pt.flat_source_path is None
@@ -303,6 +306,7 @@ def testChangeStationFailureRestoresCurrentStationState(skyfit2, monkeypatch, tm
     assert pt.tuned_cat_lim_mag == pytest.approx(8.4)
     assert pt.star_detection_override_enabled is True
     assert pt.star_detection_override_data == {"FF_A": [1, 2]}
+    assert pt.star_detection_marked == {"FF_A": [(3.0, 4.0)]}
     assert pt.calstars_star_fit_settings == (4, 0.5, 0.8, 0.45)
     assert pt.flat_struct is orig_flat and pt.dark is orig_dark
     assert pt.img.flat_struct is orig_flat and pt.img.dark is orig_dark

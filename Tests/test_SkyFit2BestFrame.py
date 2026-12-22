@@ -117,6 +117,8 @@ def testBestFramePlaceholderNotLeftInDataFolder(plateTool, monkeypatch):
     stars = pt.calstars[real_ff]
     pt.calstars[missing_ff] = stars
     pt.star_detection_override_data[missing_ff] = stars
+    pt.star_detection_override_settings[missing_ff] = settings = (5, 0.4, 0.7, 0.9)
+    pt.star_detection_override_snr_version[missing_ff] = pt.calstarsSNRVersion()
 
     # The frame without an image is the best one
     monkeypatch.setattr(SF, "selectBestFrame",
@@ -141,6 +143,7 @@ def testBestFramePlaceholderNotLeftInDataFolder(plateTool, monkeypatch):
     assert sorted(os.listdir(pt.dir_path)) == files_before
     assert pt.calstars[placeholder_name] is stars
     assert pt.star_detection_override_data[placeholder_name] is stars
+    assert pt.star_detection_override_settings[placeholder_name] == settings
 
     # The placeholder can be shown again after navigating away
     pt.nextImg(n=1)

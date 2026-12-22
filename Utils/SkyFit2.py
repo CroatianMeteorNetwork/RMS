@@ -594,6 +594,7 @@ def updateConfigLines(lines, updates):
 
 import matplotlib.gridspec as gridspec
 import matplotlib.ticker as ticker
+import scipy.ndimage
 import scipy.optimize
 from scipy.spatial import cKDTree
 try:
@@ -670,7 +671,7 @@ from RMS.Astrometry.AutoPlatepar import selectBestFrame, autoFitPlatepar, platep
     SNR_SCORE_FULL
 from RMS.Astrometry.NNalign import alignPlatepar
 import RMS.ConfigReader as cr
-from RMS.ExtractStars import extractStarsAndSave, extractStarsFF, measureNightSkyNoise
+from RMS.ExtractStars import extractStarsAndSave, extractStarsFF, fitPSF, measureNightSkyNoise
 import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.Platepar import Platepar, getCatalogStarsImagePositions
 from RMS.Formats.FFfile import convertFRNameToFF, constructFFName, ffStructFromImage, filenameToDatetime, \
@@ -690,7 +691,8 @@ from RMS.Routines.CustomPyqtgraphClasses import FRAGMENT_COLORS
 from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
-from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, gammaCorrectionImage, adjustLevels, saveImage, loadImage
+from RMS.Routines.Image import loadFlat, loadDark, applyFlat, applyDark, effectiveBitDepth, gammaCorrectionImage, \
+    adjustLevels, saveImage, loadImage
 from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySkyNoise, annulusSkyStd, \
     snrTotal, magnitudeError, snrMagnitudeError, footprintSkyNoise, ffFootprintSkyNoise, \
     regionBackgroundSNR, robustStd, FLUX_FLOOR_FF, FLUX_FLOOR_FRAME
@@ -726,6 +728,10 @@ except Exception as e:
 # Smallest max_stars a config save is allowed to write. Tuning for interactive work can settle on
 #   far fewer stars than the nightly processing needs.
 MIN_CONFIG_MAX_STARS = 800
+
+# A detected star within this distance (px) of a position which the user marked or removed is the same star. The
+#   centroids of repeated detections of one star differ by much less, and two stars are not resolved at this distance
+STAR_MARK_MATCH_RADIUS = 2.0
 
 # Largest time difference (s) between the saved matched pairs and the current image accepted without a warning
 #   (the sky turns by 15 arcsec in 1 s)
@@ -2282,7 +2288,11 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                 try:
                     flat = loadFlat(*os.path.split(path), dtype=pt.img.data.dtype,
                                     byteswap=pt.img_handle.byteswap)
+
+                    # The raw flat too, as the flat is made from it again when a dark is applied (flatbiassub)
                     flat.flat_img = np.swapaxes(flat.flat_img, 0, 1)
+                    flat.flat_img_raw = np.swapaxes(flat.flat_img_raw, 0, 1)
+
                     if pt.img.data.shape != flat.flat_img.shape:
                         result = "Flat size mismatch: " + path
                     else:
@@ -3548,6 +3558,13 @@ class PlateTool(QtWidgets.QMainWindow):
         #   and the noise factors of the night measured for other settings of the star fit than the CALSTARS
         self.star_detection_override_snr_version = {}
         self._redetection_noise_cache = {}
+        # The corrections of the detected stars by the user, per FF file: the positions (x, y) of the marked stars
+        #   and of the removed detections, and the measurements of the marked stars (CALSTARS columns) by the
+        #   settings of the star fit they were made with
+        self.star_detection_marked = {}
+        self.star_detection_removed = {}
+        self.star_detection_marked_data = {}
+        self.star_marking_mode = False  # Clicks mark and remove stars (Star Detection tab)
         self.override_intensity_threshold = 18
         self.override_neighborhood_size = 10
         self.override_max_stars = 200
@@ -4535,6 +4552,8 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.star_detection.sigRedetectStars.connect(self.redetectStars)
         self.tab.star_detection.sigRedetectAllImages.connect(self.redetectAllImages)
         self.tab.star_detection.sigUseOverrideToggled.connect(self.toggleStarDetectionOverride)
+        self.tab.star_detection.sigMarkStarsToggled.connect(self.toggleStarMarking)
+        self.tab.star_detection.sigClearMarks.connect(self.clearStarMarks)
         self.tab.star_detection.sigIntensityThresholdChanged.connect(self.updateIntensityThreshold)
         self.tab.star_detection.sigNeighborhoodSizeChanged.connect(self.updateNeighborhoodSize)
         self.tab.star_detection.sigMaxStarsChanged.connect(self.updateMaxStars)
@@ -5037,6 +5056,7 @@ class PlateTool(QtWidgets.QMainWindow):
         'catalog_lm_tuned', 'tuned_cat_lim_mag', 'star_detection_override_enabled',
         'star_detection_override_data', 'star_detection_override_settings', 'calstars_star_fit_settings',
         'calstars_snr_info', 'star_detection_override_snr_version', '_redetection_noise_cache',
+        'star_detection_marked', 'star_detection_removed', 'star_detection_marked_data',
         'first_platepar_fit',
         'flat_struct', 'flat_source_path', 'dark', 'dark_source_path',
         'flat_image_data', 'mask_use_flat_background', 'mask_source_path',
@@ -5129,10 +5149,16 @@ class PlateTool(QtWidgets.QMainWindow):
         self.calstars_star_fit_settings = None
         self.calstars_snr_info = None
 
+        # The stars marked and the detections removed by the user
+        self.star_detection_marked = {}
+        self.star_detection_removed = {}
+        self.star_detection_marked_data = {}
+
         # The noise measured on the images of the previous station for the limiting magnitude and the photometry
         self._lm_noise_factor_cache = None
         if hasattr(self, 'tab') and hasattr(self.tab, 'star_detection'):
             self.tab.star_detection.use_override_checkbox.setChecked(False)
+            self.tab.star_detection.mark_stars_checkbox.setChecked(False)
             self.tab.star_detection.updateStatus(False)
 
         # The first fit on the new station has to start from scratch
@@ -6043,42 +6069,197 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.param_manager.updatePairedStars(min_fit_stars=self.getMinFitStars())
 
 
-    def getDetectedStars(self):
-        """ Return the stars detected on the current image, in the CALSTARS column order
+    def getDetectedStars(self, return_marked=False):
+        """ The stars detected on the current image, in the CALSTARS columns:
             Y(0) X(1) IntensSum(2) Ampltd(3) FWHM(4) BgLvl(5) SNR(6) NSatPx(7).
 
         The stars re-detected in the Star Detection tab take precedence over CALSTARS while the override is
-        enabled. Every consumer reads the detections through this method, so they all see the same list.
+        enabled. The corrections of the user (Mark Stars) are applied to either of them. Every consumer reads the
+        detections through this method, so they all see the same list.
+
+        Keyword arguments:
+            return_marked: [bool] Also return which of the stars were marked by the user. False by default.
 
         Return:
-            star_data: [ndarray] The detected stars, or None if neither source has an entry for the image.
+            star_data: [ndarray] The detected stars, or None if neither source has an entry for the image and
+                no star is marked on it.
+            is_marked: [ndarray] True for the stars marked by the user (only with return_marked).
         """
 
         # FR files are looked up under the name of their FF file
         ff_name = convertFRNameToFF(self.img_handle.name())
 
+        star_data = None
         if self.star_detection_override_enabled and (ff_name in self.star_detection_override_data):
-            return np.array(self.star_detection_override_data[ff_name])
+            star_data = np.array(self.star_detection_override_data[ff_name])
 
-        if ff_name in self.calstars:
-            return np.array(self.calstars[ff_name])
+        elif ff_name in self.calstars:
+            star_data = np.array(self.calstars[ff_name])
 
-        return None
+        # An image without any detections has the columns too, so the positions can be read from every list
+        if (star_data is not None) and (len(star_data) == 0):
+            star_data = np.empty((0, 8))
+
+        # Leave out the detections removed by the user and add the stars they marked
+        star_data, is_marked = self.correctDetectedStars(ff_name, star_data, self.markedStars(ff_name))
+
+        if return_marked:
+            return star_data, is_marked
+
+        return star_data
+
+
+    def correctDetectedStars(self, ff_name, star_data, marked):
+        """ Apply the corrections of the user to the detected stars of an image. A star is identified by its
+            position, so the corrections hold when the stars are re-detected.
+
+        Arguments:
+            ff_name: [str] Name of the FF file.
+            star_data: [ndarray] The detected stars in the CALSTARS columns, None if there are none.
+            marked: [list] The measurements of the marked stars, see markedStars.
+
+        Return:
+            (star_data, is_marked): [tuple] The corrected stars (None if there are no detections and no marked
+                stars) and True for those marked by the user.
+        """
+
+        n_detected = 0 if star_data is None else len(star_data)
+
+        # Leave out the detections at the positions removed by the user
+        removed = self.star_detection_removed.get(ff_name, [])
+        if n_detected and len(removed):
+            removed_x, removed_y = np.array(removed).T
+            dist = np.hypot(star_data[:, 1, None] - removed_x, star_data[:, 0, None] - removed_y)
+            star_data = star_data[np.all(dist > STAR_MARK_MATCH_RADIUS, axis=1)]
+            n_detected = len(star_data)
+
+        # A marked star which a later re-detection found as well is not added a second time
+        if n_detected:
+            marked = [row for row in marked
+                if np.min(np.hypot(star_data[:, 1] - row[1], star_data[:, 0] - row[0])) > STAR_MARK_MATCH_RADIUS]
+
+        # Add the marked stars, with as many columns as the detections have (older CALSTARS files have fewer)
+        if len(marked):
+            marked = np.array(marked, dtype=np.float64)
+            star_data = np.vstack([star_data, marked[:, :star_data.shape[1]]]) if n_detected else marked
+
+        is_marked = np.zeros(0 if star_data is None else len(star_data), dtype=bool)
+        is_marked[n_detected:] = True
+
+        return star_data, is_marked
+
+
+    def markedStars(self, ff_name, settings=None):
+        """ The measurements of the stars marked by the user on an image. The ones of the current image are
+            measured with the settings of the star fit of its detections, and again when these, the dark or the
+            flat change (e.g. another gamma after a re-detection), so they are on the scale of the detections.
+
+        Arguments:
+            ff_name: [str] Name of the FF file.
+
+        Keyword arguments:
+            settings: [tuple] Settings of the star fit which the detections of the image were measured with. None
+                by default, the ones of the current image are used (activeStarFitSettings).
+
+        Return:
+            [list] One row per star in the CALSTARS columns, without the stars which could not be fitted.
+        """
+
+        positions = self.star_detection_marked.get(ff_name, [])
+        if len(positions) == 0:
+            return []
+
+        settings = tuple(self.activeStarFitSettings() if settings is None else settings)
+        key = (settings, self.calibrationKey())
+
+        # Measure the stars of the current image if they were not yet measured like this. A placeholder shows no
+        #   stars, it only carries the measurements of its FF file. In the manual reduction another image than the
+        #   average pixel may be shown
+        measured = self.star_detection_marked_data.setdefault(ff_name, {})
+        if (ff_name == convertFRNameToFF(self.img_handle.name())) and ("_placeholder" not in ff_name) \
+                and (self.mode == 'skyfit'):
+            if key not in measured:
+                measured[key] = [self.measureStar(x, y, settings) for x, y in positions]
+
+        # Any other image is not loaded, so without such measurements the last ones have to do
+        if key in measured:
+            rows = measured[key]
+        else:
+            rows = list(measured.values())[-1] if len(measured) else []
+
+        return [row for row in rows if row is not None]
+
+
+    def measureStar(self, x, y, settings, search_radius=STAR_MARK_MATCH_RADIUS):
+        """ Measure a star at the given position of the current image with the star fit of the star extractor, so
+            its intensity, size and S/N are on the same scale as those of the detected stars. The limits on the
+            shape are not applied, a star may have been missed because of them.
+
+        Arguments:
+            x: [float] X coordinate of the star (px).
+            y: [float] Y coordinate of the star (px).
+            settings: [tuple] (segment_radius, roundness_threshold, max_feature_ratio, gamma) of the star fit.
+
+        Keyword arguments:
+            search_radius: [float] Take the brightest star within this radius (px). By default only the star at
+                the given position, a larger radius is for the click of the user.
+
+        Return:
+            [list] The star in the CALSTARS columns, None if no star could be fitted there.
+        """
+
+        segment_radius, _, _, gamma = settings
+
+        # The image which the extractor uses: the average pixel with the dark and the flat
+        img = self.limitingMagnitudeImage()
+        bit_depth = effectiveBitDepth(img, self.config.bit_depth)
+        img = img.astype(np.float32)
+
+        # Start the fit at the brightest place within the radius, on the image smoothed as in the extractor (the
+        #   smoothing with 2x2 pixels shifts it by half a pixel). The fit depends a bit on the pixel it starts at
+        radius = max(int(round(search_radius)), 1)
+        x_min, y_min = max(int(round(x)) - radius, 0), max(int(round(y)) - radius, 0)
+        segment = img[y_min:int(round(y)) + radius + 1, x_min:int(round(x)) + radius + 1]
+        if segment.size == 0:
+            return None
+        smoothed = scipy.ndimage.convolve(segment, weights=np.full((2, 2), 1.0/4))
+        y_peak, x_peak = np.unravel_index(np.argmax(smoothed), smoothed.shape)
+
+        # Fit the star
+        (
+            x_arr, y_arr, amplitude, intensity,
+            sigma_y, sigma_x, background, snr, saturated_count
+        ) = fitPSF(img, np.median(img), [x_min + x_peak + 0.5], [y_min + y_peak + 0.5], gamma=gamma,
+            segment_radius=segment_radius, roundness_threshold=0, max_feature_ratio=np.inf, bit_depth=bit_depth)
+
+        # Nothing was fitted, or the fit went to another star
+        if (len(x_arr) == 0) or (np.hypot(x_arr[0] - x, y_arr[0] - y) > search_radius):
+            return None
+
+        # The size and the S/N as in the extractor, the S/N on the scale of the loaded CALSTARS file
+        fwhm = 2.355*np.sqrt((sigma_x[0]**2 + sigma_y[0]**2)/2.0)
+        snr_sky = backgroundLimitedSNR(img, x_arr, y_arr, intensity, [fwhm], gamma=gamma, bit_depth=bit_depth,
+            noise_factor=1.0)
+        snr, _ = self.redetectionSNR(snr, {'snr_sky': snr_sky}, settings)
+
+        return [float(value) for value in (y_arr[0], x_arr[0], intensity[0], amplitude[0], fwhm, background[0],
+            snr[0], saturated_count[0])]
 
 
     def updateCalstars(self):
         """ Draw extracted stars on the current image. """
 
-        star_data = self.getDetectedStars()
+        star_data, is_marked = self.getDetectedStars(return_marked=True)
 
         if star_data is not None and len(star_data) > 0:
             # Get star coordinates
             y = star_data[:, 0]
             x = star_data[:, 1]
 
-            # Set both the inner and outer rings
-            self.calstar_markers.setData(x=x + 0.5, y=y + 0.5)
-            self.calstar_markers2.setData(x=x + 0.5, y=y + 0.5)
+            # Set both the inner and outer rings, the inner ring of the stars marked by the user is magenta
+            for markers in (self.calstar_markers, self.calstar_markers2):
+                pens = [pg.mkPen((255, 0, 255), width=1.1) if m else markers.opts['pen'] for m in is_marked]
+                markers.setData(x=x + 0.5, y=y + 0.5, pen=pens)
             self.calstar_markers_outer.setData(x=x + 0.5, y=y + 0.5)
             self.calstar_markers_outer2.setData(x=x + 0.5, y=y + 0.5)
 
@@ -6088,6 +6269,121 @@ class PlateTool(QtWidgets.QMainWindow):
             self.calstar_markers2.setData(pos=[])
             self.calstar_markers_outer.setData(pos=[])
             self.calstar_markers_outer2.setData(pos=[])
+
+
+    def toggleStarMarking(self, marking):
+        """ Turn on or off marking the stars missed by the detection and removing false detections with
+            clicks on the image.
+
+        Arguments:
+            marking: [bool] True to turn it on.
+        """
+
+        self.star_marking_mode = marking
+
+
+    def nearestPosition(self, positions):
+        """ The position nearest to the mouse cursor, within the aperture.
+
+        Arguments:
+            positions: [list] Positions (x, y) on the image.
+
+        Return:
+            (nearest, dist): [tuple] The index of the position and its distance to the cursor (px), None and
+                infinity if there is none within the aperture.
+        """
+
+        if len(positions) == 0:
+            return None, np.inf
+
+        # The mouse coordinates are offset by half a pixel from the image coordinates
+        x_arr, y_arr = np.array(positions, dtype=np.float64).T
+        dist = np.hypot(x_arr - (self.mouse_x - 0.5), y_arr - (self.mouse_y - 0.5))
+        nearest = int(np.argmin(dist))
+
+        if dist[nearest] > self.star_aperture_radius:
+            return None, np.inf
+
+        return nearest, dist[nearest]
+
+
+    def markStar(self):
+        """ Bring back the removed detection under the cursor, or else add the star there to the detections of the
+            current image, unless a detection is already within the aperture.
+        """
+
+        ff_name = convertFRNameToFF(self.img_handle.name())
+
+        # Find the nearest star in the list and the nearest detection which was removed
+        star_data = self.getDetectedStars()
+        star, star_dist = self.nearestPosition(star_data[:, 1::-1] if star_data is not None else [])
+        removed = self.star_detection_removed.get(ff_name, [])
+        nearest, removed_dist = self.nearestPosition(removed)
+
+        # Bring back the removed detection
+        if (nearest is not None) and (removed_dist < star_dist):
+            del removed[nearest]
+            self.updateCalstars()
+            return
+
+        # A star which is already in the list needs no mark
+        if star is not None:
+            return
+
+        # A placeholder image shows no stars
+        if "_placeholder" in ff_name:
+            return
+
+        # Only a place where a star can be measured is marked, also when only the star itself is searched
+        settings = tuple(self.activeStarFitSettings())
+        star = self.measureStar(self.mouse_x - 0.5, self.mouse_y - 0.5, settings,
+            search_radius=self.star_aperture_radius)
+        if (star is None) or (self.measureStar(star[1], star[0], settings) is None):
+            self.status_bar.showMessage("No star could be fitted here, nothing was marked")
+            return
+
+        # Keep its position, the marked stars of the image are measured again
+        self.star_detection_marked.setdefault(ff_name, []).append((star[1], star[0]))
+        self.star_detection_marked_data.setdefault(ff_name, {}).clear()
+        self.updateCalstars()
+
+
+    def unmarkStar(self):
+        """ Remove the star nearest to the cursor within the aperture: a star marked by the user or a detection.
+        """
+
+        ff_name = convertFRNameToFF(self.img_handle.name())
+
+        star_data, is_marked = self.getDetectedStars(return_marked=True)
+        nearest, _ = self.nearestPosition(star_data[:, 1::-1] if star_data is not None else [])
+        if nearest is None:
+            return
+        y, x = [float(value) for value in star_data[nearest, :2]]
+
+        # A detection is remembered by its position, so it stays removed after the stars are re-detected
+        if not is_marked[nearest]:
+            self.star_detection_removed.setdefault(ff_name, []).append((x, y))
+
+        # Take the star out of the marked ones. A detection can have a mark too, if it was only found later
+        marked = self.star_detection_marked.get(ff_name, [])
+        for i in reversed(range(len(marked))):
+            if np.hypot(marked[i][0] - x, marked[i][1] - y) <= STAR_MARK_MATCH_RADIUS:
+                del marked[i]
+                for rows in self.star_detection_marked_data.get(ff_name, {}).values():
+                    del rows[i]
+
+        self.updateCalstars()
+
+
+    def clearStarMarks(self):
+        """ Undo the stars marked and the detections removed by the user on the current image. """
+
+        ff_name = convertFRNameToFF(self.img_handle.name())
+        for corrections in (self.star_detection_marked, self.star_detection_removed,
+                self.star_detection_marked_data):
+            corrections.pop(ff_name, None)
+
+        self.updateCalstars()
 
 
     def initStarDetectionOverrides(self):
@@ -6279,13 +6575,14 @@ class PlateTool(QtWidgets.QMainWindow):
             self.config.roundness_threshold = self.override_roundness_threshold
 
             extra_info = {}
+            dark, flat_struct = self.calibrationForFiles()
             try:
                 star_list = extractStarsFF(
                     self.dir_path,
                     ff_name,
                     config=self.config,
-                    flat_struct=self.flat_struct if hasattr(self, 'flat_struct') else None,
-                    dark=self.dark if hasattr(self, 'dark') else None,
+                    flat_struct=flat_struct,
+                    dark=dark,
                     mask=self.mask if hasattr(self, 'mask') else None,
                     extra_info=extra_info
                 )
@@ -6399,12 +6696,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 try:
                     extra_info = {}
+                    dark, flat_struct = self.calibrationForFiles()
                     star_list = extractStarsFF(
                         self.dir_path,
                         ff_name,
                         config=self.config,
-                        flat_struct=self.flat_struct if hasattr(self, 'flat_struct') else None,
-                        dark=self.dark if hasattr(self, 'dark') else None,
+                        flat_struct=flat_struct,
+                        dark=dark,
                         mask=self.mask if hasattr(self, 'mask') else None,
                         extra_info=extra_info
                     )
@@ -6902,9 +7200,10 @@ class PlateTool(QtWidgets.QMainWindow):
             self.config.roundness_threshold = self.override_roundness_threshold
 
             # Run star detection
+            dark, flat_struct = self.calibrationForFiles()
             star_list = extractStarsFF(
                 self.dir_path, ff_name, config=self.config,
-                flat_struct=self.flat_struct, dark=self.dark, mask=self.mask,
+                flat_struct=flat_struct, dark=dark, mask=self.mask,
                 extra_info=extra_info
             )
 
@@ -6965,14 +7264,16 @@ class PlateTool(QtWidgets.QMainWindow):
 
         from RMS.ExtractStars import extractStars
 
+        dark, flat_struct = self.calibrationForFiles()
+
         if self.img_handle.input_type == 'ff':
             # For FF files, use the dedicated FF extraction (reads from disk)
             star_list = extractStarsFF(
                 self.dir_path,
                 ff_name,
                 config=self.config,
-                flat_struct=self.flat_struct if hasattr(self, 'flat_struct') else None,
-                dark=self.dark if hasattr(self, 'dark') else None,
+                flat_struct=flat_struct,
+                dark=dark,
                 mask=self.mask if hasattr(self, 'mask') else None,
                 extra_info=extra_info
             )
@@ -6998,14 +7299,14 @@ class PlateTool(QtWidgets.QMainWindow):
             img = ff.avepixel.copy().astype(np.float32)
 
             # Apply dark frame
-            if hasattr(self, 'dark') and self.dark is not None:
+            if dark is not None:
                 from RMS.Routines.Image import applyDark
-                img = applyDark(img, self.dark)
+                img = applyDark(img, dark)
 
             # Apply flat field
-            if hasattr(self, 'flat_struct') and self.flat_struct is not None:
+            if flat_struct is not None:
                 from RMS.Routines.Image import applyFlat
-                img = applyFlat(img, self.flat_struct)
+                img = applyFlat(img, flat_struct)
 
             # Get the median
             img_median = np.median(img)
@@ -8327,6 +8628,10 @@ class PlateTool(QtWidgets.QMainWindow):
         if new_index == self.tab.indexOf(self.tab.help):
             self.tab.help.updateHelp()
 
+        # Leave the star marking mode with the Star Detection tab
+        if old_index == self.tab.indexOf(self.tab.star_detection):
+            self.tab.star_detection.mark_stars_checkbox.setChecked(False)
+
         # Mask tab is at index 4 (Levels=0, Fit Parameters=1, Station=2, Star Detection=3, Mask=4)
         mask_tab_index = self.tab.indexOf(self.tab.mask)
 
@@ -9083,6 +9388,40 @@ class PlateTool(QtWidgets.QMainWindow):
         self.geo_markers2.setSize(self.geoMarkerSizeZoom())
 
 
+    def calibrationForFiles(self):
+        """ The loaded dark and flat in the orientation of the images in the files (rows, columns), for the star
+            extraction. SkyFit2 keeps them in the orientation of the shown image (x, y), and a frame of another
+            shape is not applied.
+
+        Return:
+            (dark, flat_struct): [tuple] The dark image and the flat structure, None if they are not loaded.
+        """
+
+        dark = getattr(self, 'dark', None)
+        if dark is not None:
+            dark = dark.T
+
+        flat_struct = getattr(self, 'flat_struct', None)
+        if flat_struct is not None:
+            flat_struct = SimpleNamespace(flat_img=flat_struct.flat_img.T, flat_avg=flat_struct.flat_avg)
+
+        return dark, flat_struct
+
+
+    def calibrationKey(self):
+        """ The checksums of the loaded dark and flat, to tell if a measurement was made with the same ones.
+
+        Return:
+            [tuple] The checksums, None for a frame which is not loaded.
+        """
+
+        dark, flat_struct = self.calibrationForFiles()
+        flat_img = flat_struct.flat_img if flat_struct is not None else None
+
+        return tuple([None if img is None else zlib.crc32(np.ascontiguousarray(img).tobytes())
+            for img in (dark, flat_img)])
+
+
     def limitingMagnitudeImage(self):
         """ The image the star intensities are measured on, for the noise of the limiting magnitude.
 
@@ -9123,14 +9462,29 @@ class PlateTool(QtWidgets.QMainWindow):
         ff_name = convertFRNameToFF(self.img_handle.name())
         if getattr(self, 'star_detection_override_enabled', False) \
                 and (ff_name in getattr(self, 'star_detection_override_data', {})):
-            settings = getattr(self, 'star_detection_override_settings', {}).get(ff_name)
-            if settings is not None:
-                return tuple(settings)
-            return (self.override_segment_radius, self.override_roundness_threshold,
-                    self.override_max_feature_ratio, self.override_gamma)
+            return self.redetectedStarFitSettings(ff_name)
 
         # The CALSTARS stars
         return self.calstarsStarFitSettings()
+
+
+    def redetectedStarFitSettings(self, ff_name):
+        """ The settings of the star fit an image was re-detected with in the Star Detection tab, or the current
+            override values for a re-detection of a state saved before they were kept.
+
+        Arguments:
+            ff_name: [str] Name of the FF file.
+
+        Return:
+            (segment_radius, roundness_threshold, max_feature_ratio, gamma): [tuple]
+        """
+
+        settings = getattr(self, 'star_detection_override_settings', {}).get(ff_name)
+        if settings is not None:
+            return tuple(settings)
+
+        return (self.override_segment_radius, self.override_roundness_threshold, self.override_max_feature_ratio,
+            self.override_gamma)
 
 
     def calstarsSNRVersion(self):
@@ -9185,7 +9539,7 @@ class PlateTool(QtWidgets.QMainWindow):
         """ The noise factor of the night for stars re-detected with the given settings of the star fit, for their
             S/N against the sky on the scale of the loaded CALSTARS file: the factor of its header if the settings
             are those of the CALSTARS, else measured on the FF files of the night like it
-            (ExtractStars.measureNightSkyNoise with these settings), once per settings and mask.
+            (ExtractStars.measureNightSkyNoise with these settings), once per settings, dark, flat and mask.
 
         Arguments:
             settings: [tuple] (segment_radius, roundness_threshold, max_feature_ratio, gamma) of the star fit.
@@ -9200,10 +9554,10 @@ class PlateTool(QtWidgets.QMainWindow):
         if tuple(settings) == tuple(self.calstarsStarFitSettings()):
             return info['noise_factor']
 
-        # Measured once per settings and mask
+        # Measured once per settings, dark, flat and mask
         mask_img = getattr(getattr(self, 'mask', None), 'img', None)
         mask_key = None if mask_img is None else zlib.crc32(np.ascontiguousarray(mask_img).tobytes())
-        key = (tuple(settings), mask_key)
+        key = (tuple(settings), self.calibrationKey(), mask_key)
         cache = getattr(self, '_redetection_noise_cache', None)
         if cache is None:
             cache = self._redetection_noise_cache = {}
@@ -9216,10 +9570,10 @@ class PlateTool(QtWidgets.QMainWindow):
         if hasattr(self, 'status_bar'):
             self.status_bar.showMessage("Measuring the noise of the night for the S/N of the re-detected stars...")
             QtWidgets.QApplication.processEvents()
+        dark, flat_struct = self.calibrationForFiles()
         try:
             noise = measureNightSkyNoise(self.dir_path, [[ff, stars] for ff, stars in self.calstars.items()],
-                config, flat_struct=getattr(self, 'flat_struct', None), dark=getattr(self, 'dark', None),
-                mask=getattr(self, 'mask', None))
+                config, flat_struct=flat_struct, dark=dark, mask=getattr(self, 'mask', None))
         except Exception as e:
             print("  The noise of the night could not be measured: {:s}".format(repr(e)))
             noise = None
@@ -9606,11 +9960,7 @@ class PlateTool(QtWidgets.QMainWindow):
         if raw_img.shape != img.shape:
             return None, None, None
 
-        # The dark and the flat are kept in the orientation of the image data (x, y)
-        dark = self.dark.T if self.dark is not None else None
-        flat_struct = None
-        if self.flat_struct is not None:
-            flat_struct = SimpleNamespace(flat_img=self.flat_struct.flat_img.T, flat_avg=self.flat_struct.flat_avg)
+        dark, flat_struct = self.calibrationForFiles()
 
         return raw_img, dark, flat_struct
 
@@ -11937,6 +12287,9 @@ class PlateTool(QtWidgets.QMainWindow):
             'startup_mask': mask,
             'star_detection_override_enabled': False,
             'star_detection_override_data': {},
+            'star_detection_marked': {},
+            'star_detection_removed': {},
+            'star_detection_marked_data': {},
             'override_intensity_threshold': getattr(config, 'intensity_threshold', 18),
             'override_neighborhood_size': getattr(config, 'neighborhood_size', 10),
             'override_max_stars': getattr(config, 'max_stars', 200),
@@ -11948,6 +12301,11 @@ class PlateTool(QtWidgets.QMainWindow):
         for k, v in state_defaults.items():
             if not hasattr(self, k):
                 setattr(self, k, v)
+
+        # The stars marked and removed in this session do not belong to a state which was saved without them
+        for name in ('star_detection_marked', 'star_detection_removed', 'star_detection_marked_data'):
+            if name not in variables:
+                setattr(self, name, {})
 
         # The names, types and magnitudes of the catalog stars are arrays along the catalog. The ones of this session
         #   do not match the catalog of a state which was saved without them (older versions), so drop them
@@ -12367,6 +12725,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self.mask_brush_last_pos = None
         self.keys_pressed = []
 
+        # Leave the star marking mode, its checkbox is unticked below
+        self.star_marking_mode = False
+
         # If setupUI hasn't already been called, call it
         if not hasattr(self, 'central'):
 
@@ -12426,6 +12787,9 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Start with the main fragment, not with the one which was selected in the previous event
             self.tab.annotations.selectFragment(0)
+
+            # The star marking mode was left as well
+            self.tab.star_detection.mark_stars_checkbox.setChecked(False)
 
             self.updatePicks()
             self.updateLeftLabels()
@@ -12549,8 +12913,21 @@ class PlateTool(QtWidgets.QMainWindow):
             self.clicked = 0
             return
 
+        # On a click (not a drag) in the star marking mode, mark a star or remove a detection
+        if (self.press_scene_x is not None) and self.star_marking_mode and (self.mode == 'skyfit'):
+            if np.hypot(scene_x - self.press_scene_x, scene_y - self.press_scene_y) < 5.0:
+                scene_pos = QtCore.QPointF(self.press_scene_x, self.press_scene_y)
+                view_pos = self.img_frame.mapSceneToView(scene_pos)
+                self.mouse_x = view_pos.x()
+                self.mouse_y = view_pos.y()
+
+                if self.press_button == QtCore.Qt.MouseButton.LeftButton:
+                    self.markStar()
+                elif self.press_button == QtCore.Qt.MouseButton.RightButton:
+                    self.unmarkStar()
+
         # Check if this was a click (not a drag) for star picking
-        if self.press_scene_x is not None and self.star_pick_mode:
+        elif self.press_scene_x is not None and self.star_pick_mode:
             # Check if mouse moved more than threshold in screen pixels
             drag_distance = np.hypot(scene_x - self.press_scene_x, scene_y - self.press_scene_y)
             click_threshold = 5.0  # screen pixels
@@ -15874,11 +16251,25 @@ class PlateTool(QtWidgets.QMainWindow):
         #   the S/N on the scale of the CALSTARS (re-detections of states saved before the S/N against the sky
         #   have the S/N of the CCD equation, and their images keep the CALSTARS stars here)
         merged_calstars = dict(self.calstars) if has_calstars else {}
+        redetected = set()
         if has_overrides:
             calstars_version = self.calstarsSNRVersion()
             for ff_name, star_data in self.star_detection_override_data.items():
                 if self.star_detection_override_snr_version.get(ff_name, 1) == calstars_version:
                     merged_calstars[ff_name] = star_data
+                    redetected.add(ff_name)
+
+        # Apply the corrections of the user, so a frame is chosen by the stars which the fit will use. The marked stars
+        #   are taken as measured with the settings of the detections of the image
+        for ff_name in set(self.star_detection_marked) | set(self.star_detection_removed):
+            star_data = np.array(merged_calstars[ff_name]) if ff_name in merged_calstars else None
+            if ff_name in redetected:
+                settings = self.redetectedStarFitSettings(ff_name)
+            else:
+                settings = self.calstarsStarFitSettings()
+            star_data, _ = self.correctDetectedStars(ff_name, star_data, self.markedStars(ff_name, settings))
+            if star_data is not None:
+                merged_calstars[ff_name] = star_data
 
         # Build set of available image filenames (basenames only), excluding placeholders
         available_images = set()
@@ -15991,11 +16382,13 @@ class PlateTool(QtWidgets.QMainWindow):
                     base_name = os.path.splitext(best_ff)[0]
                     placeholder_name = f"{base_name}_placeholder.png"
 
-                    # Carry the detected stars (and the re-detected ones) over to the placeholder image, so
-                    #   getDetectedStars chooses between them as it does for the best frame
-                    star_sources = [self.calstars]
+                    # Carry the detected stars, the re-detected ones and the corrections of the user over to the
+                    #   placeholder image, so getDetectedStars treats it as it does the best frame
+                    star_sources = [self.calstars, self.star_detection_marked, self.star_detection_removed,
+                        self.star_detection_marked_data]
                     if has_overrides:
-                        star_sources.append(self.star_detection_override_data)
+                        star_sources += [self.star_detection_override_data, self.star_detection_override_settings,
+                            self.star_detection_override_snr_version]
 
                     for stars in star_sources:
                         if best_ff in stars:
@@ -17636,7 +18029,10 @@ class PlateTool(QtWidgets.QMainWindow):
             # Load the flat, byteswap the flat if vid file is used or UWO png
             flat = loadFlat(*os.path.split(flat_file), dtype=self.img.data.dtype,
                       byteswap=self.img_handle.byteswap)
+
+            # The raw flat too, as the flat is made from it again when a dark is applied (flatbiassub)
             flat.flat_img = np.swapaxes(flat.flat_img, 0, 1)
+            flat.flat_img_raw = np.swapaxes(flat.flat_img_raw, 0, 1)
 
             print("Flat loaded successfully!")
             
