@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from RMS.CaptureDuration import captureDuration
-from RMS.CaptureModeSwitcher import captureModeAt, lastNightToDaySwitch
+from RMS.CaptureModeSwitcher import captureModeAt, daySavesNothing, lastNightToDaySwitch
 from RMS.Formats.ObservationSummary import getObservationDurationContinuous, getObservationDurationNightTime
 
 
@@ -106,3 +106,15 @@ def test_users_of_the_switch_follow_it(latitude):
     assert captureModeAt(config, night_start - timedelta(seconds=5))[0]
     assert not captureModeAt(config, night_start + timedelta(seconds=5))[0]
     assert duration > getObservationDurationNightTime(config, start - timedelta(minutes=30))[1]
+
+
+@pytest.mark.parametrize("continuous, frames, video, backend, nothing", [
+    (True, False, False, 'gst', True), (True, False, True, 'cv2', True), (True, True, False, 'gst', False),
+    (True, False, True, 'gst', False), (False, False, False, 'gst', False)])
+def test_day_without_anything_to_save(continuous, frames, video, backend, nothing):
+    """ The capture by day needs the single frames, or the raw video of the GStreamer capture. """
+
+    config = types.SimpleNamespace(continuous_capture=continuous, save_frames=frames, raw_video_save=video,
+        media_backend=backend)
+
+    assert daySavesNothing(config) == nothing

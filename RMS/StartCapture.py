@@ -191,7 +191,7 @@ import RMS.ConfigReader as cr
 from RMS.Logger import LoggingManager, getLogger, checkLoggingHealth
 from RMS.BufferedCapture import BufferedCapture
 from RMS.CaptureDuration import captureDuration
-from RMS.CaptureModeSwitcher import captureModeSwitcher, captureModeAt
+from RMS.CaptureModeSwitcher import captureModeSwitcher, captureModeAt, daySavesNothing
 from RMS.Compression import Compressor
 from RMS.DeleteOldObservations import deleteOldObservations
 from RMS.DetectStarsAndMeteors import detectStarsAndMeteors
@@ -2295,6 +2295,11 @@ if __name__ == "__main__":
         # The event monitor is restarted if its process dies or hangs
         eventmonitor = SupervisedEventMonitor(config)
         eventmonitor.start()
+
+    # The options contradict each other
+    if daySavesNothing(config):
+        log.warning("continuous_capture is on, but nothing will be saved by day: turn on save_frames for single images "
+            "(it needs ffmpeg), or raw_video_save for the video (it needs media_backend: gst)")
 
     # Automatic running and stopping the capture at sunrise and sunset
     ran_once = False

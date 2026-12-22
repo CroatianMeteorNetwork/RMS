@@ -140,6 +140,23 @@ def polarSessionBoundary(config, when_utc, polar):
     return boundary
 
 
+def daySavesNothing(config):
+    """ Check if the capture runs by day without saving anything: the FF files are only made at night, so the day needs
+        the single frames or the raw video.
+
+    Arguments:
+        config: [Config] RMS config object.
+
+    Return:
+        [bool]
+    """
+
+    # The raw video is only written by the GStreamer capture
+    raw_video = config.raw_video_save and (config.media_backend == 'gst')
+
+    return bool(config.continuous_capture and (not config.save_frames) and (not raw_video))
+
+
 def finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime):
     """ Clear the trigger of the camera switch, unless the capture mode has changed in the meantime.
 
