@@ -6484,13 +6484,14 @@ class PlateTool(QtWidgets.QMainWindow):
             self.config.roundness_threshold = self.override_roundness_threshold
 
             extra_info = {}
+            dark, flat_struct = self.calibrationForFiles()
             try:
                 star_list = extractStarsFF(
                     self.dir_path,
                     ff_name,
                     config=self.config,
-                    flat_struct=self.flat_struct if hasattr(self, 'flat_struct') else None,
-                    dark=self.dark if hasattr(self, 'dark') else None,
+                    flat_struct=flat_struct,
+                    dark=dark,
                     mask=self.mask if hasattr(self, 'mask') else None,
                     extra_info=extra_info
                 )
@@ -6604,12 +6605,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 try:
                     extra_info = {}
+                    dark, flat_struct = self.calibrationForFiles()
                     star_list = extractStarsFF(
                         self.dir_path,
                         ff_name,
                         config=self.config,
-                        flat_struct=self.flat_struct if hasattr(self, 'flat_struct') else None,
-                        dark=self.dark if hasattr(self, 'dark') else None,
+                        flat_struct=flat_struct,
+                        dark=dark,
                         mask=self.mask if hasattr(self, 'mask') else None,
                         extra_info=extra_info
                     )
@@ -7107,9 +7109,10 @@ class PlateTool(QtWidgets.QMainWindow):
             self.config.roundness_threshold = self.override_roundness_threshold
 
             # Run star detection
+            dark, flat_struct = self.calibrationForFiles()
             star_list = extractStarsFF(
                 self.dir_path, ff_name, config=self.config,
-                flat_struct=self.flat_struct, dark=self.dark, mask=self.mask,
+                flat_struct=flat_struct, dark=dark, mask=self.mask,
                 extra_info=extra_info
             )
 
@@ -7170,14 +7173,16 @@ class PlateTool(QtWidgets.QMainWindow):
 
         from RMS.ExtractStars import extractStars
 
+        dark, flat_struct = self.calibrationForFiles()
+
         if self.img_handle.input_type == 'ff':
             # For FF files, use the dedicated FF extraction (reads from disk)
             star_list = extractStarsFF(
                 self.dir_path,
                 ff_name,
                 config=self.config,
-                flat_struct=self.flat_struct if hasattr(self, 'flat_struct') else None,
-                dark=self.dark if hasattr(self, 'dark') else None,
+                flat_struct=flat_struct,
+                dark=dark,
                 mask=self.mask if hasattr(self, 'mask') else None,
                 extra_info=extra_info
             )
@@ -7203,14 +7208,14 @@ class PlateTool(QtWidgets.QMainWindow):
             img = ff.avepixel.copy().astype(np.float32)
 
             # Apply dark frame
-            if hasattr(self, 'dark') and self.dark is not None:
+            if dark is not None:
                 from RMS.Routines.Image import applyDark
-                img = applyDark(img, self.dark)
+                img = applyDark(img, dark)
 
             # Apply flat field
-            if hasattr(self, 'flat_struct') and self.flat_struct is not None:
+            if flat_struct is not None:
                 from RMS.Routines.Image import applyFlat
-                img = applyFlat(img, self.flat_struct)
+                img = applyFlat(img, flat_struct)
 
             # Get the median
             img_median = np.median(img)
@@ -9224,6 +9229,40 @@ class PlateTool(QtWidgets.QMainWindow):
         self.geo_markers2.setSize(self.geoMarkerSizeZoom())
 
 
+    def calibrationForFiles(self):
+        """ The loaded dark and flat in the orientation of the images in the files (rows, columns), for the star
+            extraction. SkyFit2 keeps them in the orientation of the shown image (x, y), and a frame of another
+            shape is not applied.
+
+        Return:
+            (dark, flat_struct): [tuple] The dark image and the flat structure, None if they are not loaded.
+        """
+
+        dark = getattr(self, 'dark', None)
+        if dark is not None:
+            dark = dark.T
+
+        flat_struct = getattr(self, 'flat_struct', None)
+        if flat_struct is not None:
+            flat_struct = SimpleNamespace(flat_img=flat_struct.flat_img.T, flat_avg=flat_struct.flat_avg)
+
+        return dark, flat_struct
+
+
+    def calibrationKey(self):
+        """ The checksums of the loaded dark and flat, to tell if a measurement was made with the same ones.
+
+        Return:
+            [tuple] The checksums, None for a frame which is not loaded.
+        """
+
+        dark, flat_struct = self.calibrationForFiles()
+        flat_img = flat_struct.flat_img if flat_struct is not None else None
+
+        return tuple([None if img is None else zlib.crc32(np.ascontiguousarray(img).tobytes())
+            for img in (dark, flat_img)])
+
+
     def limitingMagnitudeImage(self):
         """ The image the star intensities are measured on, for the noise of the limiting magnitude.
 
@@ -9341,7 +9380,7 @@ class PlateTool(QtWidgets.QMainWindow):
         """ The noise factor of the night for stars re-detected with the given settings of the star fit, for their
             S/N against the sky on the scale of the loaded CALSTARS file: the factor of its header if the settings
             are those of the CALSTARS, else measured on the FF files of the night like it
-            (ExtractStars.measureNightSkyNoise with these settings), once per settings and mask.
+            (ExtractStars.measureNightSkyNoise with these settings), once per settings, dark, flat and mask.
 
         Arguments:
             settings: [tuple] (segment_radius, roundness_threshold, max_feature_ratio, gamma) of the star fit.
@@ -9356,10 +9395,10 @@ class PlateTool(QtWidgets.QMainWindow):
         if tuple(settings) == tuple(self.calstarsStarFitSettings()):
             return info['noise_factor']
 
-        # Measured once per settings and mask
+        # Measured once per settings, dark, flat and mask
         mask_img = getattr(getattr(self, 'mask', None), 'img', None)
         mask_key = None if mask_img is None else zlib.crc32(np.ascontiguousarray(mask_img).tobytes())
-        key = (tuple(settings), mask_key)
+        key = (tuple(settings), self.calibrationKey(), mask_key)
         cache = getattr(self, '_redetection_noise_cache', None)
         if cache is None:
             cache = self._redetection_noise_cache = {}
@@ -9372,10 +9411,10 @@ class PlateTool(QtWidgets.QMainWindow):
         if hasattr(self, 'status_bar'):
             self.status_bar.showMessage("Measuring the noise of the night for the S/N of the re-detected stars...")
             QtWidgets.QApplication.processEvents()
+        dark, flat_struct = self.calibrationForFiles()
         try:
             noise = measureNightSkyNoise(self.dir_path, [[ff, stars] for ff, stars in self.calstars.items()],
-                config, flat_struct=getattr(self, 'flat_struct', None), dark=getattr(self, 'dark', None),
-                mask=getattr(self, 'mask', None))
+                config, flat_struct=flat_struct, dark=dark, mask=getattr(self, 'mask', None))
         except Exception as e:
             print("  The noise of the night could not be measured: {:s}".format(repr(e)))
             noise = None
@@ -9762,11 +9801,7 @@ class PlateTool(QtWidgets.QMainWindow):
         if raw_img.shape != img.shape:
             return None, None, None
 
-        # The dark and the flat are kept in the orientation of the image data (x, y)
-        dark = self.dark.T if self.dark is not None else None
-        flat_struct = None
-        if self.flat_struct is not None:
-            flat_struct = SimpleNamespace(flat_img=self.flat_struct.flat_img.T, flat_avg=self.flat_struct.flat_avg)
+        dark, flat_struct = self.calibrationForFiles()
 
         return raw_img, dark, flat_struct
 
