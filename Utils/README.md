@@ -10,7 +10,7 @@ Most of these scripts can be run directly from the command line using `python -m
 
 Scripts for interacting directly with the IP cameras, manipulating their settings, or migrating configuration files.
 
-- **`CameraControl.py`**: Controls CMS-compatible IP cameras (e.g., IMX291). Allows getting and setting camera parameters, exposure, and gain blocks.
+- **`CameraControl.py`**: Controls CMS-compatible IP cameras (e.g., IMX291). Allows getting and setting camera parameters, exposure, and gain blocks. `CheckModes` checks if RMS can switch the camera between its day and night settings, without changing anything.
 - **`CamManager.py`**: A device manager module for open IPC devices.
 - **`MigrateConfig.py`**: Upgrades single or multi-station config files to the latest `configTemplate` format while preserving existing attributes.
 - **`SetCameraAddress.py`**: Utility to assist with network configuration and IP assignments for cameras.

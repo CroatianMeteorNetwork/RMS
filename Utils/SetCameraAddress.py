@@ -250,6 +250,10 @@ Normally this will be 192.168.42.10
 Example:
 
    python -m Utils.SetCameraAddress 192.168.1.100 192.168.42.10
+
+If the camera does not have the factory login (admin, no password), add:
+
+   -u USER -p PASSWORD
 """)
 
     arg_parser.add_argument('current_address', metavar='CURRENT_IP', type=str,
@@ -257,6 +261,12 @@ Example:
 
     arg_parser.add_argument('new_address', metavar='NEW_IP', type=str,
         help='Desired new IP address of the camera, e.g. 192.168.42.10.')
+
+    arg_parser.add_argument('-u', '--user', type=str, default='admin',
+        help='Camera user name, admin by default.')
+
+    arg_parser.add_argument('-p', '--password', type=str, default='',
+        help='Camera password, empty by default.')
 
     cml_args = arg_parser.parse_args()
 
@@ -271,7 +281,7 @@ Example:
         print('')
         exit(0)
 
-    cam=DVRIPCam(ipaddr)
+    cam=DVRIPCam(ipaddr, user=cml_args.user, password=cml_args.password)
     if cam.login():
 
         print('--------')
@@ -292,7 +302,7 @@ Example:
             # the camera address is changed.
             cam.set_info("NetWork.NetCommon.HostIP", hexval)
         except mysocket.timeout:
-            cam2=DVRIPCam(newaddr)
+            cam2=DVRIPCam(newaddr, user=cml_args.user, password=cml_args.password)
             cam2.login()
             nc=cam2.get_info("NetWork.NetCommon.HostIP")
             dh=cam2.get_info("NetWork.NetDHCP.[0].Enable")

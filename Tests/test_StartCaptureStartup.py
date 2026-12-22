@@ -243,7 +243,7 @@ def testResumedNightIsNotReprocessed(tmp_path, monkeypatch):
     monkeypatch.setattr(sc, "log", logging.getLogger("test_startcapture"), raising=False)
     monkeypatch.setattr(sc, "processNight", _fakeProcessNight)
 
-    sc.processIncompleteCaptures(config, upload_manager=None, skip_dir=resume_dir)
+    sc.processIncompleteCaptures(config, upload_manager=None, skip_dirs=[resume_dir])
 
     assert calls == [old_dir]
 

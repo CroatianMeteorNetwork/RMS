@@ -26,6 +26,7 @@ import sqlite3
 import sys
 
 from RMS.CaptureDuration import captureDuration
+from RMS.AutoCaptureMode import capturesByDay
 from RMS.CLITools import addConfigArgument, loadConfig
 from RMS.Formats.ObservationSummary import OBSERVATION_DB_FILE_NAME, getLatestObservationRecord, pingOnce
 
@@ -127,7 +128,7 @@ def getCurrentStatus(config):
 
     # The next capture, scheduled as StartCapture does (captureDuration with the station location), in naive UTC.
     #   In continuous capture the camera records all the time
-    status['continuous_capture'] = bool(getattr(config, 'continuous_capture', False))
+    status['continuous_capture'] = capturesByDay(config)
     try:
         start_time, duration = captureDuration(config.latitude, config.longitude, config.elevation)
 

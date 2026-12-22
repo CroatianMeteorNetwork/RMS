@@ -17,8 +17,12 @@ log = getLogger("rmslogger")
 # Sun altitudes (ephem horizon strings, deg or deg:min, negative below the horizon). Defined only here and
 #   imported by CaptureModeSwitcher and ObservationSummary, so the capture start/stop and the mode switch
 #   always use the same values
-SWITCH_HORIZON_DEG = "-9"  # Used for continuous capture mode switching
 CAPTURE_HORIZON_DEG = "-5:26"  # Used for standard capture start/stop
+
+# Used for continuous capture mode switching. The night mode has to cover the whole period of the standard capture, so
+#   the Sun is higher at the switch: it takes at least 3.7 min (at the equator, longer elsewhere) to the start of the
+#   standard capture. In this time the camera gets its night settings, reboots and is connected again
+SWITCH_HORIZON_DEG = "-4"
 
 def captureDuration(lat, lon, elevation, current_time=None, continuous_capture=None, sun_angle=None,  max_hours=23):
 
@@ -37,7 +41,7 @@ def captureDuration(lat, lon, elevation, current_time=None, continuous_capture=N
             than this, the duration is set to this value. 23 by default, to give enough time for the
             rest of the processing.
         continuous_capture: [bool] If False the sun rise angle is set to -5:26 degrees below the horizon.
-                                   If True the sun rise angle is set to -9 degrees
+                                   If True the sun rise angle is set to SWITCH_HORIZON_DEG
                                    If None then the value in sun_angle is used
         sun_angle: [str] Sun angle in deg:min below the horizon. Default -5:26 degrees below the horizon
 
