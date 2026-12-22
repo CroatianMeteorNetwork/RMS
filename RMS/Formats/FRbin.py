@@ -155,6 +155,26 @@ class fr_struct:
 
 
 
+def fullFRName(filename):
+    """ Get the name of an FR*.bin file, given either its full name or the name without the FR prefix and the
+        .bin suffix.
+
+        The prefix alone does not tell the two apart: the codes of the French stations also start with FR, so
+        FR0001_20260101_... is a name without the prefix.
+
+    Arguments:
+        filename: [str] Name of the FR*.bin file, with or without the FR prefix and the .bin suffix.
+
+    Return:
+        [str] Full name of the FR*.bin file.
+    """
+
+    if validFRName(filename):
+        return filename
+
+    return "FR_" + filename + ".bin"
+
+
 def read(dir_path, filename):
     """ Read an FR*.bin file.
     
@@ -166,10 +186,7 @@ def read(dir_path, filename):
         fr: [fr_struct instance] 
 
     """
-    if filename[:2] == "FR":
-        file_path = os.path.join(dir_path, filename)
-    else:
-        file_path = os.path.join(dir_path, "FR_" + filename + ".bin")
+    file_path = os.path.join(dir_path, fullFRName(filename))
 
     fr = fr_struct()
 
@@ -217,10 +234,7 @@ def write(fr, dir_path, filename):
         None
     """
 
-    if filename[:2] == "FR":
-        file = os.path.join(dir_path, filename)
-    else:
-        file = os.path.join(dir_path, "FR_" + filename + ".bin")
+    file = os.path.join(dir_path, fullFRName(filename))
 
     # The per-line values are lists of lists, as read() builds them, indexed [line][frame]
     with open(file, "wb") as fid:
@@ -242,10 +256,7 @@ def writeArray(arr, dir_path, filename):
     """ Write array with extracted clips to a file in specified directory.
     """
 
-    if filename[:2] == "FR":
-        file = os.path.join(dir_path, filename)
-    else:
-        file = os.path.join(dir_path, "FR_" + filename + ".bin")
+    file = os.path.join(dir_path, fullFRName(filename))
 
     with open(file, "wb") as f:
         f.write(struct.pack('I', len(arr)))  # number of extracted lines

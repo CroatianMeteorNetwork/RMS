@@ -1,6 +1,7 @@
 """ Tests of the FR*.bin reader and writer. FRbin.write always raised (it replaced the file path with
     os.path.join() called without arguments, and indexed the per-line lists as 2D arrays), and FRbin.read
-    opened its file without closing it.
+    opened its file without closing it. The files of the French stations, whose codes start with FR as well, were
+    written without the FR prefix and the .bin suffix, so they were not archived.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -10,6 +11,8 @@ import io
 import numpy as np
 import pytest
 
+import RMS.ConfigReader as cr
+from RMS.ArchiveDetections import selectFiles
 from RMS.Formats import FRbin
 
 
@@ -130,3 +133,50 @@ def testFRbinReadClosesFile(tmp_path, monkeypatch):
         FRbin.read(str(tmp_path), FR_NAME)
     assert len(opened) == 2
     assert opened[1].closed
+
+
+@pytest.mark.parametrize('station', ['XX0001', 'FR0001'])
+def testFRbinNameWithoutPrefix(tmp_path, station):
+    """ The capture gives the name without the FR prefix and the .bin suffix, and both have to be added. The codes
+        of the French stations start with FR, which must not be taken for the prefix.
+    """
+
+    base_name = station + '_20260101_000000_000_0000000'
+    full_name = 'FR_' + base_name + '.bin'
+    clips = [(np.ones((2, 4, 4), dtype=np.uint8), np.array([[10, 20, 0, 4], [11, 21, 1, 4]]))]
+
+    # Write the file as the capture does
+    FRbin.writeArray(clips, str(tmp_path), base_name)
+    assert [path.name for path in tmp_path.iterdir()] == [full_name]
+    assert FRbin.validFRName(full_name)
+
+    # The file can be read by either name
+    for name in (base_name, full_name):
+        assert FRbin.read(str(tmp_path), name).yc == [[10, 11]]
+
+    # write() names the file in the same way
+    (tmp_path/'copy').mkdir()
+    FRbin.write(FRbin.read(str(tmp_path), base_name), str(tmp_path/'copy'), base_name)
+    assert [path.name for path in (tmp_path/'copy').iterdir()] == [full_name]
+
+
+@pytest.mark.parametrize('station', ['XX0001', 'FR0001'])
+def testFRbinArchived(tmp_path, station):
+    """ A fireball file written by the capture is selected for the archive. The FF files in the .bin format of a
+        station whose code starts with FR are not taken for FR files.
+    """
+
+    base_name = station + '_20260101_000000_000_0000000'
+    other_ff = 'FF_' + station + '_20260102_010000_000_0010240.bin'
+
+    # A night with a fireball, its FF file, and an FF file of another date with nothing on it
+    FRbin.writeArray([(np.ones((1, 4, 4), dtype=np.uint8), np.array([[10, 20, 0, 4]]))], str(tmp_path), base_name)
+    for name in ('FF_' + base_name + '.bin', other_ff):
+        (tmp_path/name).write_bytes(b'')
+
+    config = cr.Config()
+    selected = selectFiles(config, str(tmp_path), [])
+
+    assert 'FR_' + base_name + '.bin' in selected
+    assert 'FF_' + base_name + '.bin' in selected
+    assert other_ff not in selected

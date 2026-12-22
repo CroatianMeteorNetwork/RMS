@@ -11150,7 +11150,7 @@ class PlateTool(QtWidgets.QMainWindow):
     def showFRBox(self):
         """ On manual reduction, call this and a red rectangle will be drawn around the FR cutout """
 
-        if self.img.img_handle.name().startswith('FR'):
+        if validFRName(self.img.img_handle.name()):
 
             fr = self.img_handle.loadChunk()
 
