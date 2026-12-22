@@ -86,3 +86,95 @@ def testRequirementsExcludesUnusedImregDft():
         text = f.read()
 
     assert 'imreg_dft' not in text
+
+
+# A stand-in for sudo: "sudo -n" works once the password was given, the password is "good", and a plain sudo waits for
+# somebody to type the password. Everything which was run is written into a file
+SUDO_STUB = """#!/bin/bash
+case "$1" in
+    -n) [ -e "$STUB_DIR/authorized" ] || exit 1; [ "$3" = --version ] || echo "$*" >> "$STUB_DIR/run" ;;
+    -S) read -r password; [ "$password" = good ] && touch "$STUB_DIR/authorized" ;;
+    *) sleep 14 ;;
+esac
+"""
+
+
+def _runPackageInstall(tmp_path, typed, terminal=True, authorized=False):
+    """ Run the installation of the missing packages of RMS_Update.sh, with one package missing and a stub of sudo.
+
+    Arguments:
+        tmp_path: [Path] Directory for the stubs.
+        typed: [bytes] What the operator types.
+
+    Keyword arguments:
+        terminal: [bool] The script runs in a terminal. True by default.
+        authorized: [bool] sudo works without a password. False by default.
+
+    Return:
+        (output, commands): [tuple of str] Output of the script, and the commands which were run by sudo.
+    """
+
+    import pty
+
+    # Cut out the functions, as the script does the whole update when it is run
+    with open(os.path.join(RMS_ROOT, 'Scripts/RMS_Update.sh')) as f:
+        src = f.read()
+    functions = re.findall(r'^(?:get_sudo|install_missing_dependencies)\(\) \{\n.*?^\}\n', src, re.MULTILINE | re.DOTALL)
+
+    for name, content in [('sudo', SUDO_STUB), ('dpkg', '#!/bin/sh\nexit 1\n')]:
+        stub = tmp_path/name
+        stub.write_text(content)
+        os.chmod(str(stub), 0o755)
+
+    (tmp_path/'packages.txt').write_text('some-package\n')
+
+    if authorized:
+        (tmp_path/'authorized').write_text('')
+
+    code = '\n'.join(['set -Eeuo pipefail', 'print_status() { echo "$2"; }', 'interactive_sleep() { :; }',
+        'SYSTEM_PACKAGES="$STUB_DIR/packages.txt"', 'SUDO_PROMPT_TIMEOUT=2', 'USE_COLOR=false'] + functions
+        + ['install_missing_dependencies', 'echo finished'])
+
+    env = dict(os.environ, STUB_DIR=str(tmp_path), PATH=str(tmp_path) + os.pathsep + os.environ.get('PATH', ''))
+
+    # The keyboard of the terminal
+    keyboard, stdin = pty.openpty()
+
+    try:
+        if typed:
+            os.write(keyboard, typed)
+
+        res = subprocess.run(['bash', '-c', code], stdin=stdin if terminal else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=12)
+
+    finally:
+        os.close(keyboard)
+        os.close(stdin)
+
+    run_file = tmp_path/'run'
+
+    return res.stdout.decode('utf-8'), run_file.read_text() if run_file.exists() else ''
+
+
+@posix_only
+@pytest.mark.parametrize('typed, terminal', [(b'', True), (b'', False), (b'bad\nbad\nbad\n', True)])
+def testPackageInstallGoesOnWithoutSudo(tmp_path, typed, terminal):
+    """ An update which nobody watches must not wait for the sudo password forever, as the station does not record. """
+
+    output, commands = _runPackageInstall(tmp_path, typed, terminal=terminal)
+
+    assert output.strip().endswith('finished')
+    assert 'sudo apt-get install some-package' in output
+    assert commands == ''
+
+
+@posix_only
+@pytest.mark.parametrize('typed, authorized, terminal', [(b'good\n', False, True), (b'bad\ngood\n', False, True),
+    (b'', True, True), (b'', True, False)])
+def testPackageInstallWithSudo(tmp_path, typed, authorized, terminal):
+    """ With the right password, or without a password being needed, the packages are installed. """
+
+    output, commands = _runPackageInstall(tmp_path, typed, terminal=terminal, authorized=authorized)
+
+    assert output.strip().endswith('finished')
+    assert commands.splitlines() == ['-n apt-get update', '-n apt-get install -y some-package']

@@ -42,6 +42,7 @@ readonly RETRY_LIMIT=3  # Retries for critical file operations
 readonly GIT_RETRY_LIMIT=5
 
 readonly GIT_RETRY_DELAY=15  # Seconds between git operation retries
+readonly SUDO_PROMPT_TIMEOUT=60  # Seconds to wait for the sudo password
 
 # Hard timeout for any git operation which touches the network [s]
 readonly GIT_NET_TIMEOUT=${GIT_NET_TIMEOUT:-300}
@@ -1016,6 +1017,43 @@ switch_to_branch() {
 }
 
 
+# Get sudo access, asking for the password at most 3 times and SUDO_PROMPT_TIMEOUT seconds each. The prompt of
+# sudo itself waits forever, and an update which runs in a terminal at boot has nobody to answer it, so the
+# station would never start to record.
+# Returns 0 if apt-get can be run by "sudo -n" from now on, 1 if not
+get_sudo() {
+    local password=""
+    local attempt
+
+    # Try apt-get itself, it can be the only command which is allowed without a password
+    if sudo -n apt-get --version >/dev/null 2>&1; then
+        return 0
+    fi
+
+    # Without a terminal there is nobody to ask
+    if [ ! -t 0 ]; then
+        return 1
+    fi
+
+    print_status "warning" "Sudo access needed for package installation"
+    for attempt in 1 2 3; do
+        if ! read -r -s -t "$SUDO_PROMPT_TIMEOUT" \
+            -p "[sudo] password for $(id -un) (skipped in $SUDO_PROMPT_TIMEOUT s): " password; then
+            echo
+            return 1
+        fi
+        echo
+
+        if printf '%s\n' "$password" | sudo -S -p '' -v 2>/dev/null; then
+            return 0
+        fi
+        print_status "warning" "Wrong password (attempt $attempt of 3)"
+    done
+
+    return 1
+}
+
+
 # Install missing dependencies
 install_missing_dependencies() {
 
@@ -1055,50 +1093,24 @@ install_missing_dependencies() {
     print_status "info" "The following packages will be installed: ${missing_packages[*]}"
     interactive_sleep 1
 
-    if sudo -n true 2>/dev/null; then
-        print_status "info" "Passwordless sudo available. Installing missing packages..."
-        # A failed index refresh must not abort the update: on end-of-life OS
-        # releases (e.g. Raspbian buster) the repositories are gone and apt-get
-        # update always fails. Try the install anyway with the cached indexes.
-        if ! sudo apt-get update; then
-            print_status "warning" "apt-get update failed, trying to install with the existing package lists."
-        fi
-        for package in "${missing_packages[@]}"; do
-            if ! sudo apt-get install -y "$package"; then
-                print_status "error" "Failed to install $package. Please install it manually."
-            fi
-        done
-    else
-        # Show prominent message for sudo
-        if [ "$USE_COLOR" = true ]; then
-            tput bold; tput setaf 3  # Bold yellow
-            echo "
-==============================================
-  Sudo access needed for package installation
-==============================================
-"
-            tput sgr0  # Reset formatting
-        else
-            echo "
-==============================================
-  Sudo access needed for package installation
-==============================================
-"
-        fi
-        interactive_sleep 2
-        
-        # A failed index refresh must not abort the update: on end-of-life OS
-        # releases (e.g. Raspbian buster) the repositories are gone and apt-get
-        # update always fails. Try the install anyway with the cached indexes.
-        if ! sudo apt-get update; then
-            print_status "warning" "apt-get update failed, trying to install with the existing package lists."
-        fi
-        for package in "${missing_packages[@]}"; do
-            if ! sudo apt-get install -y "$package"; then
-                print_status "error" "Failed to install $package. Please install it manually."
-            fi
-        done
+    # Go on without the packages if there is no sudo, the update must not stop for them
+    if ! get_sudo; then
+        print_status "warning" "No sudo access, the packages are not installed. Install them manually with:"
+        print_status "info" "  sudo apt-get install ${missing_packages[*]}"
+        return
     fi
+
+    # A failed index refresh must not abort the update: on end-of-life OS
+    # releases (e.g. Raspbian buster) the repositories are gone and apt-get
+    # update always fails. Try the install anyway with the cached indexes.
+    if ! sudo -n apt-get update; then
+        print_status "warning" "apt-get update failed, trying to install with the existing package lists."
+    fi
+    for package in "${missing_packages[@]}"; do
+        if ! sudo -n apt-get install -y "$package"; then
+            print_status "error" "Failed to install $package. Please install it manually."
+        fi
+    done
 }
 
 get_commit_info() {
