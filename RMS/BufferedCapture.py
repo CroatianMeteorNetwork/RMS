@@ -1935,18 +1935,19 @@ class BufferedCapture(Process):
             # GStreamer debug setup
             if GST_IMPORTED:
                 try:
+                    # Initialize GStreamer first: with the gst-python package installed, the debug functions raise an
+                    #   error before that. It also reads the debug levels from GST_DEBUG (set in Logger.py if it is
+                    #   not given), either one level or a list such as "2,rtspsrc:5"
+                    if not Gst.is_initialized():
+                        Gst.init(None)
+
                     # Activate debug system
                     Gst.debug_set_active(True)
-
-                    # Set debug level from environment or default given value
-                    # The Gst debug level is set in Logger.py
-                    debug_env = os.environ.get("GST_DEBUG", "2")
-                    Gst.debug_set_default_threshold(int(debug_env))
 
                     # Comment out if higher than logging level 3 is needed
                     Gst.debug_add_log_function(gstDebugLogger, None)
 
-                    log.info("GStreamer logging initialized at level: {}".format(debug_env))
+                    log.info("GStreamer logging initialized at level: {}".format(os.environ.get("GST_DEBUG")))
 
                 except Exception as e:
                     log.error("Failed to initialize GStreamer logging: {}".format(e))

@@ -1,9 +1,11 @@
 """ Tests of small BufferedCapture helpers: the check of the video_crop config value, the release of the
-    raw frame arrays, the opening of a video file as the video source, and the reading of a live GStreamer pipeline.
+    raw frame arrays, the opening of a video file as the video source, the reading of a live GStreamer pipeline, and the
+    GStreamer messages in the log.
 """
 
 from __future__ import print_function, division, absolute_import
 
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -16,8 +18,9 @@ import numpy as np
 import pytest
 
 import RMS.BufferedCapture as BufferedCaptureModule
+import RMS.ConfigReader as ConfigReader
 from RMS.BufferedCapture import BufferedCapture, validVideoCrop
-from RMS.Misc import AtomicFlag
+from RMS.Misc import AtomicFlag, frameBufferShape
 
 
 @pytest.mark.parametrize('crop_str', ['', '   ', None])
@@ -333,3 +336,64 @@ def testReadBridgesShortStall(protocol, stall):
 
     assert ret
     assert frame.shape == (48, 64, 3)
+
+
+### GStreamer messages in the log ###
+
+def _runGstLogging(gst_python):
+    """ Run the start of the capture process up to the opening of the camera, make a GStreamer element fail and print
+        the messages which reached the RMS log (run in a subprocess by testGStreamerMessagesReachLog).
+
+    Arguments:
+        gst_python: [bool] Behave as with the gst-python package, whose functions raise an error before Gst.init().
+    """
+
+    from gi.repository import Gst
+
+    if gst_python:
+
+        real_init, real_set_active = Gst.init, Gst.debug_set_active
+
+        def notInitialized(*args):
+            raise RuntimeError("Please call Gst.init(argv) before using GStreamer")
+
+        def init(argv):
+            Gst.debug_set_active = real_set_active
+            return real_init(argv)
+
+        Gst.debug_set_active, Gst.init = notInitialized, init
+
+    messages = []
+    BufferedCaptureModule.gstDebugLogger = lambda category, *args: messages.append(category.get_name())
+    BufferedCaptureModule.initChildProcess = lambda *args: None
+
+    # run() ends when the camera can't be opened
+    config = ConfigReader.Config()
+    array = multiprocessing.Array('B', int(np.prod(frameBufferShape(config))))
+    start_time = multiprocessing.Value('d', 0.0)
+
+    bc = BufferedCapture(array, start_time, array, start_time, config)
+    bc.parent_pid = os.getppid()
+    bc.initVideoDevice = bc.exit.set
+    bc.run()
+
+    Gst.init(None)
+    pipeline = Gst.parse_launch("filesrc location=/does/not/exist ! fakesink")
+    pipeline.set_state(Gst.State.PLAYING)
+    pipeline.set_state(Gst.State.NULL)
+
+    print("RESULT", "filesrc" in messages, int(Gst.debug_get_default_threshold()))
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('gst_debug, gst_python', [('2', False), ('2', True), ('2,rtspsrc:5', False)])
+def testGStreamerMessagesReachLog(gst_debug, gst_python):
+    """ The GStreamer messages go to the RMS log also with gst-python installed, and with a level for one element. """
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = "import Tests.test_BufferedCapture as t; t._runGstLogging({!r})".format(gst_python)
+
+    out = subprocess.run([sys.executable, "-c", code], cwd=repo_root, env=dict(os.environ, GST_DEBUG=gst_debug),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
+
+    assert "RESULT True 2" in out, out
