@@ -30,6 +30,8 @@ def _makeStationTool(skyfit2, dir_a):
         _restoreStationState = PlateTool._restoreStationState
         _resetStationState = PlateTool._resetStationState
         _findPlatepar = PlateTool._findPlatepar
+        resetSaturationMask = PlateTool.resetSaturationMask
+        updateViewLimits = PlateTool.updateViewLimits
 
     checkbox_states = []
     status_states = []
