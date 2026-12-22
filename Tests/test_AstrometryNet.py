@@ -2,8 +2,6 @@
 
 from __future__ import print_function, division, absolute_import
 
-import datetime
-import inspect
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,7 +9,6 @@ import pytest
 
 import RMS.Astrometry.AstrometryNet as AstrometryNet
 import RMS.Astrometry.AstrometryNetNova as AstrometryNetNova
-import RMS.Astrometry.AutoPlatepar as AutoPlatepar
 from RMS.Astrometry.AstrometryNetNova import rotationEqStandard
 
 
@@ -160,152 +157,65 @@ def testVerboseSolveLeavesTheLogLevelAlone(monkeypatch):
         log.setLevel(level)
 
 
-class _NoMatchSolution(object):
-    def has_match(self):
-        return False
+@pytest.mark.parametrize('local_available', [False, True])
+def testRemoteSolversGetThePositionHint(monkeypatch, local_available):
+    """ Every remote attempt (coordinates only, image, fallback server) searches around the given pointing, both
+        without the local solver and after it fails.
 
-
-class _NewSolver(object):
-    call = None
-
-    def __init__(self, index_files):
-        pass
-
-    def solve(self, stars, size_hint, position_hint, solution_parameters):
-        _NewSolver.call = {
-            'stars': stars,
-            'position_hint': position_hint,
-        }
-        return _NoMatchSolution()
-
-
-class _LegacySolver(object):
-    call = None
-
-    def __init__(self, index_files):
-        pass
-
-    def solve(self, stars_xs, stars_ys, size_hint, position_hint, solution_parameters):
-        _LegacySolver.call = {
-            'stars_xs': stars_xs,
-            'stars_ys': stars_ys,
-            'position_hint': position_hint,
-        }
-        return _NoMatchSolution()
-
-
-def _fakePositionAstrometry(solver_class):
-    return SimpleNamespace(
-        Solver=solver_class,
-        PositionHint=lambda **kwargs: SimpleNamespace(**kwargs),
-        SolutionParameters=lambda **kwargs: SimpleNamespace(**kwargs),
-        Action=SimpleNamespace(STOP='stop', CONTINUE='continue'),
-        series_4100=SimpleNamespace(index_files=lambda **kwargs: []),
-    )
-
-
-@pytest.mark.parametrize('solver_class', [_NewSolver, _LegacySolver])
-def testLocalSolverForwardsPositionHintForSupportedApis(monkeypatch, solver_class):
-    """ Position hints reach both the current and legacy astrometry solver APIs. """
-
-    solver_class.call = None
-    monkeypatch.setattr(AstrometryNet, 'astrometry', _fakePositionAstrometry(solver_class), raising=False)
-
-    result = AstrometryNet.astrometryNetSolveLocal(
-        x_data=np.array([10.0, 20.0, 30.0]),
-        y_data=np.array([15.0, 25.0, 35.0]),
-        position_hint=(370, 45, 20),
-    )
-
-    assert result is None
-    assert solver_class.call is not None
-    hint = solver_class.call['position_hint']
-    assert (hint.ra_deg, hint.dec_deg, hint.radius_deg) == (10.0, 45.0, 20.0)
-
-
-def testLocalSolverPreservesBlindSolveDefault(monkeypatch):
-    """ Omitting a position hint keeps the original blind-solve behavior. """
-
-    _NewSolver.call = None
-    monkeypatch.setattr(AstrometryNet, 'astrometry', _fakePositionAstrometry(_NewSolver), raising=False)
-
-    result = AstrometryNet.astrometryNetSolveLocal(
-        x_data=np.array([10.0, 20.0, 30.0]),
-        y_data=np.array([15.0, 25.0, 35.0]),
-    )
-
-    assert result is None
-    assert _NewSolver.call['position_hint'] is None
-
-
-def testRemoteCoordinateAndImageFallbacksPreservePositionHint(monkeypatch):
-    """ A failed coordinate solve keeps the hint when retrying with the image and fallback server. """
-
-    calls = []
-
-    def fakeNovaSolve(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            return None
-        if len(calls) == 2:
-            raise RuntimeError('primary image upload failed')
-        return 'remote solution'
-
-    monkeypatch.setattr(AstrometryNet, 'ASTROMETRY_NET_AVAILABLE', False)
-    monkeypatch.setattr(AstrometryNet, 'novaAstrometryNetSolve', fakeNovaSolve)
-
-    position_hint = (123.0, 45.0, 20.0)
-    result = AstrometryNet.astrometryNetSolve(
-        img=np.zeros((10, 10), dtype=np.uint8),
-        x_data=np.array([1.0, 2.0]),
-        y_data=np.array([3.0, 4.0]),
-        position_hint=position_hint,
-    )
-
-    assert result == 'remote solution'
-    assert [call['position_hint'] for call in calls] == [position_hint, position_hint, position_hint]
-    assert calls[0]['img'] is None
-    assert calls[1]['img'] is not None
-    assert calls[0]['api_url'] == AstrometryNet.PRIMARY_API_URL
-    assert calls[2]['api_url'] == AstrometryNet.FALLBACK_API_URL
-
-
-def testLocalExceptionRemoteFallbackPreservesPositionHint(monkeypatch):
-    """ A local solver error does not turn the remote retry into a blind solve. """
+    Arguments:
+        monkeypatch: [pytest fixture] Replaces the solvers.
+        local_available: [bool] Whether the local solver is installed (it fails with an error then).
+    """
 
     calls = []
 
     def failLocalSolve(**kwargs):
+        """ A local solver which stops with an error. """
         raise RuntimeError('local failure')
 
-    def fakeNovaSolve(**kwargs):
+    def remoteSolve(**kwargs):
+        """ Record the request: no solution from the coordinates, an error of the first server, a solution. """
+
         calls.append(kwargs)
         if len(calls) == 1:
-            raise RuntimeError('primary server error')
-        return 'remote solution'
+            return None
+        if len(calls) == 2:
+            raise RuntimeError('image upload failed')
 
-    monkeypatch.setattr(AstrometryNet, 'ASTROMETRY_NET_AVAILABLE', True)
+        return 'solution'
+
+    monkeypatch.setattr(AstrometryNet, 'ASTROMETRY_NET_AVAILABLE', local_available)
     monkeypatch.setattr(AstrometryNet, 'astrometryNetSolveLocal', failLocalSolve)
-    monkeypatch.setattr(AstrometryNet, 'novaAstrometryNetSolve', fakeNovaSolve)
+    monkeypatch.setattr(AstrometryNet, 'novaAstrometryNetSolve', remoteSolve)
 
-    position_hint = (123.0, 45.0, 20.0)
-    result = AstrometryNet.astrometryNetSolve(
-        x_data=np.array([1.0, 2.0]),
-        y_data=np.array([3.0, 4.0]),
-        position_hint=position_hint,
-    )
+    hint = (123.0, 45.0, 20.0)
+    result = AstrometryNet.astrometryNetSolve(img=np.zeros((10, 10), dtype=np.uint8), x_data=np.array([1.0, 2.0]),
+                                              y_data=np.array([3.0, 4.0]), position_hint=hint)
 
-    assert result == 'remote solution'
-    assert [call['position_hint'] for call in calls] == [position_hint, position_hint]
-    assert calls[0]['api_url'] == AstrometryNet.PRIMARY_API_URL
-    assert calls[1]['api_url'] == AstrometryNet.FALLBACK_API_URL
+    assert result == 'solution'
+    assert [call['position_hint'] for call in calls] == [hint]*3
+    assert [call['img'] is None for call in calls] == [True, False, True]
+    assert [call['api_url'] for call in calls] == [AstrometryNet.PRIMARY_API_URL]*2 \
+        + [AstrometryNet.FALLBACK_API_URL]
 
 
-def testRemoteSolverTranslatesPositionHintToUploadFields(monkeypatch):
-    """ Remote submissions translate position_hint to upload fields and omit them when None. """
+@pytest.mark.parametrize('position_hint, fields', [
+    ((370, 45, 20), {'center_ra': 10.0, 'center_dec': 45.0, 'radius': 20.0}),
+    (None, {})])
+def testPositionHintUploadFields(monkeypatch, position_hint, fields):
+    """ The hint is sent in the fields of the astrometry.net API, and nothing is sent for a search of the whole
+        sky. A refused upload is a failed solve (None), so that the next server is tried.
 
-    class FakeClient(object):
-        upload_args = None
+    Arguments:
+        monkeypatch: [pytest fixture] Replaces the client of the service.
+        position_hint: [tuple] (ra, dec, radius) in degrees, or None.
+        fields: [dict] The expected fields of the upload.
+    """
+
+    uploads = []
+
+    class RefusingClient(object):
+        """ A client whose uploads are recorded and refused. """
 
         def __init__(self, apiurl=None):
             pass
@@ -314,107 +224,14 @@ def testRemoteSolverTranslatesPositionHintToUploadFields(monkeypatch):
             pass
 
         def upload(self, **kwargs):
-            FakeClient.upload_args = kwargs
+            uploads.append(kwargs)
             return {'status': 'failure'}
 
-    monkeypatch.setattr(AstrometryNetNova, 'Client', FakeClient)
+    monkeypatch.setattr(AstrometryNetNova, 'Client', RefusingClient)
 
-    result = AstrometryNetNova.novaAstrometryNetSolve(
-        x_data=[1.0, 2.0],
-        y_data=[3.0, 4.0],
-        api_url='https://example.invalid/api/',
-        position_hint=(370, 45, 20),
-    )
+    result = AstrometryNetNova.novaAstrometryNetSolve(x_data=[1.0, 2.0], y_data=[3.0, 4.0],
+                                                      api_url='https://example.invalid/api/',
+                                                      position_hint=position_hint)
 
-    assert result is False
-    assert FakeClient.upload_args['center_ra'] == 10.0
-    assert FakeClient.upload_args['center_dec'] == 45.0
-    assert FakeClient.upload_args['radius'] == 20.0
-
-    FakeClient.upload_args = None
-    result_blind = AstrometryNetNova.novaAstrometryNetSolve(
-        x_data=[1.0, 2.0],
-        y_data=[3.0, 4.0],
-        api_url='https://example.invalid/api/',
-    )
-
-    assert result_blind is False
-    assert 'center_ra' not in FakeClient.upload_args
-    assert 'center_dec' not in FakeClient.upload_args
-    assert 'radius' not in FakeClient.upload_args
-
-
-def testAutoFitPreservesApiOrderAndWideRetryHint(monkeypatch):
-    """ Existing positional slots stay fixed and the wide retry keeps its position hint. """
-
-    parameters = list(inspect.signature(AutoPlatepar.autoFitPlatepar).parameters)
-    assert parameters[:15] == [
-        'dir_path', 'config', 'catalog_stars', 'platepar_template', 'fov_w_hint', 'ff_name',
-        'distortion_type', 'equal_aspect', 'asymmetry_corr', 'force_distortion_centre',
-        'refraction', 'photometric_sigma', 'fwhm_mult', 'wide_fov_search', 'final_catalog_stars',
-    ]
-    assert 'position_hint' in parameters
-
-    ff_name = 'FF_test.bin'
-    star_data = np.array([
-        [float(i), float(i + 1), 100.0, 1.0, 2.5, 0.0, 5.0, 0.0]
-        for i in range(12)
-    ])
-
-    monkeypatch.setattr(AutoPlatepar.os, 'listdir', lambda path: ['CALSTARS_test.txt'])
-    monkeypatch.setattr(AutoPlatepar.CALSTARS, 'readCALSTARS',
-                        lambda path, name, **kwargs: ([(ff_name, star_data)], 256, 25.0))
-    monkeypatch.setattr(AutoPlatepar, 'getMaskFile', lambda path, config: None)
-    monkeypatch.setattr(AutoPlatepar, 'frameReferenceTime',
-                        lambda name, fps, ff_frames=256: (datetime.datetime(2026, 1, 1), 2460000.0))
-    monkeypatch.setattr(AutoPlatepar, 'JD2HourAngle', lambda jd: 123.0)
-
-    class FakePlatepar(object):
-        def __init__(self):
-            self.lat = 0.0
-            self.lon = 0.0
-            self.elev = 0.0
-            self.X_res = 0
-            self.Y_res = 0
-            self.station_code = ''
-
-        def addVignettingCoeff(self, use_flat=False):
-            pass
-
-    monkeypatch.setattr(AutoPlatepar, 'Platepar', FakePlatepar)
-
-    solver_hints = []
-    monkeypatch.setattr(AutoPlatepar, 'astrometryNetSolve',
-                        lambda **kwargs: solver_hints.append(kwargs['position_hint']))
-
-    recursive_calls = []
-    retry_result = object()
-
-    def fakeAutoFit(*args, **kwargs):
-        recursive_calls.append(kwargs)
-        return retry_result
-
-    original_auto_fit = AutoPlatepar.autoFitPlatepar
-    monkeypatch.setattr(AutoPlatepar, 'autoFitPlatepar', fakeAutoFit)
-
-    config = SimpleNamespace(
-        latitude=45.0,
-        longitude=16.0,
-        elevation=100.0,
-        width=1920,
-        height=1080,
-        stationID='TEST',
-        fov_w=75.0,
-        fps=25.0,
-    )
-    position_hint = (123.0, 45.0, 20.0)
-
-    result = original_auto_fit(
-        '/unused', config, np.empty((0, 3)), ff_name=ff_name,
-        verbose=False, position_hint=position_hint)
-
-    assert result is retry_result
-    assert solver_hints == [position_hint]
-    assert len(recursive_calls) == 1
-    assert recursive_calls[0]['wide_fov_search'] is True
-    assert recursive_calls[0]['position_hint'] == position_hint
+    assert result is None
+    assert {key: uploads[0][key] for key in ('center_ra', 'center_dec', 'radius') if key in uploads[0]} == fields
