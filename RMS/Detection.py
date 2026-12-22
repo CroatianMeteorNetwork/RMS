@@ -864,6 +864,10 @@ def checkAngularVelocity(centroids, config):
     frame1, _, x1, y1 = first_centroid[:4]
     frame2, _, x2, y2 = last_centroid[:4]
 
+    # The length is divided by the number of frames of the track and not by the number of elapsed frames, which is
+    #   one less. The velocity is therefore too low, by 25% for a track of 4 frames and by 10% for one of 10.
+    #   This is kept on purpose: it raises the lower limit for short tracks, which rejects edges of moving clouds.
+    #   With the elapsed frames, such false detections were added on real nights (see issue #1310)
     ang_vel = np.sqrt((x2 - x1)**2 + (y2 - y1)**2)/float(frame2 - frame1 + 1)
 
     # Convert to px/sec
