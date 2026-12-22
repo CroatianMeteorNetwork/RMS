@@ -14435,12 +14435,12 @@ class PlateTool(QtWidgets.QMainWindow):
             platepar: [Platepar] Platepar to update in place.
 
         Return:
-            [bool] True if the location (lat, lon, elev) changed.
+            [bool] True if any of the copied values changed.
         """
 
-        location_changed = (platepar.lat != self.config.latitude) \
-            or (platepar.lon != self.config.longitude) \
-            or (platepar.elev != self.config.elevation)
+        # The values copied from the config, as they were before
+        copied = ['lat', 'lon', 'elev', 'X_res', 'Y_res', 'gamma', 'station_code']
+        values_before = [getattr(platepar, name) for name in copied]
 
         # Update the location from the config file
         platepar.lat = self.config.latitude
@@ -14462,7 +14462,8 @@ class PlateTool(QtWidgets.QMainWindow):
         # Update reference alt/az
         platepar.updateRefAltAz()
 
-        return location_changed
+        return [getattr(platepar, name) for name in copied] != values_before
+
 
     def loadPlatepar(self, update=False, platepar_file=None):
         """
