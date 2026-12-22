@@ -246,3 +246,39 @@ def testResumedNightIsNotReprocessed(tmp_path, monkeypatch):
     sc.processIncompleteCaptures(config, upload_manager=None, skip_dir=resume_dir)
 
     assert calls == [old_dir]
+
+
+@pytest.mark.parametrize("option, value, message", [
+    ("stationID", "XX0002", "station code in the platepar (XX0001)"),
+    ("fov_w", 5.0, "within a factor of 2"),
+    ("width", 1920, "(1920x720) and the platepar (1280x720)"),
+])
+def testUnusablePlateparIsReportedAsWarning(tmp_path, monkeypatch, caplog, option, value, message):
+    """ A platepar which does not match the config is not used, and the operator is warned about it with both
+        values, already at the start of the capture (issue #631). """
+
+    import RMS.Reprocess as rp
+    from RMS.Formats.Platepar import Platepar
+
+    monkeypatch.setattr(rp, "downloadNewPlatepar", lambda config: None)
+
+    # Put a platepar which matches the config into the config directory
+    platepar = Platepar()
+    platepar.station_code = "XX0001"
+    platepar.X_res, platepar.Y_res = 1280, 720
+    platepar.fov_h, platepar.fov_v = 88.0, 48.0
+    platepar.write(str(tmp_path/"platepar_cmn2010.cal"), fmt="json")
+
+    config = SimpleNamespace(stationID="XX0001", platepar_name="platepar_cmn2010.cal", use_flat=False,
+        config_file_path=str(tmp_path), latitude=43.0, longitude=-81.0, elevation=250.0, fov_w=88.0, fov_h=1.0,
+        width=1280, height=720)
+
+    with caplog.at_level(logging.WARNING):
+        assert rp.getPlatepar(config, str(tmp_path))[0] is not None
+        assert not caplog.records
+
+        # Only one value of the config is wrong
+        setattr(config, option, value)
+        assert rp.getPlatepar(config, str(tmp_path))[0] is None
+
+    assert message in caplog.text
