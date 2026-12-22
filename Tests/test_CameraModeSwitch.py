@@ -12,7 +12,9 @@ import dvrip
 import pytest
 
 import Utils.CameraControl as cc
+import RMS.BufferedCapture as bufferedcapture
 import RMS.CaptureModeSwitcher as switcher
+from RMS.BufferedCapture import BufferedCapture
 from RMS.CaptureModeSwitcher import switchCameraMode, switcherStep
 from RMS.StartCapture import HEARTBEAT_TIMEOUT
 from Tests.CameraStandIn import cameraSettings, DAY, NIGHT
@@ -338,3 +340,97 @@ def test_connection_of_the_camera(standIn, monkeypatch, tmp_path):
 
     standIn(settings=cameraSettings(DAY))
     assert connectCamera(monkeypatch, makeConfig(tmp_path), 1) == 2
+
+
+### A camera which was left in its day mode ###
+
+def leaveInDayMode(tmp_path, config):
+    """ Switch the camera to its day mode, as a continuous capture which then ends by day. """
+
+    Capture(config, True).run(200)
+    assert switcher.cameraLeftInDayMode(config)
+
+
+@pytest.fixture
+def nightCapture(monkeypatch):
+    """ Function which returns a capture object that does not switch the camera, set up as by run(). """
+
+    def _capture(config, daytime=False):
+        """ The Sun is up if daytime is True. """
+
+        monkeypatch.setattr(bufferedcapture, "captureModeAt", lambda config, when: (daytime, None, None))
+        config.continuous_capture = False
+        bc = BufferedCapture.__new__(BufferedCapture)
+        bc.config = config
+        bc.heartbeat = flag(0)
+        bc.camera_switch_state = {}
+        bc.daytime_mode, bc.camera_mode_switch_trigger = flag(False), flag(False)
+        if switcher.cameraLeftInDayMode(config):
+            bc.night_restore = (flag(False), flag(True))
+        return bc
+
+    return _capture
+
+
+def test_night_mode_is_restored(standIn, nightCapture, tmp_path):
+    """ The switching was turned off by day: the capture at night puts the camera back to its night mode, once. """
+
+    camera = standIn(keep_values={"LeastTime": "0x00000064"})
+    config = makeConfig(tmp_path)
+    leaveInDayMode(tmp_path, config)
+    camera.keep_values = {}
+
+    assert nightCapture(config).switchCameraIfNeeded()
+    assert camera.isIn(NIGHT)
+
+    # The settings are read back at the next connection, and then the camera is left alone
+    assert not nightCapture(config).switchCameraIfNeeded()
+    assert not switcher.cameraLeftInDayMode(config)
+
+    logins = camera.logins
+    assert not nightCapture(config).switchCameraIfNeeded()
+    assert camera.logins == logins
+
+
+def test_night_mode_is_not_restored_by_day(standIn, nightCapture, tmp_path):
+    """ A capture which is started by hand by day uses the day mode of the camera. """
+
+    camera = standIn()
+    config = makeConfig(tmp_path)
+    leaveInDayMode(tmp_path, config)
+
+    assert not nightCapture(config, daytime=True).switchCameraIfNeeded()
+    assert camera.isIn(DAY)
+    assert switcher.cameraLeftInDayMode(config)
+
+
+def test_changed_camera_is_not_restored(standIn, nightCapture, tmp_path):
+    """ The operator has changed the camera after RMS had left it in the day mode: it is left alone. """
+
+    camera = standIn()
+    config = makeConfig(tmp_path)
+    leaveInDayMode(tmp_path, config)
+    camera.settings["Camera"]["Param"][0]["ElecLevel"] = 77
+    writes = len(camera.writes)
+
+    assert not nightCapture(config).switchCameraIfNeeded()
+    assert len(camera.writes) == writes
+    assert not switcher.cameraLeftInDayMode(config)
+
+
+def test_camera_never_switched_is_left_alone(standIn, nightCapture, tmp_path):
+    """ A station which never switches its camera does not even connect to its control port. """
+
+    camera = standIn(settings=cameraSettings(DAY))
+
+    assert not nightCapture(makeConfig(tmp_path)).switchCameraIfNeeded()
+    assert camera.connections == 0
+
+
+def test_damaged_record(tmp_path):
+    """ A damaged file is the same as none. """
+
+    config = makeConfig(tmp_path)
+    (tmp_path/"camera_mode_XX0001.json").write_text(u"{\"mode\": \"da")
+
+    assert not switcher.cameraLeftInDayMode(config)

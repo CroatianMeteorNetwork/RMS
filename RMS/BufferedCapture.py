@@ -48,7 +48,7 @@ from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, ru
     setParentDeathSignal, exitIfParentGone, startParentWatch, RAW_FRAME_BLOCK, FRAME_DIR_FORMAT
 from RMS.Formats import FTfile, FTStruct
 from RMS.Logger import LoggingManager, getLogger, gstDebugLogger, getLoggingQueue, initChildProcess
-from RMS.CaptureModeSwitcher import switchCameraMode
+from RMS.CaptureModeSwitcher import switchCameraMode, cameraLeftInDayMode, captureModeAt
 import Utils.CameraControl as cc
 
 # Get the logger from the main module
@@ -173,6 +173,10 @@ class BufferedCapture(Process):
     """
     
     running = False
+
+    # Flags (daytime mode, switch trigger) to put the camera back to its night mode, if an earlier capture has left
+    #   it in the day mode and this one does not switch the camera. None if there is nothing to put back
+    night_restore = None
     
     def __init__(self, array1, start_time1, array2, start_time2, config, video_file=None, night_data_dir=None,
                  saved_frames_dir=None, daytime_mode=None, camera_mode_switch_trigger=None):
@@ -1084,6 +1088,40 @@ class BufferedCapture(Process):
             return False, None
 
 
+    def switchCameraIfNeeded(self):
+        """ Switch the camera between its day and night settings if the mode has changed or if the last try failed.
+
+        If this capture does not switch the camera, but an earlier one has left it in its day mode, the camera is put
+        back to its night mode as soon as it is night.
+
+        Return:
+            [bool] True if something was sent to the camera, so that its video may be interrupted.
+        """
+
+        # This capture switches the camera
+        if self.config.continuous_capture and self.config.switch_camera_modes:
+
+            restore = False
+            daytime_mode, trigger = self.daytime_mode, self.camera_mode_switch_trigger
+
+        # It does not, but the night mode has to be put back. By day the camera is left as it is
+        elif (self.night_restore is not None) and (not captureModeAt(self.config, RmsDateTime.utcnow())[0]):
+
+            restore = True
+            daytime_mode, trigger = self.night_restore
+
+        else:
+            return False
+
+        if not trigger.value:
+            return False
+
+        # The switch can take most of a minute
+        self.heartbeat.value = time.time()
+
+        return switchCameraMode(self.config, daytime_mode, trigger, state=self.camera_switch_state, restore=restore)
+
+
     def shouldSaveFrame(self, ts):
         """
         Return True for the first frame that lies within half a frame of
@@ -1480,15 +1518,8 @@ class BufferedCapture(Process):
                     # -------------------------------------------
                     # Day/night switching
                     # -------------------------------------------
-                    if self.config.continuous_capture and self.config.switch_camera_modes:
-                        if self.camera_mode_switch_trigger.value:
-
-                            # The switch can take most of a minute, after the probe and the setup above
-                            self.heartbeat.value = time.time()
-
-                            if switchCameraMode(self.config, self.daytime_mode, self.camera_mode_switch_trigger,
-                                state=self.camera_switch_state):
-                                reprobe = True
+                    if self.switchCameraIfNeeded():
+                        reprobe = True
 
             if reprobe:
                 # Wait 5 seconds for the camera to register all commands after mode switching / reboot
@@ -2024,6 +2055,14 @@ class BufferedCapture(Process):
 
             log.debug("Process-specific initialization complete")
 
+            # An earlier capture may have left the camera in its day mode, which would spoil the night
+            if (self.video_file is None) and cameraLeftInDayMode(self.config) \
+                and (not (self.config.continuous_capture and self.config.switch_camera_modes)):
+
+                log.info("An earlier capture has left the camera in its day mode, it will be put back to its "
+                    "night mode")
+                self.night_restore = (Value(ctypes.c_bool, False, lock=False), Value(ctypes.c_bool, True, lock=False))
+
             # Main capture loop
             while not self.exit.is_set() and not self.initVideoDevice():
                 # Update heartbeat during connection attempts to show we're still alive
@@ -2186,14 +2225,7 @@ class BufferedCapture(Process):
             block_frames = 256
 
             # Check if camera needs switching
-            if self.config.continuous_capture and self.config.switch_camera_modes:
-
-                # Check that the camera mode switch is triggered
-                if self.camera_mode_switch_trigger.value:
-                    
-                    # If the camera mode switch trigger is set, switch the camera mode
-                    switchCameraMode(self.config, self.daytime_mode, self.camera_mode_switch_trigger,
-                        state=self.camera_switch_state)
+            self.switchCameraIfNeeded()
 
 
             log.info('Grabbing a new block of {:d} frames...'.format(block_frames))

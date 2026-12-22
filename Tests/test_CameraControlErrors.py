@@ -244,7 +244,8 @@ def test_setup_is_not_done_if_the_camera_refused_the_login(standIn, monkeypatch,
     """ The setup which never reached the camera is not marked as done, and is tried a limited number of times. """
 
     camera = standIn(password="secret")
-    config = makeConfig(tmp_path, settings_path=writeSettings(tmp_path, init=[["SetParam", "Camera", "ElecLevel", "60"]]))
+    commands = [["SetParam", "Camera", "ElecLevel", "60"]]
+    config = makeConfig(tmp_path, settings_path=writeSettings(tmp_path, init=commands))
     config.initialize_camera, config.continuous_capture = True, False
 
     connectCamera(monkeypatch, config, 6)

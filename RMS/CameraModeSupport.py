@@ -136,7 +136,8 @@ class ReadOnlyCamera(object):
         Arguments:
             cam: [BoundedCamera] The logged in camera.
             plan: [SettingsPlan] Filled with the settings which are written.
-            blocks: [dict] Blocks of settings which were already read from the camera, by their name. New ones are added.
+            blocks: [dict] Blocks of settings which were already read from the camera, by their name. New ones are
+                added.
         """
 
         self.cam = cam
@@ -424,7 +425,8 @@ def loadModeSections(settings_path, names=('day', 'night')):
         if (not isinstance(commands, list)) or (not commands) \
             or any((not isinstance(command, list)) or (not command) for command in commands):
 
-            raise SettingsFileError("the camera settings file {} has no usable '{}' section".format(settings_path, name))
+            raise SettingsFileError("the camera settings file {} has no usable '{}' section".format(
+                settings_path, name))
 
         sections[name] = commands
 
@@ -595,6 +597,86 @@ def checkStationCamera(config, camera_user=None, camera_pwd=None):
     return checkCamera(camera_ip, camera_user, camera_pwd, config.camera_settings_path)
 
 
+def stationRecordPath(config, name):
+    """ Path of a small file in the data directory of the station, in which something is remembered about its camera.
+
+    Arguments:
+        config: [Config] RMS config object.
+        name: [str] What the file holds.
+
+    Return:
+        [str]
+    """
+
+    return os.path.join(os.path.expanduser(config.data_dir), "{}_{}.json".format(name, config.stationID))
+
+
+def readRecord(path):
+    """ Read a file written by writeRecord.
+
+    Arguments:
+        path: [str] Path to the file.
+
+    Return:
+        [dict] The content, empty if there is no such file or if it is damaged.
+    """
+
+    try:
+        with open(path, 'r') as f:
+            record = json.load(f)
+
+    except (IOError, OSError, ValueError):
+        return {}
+
+    return record if isinstance(record, dict) else {}
+
+
+def writeRecord(path, record):
+    """ Write a small file so that it is complete at any time, even if the power is lost. An error is only logged.
+
+    Arguments:
+        path: [str] Path to the file.
+        record: [dict] The content.
+    """
+
+    try:
+        with open(path + ".tmp", 'w') as f:
+            json.dump(record, f, indent=4, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(path + ".tmp", path)
+
+    except (IOError, OSError) as e:
+        log.warning("Could not write {}: {}".format(path, e))
+
+
+def isInDayMode(cam, sections, day_values):
+    """ Check if the camera still has settings of the day which RMS has written, and nothing was changed since then.
+
+    Arguments:
+        cam: [BoundedCamera] The logged in camera.
+        sections: [dict] The day and night sections of the camera settings file.
+        day_values: [dict] Values which were read back after the camera was switched to the day, by the names of the
+            settings. A camera may store them differently than they were sent.
+
+    Return:
+        [bool] False if a setting was changed by somebody else.
+    """
+
+    blocks = {}
+    day = planCommands(cam, sections['day'], blocks=blocks)
+    night = planCommands(cam, sections['night'], blocks=blocks)
+
+    for name in night.differences():
+
+        present = night.present[name]
+        if (not sameValue(present, day_values.get(name))) and (not sameValue(present, day.wanted.get(name))):
+            return False
+
+    return True
+
+
 def applyMode(cam, commands, state):
     """ Write a section of the camera settings file to the camera, and read the settings back.
 
@@ -604,7 +686,7 @@ def applyMode(cam, commands, state):
         cam: [BoundedCamera] The logged in camera.
         commands: [list] The commands of the section.
         state: [dict] What was done for this change of the mode, kept between the tries: 'reboots', 'reboot_due' and
-            'sent'. Start with an empty dict.
+            'sent'. Start with an empty dict. The settings read back are in 'values'.
 
     Return:
         (result, reason, written): [tuple]
@@ -637,6 +719,8 @@ def applyMode(cam, commands, state):
     # The camera has the settings, only set its clock
     else:
         cc.runCommands(cam, [command for command in commands if command[0] == 'CameraTime'])
+
+    state['values'] = plan.present
 
     if plan.reboot and state.get('reboot_due') and (state.get('reboots', 0) < MAX_REBOOTS):
 

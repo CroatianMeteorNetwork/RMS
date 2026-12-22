@@ -7,7 +7,8 @@ import ephem
 import Utils.CameraControl as cc
 from RMS.Logger import getLogger
 from RMS.Misc import RmsDateTime
-from RMS.CameraModeSupport import applyMode, loadModeSections, SettingsFileError, CONFIRMED, NOT_CONFIRMED, REBOOTING
+from RMS.CameraModeSupport import applyMode, isInDayMode, loadModeSections, readRecord, stationRecordPath, \
+    writeRecord, SettingsFileError, CONFIRMED, NOT_CONFIRMED, REBOOTING
 
 # The Sun altitudes of the mode switch and of the capture start/stop are defined once, in CaptureDuration
 from RMS.CaptureDuration import SWITCH_HORIZON_DEG, CAPTURE_HORIZON_DEG
@@ -172,7 +173,31 @@ def finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime):
         camera_mode_switch_trigger.value = True
 
 
-def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger, state=None, now_func=time.monotonic):
+def cameraLeftInDayMode(config):
+    """ Check if RMS has switched the camera of the station to its day settings and not back to those of the night.
+
+    This happens if the switching ends by day, e.g. if it is turned off in the config, or if a capture is started by hand
+    after a continuous capture. The camera would record the next night with its day settings.
+
+    Arguments:
+        config: [Config] RMS config object.
+
+    Return:
+        [bool]
+    """
+
+    try:
+        camera_ip, _, _ = cc.cameraAccess(config)
+    except cc.CameraDeviceError:
+        return False
+
+    record = readRecord(stationRecordPath(config, 'camera_mode'))
+
+    return (record.get('mode') == 'day') and (record.get('camera') == camera_ip)
+
+
+def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger, state=None, restore=False,
+    now_func=time.monotonic):
     """ Switch the camera to its day or night settings, and check that it has them.
 
     This is called in the capture process, and frames are not read while it runs, so one try takes at most about
@@ -190,6 +215,8 @@ def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger, state=Non
     Keyword arguments:
         state: [dict] State kept between the calls, start with an empty dict. None by default: the call does not know
             of the earlier tries.
+        restore: [bool] The camera is only put back to its night settings if it still has the day settings which RMS has
+            written (see cameraLeftInDayMode). False by default.
         now_func: [function] Returns a time in seconds. Used for testing.
 
     Return:
@@ -216,14 +243,34 @@ def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger, state=Non
 
     try:
         camera_ip, camera_user, camera_pwd = cc.cameraAccess(config)
-        commands = loadModeSections(config.camera_settings_path, names=(mode_name,))[mode_name]
+        sections = loadModeSections(config.camera_settings_path, names=(('day', 'night') if restore else (mode_name,)))
+        record_path = stationRecordPath(config, 'camera_mode')
 
         cam = cc.BoundedCamera(camera_ip, time_limit=SWITCH_TIME_LIMIT, user=camera_user, password=camera_pwd)
         try:
             cam.login()
-            result, reason, written = applyMode(cam, commands, state['camera'])
+
+            if restore and (not isInDayMode(cam, sections, readRecord(record_path).get('values', {}))):
+
+                log.warning("The camera was left in its day mode, but its settings were changed since then: it is not "
+                    "switched to the night mode")
+                writeRecord(record_path, {'mode': None, 'camera': camera_ip})
+                state.clear()
+                finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime)
+                return False
+
+            # Remember the day mode before anything is written, so that the night mode can be restored in any case
+            if daytime:
+                writeRecord(record_path, {'mode': 'day', 'camera': camera_ip})
+
+            result, reason, written = applyMode(cam, sections[mode_name], state['camera'])
+
         finally:
             cam.close()
+
+        # The night counts only when it is confirmed
+        if daytime or (result == CONFIRMED):
+            writeRecord(record_path, {'mode': mode_name, 'camera': camera_ip, 'values': state['camera']['values']})
 
     # Another try would not help
     except cc.CameraDeviceError as e:
