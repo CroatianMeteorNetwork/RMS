@@ -1579,7 +1579,7 @@ def applyPlateparToRaDecCentroids(ff_name, fps, meteor_meas, platepar, add_calst
 
 
 def xyHt2Geo(platepar, x, y, h):
-    """ Given pixel coordinates on the image and a height of the target above sea level,
+    """ Given pixel coordinates on the image and a height of the target above the WGS84 ellipsoid,
         compute geo coordinates of the point. The assumption is that the target is close enough for the
         refraction not to be needed to be applied: the point is placed along the arrival direction of the
         light at the pixel.
@@ -1649,14 +1649,14 @@ def xyHt2Geo(platepar, x, y, h):
 
     # Project every line of sight onto the given height, solved on the WGS84 ellipsoid
     lat_arr, lon_arr = AEGeoidH2LatLonAlt(np.degrees(azim_arr), np.degrees(elev_arr), h, \
-        platepar.lat, platepar.lon, platepar.elev)
+        platepar.lat, platepar.lon, platepar.height_wgs84)
 
     return lat_arr, lon_arr
 
 
 
 def geoHt2RaDec(platepar, jd, lat, lon, h):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute equatorial coordinates of the target.
 
         The direction is built in Earth-fixed geometry rotated by the apparent sidereal time, which is the
@@ -1675,9 +1675,10 @@ def geoHt2RaDec(platepar, jd, lat, lon, h):
 
     """
 
-    # Compute the ECI coordinates of the target and the station
+    # Compute the ECI coordinates of the target and the station, both with heights above the ellipsoid (the
+    #   elevation in the platepar is above sea level)
     vector_target = np.array(geo2Cartesian(lat, lon, h, jd))
-    vector_station = np.array(geo2Cartesian(platepar.lat, platepar.lon, platepar.elev, jd))
+    vector_station = np.array(geo2Cartesian(platepar.lat, platepar.lon, platepar.height_wgs84, jd))
 
     # Compute the pointing vector from the station to the target
     pointing_vector = vector_target - vector_station
@@ -1793,7 +1794,7 @@ def targetRaDecToPlateRaDec(ra_data, dec_data, jd, platepar, refraction_fraction
 
 
 def geoHt2XY(platepar, lat, lon, h):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute pixel coordinates on the image.
 
     Arguments:
@@ -1900,7 +1901,7 @@ def fovEdgePolygon(platepar, jd, side_sample=10, trim_px=2, aberration=None):
 
 
 def geoHt2XYInsideFOV(platepar, lat_arr, lon_arr, h_att, side_sample=10):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute pixel coordinates on the image. The function will return the pixel coordinates only if
         the coordinates are inside the camera field of view.
 

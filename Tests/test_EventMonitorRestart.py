@@ -519,6 +519,53 @@ def testChildProcessesEndedWhenRestartsGivenUp(em):
             os.kill(child_pid, signal.SIGKILL)
 
 
+def testChildProcessesKeptWhenMonitorDiesDuringCheck(em, monkeypatch):
+    """ A monitor which dies while the watchdog reads its processes leaves none behind: those noted at the previous
+        check are kept (they are no longer its children) and ended with the dead monitor.
+    """
+
+    if not os.path.isdir("/proc"):
+        pytest.skip("needs /proc")
+
+    # The checks are made by the test, not by the watchdog thread
+    sup = makeSupervisor(em, max_restarts=0, check_interval=600.0)
+    sup.start()
+    child_pid = 0
+
+    try:
+        assert waitFor(lambda: sup.monitor.is_alive())
+
+        # The monitor starts a child, which is noted at a check
+        monitor = sup.monitor
+        monitor.spawn.set()
+        assert waitFor(lambda: monitor.child_pid.value != 0)
+        child_pid = monitor.child_pid.value
+        sup._checkMonitor()
+        assert child_pid in sup._descendants
+
+        # The monitor dies after the next check found it alive, just before its processes are read
+        descendantProcesses = em.descendantProcesses
+
+        def dieThenRead(pid):
+            killMonitor(sup)
+            return descendantProcesses(pid)
+
+        monkeypatch.setattr(em, "descendantProcesses", dieThenRead)
+        sup._checkMonitor()
+        monkeypatch.setattr(em, "descendantProcesses", descendantProcesses)
+        assert child_pid in sup._descendants
+
+        # The check after it finds the monitor dead and ends the child
+        sup._checkMonitor()
+        assert sup.gave_up
+        assert waitFor(lambda: processGone(child_pid))
+
+    finally:
+        stopSupervisor(sup)
+        if child_pid and not processGone(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+
+
 def testDirectoriesMadeAbsoluteAtStart(em, tmp_path, monkeypatch):
     """ The data directory of the monitor is resolved when the supervisor is made, so a restart while the working
         directory is changed opens the same database.

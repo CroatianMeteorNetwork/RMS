@@ -3324,7 +3324,15 @@ class SupervisedEventMonitor(object):
         alive = monitor.is_alive()
         heartbeat_age = self.heartbeatAge()
         if alive and (heartbeat_age < self.stale_after):
-            self._descendants = descendantProcesses(monitor.pid)
+            descendants = descendantProcesses(monitor.pid)
+
+            # A monitor which died while its processes were read no longer has them as children, so some or all of
+            #   them can be missing. Those noted at the last check are kept, so they are ended at the next one
+            if not monitor.is_alive():
+                self._descendants.update(descendants)
+                return
+
+            self._descendants = descendants
             return
 
         if alive:

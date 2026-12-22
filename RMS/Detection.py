@@ -1215,7 +1215,7 @@ def mergeLines(line_list, min_distance, img_w, img_h, last_count=0):
 
 
             # Check if the points are close enough
-            if compareLines(rho1, theta1, rho2, theta2, img_w, img_h) < min_distance:
+            if compareLines(rho1, theta1, rho2, theta2, img_h, img_w) < min_distance:
 
                 # Remove old lines
                 paired_indices.append(i)
@@ -2372,6 +2372,10 @@ def checkAngularVelocity(centroids, config):
     frame1, _, x1, y1 = first_centroid[:4]
     frame2, _, x2, y2 = last_centroid[:4]
 
+    # The length is divided by the number of frames of the track and not by the number of elapsed frames, which is
+    #   one less. The velocity is therefore too low, by 25% for a track of 4 frames and by 10% for one of 10.
+    #   This is kept on purpose: it raises the lower limit for short tracks, which rejects edges of moving clouds.
+    #   With the elapsed frames, such false detections were added on real nights (see issue #1310)
     ang_vel = np.sqrt((x2 - x1)**2 + (y2 - y1)**2)/float(frame2 - frame1 + 1)
 
     # Convert to px/sec
@@ -3225,6 +3229,10 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
         if img_handle.ff is None:
             logDebug("FF file could not be loaded, skipping it...")
             return []
+
+        # Save the maxpixel image as recorded, before the dark, the flat and the mask are applied to it,
+        #   for the saturated pixel count of the centroids (the mask is applied to the maxpixel in place)
+        ff_maxpixel_raw = np.copy(img_handle.ff.maxpixel)
 
         # Apply mask and flat to FF
         img_handle = preprocessFF(img_handle, mask, flat_struct, dark)
@@ -4172,8 +4180,9 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                         # If the FF file is used, set the sequence number to the current frame number
                         seq_num = i
 
-                        # Extract the raw frame if FF file is used, used for saturation check
-                        fr_img_raw = img_thres
+                        # Check the saturation on the maxpixel image as recorded, the thresholded image
+                        #   only holds 0 and 1
+                        fr_img_raw = ff_maxpixel_raw
                         stripe_y = half_frame_pixels_stripe[:, 1]
                         stripe_x = half_frame_pixels_stripe[:, 0]
                         intensity_values = max_avg_corrected[stripe_y, stripe_x]

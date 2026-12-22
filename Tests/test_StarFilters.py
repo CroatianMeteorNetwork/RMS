@@ -4,6 +4,8 @@
 
 from __future__ import print_function, division, absolute_import
 
+import tracemalloc
+
 import numpy as np
 import pytest
 
@@ -220,3 +222,86 @@ def testStarsBeyondTheFieldAreNotBlendNeighbours(monkeypatch):
     # No star is blended, the far star was dropped before the projection
     assert removed == 0
     assert len(filtered) == len(paired_stars)
+
+
+def _filterOnPixels(monkeypatch, star_xy, fwhm, catalog_xy):
+    """ Run the blend filter on given image positions: the sky coordinates are the pixels, so that the
+        projection and the cone of the field do not matter.
+
+    Arguments:
+        monkeypatch: [pytest fixture]
+        star_xy: [ndarray] Image coordinates of the paired stars, one (x, y) row per star (px).
+        fwhm: [ndarray] FWHM of the paired stars (px).
+        catalog_xy: [ndarray] Image coordinates of the catalog stars, one (x, y) row per star (px).
+
+    Return:
+        kept: [list] Indices of the paired stars which are not blended.
+    """
+
+    monkeypatch.setattr(StarFilters, 'raDecToXYPP', lambda ra, dec, jd, pp: (np.array(ra), np.array(dec)))
+    monkeypatch.setattr(StarFilters, 'catalogInFOVMask', lambda ra, *args: np.ones(len(ra), dtype=bool))
+
+    # The index of the star is kept in its intensity
+    paired_stars = PairedStars()
+    for i, (x, y) in enumerate(star_xy):
+        paired_stars.addPair(x, y, fwhm[i], i, CatalogStar(x, y, 3.0), snr=10.0, saturated=False)
+
+    catalog = np.column_stack([catalog_xy, np.full(len(catalog_xy), 3.0)])
+    filtered, _ = StarFilters.filterBlendedStars(paired_stars, catalog, None, 2460000.5, 5.0)
+
+    return [star[3] for star in filtered.paired_stars]
+
+
+def testBlendsAreTheOnesOfAllDistances(monkeypatch):
+    """ The blended stars have to be the ones found by comparing every star with every catalog star. """
+
+    # A crowded field with the stars themselves in the catalog and a different FWHM for every star
+    rng = np.random.RandomState(1)
+    star_xy = rng.uniform(0, 1000, (300, 2))
+    fwhm = rng.uniform(1.0, 6.0, 300)
+    catalog_xy = np.vstack([star_xy, rng.uniform(0, 1000, (5000, 2))])
+
+    dist = np.sqrt(np.sum((star_xy[:, np.newaxis] - catalog_xy[np.newaxis])**2, axis=2))
+    blended = np.any((dist > 0.1) & (dist < 2.0*fwhm[:, np.newaxis]), axis=1)
+
+    # The field has both kinds of stars
+    assert 50 < np.sum(blended) < 250
+    assert _filterOnPixels(monkeypatch, star_xy, fwhm, catalog_xy) == list(np.where(~blended)[0])
+
+
+def testNeighbourBehindDuplicateEntriesIsFound(monkeypatch):
+    """ Several catalog entries at the position of a star must not hide a neighbour further away. """
+
+    star_xy = np.array([[100.0*(i + 1), 500.0] for i in range(6)])
+    duplicates = star_xy[2] + np.array([[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [0.01, 0.01], [0.02, 0.0]])
+    catalog_xy = np.vstack([star_xy, duplicates, star_xy[2] + [4.5, 0.0]])
+
+    assert _filterOnPixels(monkeypatch, star_xy, np.full(6, 3.0), catalog_xy) == [0, 1, 3, 4, 5]
+
+
+def testStarsWithoutAPositionOrFwhmAreKept(monkeypatch):
+    """ A catalog star which cannot be projected and a paired star without a FWHM have no neighbours. """
+
+    star_xy = np.array([[100.0*(i + 1), 500.0] for i in range(6)])
+    fwhm = np.array([3.0, np.nan, 3.0, 0.0, 3.0, 3.0])
+    catalog_xy = np.vstack([star_xy, star_xy + [2.0, 0.0], [[np.nan, np.nan], [np.inf, 500.0]]])
+
+    assert _filterOnPixels(monkeypatch, star_xy, fwhm, catalog_xy) == [1, 3]
+
+
+def testMemoryStaysSmallWithADeepCatalog(monkeypatch):
+    """ The memory must not grow with the number of stars times the number of catalog stars. """
+
+    # All distances would take 1.6 GB for one table
+    rng = np.random.RandomState(2)
+    star_xy = rng.uniform(0, 1900, (1000, 2))
+    catalog_xy = np.vstack([star_xy, rng.uniform(-20000, 20000, (200000, 2))])
+
+    tracemalloc.start()
+    try:
+        _filterOnPixels(monkeypatch, star_xy, np.full(1000, 3.0), catalog_xy)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 150e6

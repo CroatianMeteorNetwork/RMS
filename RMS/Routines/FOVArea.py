@@ -30,7 +30,7 @@ def xyHt2Geo(platepar, x, y, area_ht, indicate_limit=False, elev_limit=5):
     
     Return:
         (r, lat, lon, ht): [tuple of floats] range in meters, latitude and longitude in degrees, \
-            WGS84 height in meters
+            height above sea level in meters
 
     """
 
@@ -51,7 +51,8 @@ def xyHt2Geo(platepar, x, y, area_ht, indicate_limit=False, elev_limit=5):
         elev = elev_limit
         limit_hit = True
 
-    # Compute the geo location of the point along the line of sight
+    # Compute the geo location of the point along the line of sight. The height of the area and of the station
+    #   are both above sea level, so the height of the geoid cancels out
     p_r, p_lat, p_lon, p_ht = AEH2LatLonAlt(azim, elev, area_ht, platepar.lat, platepar.lon, \
         platepar.elev)
 
@@ -72,7 +73,7 @@ def fovArea(platepar, mask=None, area_ht=100000, side_points=10, elev_limit=5):
 
     Keyword arguments:
         mask: [Mask object] Mask object, None by default.
-        area_ht: [float] Height in meters of the computed area.
+        area_ht: [float] Height above sea level of the computed area (meters).
         side_points: [int] How many points to use to evaluate the FOV on each side of the image. Normalized
             to the longest side.
         elev_limit: [float] Limit of elevation above horizon (deg). 5 degrees by default.
