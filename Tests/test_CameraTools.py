@@ -1,5 +1,5 @@
-""" Tests of the command line tools which set up the camera (Utils.SetCameraAddress), with a stand-in for the
-    camera.
+""" Tests of the command line tools which set up the camera (Utils.SetCameraAddress and the firmware upgrade of
+    Utils.CameraControl), with a stand-in for the camera.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -9,8 +9,11 @@ import runpy
 import socket
 import struct
 import sys
+import threading
 
 import pytest
+
+import Utils.CameraControl as cc
 
 
 class RefusingCamera(object):
@@ -87,3 +90,69 @@ def testSetCameraAddressLogin(monkeypatch, capsys, options, user, password_hash)
     output = capsys.readouterr()
     assert 'login failed' in output.out
     assert 'secret' not in output.out + output.err
+
+
+class UpgradedCamera(object):
+    """ Logged in camera which answers a firmware upgrade with the given result. """
+
+    def __init__(self, result):
+        """ Start the keep-alive timer, as the login does.
+
+        Arguments:
+            result: [dict or None] Answer to the upgrade.
+        """
+
+        self.result = result
+        self.alive_during_upgrade = None
+
+        self.alive = threading.Timer(60, lambda: None)
+        self.alive.daemon = True
+        self.alive.start()
+
+    def get_upgrade_info(self):
+        """ Get the version of the camera.
+
+        Return:
+            [dict] Hardware and software version.
+        """
+
+        return {'Hardware': 'HW', 'SoftWareVersion': 'V1'}
+
+    def upgrade(self, filename, packetsize=0x8000, vprint=None):
+        """ Take the firmware, and note if the keep-alive timer still runs.
+
+        Arguments:
+            filename: [str] Path to the firmware.
+
+        Keyword arguments:
+            packetsize: [int] Size of a packet (bytes).
+            vprint: [function] Receives the progress messages.
+
+        Return:
+            [dict or None] Answer to the upgrade.
+        """
+
+        # A cancelled timer ends at once
+        self.alive.join(timeout=5)
+        self.alive_during_upgrade = self.alive.is_alive()
+
+        return self.result
+
+
+@pytest.mark.parametrize('result, expected', [({'Ret': 515}, True), ({'Ret': 514}, False), (None, False)])
+def testFirmwareUpgradeResult(tmp_path, result, expected):
+    """ Only an upgrade which the camera confirmed is a success (a broken transfer gives None), and no keep-alive
+        message can get into the firmware data.
+    """
+
+    firmware = tmp_path/'firmware.bin'
+    firmware.write_bytes(b'\xff'*16)
+
+    cam = UpgradedCamera(result)
+
+    try:
+        assert cc.upgradeFirmware(cam, str(firmware), skip_confirm=True) is expected
+        assert cam.alive_during_upgrade is False
+
+    finally:
+        cam.alive.cancel()
