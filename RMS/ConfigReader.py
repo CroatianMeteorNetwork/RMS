@@ -368,7 +368,8 @@ class Config:
         # Enable/disable showing maxpixel on the screen (off by default)
         self.live_maxpixel_enable = False
 
-        # Enable/disable saving a live.jpg file in the data directory with the latest image
+        # Enable/disable saving a live.jpg file in the data directory with the latest image (the maxpixel at
+        #   night, the latest saved frame by day in the continuous capture)
         self.live_jpg = False
 
         # location of ffmpeg if available - default is to assume it is in the path
