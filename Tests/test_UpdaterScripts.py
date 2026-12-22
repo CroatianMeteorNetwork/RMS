@@ -4,6 +4,7 @@ from __future__ import print_function, division, absolute_import
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -119,7 +120,8 @@ def _runPackageInstall(tmp_path, typed, terminal=True, authorized=False):
     # Cut out the functions, as the script does the whole update when it is run
     with open(os.path.join(RMS_ROOT, 'Scripts/RMS_Update.sh')) as f:
         src = f.read()
-    functions = re.findall(r'^(?:get_sudo|install_missing_dependencies)\(\) \{\n.*?^\}\n', src, re.MULTILINE | re.DOTALL)
+    functions = re.findall(r'^(?:get_sudo|install_missing_dependencies)\(\) \{\n.*?^\}\n', src,
+        re.MULTILINE | re.DOTALL)
 
     for name, content in [('sudo', SUDO_STUB), ('dpkg', '#!/bin/sh\nexit 1\n')]:
         stub = tmp_path/name
@@ -178,3 +180,60 @@ def testPackageInstallWithSudo(tmp_path, typed, authorized, terminal):
 
     assert output.strip().endswith('finished')
     assert commands.splitlines() == ['-n apt-get update', '-n apt-get install -y some-package']
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='The multi-camera scripts are for Linux')
+@pytest.mark.parametrize('display, tmux_installed, args, launched', [
+    ('', True, [], ['tmux']),
+    ('', True, ['--term', 'gnome-terminal'], ['tmux']),
+    (':0', True, [], ['lxterminal']),
+    ('', False, [], []),
+    ])
+def testGRMSUpdaterStartsStationsWithoutDisplay(tmp_path, display, tmux_installed, args, launched):
+    """ Without a display (cron on a Wayland desktop) the stations, which were stopped for the update, must be started
+        again in tmux. With a display the terminal does not change. tmux must not inherit the lock of the updater.
+    """
+
+    # Everything which the updater runs is replaced, so it cannot touch the stations of this computer. The stubs of
+    #   the terminals write their name, and if they have the lock file open
+    launch = '#!/bin/bash\n[ "$1" = has-session ] && exit 1\necho "$(basename "$0")" >> "$HOME/launched"\n' \
+        '[ -e /proc/$$/fd/200 ] && echo locked >> "$HOME/launched"\nexit 0\n'
+    stubs = {name: '#!/bin/sh\nexit 0\n' for name in ['logger', 'who', 'sleep', 'git', 'pkill', 'ps', 'sudo',
+        'shutdown']}
+    stubs['pgrep'] = '#!/bin/sh\n[ -e "$HOME/launched" ]\n'
+    stubs['lxterminal'] = stubs['gnome-terminal'] = launch
+    if tmux_installed:
+        stubs['tmux'] = launch
+
+    bin_dir = tmp_path/'bin'
+    bin_dir.mkdir()
+    for name, content in stubs.items():
+        (bin_dir/name).write_text(content)
+        os.chmod(str(bin_dir/name), 0o755)
+
+    # The other tools of the system, without a tmux which is installed here
+    for name in ['bash', 'sh', 'awk', 'basename', 'cat', 'cut', 'date', 'dirname', 'flock', 'grep', 'id', 'ls', 'mkdir',
+            'readlink', 'sed', 'setsid', 'sort', 'tail', 'tee', 'timeout', 'touch', 'tr', 'uname']:
+        path = shutil.which(name)
+        if path is not None:
+            os.symlink(path, str(bin_dir/name))
+
+    # One configured station, and an update which works
+    (tmp_path/'source'/'Stations'/'XX0001').mkdir(parents=True)
+    scripts_dir = tmp_path/'source'/'RMS'/'Scripts'
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir/'RMS_Update.sh').write_text('#!/bin/sh\nexit 0\n')
+    os.chmod(str(scripts_dir/'RMS_Update.sh'), 0o755)
+
+    env = {'HOME': str(tmp_path), 'USER': 'rms', 'PATH': str(bin_dir), 'DISPLAY': display,
+        'RMS_GRMS_UPDATER_LOCKFILE': str(tmp_path/'grms_updater.lock')}
+
+    script = os.path.join(RMS_ROOT, 'Scripts/MultiCamLinux/GRMSUpdater.sh')
+    res = subprocess.run([shutil.which('bash'), script, '--force'] + args, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, env=env, timeout=60)
+    output = res.stdout.decode('utf-8', errors='replace')
+
+    assert res.returncode == 0, output
+
+    launched_file = tmp_path/'launched'
+    assert (launched_file.read_text().split() if launched_file.exists() else []) == launched, output

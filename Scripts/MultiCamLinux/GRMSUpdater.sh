@@ -322,8 +322,9 @@ launch_term() {                            # $1 = title, $2… = cmd+args
                  -- bash -lc "export GRMS_AUTO=1; exec $payload")
             ;;
         tmux)
+            # Close the lock file for tmux: its server stays on, and would lock out all the next updates
             tmux has-session -t "$title" 2>/dev/null || \
-                tmux new -d -s "$title" "export GRMS_AUTO=1; exec $*"
+                tmux new -d -s "$title" "export GRMS_AUTO=1; exec $*" 200>&-
             return $?
             ;;
         *)
@@ -404,7 +405,8 @@ stations are restarted.
 Options:
   --term <terminal>   Terminal to launch stations in (default: lxterminal).
                       One of: lxterminal, kitty, foot, footclient,
-                      gnome-terminal, tmux.
+                      gnome-terminal, tmux. Without a display tmux is used,
+                      if it is installed.
   --profile <name>    gnome-terminal profile to launch with. Ignored by
                       other terminals; gnome-terminal falls back to its
                       default profile if <name> does not exist.
@@ -567,6 +569,13 @@ if [[ -n "$DISPLAY" ]]; then
     fi
 else
     log_message "No DISPLAY available - GUI terminals will fail, consider using --term tmux"
+
+    # The stations are stopped for the update, and without a display (e.g. a Wayland desktop, when started
+    # from cron) no terminal window can be opened to start them again. Start them in tmux rather than not at all
+    if [[ "$PREFERRED_TERM" != "tmux" ]] && command -v tmux >/dev/null 2>&1; then
+        log_message "Using tmux instead of '$PREFERRED_TERM', show a station with: tmux attach -t <station>"
+        PREFERRED_TERM="tmux"
+    fi
 fi
 
 # Find running stations by looking for StartCapture.sh processes
