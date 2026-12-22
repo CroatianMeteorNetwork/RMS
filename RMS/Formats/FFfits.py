@@ -436,7 +436,10 @@ def read(directory, filename, array=False, full_filename=False, memmap=True, pla
     # plane from the disk, wanted or not. With the readahead off, every header block and plane
     # astropy reads would be a disk request of its own, and an HDD is bound by seeks, not bytes,
     # so the file is prefetched in one go from its start to the end of the last wanted plane
-    # (see _fitsSource). A plain read also handles the BZERO scaling of 16-bit planes
+    # (see _fitsSource). Measured on an HDD with 6 processes reading at once, maxpixel + avepixel
+    # without the residuals: 24 FF/s in 3.3 disk requests per FF, against 17 FF/s in 8.2 requests
+    # without the prefetch and 8.5 FF/s for a memory-mapped read with the readahead on. A plain
+    # read also handles the BZERO scaling of 16-bit planes
     random_access = (not load_all) and hasattr(os, 'posix_fadvise')
     if random_access:
         memmap = False
