@@ -336,6 +336,9 @@ def testSkyFit2SaveECSVMetadataAndErrors(skyfit2, tmp_path):
     pt.meas_ground_points = False
     pt.exposure_ratio = 1.0
     pt.perFrameTimes = lambda: False
+
+    # The photometry of the shown frame is measured before saving, here the picks have it already
+    pt.computeIntensitySum = lambda: None
     pt.pick_list = {
         0: {'x_centroid': 160.0, 'y_centroid': 120.0, 'mode': 1, 'intensity_sum': 4000,
             'background_intensity': 25, 'saturated': False, 'snr': 6.0},
