@@ -692,3 +692,115 @@ def test_plates_without_refraction():
         assert np.nanmax(np.hypot(x_back - x_data, y_back - y_data)) < 1e-3
 
     assert plateRefractionScale(platepar) == 0.0
+
+
+def test_altaz_radec_zenith_poles_and_beyond_zenith():
+    """ cyaltAz2RADec and cyraDec2AltAz retain the right quadrant for elevations beyond zenith (elev > pi/2)
+        and declinations beyond the poles (|dec| > pi/2), and round-trip exact zenith (+90 deg) and the
+        celestial poles without NaN or nadir wrap. """
+
+    from RMS.Astrometry.Conversions import JD2LST
+    from RMS.Astrometry.CyFunctions import cyaltAz2RADec, cyaltAz2RADec_vect, cyraDec2AltAz, \
+        cyraDec2AltAz_vect
+
+    jd = 2459000.5
+    lon = math.radians(-80.0)
+
+    for lat_deg in (45.0, -35.0, 0.0):
+        lat = math.radians(lat_deg)
+        lst = math.radians(JD2LST(jd, math.degrees(lon))[0])
+
+        # 1. Exact zenith round trip: elev = +pi/2 must map to (lst, lat) and back to +pi/2 (not -pi/2)
+        ra_z, dec_z = cyaltAz2RADec(0.0, math.pi/2.0, jd, lat, lon)
+        assert math.isfinite(ra_z) and math.isfinite(dec_z)
+        assert abs(dec_z - lat) < 1e-12
+        assert abs(((ra_z - lst + math.pi)%(2*math.pi)) - math.pi) < 1e-12
+
+        az_z, el_z = cyraDec2AltAz(ra_z, dec_z, jd, lat, lon)
+        assert math.isfinite(az_z) and math.isfinite(el_z)
+        assert abs(el_z - math.pi/2.0) < 1e-7
+        assert 0.0 <= az_z < 2*math.pi
+
+        # 2. Elevations beyond zenith: (azim, elev > pi/2) represents the same point as
+        #    ((azim + pi) % 2pi, pi - elev)
+        for az_deg, el_deg in ((30.0, 100.0), (140.0, 125.0), (260.0, 95.0), (350.0, 160.0)):
+            az = math.radians(az_deg)
+            el = math.radians(el_deg)
+            ra_over, dec_over = cyaltAz2RADec(az, el, jd, lat, lon)
+            ra_norm, dec_norm = cyaltAz2RADec((az + math.pi)%(2*math.pi), math.pi - el, jd, lat, lon)
+            assert abs(((ra_over - ra_norm + math.pi)%(2*math.pi)) - math.pi) < 1e-12
+            assert abs(dec_over - dec_norm) < 1e-12
+
+        # 3. Celestial poles (dec = +/- pi/2) and |dec| > pi/2 in cyraDec2AltAz
+        for dec_deg, expected_az_deg, expected_el_deg in (
+            (90.0, 0.0, lat_deg),
+            (-90.0, 180.0, -lat_deg),
+        ):
+            az_p, el_p = cyraDec2AltAz(1.23, math.radians(dec_deg), jd, lat, lon)
+            assert math.isfinite(az_p) and math.isfinite(el_p)
+            assert abs(math.degrees(el_p) - expected_el_deg) < 1e-10
+            if abs(lat_deg) < 89.0:
+                az_diff = ((math.degrees(az_p) - expected_az_deg + 180.0)%360.0) - 180.0
+                assert abs(az_diff) < 1e-10
+
+        ra_test = math.radians(110.0)
+        dec_over = math.radians(105.0)
+        az_o, el_o = cyraDec2AltAz(ra_test, dec_over, jd, lat, lon)
+        az_n, el_n = cyraDec2AltAz((ra_test + math.pi)%(2*math.pi), math.pi - dec_over, jd, lat, lon)
+        assert abs(((az_o - az_n + math.pi)%(2*math.pi)) - math.pi) < 1e-12
+        assert abs(el_o - el_n) < 1e-12
+
+    # 4. Vectorized paths agree with scalar paths across normal, zenith, and beyond-zenith points
+    az_arr = np.radians([30.0, 0.0, 210.0, 120.0])
+    el_arr = np.radians([100.0, 90.0, 80.0, 35.0])
+    jd_arr = np.full_like(az_arr, jd)
+    lat_arr = np.full_like(az_arr, math.radians(45.0))
+    lon_arr = np.full_like(az_arr, lon)
+
+    ra_v, dec_v = cyaltAz2RADec_vect(az_arr, el_arr, jd_arr, lat_arr, lon_arr)
+    assert abs(((ra_v[0] - ra_v[2] + math.pi)%(2*math.pi)) - math.pi) < 1e-12
+    assert abs(dec_v[0] - dec_v[2]) < 1e-12
+
+    az_back, el_back = cyraDec2AltAz_vect(ra_v, dec_v, jd_arr, lat_arr, lon_arr)
+    assert abs(el_back[1] - math.pi/2.0) < 1e-7
+    assert abs(el_back[3] - el_arr[3]) < 1e-12
+    assert abs(((az_back[3] - az_arr[3] + math.pi)%(2*math.pi)) - math.pi) < 1e-12
+
+
+def test_altaz_radec_precise_near_the_zenith_and_the_poles():
+    """ cyraDec2AltAz and cyaltAz2RADec keep the full precision of the direction near the zenith and near the
+        celestial poles: a direction taken to alt/az and back moves by no more than the rounding (1e-14 rad)
+        at any distance from them, where the arcsine of the sine of the elevation or declination alone loses
+        1e-16/cos rad (1e-10 rad at 1e-6 rad from them). """
+
+    from RMS.Astrometry.CyFunctions import cyaltAz2RADec, cyraDec2AltAz
+
+    jd = 2459000.5
+    lon = math.radians(-80.0)
+
+    def _unitVector(lon_angle, lat_angle):
+        return np.array([math.cos(lat_angle)*math.cos(lon_angle), math.cos(lat_angle)*math.sin(lon_angle),
+            math.sin(lat_angle)])
+
+    def _separation(a, b):
+        return math.atan2(np.linalg.norm(np.cross(a, b)), np.dot(a, b))
+
+    rng = np.random.default_rng(11)
+    for lat_deg in (45.0, -35.0, 0.0):
+        lat = math.radians(lat_deg)
+
+        for dist in (1e-9, 1e-7, 1e-6, 1e-5, 1e-3):
+            for az in rng.uniform(0, 2*math.pi, 5):
+
+                # Directions near the zenith, to RA/Dec and back to alt/az
+                elev = math.pi/2 - dist
+                ra, dec = cyaltAz2RADec(az, elev, jd, lat, lon)
+                az_back, elev_back = cyraDec2AltAz(ra, dec, jd, lat, lon)
+                assert _separation(_unitVector(az, elev), _unitVector(az_back, elev_back)) < 1e-14
+
+                # Directions near the celestial poles, to alt/az and back to RA/Dec
+                for pole in (1.0, -1.0):
+                    dec = pole*(math.pi/2 - dist)
+                    az_p, elev_p = cyraDec2AltAz(az, dec, jd, lat, lon)
+                    ra_back, dec_back = cyaltAz2RADec(az_p, elev_p, jd, lat, lon)
+                    assert _separation(_unitVector(az, dec), _unitVector(ra_back, dec_back)) < 1e-14

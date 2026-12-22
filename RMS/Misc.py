@@ -39,7 +39,7 @@ from matplotlib import scale as mscale
 from matplotlib import transforms as mtransforms
 from matplotlib.ticker import FixedLocator
 
-from RMS.Logger import getLogger
+from RMS.Logger import getLogger, flushChildLogging
 
 # Map FileNotFoundError to IOError in Python 2 as it does not exist
 if sys.version_info[0] < 3:
@@ -47,6 +47,12 @@ if sys.version_info[0] < 3:
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
+
+# Number of raw frames buffered before BufferedCapture hands a block to RawFrameSaver
+RAW_FRAME_BLOCK = 10
+
+# Hourly subdirectory layout used for saved frames, video segments, and frame-time files
+FRAME_DIR_FORMAT = "%Y/%Y%m%d-%j/%Y%m%d-%j_%H"
 
 
 def frameBufferShape(config):
@@ -162,6 +168,9 @@ class BoundedLock(object):
     touches it. Acquisition times out (5 s first time, 0.5 s once broken), warns once, and
     proceeds without the lock - stale/racy data beats a permanent wedge for the counters and
     timestamps this protects. Usable as a context manager, releasing only if acquired.
+
+    Whether the lock was acquired is kept per thread, so two threads of a process sharing one
+    instance never release each other's acquisition. Not reentrant.
     """
 
     def __init__(self, name='lock', timeout=5.0):
@@ -169,24 +178,34 @@ class BoundedLock(object):
         self._name = name
         self._timeout = timeout
         self._broken = False        # per-process memo of an orphaned lock
-        self._acquired_here = False
+
+        # Idents of the threads which hold the lock. A plain dict, not a threading.local, so the
+        #   instance can still be pickled into a child process under the spawn and forkserver start methods
+        self._holders = {}
 
     def __enter__(self):
         timeout = 0.5 if self._broken else self._timeout
-        self._acquired_here = self._lock.acquire(timeout=timeout)
-        if not self._acquired_here and not self._broken:
+        acquired = self._lock.acquire(timeout=timeout)
+
+        # Warn once that the lock is likely orphaned, and go on without it
+        if not acquired and not self._broken:
             self._broken = True
-            print('BoundedLock({:s}): not acquired after {:.1f} s - a process likely died '
-                  'holding it. Proceeding without the lock.'.format(self._name, timeout),
-                  file=sys.__stderr__)
-        if self._acquired_here:
+            log.warning('BoundedLock({:s}): not acquired after {:.1f} s - a process likely died '
+                        'holding it. Proceeding without the lock.'.format(self._name, timeout))
+
+        # Remember which thread holds the lock, so only that thread releases it
+        if acquired:
             self._broken = False
+            self._holders[threading.get_ident()] = True
+
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self._acquired_here:
+
+        # Release only an acquisition made by this thread
+        if self._holders.pop(threading.get_ident(), False):
             self._lock.release()
-            self._acquired_here = False
+
         return False
 
 
@@ -249,14 +268,15 @@ def setParentDeathSignal(sig=9):
     NOTE: per prctl(2), PR_SET_PDEATHSIG fires when the parent *thread* that created this
     process terminates - not when the whole parent process exits. Only call this from
     children spawned by the parent's main thread (RawFrameSaver is spawned from
-    BufferedCapture.run()); a child spawned from a short-lived helper thread would be
-    killed as soon as that thread exits.
+    BufferedCapture.run(); BufferedCapture, Compressor, UploadManager and EventMonitor from
+    the main thread of StartCapture); a child spawned from a short-lived helper thread would
+    be killed as soon as that thread exits.
 
     NOTE: under the multiprocessing 'forkserver' start method (Python 3.14's new default
     on Linux) the OS parent is the fork-server, not the logical parent, so this fires on
     the wrong death. Callers that must survive forkserver should ALSO use an explicit
-    parent-PID liveness check (see RawFrameSaver). This remains a fast, exact fast-path
-    under 'fork' (3.6-3.13 default) and 'spawn'.
+    parent-PID liveness check (see RawFrameSaver and startParentWatch). This remains a
+    fast, exact fast-path under 'fork' (3.6-3.13 default) and 'spawn'.
 
     Prevents a worker forked by another worker from being orphaned and living forever when
     its parent is force-killed. Without this, a BufferedCapture that the watchdog SIGKILLs
@@ -273,6 +293,9 @@ def setParentDeathSignal(sig=9):
     Arguments:
         sig: [int] Signal to receive on parent death. Default 9 (SIGKILL; numeric because
             signal.SIGKILL does not exist on Windows).
+
+    Return:
+        [bool] True if the death signal was armed, False if it is not available here.
     """
     try:
         import ctypes
@@ -285,17 +308,140 @@ def setParentDeathSignal(sig=9):
         if libc.prctl(1, int(sig), 0, 0, 0) != 0:  # 1 == PR_SET_PDEATHSIG
             log.debug("setParentDeathSignal: prctl failed (errno %d), orphan protection "
                       "unavailable", ctypes.get_errno())
-            return
+            return False
 
         # If the parent already exited before we armed the signal we were reparented to
-        # init (ppid == 1): exit now rather than linger as an orphan.
+        # init (ppid == 1): exit now rather than linger as an orphan. The death signal never
+        # comes for a parent which is already gone. Push the log record out first, so the
+        # exit is visible in the log
         if os.getppid() == 1:
+            log.warning("setParentDeathSignal: the parent process is already gone, exiting")
+            flushChildLogging(timeout=1.0)
             os._exit(0)
+
+        return True
 
     except Exception as e:
         # Non-Linux or no usable prctl: protection is simply unavailable. Log at debug
         # so a station silently losing this guard is at least visible.
         log.debug("setParentDeathSignal: unavailable (%s)", e)
+
+        return False
+
+
+def _processExists(pid):
+    """ Tell whether a process with the given PID exists.
+
+    POSIX only: on Windows signal 0 is CTRL_C_EVENT, so os.kill(pid, 0) is not a probe there.
+
+    Arguments:
+        pid: [int] Process ID.
+
+    Return:
+        [bool] False only if no process has this PID.
+    """
+
+    # Only ESRCH means that the process is gone, EPERM comes from a live process of another user
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+    return True
+
+
+def exitIfParentGone(parent_pid, name):
+    """ Exit this child process at once if its logical parent process is gone.
+
+    The death signal (setParentDeathSignal) only comes for a parent which dies after it was armed, and its
+    getppid() == 1 check misses a parent which died before that when the orphan goes to a subreaper, or
+    when the OS parent is the fork server. This check of the PID recorded in the child's __init__ (which
+    runs in the parent) covers that window. Call it at the top of run(), right after
+    setParentDeathSignal() and initChildProcess(). POSIX only, a no-op elsewhere.
+
+    Arguments:
+        parent_pid: [int] PID of the logical parent, or None to skip the check.
+        name: [str] Name of the child process for the log message.
+    """
+
+    # The probe needs POSIX and a recorded parent
+    if (os.name != 'posix') or (parent_pid is None):
+        return
+
+    # Nobody is left to stop this child, so exit now, after pushing the log record out
+    if not _processExists(parent_pid):
+        log.warning("{:s}: parent process {:d} is gone, exiting".format(name, parent_pid))
+        flushChildLogging(timeout=1.0)
+        os._exit(0)
+
+
+def startParentWatch(parent_pid, name, exit_flag, death_signal=False, grace=15.0, interval=1.0):
+    """ Stop this child process when its logical parent is gone and the death signal does not see it.
+
+    The death signal (setParentDeathSignal) comes when the OS parent dies. Under the 'fork' start method
+    that is the logical parent, but under 'forkserver' (the default on Linux from Python 3.14) it is the
+    fork server, which keeps running while any of its children runs. When StartCapture is killed, its
+    capture, compression and upload processes would then keep running next to the ones of the restarted
+    instance. In that case, and where the death signal is not available, a daemon thread probes the parent
+    every interval seconds (this also works while the child's main thread is blocked in I/O or a long
+    wait). Once the parent is gone, the thread sets the child's exit flag, so the child stops through its
+    normal exit path, and exits the child after the grace period if it is still running then.
+
+    Under 'fork' with the death signal armed, no thread is started: the signal is enough, and a thread
+    would make the processes this child forks (the raw frame saver, the extractor) start from a
+    multi-threaded process.
+
+    POSIX only (os.kill(pid, 0) is not a probe on Windows), a no-op elsewhere.
+
+    Arguments:
+        parent_pid: [int] PID of the logical parent recorded in the child's __init__, or None to not watch.
+        name: [str] Name of the child process for the log messages.
+        exit_flag: [AtomicFlag] The child's exit flag, set when the parent is gone.
+
+    Keyword arguments:
+        death_signal: [bool] True if setParentDeathSignal() armed the death signal in this process. False by
+            default.
+        grace: [float] Seconds the child has to leave through its normal exit path before it is exited. 15 by
+            default.
+        interval: [float] Seconds between two probes of the parent. 1 by default.
+
+    Return:
+        [Thread] The watching thread, None if none was started.
+    """
+
+    # The probe needs POSIX and a recorded parent
+    if (os.name != 'posix') or (parent_pid is None):
+        return None
+
+    # The death signal already covers a logical parent which is also the OS parent
+    if death_signal and (os.getppid() == parent_pid):
+        return None
+
+    def _watch():
+        """ Probe the parent until it is gone, then stop this process. """
+
+        # Wait for the parent to disappear
+        while _processExists(parent_pid):
+            time.sleep(interval)
+
+        # Ask the child to stop through its normal exit path
+        log.warning("{:s}: parent process {:d} is gone, stopping".format(name, parent_pid))
+        exit_flag.set()
+
+        # Exit if the normal exit path did not finish in time (e.g. blocked in device I/O)
+        time.sleep(grace)
+        log.warning("{:s}: still running {:.0f} s after its parent was gone, exiting".format(name, grace))
+        flushChildLogging(timeout=1.0)
+        os._exit(0)
+
+    # Watch from a daemon thread, which the process exit leaves behind
+    watcher = threading.Thread(target=_watch, name='rms-parent-watch')
+    watcher.daemon = True
+    watcher.start()
+
+    return watcher
 
 
 def interruptibleWait(seconds):

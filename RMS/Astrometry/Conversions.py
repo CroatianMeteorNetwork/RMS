@@ -34,6 +34,7 @@ Includes:
 from __future__ import print_function, division, absolute_import, unicode_literals
 
 import math
+import re
 from datetime import datetime, timedelta, MINYEAR
 
 import numpy as np
@@ -186,6 +187,74 @@ def datetime2UnixTime(dt):
     return unix_timestamp
 
 
+# The time in the names of the saved frames of the capture (e.g. 20261122_224725_002_n: the date, the time, the
+#   milliseconds, and an optional _d or _n for the day and the night mode)
+RMS_TIME_STAMP_PATTERN = re.compile(r"^(?P<stamp>\d{8}_\d{6}_\d{3})(?:_[dn])?$", re.IGNORECASE)
+
+
+def timeStringToDatetime(value):
+    """ Read a time given as a string or a number: the time stamp in the names of the saved frames
+        (YYYYMMDD_HHMMSS_mmm with an optional _d or _n), ISO 8601 (YYYY-MM-DDTHH:MM:SS[.ffffff], optionally with Z
+        or a UTC offset, a space instead of the T) or Unix seconds (a number or a string of a number).
+
+    Arguments:
+        value: [str, int or float] The time.
+
+    Return:
+        [datetime] The time, naive UTC.
+
+    Raises:
+        ValueError: The time cannot be read.
+    """
+
+    # Unix seconds
+    if isinstance(value, bool):
+        raise ValueError("not a time: {}".format(value))
+
+    if isinstance(value, (int, float)):
+        return UTCFromTimestamp.utcfromtimestamp(float(value))
+
+    if not isinstance(value, str):
+        raise ValueError("not a time: {}".format(value))
+
+    value = value.strip()
+
+    # The time stamp of a saved frame
+    match = RMS_TIME_STAMP_PATTERN.match(value)
+    if match is not None:
+        return datetime.strptime(match.group("stamp"), "%Y%m%d_%H%M%S_%f")
+
+    # Unix seconds in a string
+    try:
+        unix_time = float(value)
+
+    except ValueError:
+        unix_time = None
+
+    if unix_time is not None:
+        return UTCFromTimestamp.utcfromtimestamp(unix_time)
+
+    # ISO 8601, with an optional UTC offset (Z is UTC)
+    iso = value.replace(' ', 'T')
+    if iso.endswith('Z'):
+        iso = iso[:-1] + '+00:00'
+
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(iso, fmt)
+
+        except ValueError:
+            continue
+
+        # A time with a UTC offset as naive UTC
+        if dt.tzinfo is not None:
+            dt = (dt - dt.utcoffset()).replace(tzinfo=None)
+
+        return dt
+
+    raise ValueError("not a time: {}".format(value))
+
+
 def date2UnixTime(year, month, day, hour, minute, second, millisecond=0, UT_corr=0.0):
     """ Convert date and time to Unix time. 
     Arguments:
@@ -248,6 +317,22 @@ def datetime2JD(dt, UT_corr=0.0):
 
     return date2JD(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond/1000.0,
                    UT_corr=UT_corr)
+
+
+def jd2YearsFromJ2000(jd):
+    """ Compute the number of Julian years elapsed since the J2000.0 epoch.
+
+    Used for proper motion correction of star catalogs. Computed directly from the Julian date so the
+    fraction of a day is preserved (a datetime .days difference truncates to whole days).
+
+    Arguments:
+        jd: [float] Julian date.
+
+    Return:
+        years_from_J2000: [float] Julian years (365.25 days) since J2000.0 (JD 2451545.0).
+    """
+
+    return (jd - J2000_JD.days)/365.25
 
 
 def jd2Date(jd, UT_corr=0, dt_obj=False):

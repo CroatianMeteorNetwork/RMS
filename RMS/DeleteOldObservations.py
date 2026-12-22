@@ -4,6 +4,8 @@
 import sys
 import ctypes
 import os
+import errno
+import stat
 import platform
 import shutil
 import datetime
@@ -14,13 +16,21 @@ import subprocess
 
 import ephem
 
+from RMS.Astrometry.Conversions import datetime2UnixTime
 from RMS.CaptureDuration import captureDuration
 from RMS.ConfigReader import loadConfigFromDirectory
+from RMS.FrameRequests import keepFramesFrom
 from RMS.Logger import LoggingManager, getLogger
-from RMS.Misc import RmsDateTime, UTCFromTimestamp
+from RMS.Misc import FRAME_DIR_FORMAT, RmsDateTime, UTCFromTimestamp
+from Utils.GenerateTimelapse import IMAGE_PATTERN
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
+
+
+# The raw frames of the last RAW_FRAME_DAYS_MIN days are never deleted by their age, whatever frame_days_to_keep is,
+#   as the frames of the last night may still wait for the timelapse
+RAW_FRAME_DAYS_MIN = 2
 
 
 # Python 2 doesn't have the timestamp function, so make one
@@ -592,6 +602,240 @@ def getRawItems(dir_path, in_video_dir=False, unique=False):
     return sorted(raw_list)
 
 
+def isLinkOrJunction(path):
+    """ Whether the path is a symbolic link or a Windows junction, which may lead to data elsewhere.
+
+    Arguments:
+        path: [str] Path.
+
+    Return:
+        [bool] True for a link or a junction (or a path which cannot be checked).
+    """
+
+    if os.path.islink(path):
+        return True
+
+    # Junctions (os.path.isjunction from Python 3.12, the reparse point attribute before)
+    isjunction = getattr(os.path, "isjunction", None)
+    if (isjunction is not None) and isjunction(path):
+        return True
+
+    try:
+        attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return True
+
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def getRawFrameDays(frame_dir):
+    """ Returns the day directories of the raw frames (the first two levels of RMS.Misc.FRAME_DIR_FORMAT,
+        frame_dir/YYYY/YYYYMMDD-DDD), oldest first. The processed frame files (timelapses, archives) are not in
+        them.
+
+    Arguments:
+        frame_dir: [str] Path to the frame directory.
+
+    Return:
+        day_list: [list] A list of (date, path) tuples, the date as a naive datetime of the start of the UTC day.
+    """
+
+    # The formats of the year and the day directories, as RMS.RawFrameSave makes them
+    year_format, day_format = FRAME_DIR_FORMAT.split('/')[:2]
+
+    def listDir(dir_path):
+        """ The names in a directory, none if it cannot be listed (e.g. removed meanwhile by the timelapse).
+
+        Arguments:
+            dir_path: [str] Path to the directory.
+
+        Return:
+            [list] The names, empty for an empty directory or one which could not be listed (logged).
+        """
+        try:
+            return os.listdir(dir_path)
+        except OSError as e:
+            log.warning("Could not list {}: {}".format(dir_path, e))
+            return []
+
+    if not os.path.isdir(frame_dir):
+        return []
+
+    day_list = []
+
+    # Only the year and day directories with the names RMS gives them, anything else is left alone
+    for year_name in listDir(frame_dir):
+
+        # A linked year directory (link or junction) may lead to an archive elsewhere, it is never entered
+        year_path = os.path.join(frame_dir, year_name)
+        if (not os.path.isdir(year_path)) or isLinkOrJunction(year_path):
+            continue
+
+        for day_name in listDir(year_path):
+
+            day_path = os.path.join(year_path, day_name)
+            if (not os.path.isdir(day_path)) or isLinkOrJunction(day_path):
+                continue
+
+            # The day directory in the directory of its year, exactly as RMS names them
+            try:
+                date = datetime.datetime.strptime(day_name, day_format)
+            except ValueError:
+                continue
+
+            if (date.strftime(year_format) != year_name) or (date.strftime(day_format) != day_name):
+                continue
+
+            day_list.append((date, day_path))
+
+    return sorted(day_list)
+
+
+def sharesStorage(path_a, path_b):
+    """ Whether two directories are the same, or one is inside the other (after resolving links).
+
+    Arguments:
+        path_a: [str] Path to a directory.
+        path_b: [str] Path to a directory.
+
+    Return:
+        [bool] True if they overlap.
+    """
+
+    real_a = os.path.realpath(path_a)
+    real_b = os.path.realpath(path_b)
+
+    return (real_a == real_b) or real_a.startswith(real_b.rstrip(os.sep) + os.sep) \
+        or real_b.startswith(real_a.rstrip(os.sep) + os.sep)
+
+
+def removeTree(dir_path, station_id=None):
+    """ Deletes the saved frames in a directory and its subdirectories (images named as RMS.RawFrameSave names
+        them, see Utils.GenerateTimelapse.IMAGE_PATTERN), without following links or Windows junctions inside it
+        (also on the Python versions whose shutil.rmtree follows junctions), then the directories left empty.
+        Any other file stays, with its directory. A file which cannot be deleted is logged and skipped.
+
+    Arguments:
+        dir_path: [str] Path to the directory.
+
+    Keyword arguments:
+        station_id: [str] Only the frames of this station are deleted, e.g. in a directory shared with other
+            stations. None by default, the frames of any station.
+
+    Return:
+        (n_files, n_bytes): [tuple] Number of frames deleted and their size in bytes.
+    """
+
+    n_files = 0
+    n_bytes = 0
+
+    # The directory is checked again just before it is entered, in case it was replaced by a link meanwhile
+    if isLinkOrJunction(dir_path):
+        log.error("{} became a link, not entered".format(dir_path))
+        return n_files, n_bytes
+
+    try:
+        entries = list(os.scandir(dir_path))
+    except OSError as e:
+        log.error("Could not list {}: {}".format(dir_path, e))
+        return n_files, n_bytes
+
+    for entry in entries:
+
+        # Directories are emptied first, links and junctions are never entered (nor deleted)
+        if isLinkOrJunction(entry.path):
+            continue
+
+        if entry.is_dir(follow_symlinks=False):
+            files, size = removeTree(entry.path, station_id=station_id)
+            n_files += files
+            n_bytes += size
+            continue
+
+        # Only the saved frames (of the station) are deleted
+        match = IMAGE_PATTERN.match(entry.name)
+        if (match is None) or ((station_id is not None) and (match.group("station") != station_id)):
+            continue
+
+        try:
+            size = entry.stat(follow_symlinks=False).st_size
+            os.remove(entry.path)
+
+        except OSError as e:
+            log.error("Failed to delete {}: {}".format(entry.path, e))
+            continue
+
+        n_files += 1
+        n_bytes += size
+
+    # The directory is removed if nothing is left in it
+    try:
+        os.rmdir(dir_path)
+    except OSError as e:
+        if e.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            log.error("Failed to delete {}: {}".format(dir_path, e))
+
+    return n_files, n_bytes
+
+
+def deleteOldRawFrameDays(frame_dir, days_to_keep, keep_from=None, now=None, station_id=None):
+    """ Deletes the day directories of raw frames older than the given number of days, also the frames which
+        were never made into a timelapse (the timelapse failed or is off, or frame_cleanup is none). A day is
+        deleted only when all of it is older, and never when it holds frames from keep_from on.
+
+    Arguments:
+        frame_dir: [str] Path to the frame directory.
+        days_to_keep: [float] Days before now from which the raw frames are kept.
+
+    Keyword arguments:
+        keep_from: [datetime] Naive UTC time, the frames from it on are kept (frames of requested windows not
+            packed yet, see RMS.FrameRequests.keepFramesFrom). None by default.
+        now: [datetime] Naive UTC time. None by default, the current time.
+        station_id: [str] Only the frames of this station are deleted (named as RMS.RawFrameSave names them), the
+            frames of other stations sharing the directory are kept with their days. None by default, the frames
+            of any station.
+
+    Return:
+        (n_deleted, gb_deleted): [tuple] Number of days whose frames were deleted, and their size in GB.
+    """
+
+    if now is None:
+        now = RmsDateTime.utcnow()
+
+    # Only the days which ended before the cutoff are deleted. Days to keep reaching back before the earliest
+    #   date there is keep everything
+    try:
+        cutoff = now - datetime.timedelta(days=days_to_keep)
+    except OverflowError:
+        return 0, 0.0
+
+    if (keep_from is not None) and (keep_from < cutoff):
+        cutoff = keep_from
+
+    # The station code as it is written into the names of the frames
+    if station_id is not None:
+        station_id = str(station_id).zfill(3)
+
+    n_deleted = 0
+    gb_deleted = 0.0
+
+    for date, day_path in getRawFrameDays(frame_dir):
+
+        # Days are sorted, the first one ending after the cutoff ends the deletion
+        if date + datetime.timedelta(days=1) > cutoff:
+            break
+
+        # The frames which cannot be deleted are logged and skipped, the others are deleted
+        n_files, n_bytes = removeTree(day_path, station_id=station_id)
+
+        # Days with no frames of the station left to delete are not counted
+        if n_files:
+            n_deleted += 1
+        gb_deleted += n_bytes/1024**3
+
+    return n_deleted, gb_deleted
+
+
 def getBz2Files(dir_path, stationID):
     """ Returns a sorted list of bz2 files in the given directory which conform to the RMS compress archdir names. 
 
@@ -778,6 +1022,53 @@ def deleteFiles(dir_path, config, delete_all=False, keep=None):
 
 
 
+def nextNightSpaceNeeded(config, duration):
+    """ The approximate disk space needed for a night of capture: the FF files, the extra space always kept free,
+        and the raw videos and frames if they are saved.
+
+    Arguments:
+        config: [Config] The station configuration.
+        duration: [float] Duration of the capture in seconds.
+
+    Return:
+        [float] The needed space in bytes.
+    """
+
+    # Calculate the approx. size of the FF files of the night
+    next_night_bytes = (duration*config.fps)/256*config.width*config.height*4
+
+    # Always leave at least 2 GB free for archive
+    next_night_bytes += config.extra_space_gb*(1024**3)
+
+
+    # Calculating space for raw frames and videos.
+    # In case of continuous capture, frames and videos will be captured throughout the day (86400 seconds).
+    # Else, they will happen as long as nighttime capture is runnning
+
+    if config.continuous_capture:
+        duration = 86400
+
+    if config.raw_video_save:
+
+        # Taking a ~0.25 Mbps average video bitrate (default 720p capture @ 25 fps)
+        raw_video_bytes = duration*0.25*(1024**2)
+
+        # Roughly scaling for higher resolutions
+        raw_video_bytes *= (config.width*config.height)/(1280*720)
+
+        # Roughly scaling for fps
+        raw_video_bytes *= (config.fps)/(25)
+
+        next_night_bytes += raw_video_bytes
+
+
+    if config.save_frames: # (estimated value of 3GB maximum for 24 hours)
+        next_night_bytes += 3*(1024**3)
+
+    return next_night_bytes
+
+
+
 def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration=None, keep_paths=None):
     """ Deletes old observation directories to free up space for new ones.
 
@@ -874,35 +1165,7 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
 
 
     # Calculate the approx. size for the next night
-    next_night_bytes = (duration*config.fps)/256*config.width*config.height*4
-
-    # Always leave at least 2 GB free for archive
-    next_night_bytes += config.extra_space_gb*(1024**3)
-
-
-    # Calculating space for raw frames and videos.
-    # In case of continuous capture, frames and videos will be captured throughout the day (86400 seconds).
-    # Else, they will happen as long as nighttime capture is runnning
-
-    if config.continuous_capture:
-        duration = 86400
-
-    if config.raw_video_save:
-
-        # Taking a ~0.25 Mbps average video bitrate (default 720p capture @ 25 fps)
-        raw_video_bytes = duration*0.25*(1024**2)
-
-        # Roughly scaling for higher resolutions
-        raw_video_bytes *= (config.width*config.height)/(1280*720)
-
-        # Roughly scaling for fps
-        raw_video_bytes *= (config.fps)/(25)
-
-        next_night_bytes += raw_video_bytes
-
-
-    if config.save_frames: # (estimated value of 3GB maximum for 24 hours)
-        next_night_bytes += 3*(1024**3)
+    next_night_bytes = nextNightSpaceNeeded(config, duration)
 
     ######
 
@@ -1154,6 +1417,38 @@ def deleteOldDirs(data_dir, config, keep=None):
                 break
         final_count = len(framedir_list)
     log.info('Purged old files from {} days in FrameFiles'.format(orig_count - final_count))
+
+
+    # Deleting old raw frames: the day directories older than frame_days_to_keep, but at least the last
+    #   RAW_FRAME_DAYS_MIN days are kept for the timelapse, and the frames of the requested windows not packed yet.
+    #   This also deletes the frames which were never made into a timelapse, so they cannot fill the disk
+    # The day directories of the videos and the FT files have the same names, so the whole days are deleted only
+    #   if the frame directory does not share its storage with them (or is the data directory itself)
+    shared_dirs = [path for path in (os.path.join(data_dir, config.video_dir), os.path.join(data_dir,
+        config.times_dir)) if sharesStorage(frame_dir, path)]
+    if os.path.realpath(frame_dir) == os.path.realpath(data_dir):
+        shared_dirs.append(data_dir)
+    if (config.frame_days_to_keep > 0) and shared_dirs:
+        log.warning("Old raw frames not purged: FrameFiles shares its storage with {}".format(
+            ", ".join(shared_dirs)))
+
+    elif config.frame_days_to_keep > 0:
+
+        # One clock for the age of the frames and for the frame requests
+        now = RmsDateTime.utcnow()
+        now_unix = datetime2UnixTime(now)
+
+        # When the windows of the frame requests cannot be read, all raw frames are kept this time. A failure
+        #   here never stops the rest of the cleanup or the capture
+        try:
+            n_days, gb_deleted = deleteOldRawFrameDays(frame_dir,
+                max(config.frame_days_to_keep, RAW_FRAME_DAYS_MIN),
+                keep_from=keepFramesFrom(config, now=now_unix, unreadable=datetime.datetime.min), now=now,
+                station_id=config.stationID)
+            log.info('Purged raw frames of {} days from FrameFiles ({:.2f} GB)'.format(n_days, gb_deleted))
+
+        except Exception:
+            log.exception("Purging the old raw frames from FrameFiles failed")
 
 
     # Deleting old video dirs

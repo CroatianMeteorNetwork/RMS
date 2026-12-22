@@ -1286,7 +1286,7 @@ cdef (double, double) raDec2AltAzLST(double ra, double dec, double lst, double l
 
     """
 
-    cdef double ha, azim, sin_elev, elev
+    cdef double ha, south, west, azim, sin_elev, elev
 
     # Calculate the hour angle
     ha = lst - ra
@@ -1294,16 +1294,18 @@ cdef (double, double) raDec2AltAzLST(double ra, double dec, double lst, double l
     # Constrain the hour angle to [-pi, pi] range
     ha = (ha + pi)%(2*pi) - pi
 
+    # The direction in the south and west axes of the observer, cos(elev) long (cos(dec) is retained so poles
+    #   and |dec| > pi/2 keep the right quadrant)
+    west = sin(ha)*cos(dec)
+    south = cos(ha)*sin(lat)*cos(dec) - sin(dec)*cos(lat)
+
     # Calculate the azimuth
-    azim = pi + atan2(sin(ha), cos(ha)*sin(lat) - tan(dec)*cos(lat))
+    azim = (pi + atan2(west, south))%(2*pi)
 
-    # Calculate the sine of elevation
+    # Calculate the elevation from its sine and cosine. The arcsine of the sine alone loses the precision
+    #   near the zenith, where the sine is ~1 (an error of 1e-16/cos(elev) rad, 1e-10 rad at 0.2 arcsec from it)
     sin_elev = sin(lat)*sin(dec) + cos(lat)*cos(dec)*cos(ha)
-
-    # Wrap the sine of elevation in the [-1, +1] range
-    sin_elev = (sin_elev + 1)%2 - 1
-
-    elev = asin(sin_elev)
+    elev = atan2(sin_elev, hypot(west, south))
 
     return (azim, elev)
 
@@ -1505,16 +1507,23 @@ cdef (double, double) altAz2RADecLST(double azim, double elev, double lst, doubl
 
     """
 
-    cdef double ha, ra, dec
+    cdef double cos_dec_sin_ha, cos_dec_cos_ha, ha, ra, sin_dec, dec
+
+    # The sine and cosine of the hour angle times cos(dec) (cos(elev) is retained so the zenith and
+    #   elev > pi/2 keep the right quadrant)
+    cos_dec_sin_ha = -sin(azim)*cos(elev)
+    cos_dec_cos_ha = sin(elev)*cos(lat) - cos(elev)*cos(azim)*sin(lat)
 
     # Calculate hour angle
-    ha = atan2(-sin(azim), tan(elev)*cos(lat) - cos(azim)*sin(lat))
+    ha = atan2(cos_dec_sin_ha, cos_dec_cos_ha)
     
     # Calculate right ascension
     ra = (lst - ha + 2*pi)%(2*pi)
 
-    # Calculate declination
-    dec = asin(sin(lat)*sin(elev) + cos(lat)*cos(elev)*cos(azim))
+    # Calculate declination from its sine and cosine (the arcsine of the sine alone loses the precision near
+    #   the poles)
+    sin_dec = sin(lat)*sin(elev) + cos(lat)*cos(elev)*cos(azim)
+    dec = atan2(sin_dec, hypot(cos_dec_sin_ha, cos_dec_cos_ha))
 
     return (ra, dec)
 

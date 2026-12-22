@@ -616,6 +616,9 @@ class TestAberration(unittest.TestCase):
         tool._currentImageKey.return_value = 'FF_XX0001_20260501_030000_000_0000000.fits'
         tool.img_handle.currentTime.return_value = image_time
 
+        # No catalog loaded, so the star pairs keep their saved values (see PlateTool._lookupCatalogStar)
+        tool._lookupCatalogStar.return_value = None
+
         return tool
 
 
@@ -637,6 +640,7 @@ class TestAberration(unittest.TestCase):
 
         import json
         import tempfile
+        from unittest import mock
         from Utils.SkyFit2 import PlateTool
 
         catalog, apparent, _, obs_time = self._solarSystemPairs()
@@ -658,7 +662,11 @@ class TestAberration(unittest.TestCase):
                 with open(tool._pairsFilePath(), 'w') as f:
                     json.dump(data, f, indent=1)
 
-                PlateTool.loadPairs(tool)
+                # Loading warns that the pairs were saved for another time of the image
+                with mock.patch('Utils.SkyFit2.qmessagebox') as message_box:
+                    PlateTool.loadPairs(tool)
+                self.assertEqual(message_box.call_count, 1)
+
                 entries = tool.paired_stars.paired_stars
                 self.assertEqual(len(entries), len(self.PAIRS_FILE_STARS) + len(planets))
 
@@ -683,6 +691,7 @@ class TestAberration(unittest.TestCase):
 
         import json
         import tempfile
+        from unittest import mock
         from RMS.Astrometry.StarClasses import CatalogStar, PlanetPoint
         from Utils.SkyFit2 import PlateTool
 
@@ -706,8 +715,11 @@ class TestAberration(unittest.TestCase):
             with open(tool._pairsFilePath()) as f:
                 data = json.load(f)
 
+            # Loaded on the same image, so without a warning about the time of the image
             tool_loaded = self._pairsTool(dir_path, obs_time)
-            PlateTool.loadPairs(tool_loaded)
+            with mock.patch('Utils.SkyFit2.qmessagebox') as message_box:
+                PlateTool.loadPairs(tool_loaded)
+            message_box.assert_not_called()
 
         # Version 2, the bodies marked and named
         self.assertEqual(data['version'], 2)

@@ -5,6 +5,7 @@ from __future__ import print_function, division, absolute_import
 
 
 import os
+import errno
 import glob
 import json
 import collections
@@ -399,9 +400,14 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
     # Archive all fieldsums to one archive
     archiveFieldsums(night_data_dir)
 
-    # List for any extra files which will be copied to the archive directories. Full paths have to be
-    #   given
+    # Extra files which will be copied to the archive directories, full paths have to be given. With the
+    #   split upload the calibration files (config, platepar, mask, flat, recalibrated platepars, sample FF
+    #   files) and the FT archive (the measured frame times of the images, found next to them by SkyFit2) go
+    #   into both archives, so the images can be calibrated and timed on their own; the products derived from
+    #   the night (timelapse, flux, KML, summaries, plots, reports) only into the _metadata archive, as they
+    #   are not needed with the images and would be uploaded twice
     extra_files = []
+    metadata_files = []
 
 
     # Add relevant FT files the upload archive.
@@ -443,7 +449,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                         
                         if archive_success:
                             log.info("Successfully created tar archive at: {}".format(tar_path))
-                            # Add to extra files for upload
+                            # Add to the extra files for upload, the frame times go with the images
                             extra_files.append(tar_path)
                         else:
                             log.warning("Archive creation failed, keeping original directory: {}".format(
@@ -496,8 +502,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
 
             timelapse_path = os.path.join(night_data_dir, timelapse_file_name)
 
-            # Add the timelapse to the extra files
-            extra_files.append(timelapse_path)
+            # Add the timelapse to the derived files
+            metadata_files.append(timelapse_path)
 
         except Exception:
             log.warning('Generating a timelapse failed', exc_info=True)
@@ -515,9 +521,9 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
         else:
             log.info('Timestamp Intervals Analysis: Failed')
 
-        # Add the timelapse to the extra files
+        # Add the plot of the intervals to the derived files
         if intervals_path is not None:
-            extra_files.append(intervals_path)
+            metadata_files.append(intervals_path)
         obs_dict = getObservationSummaryDict(night_data_dir)
         addObsParam(obs_dict,"jitter_quality",jitter_quality)
         addObsParam(obs_dict,"dropped_frame_rate",dropped_frame_rate)
@@ -544,7 +550,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
                                    os.path.join(config.rms_root_dir, ".configTemplate"),
                                    os.path.join(config.rms_root_dir, "RMS/ConfigReader.py")))
 
-        extra_files.append(audit_file_path)
+        metadata_files.append(audit_file_path)
 
     except Exception:
         log.warning('Generating config audit failed', exc_info=True)
@@ -577,14 +583,17 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
 
     # Add the FOV KML files
     if len(kml_files):
-        extra_files += kml_files
+        metadata_files += kml_files
 
 
-    # Add all flux related files
+    # Add all flux related files. The platepars recalibrated for the flux are calibration files (under their
+    #   configured name, which may not contain "flux"), the rest are derived
     if (not nodetect):
         for file_name in sorted(os.listdir(night_data_dir)):
-            if ("flux" in file_name) and (file_name.endswith(".json") or file_name.endswith(".ecsv")):
+            if file_name == config.platepars_flux_recalibrated_name:
                 extra_files.append(os.path.join(night_data_dir, file_name))
+            elif ("flux" in file_name) and (file_name.endswith(".json") or file_name.endswith(".ecsv")):
+                metadata_files.append(os.path.join(night_data_dir, file_name))
 
 
     # If FFs are not uploaded, choose two to upload
@@ -668,8 +677,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
         observation_summary_path_file_name, observation_summary_json_path_file_name = (
             finalizeObservationSummary(config, night_data_dir))
         log.info("Returned from finalize observation summary")
-        extra_files.append(observation_summary_path_file_name)
-        extra_files.append(observation_summary_json_path_file_name)
+        metadata_files.append(observation_summary_path_file_name)
+        metadata_files.append(observation_summary_json_path_file_name)
 
 
     except Exception:
@@ -687,7 +696,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
 
     # Archive the detections
     archive_name, imgdata_archive_name, metadata_archive_name = archiveDetections(night_data_dir,
-                                            night_archive_dir, ff_detected, config, extra_files=extra_files)
+                                            night_archive_dir, ff_detected, config, extra_files=extra_files,
+                                            metadata_extra_files=metadata_files)
 
     # Processing is complete. Nothing after this point can leave the night needing a reprocess
     updateProcessingStatus(config, night_data_dir, archiving='completed',
@@ -922,7 +932,7 @@ def cleanupTempArtifacts(config):
                     log.warning("Failed to remove %s: %s", tmpFile, exc)
 
 
-def processFramesFiles(config, cutoff_utc=None):
+def processFramesFiles(config, cutoff_utc=None, keep_from_utc=None):
     """Convert saved frame files into timelapse videos and archive them.
 
     Arguments:
@@ -932,6 +942,8 @@ def processFramesFiles(config, cutoff_utc=None):
         cutoff_utc: [datetime] Naive UTC time, only frames before it are used. None by default, in which
             case the cutoff is the last night-to-day switch (end of the night just captured). Given when
             the capture session is split during polar day or night.
+        keep_from_utc: [datetime] Naive UTC time, the frames from it on are kept for the next run (frames of
+            requested windows which are not packed yet, see RMS.FrameRequests). None by default.
 
     Return:
         archive_paths: [list[str] | None] Paths to the .tar archives produced,
@@ -963,6 +975,11 @@ def processFramesFiles(config, cutoff_utc=None):
                 cutoff_utc = last_night_frame_ts + timedelta(seconds=1)
             else:
                 cutoff_utc = sunrise_utc
+
+        # Keep the frames which are still needed, they are used the next time
+        if (keep_from_utc is not None) and (keep_from_utc < cutoff_utc):
+            log.info("Keeping the frames from %s for the frame requests", keep_from_utc)
+            cutoff_utc = keep_from_utc
 
         log.info("Using frames captured before %s", cutoff_utc)
 
@@ -997,8 +1014,14 @@ def processFramesFiles(config, cutoff_utc=None):
                 continue
             try:
                 os.rmdir(root)  # succeeds only if empty
-            except OSError:
-                pass
+            except OSError as e:
+
+                # A directory that still has files is expected and kept; any other failure (e.g. no
+                #   permission) leaves frame directories behind for good, so it is logged as a warning
+                if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    log.debug("Frame directory not empty, kept: %s", root)
+                else:
+                    log.warning("Could not remove the frame directory %s: %s", root, e)
 
     return archive_paths
 

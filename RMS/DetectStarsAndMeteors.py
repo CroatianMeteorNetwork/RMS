@@ -30,7 +30,7 @@ from RMS.Formats import FTPdetectinfo
 from RMS.Formats import CALSTARS
 from RMS.Formats.FFfile import validFFName, constructFFName
 from RMS.Formats.FrameInterface import detectInputType, detectInputTypeFile, checkIfVideoFile
-from RMS.ExtractStars import extractStarsFF
+from RMS.ExtractStars import extractStarsFF, hasSkySNR, skySNRStarList
 from RMS.ExtractStarsFrameInterface import extractStarsFrameInterface
 from RMS.Detection import detectMeteors
 from RMS.DetectionTools import loadImageCalibration
@@ -46,7 +46,7 @@ log = getLogger("rmslogger")
 
 def detectStarsAndMeteorsFrameInterface(
         img_handle, config, 
-        flat_struct=None, dark=None, mask=None, chunk_frames=128
+        flat_struct=None, dark=None, mask=None, chunk_frames=128, extra_info=None
         ):
     """ Extract stars and detect meteors on the given image handle. This is most useful for videos and 
         directories with images.
@@ -77,7 +77,7 @@ def detectStarsAndMeteorsFrameInterface(
     
     # Run star extraction on the image handle
     star_list = extractStarsFrameInterface(img_handle, config, chunk_frames=chunk_frames, 
-        flat_struct=flat_struct, dark=dark, mask=mask, save_calstars=False)
+        flat_struct=flat_struct, dark=dark, mask=mask, save_calstars=False, extra_info=extra_info)
     
 
     # Get the maximum number of stars on any chunks
@@ -113,7 +113,8 @@ def detectStarsAndMeteorsFrameInterface(
     return star_list, meteor_list
 
 
-def saveResultsFrameInterface(star_list, meteor_list, img_handle, config, chunk_frames=128, output_suffix=''):
+def saveResultsFrameInterface(star_list, meteor_list, img_handle, config, chunk_frames=128, output_suffix='',
+                              snr_noise=None):
     """ Save detection results to CALSTARS and FTPdetectinfo files.
     
     Arguments:
@@ -144,7 +145,8 @@ def saveResultsFrameInterface(star_list, meteor_list, img_handle, config, chunk_
 
     # Write detected stars to the CALSTARS file
     CALSTARS.writeCALSTARS(star_list, img_handle.dir_path, calstars_name, 
-                        config.stationID, config.height, config.width, chunk_frames=chunk_frames)
+                        config.stationID, config.height, config.width, chunk_frames=chunk_frames,
+                        snr_noise=snr_noise)
     
     log.info("Stars extracted and written to {:s}".format(calstars_name))
 
@@ -198,8 +200,9 @@ def detectStarsAndMeteors(ff_directory, ff_name, config, flat_struct=None, dark=
 
     Return:
         [ff_name, star_list, meteor_list, diagnostics] detected stars and meteors, and the detection
-            diagnostics dict (white ratio checks, see Detection.getLines), empty if meteor detection
-            did not run.
+            diagnostics dict (white ratio checks, see Detection.getLines, which meteor detection fills when it
+            runs, and the S/N of the stars against the sky with a noise factor of 1, 'snr_sky', for the CALSTARS
+            file).
 
     """
 
@@ -228,9 +231,12 @@ def detectStarsAndMeteors(ff_directory, ff_name, config, flat_struct=None, dark=
         byteswap=img_handle.byteswap)
 
 
-    # Run star extraction on FF files
+    # Run star extraction on FF files, keeping the S/N of the stars against the sky (with a noise factor of 1)
+    #   for the CALSTARS file
+    extraction_info = {}
     star_list = extractStarsFF(ff_directory, ff_name, config=config, 
-                               flat_struct=flat_struct, dark=dark, mask=mask)
+                               flat_struct=flat_struct, dark=dark, mask=mask, extra_info=extraction_info)
+    diagnostics['snr_sky'] = extraction_info.get('snr_sky', [])
 
 
     log.info('Detected stars: ' + str(len(star_list[1])))
@@ -414,15 +420,17 @@ def saveDetections(detection_results, ff_dir, config, output_suffix=''):
 
 
     # Save the detections to a file
-    for ff_name, star_data, meteor_data, _ in detection_results:
+    snr_sky_list = []
+    for ff_name, star_data, meteor_data, diagnostics in detection_results:
 
         # Skip if no stars were found
         star_rows = starRows(star_data)
         if not star_rows:
             continue
 
-        # Add star info to the star list
+        # Add star info to the star list, with the S/N against the sky (None in the results of older versions)
         star_list.append([ff_name, star_rows])
+        snr_sky_list.append(diagnostics.get('snr_sky') if isinstance(diagnostics, dict) else None)
 
         # Handle the detected meteors
         meteor_No = 1
@@ -458,9 +466,17 @@ def saveDetections(detection_results, ff_dir, config, output_suffix=''):
     if not os.path.exists(ff_dir):
         os.makedirs(ff_dir)
 
+    # The S/N of the stars against the sky, with the noise of the night, if every image has it (the
+    #   calibration of the images is needed only then)
+    mask = dark = flat_struct = None
+    if hasSkySNR(star_list, snr_sky_list):
+        mask, dark, flat_struct = loadImageCalibration(ff_dir, config)
+    star_list, snr_noise = skySNRStarList(star_list, snr_sky_list, ff_dir, config, flat_struct=flat_struct,
+        dark=dark, mask=mask)
+
     # Write detected stars to the CALSTARS file
     CALSTARS.writeCALSTARS(star_list, ff_dir, calstars_name, config.stationID, config.height, 
-        config.width)
+        config.width, snr_noise=snr_noise)
 
     # Generate FTPdetectinfo file name
     ftpdetectinfo_name = 'FTPdetectinfo_' + os.path.basename(ff_dir) + suffix + '.txt'
@@ -624,12 +640,15 @@ if __name__ == "__main__":
                 dtype=img_handle.ff.dtype, byteswap=img_handle.byteswap)
 
             # Run detection on the video
+            snr_info = {}
             star_list, meteor_list = detectStarsAndMeteorsFrameInterface(img_handle, config, 
-                flat_struct=flat_struct, dark=dark, mask=mask, chunk_frames=img_handle.chunk_frames)
+                flat_struct=flat_struct, dark=dark, mask=mask, chunk_frames=img_handle.chunk_frames,
+                extra_info=snr_info)
             
             # Save the results
             saveResultsFrameInterface(star_list, meteor_list, img_handle, config, 
-                chunk_frames=img_handle.chunk_frames, output_suffix=cml_args.suffix)
+                chunk_frames=img_handle.chunk_frames, output_suffix=cml_args.suffix,
+                snr_noise=snr_info.get('snr_noise'))
             
             # Release the video handle
             if img_handle.input_type == 'video':
@@ -670,11 +689,13 @@ if __name__ == "__main__":
                 dtype=img_handle.ff.dtype, byteswap=img_handle.byteswap)
 
             # Run detection on the image
+            snr_info = {}
             star_list, meteor_list = detectStarsAndMeteorsFrameInterface(
                 img_handle, config, flat_struct=flat_struct, dark=dark, mask=mask,
-                chunk_frames=img_handle.chunk_frames
+                chunk_frames=img_handle.chunk_frames, extra_info=snr_info
                 )
             
             # Save the results
             saveResultsFrameInterface(star_list, meteor_list, img_handle, config, 
-                chunk_frames=img_handle.chunk_frames, output_suffix=cml_args.suffix)
+                chunk_frames=img_handle.chunk_frames, output_suffix=cml_args.suffix,
+                snr_noise=snr_info.get('snr_noise'))

@@ -260,24 +260,70 @@ def photomLineMinimize(params, px_sum, radius, catalog_mags, fixed_vignetting, w
 
 
 
-def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
-    """ Fit log10(S/N) = a*mag + b and return limiting magnitudes at given S/N targets.
+# The S/N saved in the CALSTARS and FTPdetectinfo files is capped at this value
+CALSTARS_SNR_CAP = 99.99
 
-        Physical basis: in the background-limited regime S/N is proportional to flux and
-        flux = 10**(-0.4*mag), so log10(S/N) is linear in magnitude.
+
+def limitingMagnitudeExcludeMask(snr_arr, saturated=None, snr_cap=CALSTARS_SNR_CAP):
+    """ Flag the stars whose S/N does not follow their flux, to leave them out of the limiting magnitude fit.
+
+        The S/N saved in the CALSTARS files is capped at CALSTARS_SNR_CAP, so the brightest stars all have the
+        same S/N, and the flux of saturated stars is clipped and their measured size grows. The S/N and the
+        magnitude of these stars do not follow each other like those of the other stars. SkyFit2 and the
+        calibration report use the same exclusion, so they report the same limiting magnitude for the same
+        stars.
 
     Arguments:
-        mags: [ndarray] Apparent (vignetting + extinction corrected) magnitudes per star.
         snr_arr: [ndarray] Signal-to-noise ratio per star.
 
     Keyword arguments:
-        snr_targets: [tuple] S/N values at which to report the limiting magnitude.
-        exclude_mask: [ndarray of bool] True = exclude star from the fit (e.g. saturated).
+        saturated: [ndarray] Per star, a flag or the number of saturated pixels (saturated if > 0; the CALSTARS
+            files without that column give -1). None (default) if unknown.
+        snr_cap: [float] The cap of the S/N of the CALSTARS file (CALSTARS.readCALSTARSSNRInfo: 99.99 for the
+            S/N of the CCD equation of the older files, 999.9 for the S/N against the sky). CALSTARS_SNR_CAP by
+            default.
 
     Return:
-        [dict] or None if the fit cannot be performed. Keys:
-            'slope', 'intercept' : fit coefficients a, b (log10(S/N) = a*mag + b)
-            'r2'                 : coefficient of determination
+        exclude_mask: [ndarray of bool] True for the stars to leave out of the fit.
+    """
+
+    # Stars at the S/N cap
+    exclude_mask = np.array(snr_arr, dtype=np.float64) >= snr_cap
+
+    # Saturated stars
+    if saturated is not None:
+        exclude_mask |= np.array(saturated, dtype=np.float64) > 0
+
+    return exclude_mask
+
+
+
+def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
+    """ Compute the limiting magnitudes at given S/N targets from the magnitudes and the S/N of stars.
+
+        With the S/N against the noise of the sky (Image.backgroundLimitedSNR), the S/N is proportional to the
+        flux, flux = 10**(-0.4*mag), so log10(S/N) = -0.4*mag + b, with the slope set by physics. Every star
+        gives the magnitude a star like it would have at the target S/N, mag + 2.5*log10(S/N/target), and the
+        limiting magnitude is the median of these. The slope is not fitted: the stars span only a few
+        magnitudes and their S/N scatters with the noise and the star size, so a fitted slope comes out too
+        flat, and the target S/N, which lies at or beyond the faintest stars, then lands far too bright.
+
+    Arguments:
+        mags: [ndarray] Apparent (vignetting + extinction corrected) magnitudes per star.
+        snr_arr: [ndarray] Signal-to-noise ratio per star, against the noise of the sky (see
+            Image.backgroundLimitedSNR; the S/N of the CALSTARS files counts the background level as noise
+            and is too low).
+
+    Keyword arguments:
+        snr_targets: [tuple] S/N values at which to report the limiting magnitude.
+        exclude_mask: [ndarray of bool] True = exclude star from the fit (e.g. saturated, see
+            limitingMagnitudeExcludeMask).
+
+    Return:
+        [dict] or None if there are fewer than 3 usable stars. Keys:
+            'slope', 'intercept' : coefficients a, b of log10(S/N) = a*mag + b (a = -0.4)
+            'scatter'            : robust standard deviation of the limiting magnitudes of the single stars
+            'n_stars'            : number of stars used
             'lm'                 : dict {snr_target: limiting_magnitude}
             'eqn_str'            : multi-line annotation string for the plot
     """
@@ -292,38 +338,58 @@ def limitingMagnitude(mags, snr_arr, snr_targets=(5, 10), exclude_mask=None):
     if exclude_mask is not None:
         mask &= ~np.array(exclude_mask, dtype=bool)
 
-    # Need at least 3 stars for a meaningful fit
-    if np.sum(mask) < 3:
+    # Need at least 3 stars for a meaningful estimate
+    n_stars = int(np.sum(mask))
+    if n_stars < 3:
         return None
 
-    mags_fit = mags[mask]
-    log_snr = np.log10(snr_arr[mask])
+    # The magnitude at which each star would have S/N = 1, i.e. the intercept of its line with the slope -0.4
+    #   in magnitudes
+    slope = -0.4
+    mag_snr1 = mags[mask] + 2.5*np.log10(snr_arr[mask])
 
-    # Fit a line: log10(S/N) = a*mag + b
-    a, b = np.polyfit(mags_fit, log_snr, 1)
+    # The median over the stars, and the scatter of the single stars (scaled median absolute deviation)
+    d = np.median(mag_snr1)
+    scatter = 1.4826*np.median(np.abs(mag_snr1 - d))
 
-    # A non-negative slope is unphysical (fainter stars must have lower S/N) and makes the
-    # limiting magnitude inversion meaningless
-    if a >= 0:
-        return None
+    # The limiting magnitude at the target S/N: LM = d - 2.5*log10(S/N)
+    lm = {target: d - 2.5*np.log10(target) for target in snr_targets}
 
-    # Coefficient of determination
-    log_snr_pred = a*mags_fit + b
-    ss_res = np.sum((log_snr - log_snr_pred)**2)
-    ss_tot = np.sum((log_snr - np.mean(log_snr))**2)
-    r2 = 1.0 - ss_res/ss_tot if ss_tot > 0 else 0.0
-
-    # Invert the model so the limiting magnitude is expressed directly as a function of S/N:
-    # LM = (1/a)*log10(S/N) - b/a
-    c = 1.0/a
-    d = -b/a
-    lm = {target: c*np.log10(target) + d for target in snr_targets}
-
-    eqn_str = "LM = {:.3f} log10(S/N) + {:.2f} (R2={:.2f})".format(c, d, r2)
+    eqn_str = "LM = {:.2f} - 2.5 log10(S/N) ({:d} stars, scatter {:.2f} mag)".format(d, n_stars, scatter)
     for target in snr_targets:
         eqn_str += "\nLM = {:.2f} mag @ S/N = {:g}".format(lm[target], target)
 
-    return {'slope': a, 'intercept': b, 'r2': r2, 'lm': lm, 'eqn_str': eqn_str}
+    return {'slope': slope, 'intercept': -slope*d, 'scatter': scatter, 'n_stars': n_stars, 'lm': lm,
+            'eqn_str': eqn_str}
+
+
+
+def usablePhotometryStars(px_intens_list, radius_list, catalog_mags):
+    """ Mark the stars which can be used in the photometric fit.
+
+        The fit is done on the logarithm of the intensity, so an intensity <= 0 cannot be fitted (e.g. an
+        integer IntensSum of 0 in CALSTARS). A single star with such an intensity, or with a non-finite
+        value, makes the cost of the fit infinite or NaN everywhere. The optimizer then returns the initial
+        guess (mag_lev = 10) as if it were a fit.
+
+    Arguments:
+        px_intens_list: [list] A list of sums of pixel intensities.
+        radius_list: [list] A list of radii from the focal plane centre (px).
+        catalog_mags: [list] A list of corresponding catalog magnitudes of stars.
+
+    Return:
+        [ndarray of bool] True for the stars with a finite, positive intensity and a finite radius and
+            catalog magnitude.
+    """
+
+    # Convert everything to numpy arrays
+    px_intens_arr = np.array(px_intens_list, dtype=np.float64)
+    radius_arr = np.array(radius_list, dtype=np.float64)
+    catalog_mags_arr = np.array(catalog_mags, dtype=np.float64)
+
+    # A star can be fitted if its intensity has a logarithm and all its values are finite
+    return np.isfinite(px_intens_arr) & (px_intens_arr > 0) & np.isfinite(radius_arr) \
+        & np.isfinite(catalog_mags_arr)
 
 
 
@@ -341,7 +407,8 @@ def photometryFit(px_intens_list, radius_list, catalog_mags, fixed_vignetting=No
             computed.
         weights: [list] Weights for the fit. None by default, in which case the weights will be equal to 1.
         exclude_list: [list] A mask for excluding certain data points from the fit. None by default, in which
-            case all data points will be used.
+            case all data points will be used. The data points which cannot be fitted (see
+            usablePhotometryStars) are always left out.
 
     Return:
         (photom_offset, fit_stddev, fit_resid):
@@ -349,7 +416,8 @@ def photometryFit(px_intens_list, radius_list, catalog_mags, fixed_vignetting=No
                 - photom_offset: [float] The photometric offset.
                 - vignetting_coeff: [float] Vignetting coefficient (rad/px).
             fit_stddev: [float] The standard deviation of the fit.
-            fit_resid: [float] Magnitude fit residuals.
+            fit_resid: [float] Magnitude fit residuals (not finite for the data points which could not be
+                fitted).
     """
 
     # If the weights are not given, set them to 1
@@ -372,11 +440,18 @@ def photometryFit(px_intens_list, radius_list, catalog_mags, fixed_vignetting=No
         exclude_list = np.array(exclude_list, dtype=np.int32)
 
 
-    # Filter the data points to exclude the ones which are marked for exclusion
-    px_intens_list_fit = np.array(px_intens_list)[exclude_list == 0]
-    radius_list_fit = np.array(radius_list)[exclude_list == 0]
-    catalog_mags_fit = np.array(catalog_mags)[exclude_list == 0]
-    weights_fit = np.array(weights)[exclude_list == 0]
+    # Select the data points used for the fit: skip the ones which are marked for exclusion and the ones
+    #   which cannot be fitted (an intensity <= 0, or a non-finite value)
+    px_intens_arr = np.array(px_intens_list, dtype=np.float64)
+    radius_arr = np.array(radius_list, dtype=np.float64)
+    catalog_mags_arr = np.array(catalog_mags, dtype=np.float64)
+    fit_mask = (exclude_list == 0) & usablePhotometryStars(px_intens_arr, radius_arr, catalog_mags_arr)
+
+    # Filter the data points
+    px_intens_list_fit = px_intens_arr[fit_mask]
+    radius_list_fit = radius_arr[fit_mask]
+    catalog_mags_fit = catalog_mags_arr[fit_mask]
+    weights_fit = np.array(weights)[fit_mask]
 
     # Fit a line to the star data, where only the intercept has to be estimated
     p0 = [10.0, 0.0]
@@ -391,20 +466,21 @@ def photometryFit(px_intens_list, radius_list, catalog_mags, fixed_vignetting=No
 
     photom_params = (photom_offset, vignetting_coeff)
 
-    # Calculate the fit residuals
-    fit_resids = np.array(catalog_mags) - photomLine((np.array(px_intens_list), np.array(radius_list)), \
-        *photom_params)
+    # Calculate the fit residuals (not finite for the data points which could not be fitted)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        fit_resids = catalog_mags_arr - photomLine((px_intens_arr, radius_arr), *photom_params)
     
-    # Compute the fit standard deviation excluding the excluded data points and including the weights
+    # Compute the fit standard deviation of the fitted data points, including the weights
     #fit_stddev = np.std(fit_resids[exclude_list == 0])
-    fit_stddev = np.sqrt(np.sum(weights_fit*(fit_resids[exclude_list == 0])**2)/np.sum(weights_fit))
+    fit_stddev = np.sqrt(np.sum(weights_fit*(fit_resids[fit_mask])**2)/np.sum(weights_fit))
 
     return photom_params, fit_stddev, fit_resids
 
 
 
 def photometryFitRobust(px_intens_list, radius_list, catalog_mags, fixed_vignetting=None):
-    """ Fit the photometry on given data robustly by rejecting 2 sigma residuals several times.
+    """ Fit the photometry on given data robustly by rejecting 2 sigma residuals several times. The stars
+        which cannot be fitted (see usablePhotometryStars) are left out first.
 
     Arguments:
         px_intens_list: [list] A list of sums of pixel intensities.
@@ -429,6 +505,13 @@ def photometryFitRobust(px_intens_list, radius_list, catalog_mags, fixed_vignett
     px_intens_list = np.array(px_intens_list)
     radius_list = np.array(radius_list)
     catalog_mags = np.array(catalog_mags)
+
+    # Leave out the stars which cannot be fitted (an intensity <= 0, or a non-finite value), so that they
+    #   are not counted as stars of the fit and are not among the returned stars
+    usable = usablePhotometryStars(px_intens_list, radius_list, catalog_mags)
+    px_intens_list = px_intens_list[usable]
+    radius_list = radius_list[usable]
+    catalog_mags = catalog_mags[usable]
 
 
     # Reject outliers and re-fit the photometry several times
@@ -1311,7 +1394,7 @@ def applyPlateparToRaDecCentroids(ff_name, fps, meteor_meas, platepar, add_calst
 
 
 def xyHt2Geo(platepar, x, y, h):
-    """ Given pixel coordinates on the image and a height of the target above sea level,
+    """ Given pixel coordinates on the image and a height of the target above the WGS84 ellipsoid,
         compute geo coordinates of the point. The assumption is that the target is close enough for the
         refraction not to be needed to be applied: the point is placed along the arrival direction of the
         light at the pixel.
@@ -1381,14 +1464,14 @@ def xyHt2Geo(platepar, x, y, h):
 
     # Project every line of sight onto the given height, solved on the WGS84 ellipsoid
     lat_arr, lon_arr = AEGeoidH2LatLonAlt(np.degrees(azim_arr), np.degrees(elev_arr), h, \
-        platepar.lat, platepar.lon, platepar.elev)
+        platepar.lat, platepar.lon, platepar.height_wgs84)
 
     return lat_arr, lon_arr
 
 
 
 def geoHt2RaDec(platepar, jd, lat, lon, h):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute equatorial coordinates of the target.
 
         The direction is built in Earth-fixed geometry rotated by the apparent sidereal time, which is the
@@ -1407,9 +1490,10 @@ def geoHt2RaDec(platepar, jd, lat, lon, h):
 
     """
 
-    # Compute the ECI coordinates of the target and the station
+    # Compute the ECI coordinates of the target and the station, both with heights above the ellipsoid (the
+    #   elevation in the platepar is above sea level)
     vector_target = np.array(geo2Cartesian(lat, lon, h, jd))
-    vector_station = np.array(geo2Cartesian(platepar.lat, platepar.lon, platepar.elev, jd))
+    vector_station = np.array(geo2Cartesian(platepar.lat, platepar.lon, platepar.height_wgs84, jd))
 
     # Compute the pointing vector from the station to the target
     pointing_vector = vector_target - vector_station
@@ -1525,7 +1609,7 @@ def targetRaDecToPlateRaDec(ra_data, dec_data, jd, platepar, refraction_fraction
 
 
 def geoHt2XY(platepar, lat, lon, h):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute pixel coordinates on the image.
 
     Arguments:
@@ -1632,7 +1716,7 @@ def fovEdgePolygon(platepar, jd, side_sample=10, trim_px=2, aberration=None):
 
 
 def geoHt2XYInsideFOV(platepar, lat_arr, lon_arr, h_att, side_sample=10):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute pixel coordinates on the image. The function will return the pixel coordinates only if
         the coordinates are inside the camera field of view.
 

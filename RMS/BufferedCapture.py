@@ -44,7 +44,8 @@ from RMS.Misc import obfuscatePassword
 from RMS.Routines.GstreamerCapture import GstVideoFile, getStructureValue
 from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict
 from RMS.RawFrameSave import RawFrameSaver
-from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, runWithTimeout, AtomicFlag
+from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, runWithTimeout, AtomicFlag, \
+    setParentDeathSignal, exitIfParentGone, startParentWatch, RAW_FRAME_BLOCK, FRAME_DIR_FORMAT
 from RMS.Formats import FTfile, FTStruct
 from RMS.Logger import LoggingManager, getLogger, gstDebugLogger, getLoggingQueue, initChildProcess
 from RMS.CaptureModeSwitcher import switchCameraMode
@@ -112,8 +113,14 @@ def validVideoCrop(crop_str):
         crop_str: [str] The video_crop value from the config.
 
     Return:
-        [bool] True if the string is a well-formed videocrop spec, False otherwise.
+        [bool] True if the string is a well-formed videocrop spec, False otherwise. An empty or
+            whitespace-only string is rejected, as it would put a bare 'videocrop !' element in the
+            pipeline.
     """
+
+    # Reject a missing or empty crop (no tokens would leave the loop below with nothing to check)
+    if (crop_str is None) or (not crop_str.split()):
+        return False
 
     valid_keys = {"top", "bottom", "left", "right"}
     for token in crop_str.split():
@@ -122,6 +129,40 @@ def validVideoCrop(crop_str):
             return False
 
     return True
+
+
+def missingFrameCount(gap, fps):
+    """ Number of frames missing between two consecutive frames: a gap of k + 1 frame intervals holds k missing
+        frames.
+
+    Arguments:
+        gap: [float] Time between the two frames (seconds).
+        fps: [float] Frames per second.
+
+    Return:
+        [int] Number of missing frames.
+    """
+
+    return max(0, int(round(gap*fps)) - 1)
+
+
+def lateFrameCount(elapsed, fps, frames_read):
+    """ Frame deficit since the start of the capture: the frames expected at the configured frame rate between
+        the first and the last read frame (both included) minus the frames read. With the OpenCV backend the frame
+        times are the read times, so a read which is late but loses no frame is not counted, only frames which
+        never arrive. A camera running slower than the configured frame rate adds up here too (e.g. 432 frames
+        in 12 h at 24.99 instead of 25 FPS), and a faster one hides as many lost frames.
+
+    Arguments:
+        elapsed: [float] Time from the first to the last read frame (seconds).
+        fps: [float] Frames per second.
+        frames_read: [int] Number of frames read in that time, the first and the last one included.
+
+    Return:
+        [int] Number of frames missing (or still waiting to be read).
+    """
+
+    return max(0, int(round(elapsed*fps)) + 1 - frames_read)
 
 
 class BufferedCapture(Process):
@@ -193,7 +234,7 @@ class BufferedCapture(Process):
         if self.config.save_frames:
 
             # Frame saving block size - these many raw frames are written to buffer before saving to disk
-            self.num_raw_frames = 10
+            self.num_raw_frames = RAW_FRAME_BLOCK
 
             self.start_raw_time1 = Value('d', 0.0, lock=False)
             self.start_raw_time2 = Value('d', 0.0, lock=False)
@@ -210,6 +251,10 @@ class BufferedCapture(Process):
         self.dropped_frames = Value('i', 0, lock=False)
         self.last_daytime_mode = None  # Track day/night transitions
         self.dropped_frames_timestamps = deque()  # Track when frames were dropped for 10-min window
+
+        # Frame deficit since the start of the capture, measured only with the OpenCV backend (-1 otherwise),
+        #   whose frame times are the read times. Same shared Value rules as dropped_frames
+        self.late_frames = Value('i', -1, lock=False)
 
         # Flag for process control
         self.exit = AtomicFlag()
@@ -234,6 +279,10 @@ class BufferedCapture(Process):
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
+
+        # PID of the logical parent, recorded here because __init__ runs in the parent. The capture stops when
+        #   the parent is gone (see run())
+        self.parent_pid = os.getpid()
 
 
     def startCapture(self, cameraID=0):
@@ -300,8 +349,13 @@ class BufferedCapture(Process):
             except Exception as e:
                 log.error("Error during termination: {}".format(e))
             
-            # Always join to reap zombie (returns instantly if already dead)
-            self.join()
+            # Reap the zombie (returns at once if it is already dead). Bounded: a capture process stuck in
+            #   uninterruptible (D-state) V4L2 or USB I/O survives even SIGKILL, and an unbounded join would
+            #   wedge the end-of-night stop on it, so the process is left behind instead
+            self.join(5)
+            if self.is_alive():
+                log.warning("Capture process {} still alive after SIGKILL (stuck in uninterruptible I/O?), "
+                    "leaving it without joining".format(self.pid))
             
             # Note: RTSP connections are cleaned up by releaseResources() in the child process
             
@@ -940,7 +994,7 @@ class BufferedCapture(Process):
             self.last_segment_savetime = time.time()
 
         segment_filename = segment_time.strftime("{}_%Y%m%d_%H%M%S_%f_video.mkv".format(self.config.stationID))
-        segment_subpath = os.path.join(self.config.data_dir, self.config.video_dir, segment_time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H"))
+        segment_subpath = os.path.join(self.config.data_dir, self.config.video_dir, segment_time.strftime(FRAME_DIR_FORMAT))
 
         # Create full path for the segment
         mkdirP(segment_subpath)
@@ -1305,15 +1359,35 @@ class BufferedCapture(Process):
         # Use a file as the video source
         if self.video_file is not None:
 
-            # If the video file is a GStreamer file, use the GstVideoFile class
+            # Read the file with GStreamer if it is the configured backend. If GStreamer can't read it (e.g. no
+            #   decoder for it is installed), OpenCV reads it instead
+            self.device = None
             if GST_IMPORTED and (self.config.media_backend == 'gst'):
 
-                self.device = GstVideoFile(self.video_file, decoder=self.config.gst_decoder,
-                                           video_format=self.config.gst_colorspace)
+                try:
+                    self.device = GstVideoFile(self.video_file, decoder=self.config.gst_decoder,
+                                               video_format=self.config.gst_colorspace)
+                    self.video_device_type = "gst"
 
-            # Fall back to OpenCV if GStreamer is not available
-            else:
+                except Exception as e:
+                    log.warning("GStreamer could not read the video file ({}), falling back to OpenCV".format(e))
+                    self.device = None
+
+            # Fall back to OpenCV if GStreamer is not available or could not read the file
+            if self.device is None:
                 self.device = cv2.VideoCapture(self.video_file)
+
+            # A file which doesn't open now won't open on a later try either, so stop the capture instead of
+            #   waiting for it to be connected like a camera
+            if not self.deviceIsOpened():
+                log.error("The video file could not be opened: {}".format(self.video_file))
+                runWithTimeout(self.device.release, timeout=2)
+                self.device = None
+                self.exit.set()
+                return False
+
+            # Return success status
+            return True
 
         # Use a device as the video source
         else:
@@ -1766,8 +1840,10 @@ class BufferedCapture(Process):
             finally:
                 self.raw_frame_saver = None
 
-        # Clean up array resources
+        # Clean up array resources, the shape of the raw array too, so a RawFrameSaver can never be
+        #   made with the shape of the released arrays
         self.current_raw_frame_shape = None
+        self.raw_array_shape = None
         self.shared_raw_array = None
         
         # Safely delete shared memory arrays
@@ -1822,8 +1898,17 @@ class BufferedCapture(Process):
         """ Main process function - initializes all process-specific resources and runs capture loop.
         """
         try:
+            # Die with the parent: an orphaned capture would keep the camera streaming after StartCapture was
+            #   killed, next to the capture of the restarted instance
+            death_signal = setParentDeathSignal()
+
             # Re-establish logging and signal handling in the child (no-op under 'fork')
             initChildProcess(self.logging_queue, self.config)
+
+            # Exit if the parent died before the death signal was armed, and keep watching the parent
+            #   where the death signal does not see it (forkserver)
+            exitIfParentGone(self.parent_pid, 'BufferedCapture')
+            startParentWatch(self.parent_pid, 'BufferedCapture', self.exit, death_signal=death_signal)
 
             # Rebuild numpy views over the shared frame buffers in this process. Under
             # forkserver/spawn the views cannot be inherited, so build them here from the
@@ -1948,17 +2033,24 @@ class BufferedCapture(Process):
         # Keep track of the total number of frames
         total_frames = 0
 
-        # Timestamp of the very first good frame - becomes the run's origin
+        # Read time of the very first good frame (the origin of the late-frame count, on the monotonic clock so a
+        #   step of the system clock is not counted), the frames read since then, and the late frames
         run_start_ts = None
+        run_frames_read = 0
+        run_late_frames = 0
 
         # For video devices only (not files), throw away the first 10 frames
         if (self.video_file is None) and (self.video_device_type == "cv2"):
 
             first_skipped_frames = 10
             for i in range(first_skipped_frames):
-                _, _, ts = self.read()
-                if run_start_ts is None:
-                    run_start_ts = ts  
+                ret, _, _ = self.read()
+
+                # Count the late frames from the first frame read, failed reads left out
+                if ret:
+                    if run_start_ts is None:
+                        run_start_ts = time.monotonic()
+                    run_frames_read += 1
 
             total_frames = first_skipped_frames
 
@@ -2089,6 +2181,7 @@ class BufferedCapture(Process):
                 # Read the frame (keep track how long it took to grab it), and check for color if saving raw frame
                 t1_frame = time.time()
                 ret, frame, frame_timestamp = self.read()
+                t_read = time.monotonic()
                 t_frame = time.time() - t1_frame
 
                 # If the video device was disconnected, wait for reconnection
@@ -2122,6 +2215,22 @@ class BufferedCapture(Process):
                     frame_timestamp = video_first_timestamp + total_frames/self.config.fps
 
                     # print("tot={:6d}, i={:3d}, fps={:.2f}, t={:.8f}".format(total_frames, i, self.config.fps, frame_timestamp))
+
+
+                # Running late-frame total since the start of capture, with the OpenCV backend (configured, or the
+                #   fallback from GStreamer) reading a camera. The frame times are the read times, so a gap between
+                #   two reads is often a late read and not a lost frame. Only the frames which never arrive add up,
+                #   counted from the first frame read, and they go into the observation summary
+                if (self.video_file is None) and ((self.config.media_backend != 'gst') or self.media_backend_override):
+
+                    if run_start_ts is None:
+                        run_start_ts = t_read
+                        run_frames_read = 0
+
+                    run_frames_read += 1
+                    run_late_frames = lateFrameCount(t_read - run_start_ts, self.config.fps, run_frames_read)
+
+                    self.late_frames.value = run_late_frames
 
                     
                 # Set the time of the first frame
@@ -2243,8 +2352,10 @@ class BufferedCapture(Process):
                 # Check if frame is dropped if it has been more than 1.5 frames than the last frame
                 elif (frame_timestamp - last_frame_timestamp) >= self.time_for_drop:
                     
-                    # Calculate the number of dropped frames
-                    n_dropped = int((frame_timestamp - last_frame_timestamp)*self.config.fps)
+                    # Calculate the number of dropped frames: a gap of k + 1 frame intervals holds k missing
+                    #   frames. With the OpenCV backend the frame times are the read times, so a late read is
+                    #   counted here too (the late frames count only the frames which never arrive)
+                    n_dropped = missingFrameCount(frame_timestamp - last_frame_timestamp, self.config.fps)
 
                     self.dropped_frames.value += n_dropped
                     
@@ -2293,16 +2404,7 @@ class BufferedCapture(Process):
                     if self.config.media_backend != 'gst' and not self.media_backend_override:
                         mean_interval_norm = sum_frame_interval_norm/block_frames
 
-                        # running late-frame total since the start of capture
-                        if run_start_ts is not None:
-                            elapsed_run = last_frame_timestamp - run_start_ts
-                            expected_run = int(round(elapsed_run*self.config.fps))
-                            run_late_frames = max(0, expected_run - total_frames)
-                        else:
-                            run_start_ts = last_frame_timestamp
-                            run_late_frames = 0
-
-                        log.info("Block interval: mean %.3f, max %.3f (normalized). Dropped frames: %d",
+                        log.info("Block interval: mean %.3f, max %.3f (normalized). Late frames: %d",
                                  mean_interval_norm, max_frame_interval_normalized, run_late_frames)
                     
                     # For GStreamer, show elapsed time since frame capture to assess sink fill level
@@ -2320,6 +2422,10 @@ class BufferedCapture(Process):
                             # Reset dropped frames counter for new session
                             self.dropped_frames.value = 0
                             self.dropped_frames_timestamps.clear()
+
+                            # Restart the late frames too, counted again only if the OpenCV fallback is used
+                            run_start_ts = None
+                            self.late_frames.value = -1
 
                             # Reset last_frame_timestamp so the reconnection gap after a
                             # planned transition is not counted as dropped frames. For
@@ -2459,7 +2565,7 @@ class BufferedCapture(Process):
 
                 base_time = UTCFromTimestamp.utcfromtimestamp(first_frame_timestamp)
                 ft_filename = base_time.strftime("FT_{}_%Y%m%d_%H%M%S.bin".format(self.config.stationID))
-                ft_subpath = os.path.join(self.config.data_dir, self.config.times_dir, base_time.strftime("%Y/%Y%m%d-%j/%Y%m%d-%j_%H"))
+                ft_subpath = os.path.join(self.config.data_dir, self.config.times_dir, base_time.strftime(FRAME_DIR_FORMAT))
 
                 mkdirP(ft_subpath)
                 FTfile.write(ft, ft_subpath, ft_filename)
