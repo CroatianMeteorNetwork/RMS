@@ -544,10 +544,13 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None)):
         or three lines, or a plane broken up by its blinking lights.
 
         The pieces must be close in time (overlapping, or apart by at most merge_det_max_gap frames) and lie
-        on one track: one fit of X and Y in time through the centroids of both (quadratic from 10 centroids
-        on, so a fireball may slow down) must pass within merge_det_max_distance pixels of 90% of them. Two
-        meteors at the same time are in different places, so the fit through both misses most of their
-        centroids. Pieces long enough to have a direction must also move in the same direction
+        on one track: the motion of the longer piece, fitted to its 10 centroids nearest in time to the
+        shorter one (so a fireball may slow down along it), must reach 90% of the centroids of the shorter one
+        within merge_det_max_distance pixels, plus a tenth of the motion over the frames it is carried over
+        (twice the distance for pieces in the same frames, duplicates around different lines of one bright
+        object). Two meteors at the same
+        time are in different places, and a second meteor on the same line at another speed is not where the
+        first one would be. Pieces long enough to have a direction must also move in the same direction
         (vect_angle_thresh) at a similar speed.
 
         If both detections lie in the cutouts of one FR line (see frLineOf), the fireball detection of the
@@ -593,15 +596,26 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None)):
     if one_fr_line:
         return True
 
-    # One track through the centroids of both
-    centroids = np.vstack((centroids1, centroids2))
-    degree = 2 if len(centroids) >= 10 else 1
-    frames = centroids[:, 0]
-    x_fit = np.polyval(np.polyfit(frames, centroids[:, 2], degree), frames)
-    y_fit = np.polyval(np.polyfit(frames, centroids[:, 3], degree), frames)
-    residuals = np.hypot(x_fit - centroids[:, 2], y_fit - centroids[:, 3])
+    # The motion of the longer piece, from its centroids nearest in time to the shorter one, carried over to
+    #   the frames of the shorter one. The tolerance of every centroid grows by a tenth of the motion over the
+    #   frames it is carried over, from the nearest frame of the longer piece. Pieces
+    #   in the same frames are duplicates found around different lines of one bright object, whose centroids
+    #   can be off its track by the size of its blob, so their tolerance is doubled
+    if len(centroids1) < len(centroids2):
+        centroids1, centroids2 = centroids2, centroids1
+        v1, v2 = v2, v1
 
-    return np.percentile(residuals, 90) <= config.merge_det_max_distance
+    nearest = np.argsort(np.abs(centroids1[:, 0] - np.median(centroids2[:, 0])))[:MERGE_MIN_CENTROIDS_DIRECTION]
+    near = centroids1[np.sort(nearest)]
+    degree = 1 if np.ptp(near[:, 0]) > 0 else 0
+    x_pred = np.polyval(np.polyfit(near[:, 0], near[:, 2], degree), centroids2[:, 0])
+    y_pred = np.polyval(np.polyfit(near[:, 0], near[:, 3], degree), centroids2[:, 0])
+    residuals = np.hypot(x_pred - centroids2[:, 2], y_pred - centroids2[:, 3])
+
+    carried = np.min(np.abs(centroids2[:, 0][:, None] - centroids1[:, 0][None, :]), axis=1)
+    tolerance = config.merge_det_max_distance*(2 if (gap < 0) else 1) + 0.1*np.hypot(*v1)*carried
+
+    return np.percentile(residuals - tolerance, 90) <= 0
 
 
 def joinCentroids(centroids1, centroids2):

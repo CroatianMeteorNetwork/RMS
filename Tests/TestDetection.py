@@ -311,6 +311,23 @@ def test_mergeDetections_keeps_different_speeds_apart():
     assert len(Detection.mergeDetections([_detection(c) for c in (slow, fast)], _mergeConfig(), 720, 1280)) == 2
 
 
+def test_mergeDetections_keeps_a_slower_meteor_on_the_same_line_apart():
+    """ A short piece on the line of a long one, but behind where the long one would be at its frames (a second
+    meteor at another speed), is not merged: the motion of the long piece carried over to its frames misses it.
+    One fit through both pieces bent to the short one and merged it.
+    """
+
+    x0, y0 = _track(50)
+    fast = _piece(x0, y0, 8, 4, 50, 90)
+
+    # On the same line, 2 frames after the end of the fast one but where it was then, at half its speed
+    x1, y1 = _track(90)
+    slow = _piece(x1, y1, 4, 2, 92, 96)
+
+    merged = Detection.mergeDetections([_detection(c) for c in (fast, slow)], _mergeConfig(), 720, 1280)
+    assert len(merged) == 2
+
+
 def test_mergeDetections_can_be_turned_off():
     """ With merge_detections off the detections are returned as they are. """
 
