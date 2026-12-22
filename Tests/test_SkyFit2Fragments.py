@@ -763,3 +763,100 @@ def test_ftpdetectinfo_without_a_main_fragment(pt, fireballDir):
     assert not pt.saveFTPdetectinfo()
     name, = [name for name in os.listdir(fireballDir) if name.endswith("_manual.txt")]
     assert [int(meteor[2]) for meteor in readFTPdetectinfo(fireballDir, name)] == [2]
+
+
+@pytest.mark.parametrize("no_centroid_yet", [False, True])
+def test_position_set_by_hand_keeps_the_snr_of_the_pick(pt, no_centroid_yet):
+    """ CTRL + click only sets the position, so the pick does not get the S/N which was measured on another frame. """
+
+    # The second pick is on the fainter fragment, so it has another S/N
+    for frame, fragment_id in ((FRAMES[0], 0), (FRAMES[1], 1)):
+        goTo(pt, frame)
+        click(pt, *position(frame, fragment_id), modifiers=NO_KEY)
+    before = save(pt)[3]
+    assert before[0]['snr'] != before[1]['snr']
+
+    # As after a restart, if the picks were loaded from a file
+    if no_centroid_yet:
+        pt.snr_centroid = None
+
+    x, y = position(FRAMES[0])
+    goTo(pt, FRAMES[0])
+    click(pt, x + 1, y)
+    after = save(pt)[3][0]
+    assert float(after['x_image']) == x + 1
+    assert (after['snr'], after['saturated_pixels']) == (before[0]['snr'], before[0]['saturated_pixels'])
+
+
+def test_kalman_leaves_out_unused_picks(pt):
+    """ A pick with a poor position which is not used in the trajectory does not move the others. """
+
+    pickFragment(pt, 0, FRAMES)
+    goTo(pt, FRAMES[3])
+    x, y = position(FRAMES[3])
+    click(pt, x + 10, y - 10)
+    pt.tab.annotations.trajectory_use.click()
+
+    result = pt.runKalmanFromConfig({'kalman': {'sigma_xy (px)': 0.5, 'sigma_vxy (%)': 20, 'Monotonicity': True,
+                                                'save results': False}})
+    used = FRAMES[:3] + FRAMES[4:]
+    assert result['frame_indices'] == used
+    np.testing.assert_allclose(result['xypicks'], [position(frame) for frame in used], atol=0.1)
+
+    # It stays where it is
+    pt.applyKalmanResults(result)
+    assert (pt.pick_list[FRAMES[3]]['x_centroid'], pt.pick_list[FRAMES[3]]['y_centroid']) == (x + 10, y - 10)
+
+
+def test_loaded_state_starts_with_the_main_fragment(pt, fireballDir):
+    """ The fragment which was selected in the previous event is not picked in the loaded one. """
+
+    pickFragment(pt, 0, FRAMES[1:])
+    pt.saveState()
+    select(pt, 3)
+    pt.loadState(fireballDir, STATE_NAME)
+    assert pt.selectedFragment() == 0
+
+    goTo(pt, FRAMES[0])
+    click(pt, *position(FRAMES[0]))
+    assert sorted(pt.pick_list) == FRAMES
+    assert not any(pt.fragment_picks.values())
+
+
+def test_next_image_removes_the_numbers_of_the_fragments(pt):
+    """ The number on the image and the number of picks in the tab go away with the fragments. """
+
+    names = [pt.tab.annotations.fragment.itemText(i) for i in range(3)]
+    pickFragment(pt, 1, FRAMES[:2])
+    assert pt.tab.annotations.fragment.itemText(1) != names[1]
+
+    select(pt, 0)
+    pt.changeMode('skyfit')
+    pt.nextImg(1)
+    pt.changeMode('manualreduction')
+    assert [pt.tab.annotations.fragment.itemText(i) for i in range(3)] == names
+    assert not pt.fragment_labels[1].isVisible()
+
+
+def test_astra_does_not_take_the_pixels_of_a_fragment(pt):
+    """ The light of a pixel is only counted once, also if ASTRA has coloured it for the main fragment too. """
+
+    pickFragment(pt, 1, FRAMES[:1], colour=True)
+    pickFragment(pt, 0, FRAMES, colour=True)
+    rows = save(pt)[3]
+    goTo(pt, FRAMES[2])
+
+    # The results of ASTRA also have the pixels of the fragment
+    taken = pt.pickPixels(pt.fragment_picks[1][FRAMES[0]])
+    results = {frame: dict(pick) for frame, pick in pt.pick_list.items()}
+    own = pt.pickPixels(results[FRAMES[0]])
+    results[FRAMES[0]].update(photometry_pixels=np.array(own + taken), intensity_sum=99999)
+    pt.integrateASTRAResults(types.SimpleNamespace(getResults=lambda skyfit_format: results,
+                                                   getTotalPicks=lambda: 6, getMinSnr=lambda: 5))
+
+    # The picks have the light of their own pixels, and the same frame is shown
+    assert pt.img.getFrame() == FRAMES[2]
+    assert set(pt.pickPixels(pt.pick_list[FRAMES[0]])) == set(own)
+    for old, new in zip(rows, save(pt)[3]):
+        for column in ('integrated_pixel_value', 'integrated_pixel_value1'):
+            assert new[column] == old[column]

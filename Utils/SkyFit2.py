@@ -11237,6 +11237,10 @@ class PlateTool(QtWidgets.QMainWindow):
             self.pick_list = {}
             self.fragment_picks = {}
             self.tab.annotations.selectFragment(0)
+
+            # Remove the numbers of the fragments from the image, and their picks from the tab
+            self.updatePicks()
+
             self.paired_stars = PairedStars()
             self.unsuitable_stars = PairedStars()
             self.residuals = None
@@ -12420,6 +12424,9 @@ class PlateTool(QtWidgets.QMainWindow):
             self.updatePanningEnabled()
             self.updateMaskDisplay()
 
+            # Start with the main fragment, not with the one which was selected in the previous event
+            self.tab.annotations.selectFragment(0)
+
             self.updatePicks()
             self.updateLeftLabels()
             self.updateImageNavigationDisplay()
@@ -12723,6 +12730,9 @@ class PlateTool(QtWidgets.QMainWindow):
                 if self.cursor.mode == 0:
                     mode = 1
 
+                    # The position is either taken as clicked, or measured with a centroid
+                    measured = False
+
                     if modifiers & QtCore.Qt.KeyboardModifier.ControlModifier or \
                             ((modifiers & QtCore.Qt.KeyboardModifier.AltModifier
                               or QtCore.Qt.Key.Key_0 in self.keys_pressed) and
@@ -12735,6 +12745,7 @@ class PlateTool(QtWidgets.QMainWindow):
                             self.x_centroid, self.y_centroid, self.star_fwhm,
                             source_intens, self.snr_centroid, self.saturated_centroid
                         ) = self.centroid()
+                        measured = True
 
                         # Skip detections with non-positive intensity (matches ExtractStars behavior)
                         if source_intens <= 0:
@@ -12751,7 +12762,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
                     self.addCentroid(self.img.getFrame(), self.x_centroid, self.y_centroid, mode=mode,
                                      snr=self.snr_centroid, saturated=self.saturated_centroid,
-                                     fragment_id=fragment_id)
+                                     fragment_id=fragment_id, measured=measured)
 
                     self.updatePicks()
                     self.updateLeftLabels()
@@ -13953,6 +13964,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.pick_list[k].get('x_centroid') is not None
                 or self.pick_list[k].get('y_centroid') is not None
             )
+            and self.pick_list[k].get('trajectory_use', True)
             ),
             dtype=int
         )
@@ -14145,6 +14157,9 @@ class PlateTool(QtWidgets.QMainWindow):
         for frame, pick in self.pick_list.items():
             pick.update(annotations.get(frame, {}))
 
+        # A pixel only counts for one fragment, so the pixels of the additional fragments stay with them
+        self.removeFragmentPixels()
+
         # Print added message
         for pick_frame, pick in self.pick_list.items():
             print(f'Added centroid at ({pick["x_centroid"]}, {pick["y_centroid"]}) '
@@ -14164,6 +14179,35 @@ class PlateTool(QtWidgets.QMainWindow):
         print(f'Loaded {astra.getTotalPicks()} Picks from ASTRA! '
               f'Minimum SNR of {astra.getMinSnr()}')
 
+    def removeFragmentPixels(self):
+        """ Take the pixels which the additional fragments have from the main picks, and measure these picks again. """
+
+        current_frame = self.img.getFrame()
+        changed = False
+
+        for frame, pick in self.pick_list.items():
+
+            # Find the pixels which are also coloured for an additional fragment
+            taken = {px for picks in self.fragment_picks.values() for px in self.pickPixels(picks.get(frame))}
+            pixels = self.pickPixels(pick)
+            if not taken.intersection(pixels):
+                continue
+
+            pick['photometry_pixels'] = [px for px in pixels if px not in taken]
+
+            # The photometry is measured on the frame which is shown
+            self.img.setFrame(frame)
+            self.img.loadImage(self.mode, self.img_type_flag)
+            self.computeIntensitySum()
+            changed = True
+
+        # Go back to the frame which was shown
+        if changed:
+            self.img.setFrame(current_frame)
+            self.img.loadImage(self.mode, self.img_type_flag)
+            self.drawPhotometryColoring()
+
+
     def setMessageBox(self, title, message, type):
         """Target function for ASTRA_GUI to set message boxes."""
         qmessagebox(title=title, message=message, message_type=type)
@@ -14176,12 +14220,14 @@ class PlateTool(QtWidgets.QMainWindow):
         if progress_callback is not None:
             progress_callback(0)
 
-        # Take only keys of non-empty picks (not just photometry), maintaining order
+        # Take only keys of non-empty picks (not just photometry), maintaining order. The picks which are not used in
+        #   the trajectory have a poor position, so they stay as they are and don't pull on the others
         ordered_keys = [key for key, _ in sorted(self.pick_list.items())]
         pick_frame_indices = [
             key for key in ordered_keys
             if self.pick_list[key]['x_centroid'] is not None
             and self.pick_list[key]['y_centroid'] is not None
+            and self.pick_list[key].get('trajectory_use', True)
         ]
 
         # Prepare measurements and times for Kalman filter
@@ -17703,7 +17749,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def addCentroid(self, frame, x_centroid, y_centroid, mode=1, 
-                    background_intensity=0, snr=1, saturated=False, fragment_id=0):
+                    background_intensity=0, snr=1, saturated=False, fragment_id=0, measured=True):
         """
         Adds or modifies the pick of a fragment at given frame with given information
 
@@ -17718,6 +17764,8 @@ class PlateTool(QtWidgets.QMainWindow):
             snr: [float] Signal to noise ratio of the pick.
             saturated: [bool] Whether the pick is saturated.
             fragment_id: [int] Number of the fragment. 0 by default (the main fragment).
+            measured: [bool] The S/N and the saturation were measured at this position. If not, a pick which exists
+                keeps its own. True by default.
 
         """
         print('Added centroid{:s} at ({:.2f}, {:.2f}) on frame {:d}'.format(
@@ -17730,8 +17778,8 @@ class PlateTool(QtWidgets.QMainWindow):
             pick['mode'] = mode
 
             # Without coloured pixels, the S/N and the saturation are those of the click. With them, they are
-            #   measured on the pixels
-            if not self.pickPixels(pick):
+            #   measured on the pixels. A position set by hand has no measurement of its own
+            if measured and (not self.pickPixels(pick)):
                 pick['snr'] = snr
                 pick['saturated'] = saturated
 
