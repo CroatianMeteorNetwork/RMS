@@ -4620,10 +4620,6 @@ class PlateTool(QtWidgets.QMainWindow):
 
         if new_mode == 'skyfit':
 
-            # Measure the photometry of the current frame before the avepixel replaces it
-            if not first_time:
-                self.computeIntensitySum()
-
             self.mode = 'skyfit'
             self.skyfit_button.setDisabled(True)
             self.manualreduction_button.setDisabled(False)
@@ -14523,9 +14519,6 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.img.img_handle.input_type == 'dfn':
             return
 
-        # Measure the photometry of the current frame before the maxpixel replaces it
-        self.computeIntensitySum()
-
         if self.img_type_flag == 'maxpixel':
             self.img_type_flag = 'avepixel'
         else:
@@ -18752,11 +18745,6 @@ class PlateTool(QtWidgets.QMainWindow):
                     where star_mask_coeff x stddev > average.
         """
 
-        # The picks are measured on their frame, not on the avepixel (SkyFit mode) or the maxpixel shown
-        #   instead of it
-        if (self.mode == 'skyfit') or (self.img.img_showing == 'maxpixel'):
-            return None
-
         # Find the pick done on the current frame
         pick = self.getCurrentPick()
 
@@ -18796,6 +18784,14 @@ class PlateTool(QtWidgets.QMainWindow):
                 pick['intensity_sum'] = 1
                 return None
 
+            # The picks are measured on their frame, also while the avepixel (SkyFit mode) or the maxpixel is shown
+            #   instead of it. A DFN image has no frames, so it is measured as it is shown
+            img_data = self.img.data
+            if self.img.img_showing != 'frame':
+                frame_img = self.img.frameImage()
+                if frame_img is not None:
+                    img_data = frame_img
+
             x_arr_global, y_arr_global = photom_pixels.T
 
             # Compute the centre of the colored pixels
@@ -18813,14 +18809,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Limit the size to be within the bounds
             if x_min < 0: x_min = 0
-            if x_max > self.img.data.shape[0]: x_max = self.img.data.shape[0]
+            if x_max > img_data.shape[0]: x_max = img_data.shape[0]
             if y_min < 0: y_min = 0
-            if y_max > self.img.data.shape[1]: y_max = self.img.data.shape[1]
+            if y_max > img_data.shape[1]: y_max = img_data.shape[1]
 
             if x_max <= x_min:
-                x_max = min(self.img.data.shape[0], x_min + 1)
+                x_max = min(img_data.shape[0], x_min + 1)
             if y_max <= y_min:
-                y_max = min(self.img.data.shape[1], y_min + 1)
+                y_max = min(img_data.shape[1], y_min + 1)
 
             x_arr = (x_arr_global - x_min).astype(np.int64, copy=False)
             y_arr = (y_arr_global - y_min).astype(np.int64, copy=False)
@@ -18842,9 +18838,9 @@ class PlateTool(QtWidgets.QMainWindow):
             pick['photometry_pixels'] = list(map(tuple, np.stack([x_arr_global, y_arr_global], axis=-1)))
 
             # Take only the colored part
-            mask_img = np.ones(self.img.data.shape, dtype=bool)
+            mask_img = np.ones(img_data.shape, dtype=bool)
             mask_img[x_arr_global, y_arr_global] = False
-            masked_img = np.ma.masked_array(self.img.data, mask_img)
+            masked_img = np.ma.masked_array(img_data, mask_img)
             crop_img = masked_img[x_min:x_max, y_min:y_max]
 
             # Perform gamma correction on the colored part
@@ -18855,11 +18851,11 @@ class PlateTool(QtWidgets.QMainWindow):
                 )
 
             # Mask out the colored in pixels
-            mask_img_bg = np.zeros(self.img.data.shape, dtype=bool)
+            mask_img_bg = np.zeros(img_data.shape, dtype=bool)
             mask_img_bg[x_arr_global, y_arr_global] = True
 
             # Take the image where the colored part is masked out and crop the surroundings
-            masked_img_bg = np.ma.masked_array(self.img.data, mask_img_bg)
+            masked_img_bg = np.ma.masked_array(img_data, mask_img_bg)
             crop_bg = masked_img_bg[x_min:x_max, y_min:y_max]
 
             # Perform gamma correction on the background
@@ -19007,7 +19003,7 @@ class PlateTool(QtWidgets.QMainWindow):
             wp = float(2**self.config.bit_depth - 1)
             footprint = ~np.ma.getmaskarray(crop_img)
             cam_mask = getattr(self, 'mask', None)
-            if (cam_mask is not None) and (cam_mask.img.T.shape == self.img.data.shape):
+            if (cam_mask is not None) and (cam_mask.img.T.shape == img_data.shape):
                 cam_valid = cam_mask.img.T != 0
             else:
                 cam_valid = None
@@ -19018,8 +19014,8 @@ class PlateTool(QtWidgets.QMainWindow):
             # Measure local sky scatter in a wider neighbourhood (+/- 20 px outside the photometry pixels)
             #   so local noise scaling is stable even on spatially correlated noise
             pad_loc = 20
-            lx0, lx1 = max(0, x_min - pad_loc), min(self.img.data.shape[0], x_max + pad_loc)
-            ly0, ly1 = max(0, y_min - pad_loc), min(self.img.data.shape[1], y_max + pad_loc)
+            lx0, lx1 = max(0, x_min - pad_loc), min(img_data.shape[0], x_max + pad_loc)
+            ly0, ly1 = max(0, y_min - pad_loc), min(img_data.shape[1], y_max + pad_loc)
             local_sky_mask = ~mask_img_bg[lx0:lx1, ly0:ly1]
             if cam_valid is not None:
                 local_sky_mask = local_sky_mask & cam_valid[lx0:lx1, ly0:ly1]
@@ -19062,7 +19058,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     noise_bg = noise_bg*math.sqrt(1.0 + (math.pi/2.0)*float(source_px_count)/float(bg_px_count))
 
             elif background_lvl == 0:
-                gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                gamma_img = gammaCorrectionImage(img_data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
                 loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
                 loc_std = robustStd(loc_vals)
@@ -19071,7 +19067,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     local_bg_std=local_bg_std)
 
             elif is_peripheral:
-                gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                gamma_img = gammaCorrectionImage(img_data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
                 loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
                 loc_std = robustStd(loc_vals)
@@ -19085,7 +19081,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     valid_mask = valid_mask & cam_valid
 
                 diff_img = (
-                    gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                    gammaCorrectionImage(img_data, self.config.gamma, bp=0, wp=wp,
                         out_type=np.float32)
                     - gammaCorrectionImage(avepixel, self.config.gamma, bp=0, wp=wp,
                         out_type=np.float32)

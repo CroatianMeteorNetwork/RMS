@@ -721,7 +721,13 @@ class ImageItem(pg.ImageItem):
         self.img_handle = img_handle
         self.reloadImage()
 
-    def loadFrame(self):
+    def frameImage(self):
+        """ The current frame as it is shown: on the background of the FF file for an FR file, with the dark and
+            the flat applied. The image which is shown does not change.
+
+        Return:
+            [ndarray] The frame (first index is x), or None if the input has no frames (DFN images).
+        """
 
         # Load the frame
         frame = self.img_handle.loadFrame(avepixel=True)
@@ -770,6 +776,14 @@ class ImageItem(pg.ImageItem):
             if self.flat_struct is not None:
                 frame = Image.applyFlat(frame, self.flat_struct)
 
+        return frame
+
+    def loadFrame(self):
+        """ Show the current frame. The shown image stays if the input has no frames (DFN images). """
+
+        frame = self.frameImage()
+
+        if frame is not None:
             self.setImage(frame)
             self.img_showing = 'frame'
 

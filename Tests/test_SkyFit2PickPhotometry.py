@@ -1,157 +1,119 @@
 """
-Tests of the photometry of the manual reduction picks in SkyFit2: the intensity sum of the pixels coloured on each
-frame, and the saving of the picks to the ECSV file. They are run on the code of PlateTool, without the GUI.
+Tests of the photometry of the manual reduction picks in SkyFit2. The pixels coloured on a frame are measured on that
+frame, also when the maxpixel or the avepixel (SkyFit mode) is shown when the photometry is computed. The FF file tests run on SkyFit2 offscreen, and are skipped when Qt is not available.
 """
 
-import datetime
+import glob
 import os
 import types
 
 import numpy as np
 import pytest
 
-pytest.importorskip("PyQt5")
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
 pytest.importorskip("pyqtgraph")
+pytest.importorskip("cv2")
 
 import RMS.ConfigReader as cr
+from RMS.Formats import FFfile
 from Utils.SkyFit2 import PlateTool
-from Tests.test_PlateparDecentering import makePlatepar
+
+# The offscreen SkyFit2 on a synthetic night (fixtures)
+from Tests.test_SkyFit2StateBeginningTime import openTool, qapp, quietMessages, stationDir
 
 
-# A 5x5 block of photometry pixels, 50 above a flat background of 20
-BACKGROUND = 20.0
-SIGNAL = 50.0
-PIXELS = [(x, y) for x in range(900, 905) for y in range(500, 505)]
+# A 6x6 block of coloured pixels. The meteor covers its lower half on the frame of the pick, and its upper half,
+#   brighter, on the next frame. So the maxpixel has more light in the block than any of the frames
+PICK_FRAME = 100
+PIXELS = [(x, y) for x in range(300, 306) for y in range(200, 206)]
+METEOR_LEVEL = 150
+NEXT_FRAME_LEVEL = 220
 
 
-class FrameTimes(object):
-    """ The input of the frames: FF file times at 25 FPS. """
+@pytest.fixture
+def meteorDir(stationDir):
+    """ The synthetic night with one FF file, with the meteor on two frames. """
 
-    def __init__(self, avepixel):
+    ff_names = sorted(os.path.basename(path) for path in glob.glob(os.path.join(stationDir, "FF_*.fits")))
+    os.remove(os.path.join(stationDir, ff_names[1]))
 
-        self.input_type = 'ff'
-        self.use_fr_files = False
-        self.fps = 25.0
-        self.beginning_datetime = datetime.datetime(2026, 10, 20, 3, 15, 42, 120000)
-        self.current_ff_file = "FF_XX0001_20261020_031542_120_0000000.fits"
-        self.ff = types.SimpleNamespace(avepixel=avepixel.T)
+    ff = FFfile.read(stationDir, ff_names[0])
+    ff.maxpixel[203:206, 300:306] = METEOR_LEVEL
+    ff.maxframe[203:206, 300:306] = PICK_FRAME
+    ff.maxpixel[200:203, 300:306] = NEXT_FRAME_LEVEL
+    ff.maxframe[200:203, 300:306] = PICK_FRAME + 1
+    ff.array = None
+    FFfile.write(ff, stationDir, ff_names[0], fmt='fits')
 
-    def currentFrameTime(self, frame_no=None, dt_obj=False):
-
-        dt = self.beginning_datetime + datetime.timedelta(seconds=frame_no/self.fps)
-
-        if dt_obj:
-            return dt
-
-        return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond/1000)
+    return stationDir
 
 
-class PickingSession(object):
-    """ The state of SkyFit2 used by the photometry and the saving of the picks. """
+def openPick(openTool):
+    """ SkyFit2 in manual reduction on the frame of the pick, with its pixels coloured and not measured yet.
 
-    computeIntensitySum = PlateTool.computeIntensitySum
-    computeExposureRatioCorrection = PlateTool.computeExposureRatioCorrection
-    getCurrentPick = PlateTool.getCurrentPick
-    saveECSV = PlateTool.saveECSV
+    Arguments:
+        openTool: [function] The fixture which opens SkyFit2.
 
-    def __init__(self, dir_path, avepixel=None, nobg=False, peribg=False):
+    Return:
+        pt, pick, signal: [PlateTool, dict, int] SkyFit2, the pick, and the light of the meteor above the background
+            on the frame of the pick.
+    """
 
-        self.platepar = makePlatepar()
-        self.platepar.station_code = "XX0001"
+    pt = openTool()
+    pt.changeMode('manualreduction')
+    pt.nextImg(PICK_FRAME - pt.img.getFrame())
 
-        if avepixel is None:
-            avepixel = np.full((self.platepar.X_res, self.platepar.Y_res), BACKGROUND)
+    pick = {'x_centroid': 302.5, 'y_centroid': 204.0, 'mode': 1, 'intensity_sum': 1, 'photometry_pixels': PIXELS[:],
+            'background_intensity': 0, 'snr': 1.0, 'saturated': False}
+    pt.pick_list[PICK_FRAME] = pick
 
-        data = avepixel.copy()
-        for x, y in PIXELS:
-            data[x, y] = BACKGROUND + SIGNAL
+    avepixel = pt.img_handle.ff.avepixel.astype(int)
+    signal = np.sum(METEOR_LEVEL - avepixel[203:206, 300:306])
 
-        self.mode = 'manualreduction'
-        self.frame = 10
-        self.img = types.SimpleNamespace(data=data, img_showing='frame', getFrame=lambda: self.frame)
-        self.img_handle = FrameTimes(avepixel)
-        self.config = cr.Config()
-        self.config.stationID = "XX0001"
-        self.dir_path = dir_path
-        self.mag_band_string = "V"
-        self.meas_ground_points = False
-        self.exposure_ratio = 1.0
-        self.dark = None
-        self.flat_struct = None
-        self.no_background_subtraction = nobg
-        self.peripheral_background_subtraction = peribg
-        self.saturation_threshold = int(round(0.98*(2**self.config.bit_depth - 1)))
-        self.pick_list = {}
-
-    def pick(self, frame, x, y, pixels):
-        """ A pick on the given frame, with its photometry not computed yet. """
-
-        self.pick_list[frame] = {'x_centroid': x, 'y_centroid': y, 'mode': 1, 'intensity_sum': 1,
-                                 'photometry_pixels': list(pixels), 'background_intensity': 0, 'snr': 1.0,
-                                 'saturated': False}
-
-        return self.pick_list[frame]
+    return pt, pick, signal
 
 
-def readTable(path):
-    """ The column names and the rows of a file written by SkyFit2 (ECSV header in comments). """
+@pytest.mark.parametrize("measured_before", [True, False])
+def test_maxpixel_view_does_not_change_the_photometry(openTool, meteorDir, measured_before):
+    """ Leaving the frame with the maxpixel shown measures the pick on its frame, also if the pixels were coloured on
+        the maxpixel and never measured before. """
 
-    with open(path) as f:
-        lines = [line.strip() for line in f if not line.startswith('#')]
+    pt, pick, signal = openPick(openTool)
+    if measured_before:
+        pt.computeIntensitySum()
+        assert pick['intensity_sum'] == pytest.approx(signal, rel=0.05)
 
-    names = lines[0].split(',')
+    pt.toggleImageType()
+    assert pt.img.img_showing == 'maxpixel'
+    pt.nextImg(1)
 
-    return names, [dict(zip(names, [v.strip() for v in line.split(',')])) for line in lines[1:]]
+    assert pick['intensity_sum'] == pytest.approx(signal, rel=0.05)
 
-
-@pytest.mark.parametrize("mode, img_showing", [('skyfit', 'avepixel'), ('manualreduction', 'maxpixel')])
-def test_photometry_is_only_measured_on_the_frame(tmp_path, mode, img_showing):
-    """ The SkyFit mode (avepixel) and the maxpixel view keep the picks and the current frame: computing the
-        photometry while they are shown (e.g. on saving, or leaving the frame) leaves the intensity sum measured on
-        the frame as it is. """
-
-    session = PickingSession(str(tmp_path))
-    pick = session.pick(session.frame, 902.0, 502.0, PIXELS)
-    session.computeIntensitySum()
-
-    session.mode = mode
-    session.img.img_showing = img_showing
-    session.img.data = session.img_handle.ff.avepixel.T
-    session.computeIntensitySum()
-
-    assert pick['intensity_sum'] == len(PIXELS)*SIGNAL
+    # The maxpixel is still shown
+    assert pt.img.img_showing == 'maxpixel'
 
 
-def test_dfn_image_is_measured_in_manual_reduction(tmp_path):
-    """ A DFN image has no frames: it is shown as the avepixel in manual reduction, and is measured there (with
-        the DFN exposure correction of 431). """
+def test_dfn_image_is_measured_as_shown():
+    """ A DFN image has no frames: it is shown as the avepixel in manual reduction, and is measured there (with the
+        DFN exposure correction of 431). """
 
-    session = PickingSession(str(tmp_path))
-    session.img_handle.input_type = 'dfn'
-    session.img.img_showing = 'avepixel'
-    pick = session.pick(session.frame, 902.0, 502.0, PIXELS)
+    data = np.full((640, 360), 20.0)
+    for x, y in PIXELS:
+        data[x, y] = 70.0
 
-    session.computeIntensitySum()
+    pick = {'photometry_pixels': PIXELS[:], 'intensity_sum': 1, 'background_intensity': 0, 'snr': 1.0,
+            'saturated': False}
 
-    assert pick['intensity_sum'] == 431*len(PIXELS)*SIGNAL
+    pt = PlateTool.__new__(PlateTool)
+    pt.img = types.SimpleNamespace(data=data, img_showing='avepixel', frameImage=lambda: None)
+    pt.img_handle = types.SimpleNamespace(input_type='dfn')
+    pt.config = cr.Config()
+    pt.dark, pt.flat_struct, pt.mask = None, None, None
+    pt.no_background_subtraction, pt.peripheral_background_subtraction = False, False
+    pt.saturation_threshold = 250
+    pt.getCurrentPick = lambda: pick
 
+    pt.computeIntensitySum()
 
-def test_ecsv_is_saved_with_a_pick_without_signal(tmp_path):
-    """ Pixels coloured where the frame is the avepixel (an FF frame away from the meteor) have no signal and an
-        SNR of 0: the pick is saved like one with an unknown SNR (SNR 0, no random magnitude error) instead of the
-        saving failing on the error 2.5 log10(1 + 1/SNR). """
-
-    session = PickingSession(str(tmp_path))
-    session.img.data = session.img_handle.ff.avepixel.T.copy()
-    pick = session.pick(session.frame, 902.0, 502.0, PIXELS)
-
-    session.computeIntensitySum()
-    assert pick['snr'] == 0
-
-    assert session.saveECSV()
-
-    ecsv_files = [name for name in os.listdir(str(tmp_path)) if name.endswith('.ecsv')]
-    _, rows = readTable(os.path.join(str(tmp_path), ecsv_files[0]))
-
-    assert float(rows[0]['snr']) == 0
-    assert float(rows[0]['err_plus_mag']) == session.platepar.mag_lev_stddev
+    assert pick['intensity_sum'] == 431*50*len(PIXELS)

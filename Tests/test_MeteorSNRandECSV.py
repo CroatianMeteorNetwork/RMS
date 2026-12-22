@@ -189,7 +189,7 @@ def testSkyFit2CentroidBackgroundLimitedSNR(skyfit2):
         pt = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
         pt.mode = 'manualreduction'
         pt.img_handle = SimpleNamespace(ff=None)
-        pt.img = SimpleNamespace(data=img.T)
+        pt.img = SimpleNamespace(data=img.T, img_showing="frame")
         pt.dark = None
         pt.flat_struct = None
         pt.mask = None
@@ -232,7 +232,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
                 'background_intensity': 0, 'saturated': False}
 
         pt = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
-        pt.img = SimpleNamespace(data=frame.T)
+        pt.img = SimpleNamespace(data=frame.T, img_showing="frame")
         pt.img_handle = SimpleNamespace(input_type='video', ff=SimpleNamespace(avepixel=ave, stdpixel=None),
                                         use_fr_files=False)
         pt.dark = None
@@ -258,7 +258,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
                'background_intensity': 0, 'saturated': False}
 
     pt_ff = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
-    pt_ff.img = SimpleNamespace(data=rec_frame.T)
+    pt_ff.img = SimpleNamespace(data=rec_frame.T, img_showing="frame")
     pt_ff.img_handle = SimpleNamespace(input_type='ff', ff=SimpleNamespace(avepixel=ave_ff, stdpixel=std_ff),
                                        use_fr_files=False)
     pt_ff.dark = None
@@ -292,7 +292,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
                   'background_intensity': 0, 'saturated': False}
 
         pt_p = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
-        pt_p.img = SimpleNamespace(data=frame_p.T)
+        pt_p.img = SimpleNamespace(data=frame_p.T, img_showing="frame")
         pt_p.img_handle = SimpleNamespace(input_type='images', single_image_mode=True)
         pt_p.dark = None
         pt_p.flat_struct = None
@@ -416,7 +416,7 @@ def testSpatiallyVaryingNoiseScalesToLocalCorner(skyfit2):
         pick = {'photometry_pixels': list(photom_coords), 'intensity_sum': 0, 'snr': 0.0,
                 'background_intensity': 0, 'saturated': False}
         pt = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
-        pt.img = SimpleNamespace(data=frame.T)
+        pt.img = SimpleNamespace(data=frame.T, img_showing="frame")
         pt.img_handle = SimpleNamespace(input_type='video', ff=SimpleNamespace(avepixel=ave, stdpixel=None),
                                         use_fr_files=False)
         pt.dark = None
