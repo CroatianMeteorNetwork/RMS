@@ -61,6 +61,22 @@ def parseAttributeLine(line):
     return match.group(1), match.group(2).strip()
 
 
+def attributeKey(section, name):
+    """Get the key under which an attribute is stored while the configs are merged.
+
+    configparser ignores the case of the option names, so "Device" and "device" are the same option.
+
+    Arguments:
+        section: [str] Section with the brackets, e.g. "[System]".
+        name: [str] Name of the attribute.
+
+    Return:
+        [str] The key.
+    """
+
+    return section + name.lower()
+
+
 def logMessage(message):
     """Print and write log messages to buffer"""
     print(message)
@@ -74,7 +90,7 @@ def updateConfig(original_config_file, template_config_file, args, backup=True):
     # Read the original config and extract station ID
     with open(original_config_file, "r") as file:
         for line in file:
-            match = re.match(r"^\s*stationID\s*:\s*([\w\d-]+)", line)
+            match = re.match(r"^\s*stationID\s*:\s*([\w\d-]+)", line, re.IGNORECASE)
             if match:
                 station_id = match.group(1)
                 break
@@ -154,9 +170,9 @@ def updateConfig(original_config_file, template_config_file, args, backup=True):
         parsed = parseAttributeLine(l)
         if parsed is not None:
             attr_name, attr_value = parsed
-            if (section + attr_name) in attributes_dict:
+            if attributeKey(section, attr_name) in attributes_dict:
                 logMessage("WARNING - duplicate value for {}, assuming last value".format(attr_name))
-            attributes_dict[section + attr_name] = attr_value
+            attributes_dict[attributeKey(section, attr_name)] = attr_value
 
     # --- SPECIAL-CASE: legacy 'quota_management_disabled' > 'quota_management_enabled' ---
     for legacy_key in list(attributes_dict.keys()):
@@ -170,15 +186,15 @@ def updateConfig(original_config_file, template_config_file, args, backup=True):
 
     logMessage("{} attributes identified".format(len(attributes_dict)))
 
-    if not "[System]stationID" in attributes_dict:
+    if not attributeKey("[System]", "stationID") in attributes_dict:
         logMessage("\nERROR: No stationID found in the [System] section of .config !!!\n")
         raise SystemExit("Exiting the program\n")
 
-    logMessage("\n[System]stationID: {}".format(attributes_dict['[System]stationID']))
+    logMessage("\n[System]stationID: {}".format(attributes_dict[attributeKey('[System]', 'stationID')]))
 
     new_config_file = os.path.join(
         output_dir,
-        "configNew_{}".format(attributes_dict['[System]stationID'])
+        "configNew_{}".format(attributes_dict[attributeKey('[System]', 'stationID')])
     )
     if args.output:
         # absolute > use verbatim, relative > still next to the original
@@ -236,17 +252,16 @@ def updateConfig(original_config_file, template_config_file, args, backup=True):
             # perhaps we need an exclude list so some old values aren't carried forward
             # and new defaults (from template) apply ???
 
-            if (section + attr_name) in attributes_dict:
-                original_value = attributes_dict[section + attr_name]
+            attr_key = attributeKey(section, attr_name)
+            if attr_key in attributes_dict:
+                original_value = attributes_dict[attr_key]
                 bits2 = original_value.split(";")
                 if len(bits2) == 2:
                     original_value = bits2[
                         0
                     ].strip()  # trim comments from attribute line
 
-                del attributes_dict[
-                    section + attr_name
-                ]  # remove so we can list unrecognised later
+                del attributes_dict[attr_key]  # remove so we can list unrecognised later
                 if original_value != new_default_value:
                     if not (
                         (section + attr_name) in recent_defaults_list and args.recent
