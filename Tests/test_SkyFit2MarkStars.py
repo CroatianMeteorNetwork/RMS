@@ -263,6 +263,30 @@ def testStateKeepsTheMarksAndUnticksTheBox(tool):
     assert not pt.tab.star_detection.mark_stars_checkbox.isChecked()
 
 
+def testOlderStateHasNoMarks(tool):
+    """ A state saved by a version without the marking does not get the corrections made in this session. """
+
+    pt, _ = tool
+
+    # Save a state as the older versions did
+    names = ('star_detection_marked', 'star_detection_removed', 'star_detection_marked_data')
+    for name in names:
+        delattr(pt, name)
+    pt.saveState()
+    for name in names:
+        setattr(pt, name, {})
+    stars = pt.getDetectedStars()
+
+    # Mark a star and remove a detection, then load the older state
+    pointAt(pt, *STARS[0][:2])
+    pt.markStar()
+    pointAt(pt, *STARS[3][:2])
+    pt.unmarkStar()
+    pt.loadState(pt.dir_path, STATE_NAME)
+
+    np.testing.assert_allclose(pt.getDetectedStars(), stars)
+
+
 def testMarksAreForgottenWithTheStation(tool):
     """ The marks belong to the images of a station and are reset with it. """
 

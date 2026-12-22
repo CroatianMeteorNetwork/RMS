@@ -12078,6 +12078,11 @@ class PlateTool(QtWidgets.QMainWindow):
             if not hasattr(self, k):
                 setattr(self, k, v)
 
+        # The stars marked and removed in this session do not belong to a state which was saved without them
+        for name in ('star_detection_marked', 'star_detection_removed', 'star_detection_marked_data'):
+            if name not in variables:
+                setattr(self, name, {})
+
         # The names, types and magnitudes of the catalog stars are arrays along the catalog. The ones of this session
         #   do not match the catalog of a state which was saved without them (older versions), so drop them
         for name in ('spectral_type', 'preferred_names', 'common_names', 'bayer_names', 'simbad_otypes', 'g', 'bp',
