@@ -192,6 +192,7 @@ from RMS.Logger import LoggingManager, getLogger, checkLoggingHealth
 from RMS.BufferedCapture import BufferedCapture
 from RMS.CaptureDuration import captureDuration
 from RMS.CaptureModeSwitcher import captureModeSwitcher, captureModeAt, daySavesNothing
+from RMS.AutoCaptureMode import resolveAutoModes
 from RMS.Compression import Compressor
 from RMS.DeleteOldObservations import deleteOldObservations
 from RMS.DetectStarsAndMeteors import detectStarsAndMeteors
@@ -2202,6 +2203,10 @@ if __name__ == "__main__":
     if config.mask_download_permissive:
         downloadNewMask(config)
 
+    # A one-off capture does not turn the capture by day on
+    if config.continuous_capture_auto and (cml_args.duration or cml_args.input):
+        log.info("continuous_capture is auto: not used for a capture with a given duration or input")
+
     # If the duration of capture was given, capture right away for a specified time
     if cml_args.duration:
 
@@ -2310,6 +2315,9 @@ if __name__ == "__main__":
     # Day/night flag of the capture mode switcher (continuous mode), set up before every capture
     daytime_mode = None
     while True:
+
+        # Decide before every capture if the station also captures by day, if this is left to RMS
+        resolveAutoModes(config)
 
         if config.continuous_capture:
 
@@ -2576,6 +2584,7 @@ if __name__ == "__main__":
             else:
                 log.error('Capture mode switcher thread failed. Restarting capture with continuous capture off')
                 config.continuous_capture = False
+                config.continuous_capture_auto = False
                 continue
 
         else:

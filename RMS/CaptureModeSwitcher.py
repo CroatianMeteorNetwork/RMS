@@ -176,8 +176,8 @@ def finishSwitch(daytime_mode, camera_mode_switch_trigger, daytime):
 def cameraLeftInDayMode(config):
     """ Check if RMS has switched the camera of the station to its day settings and not back to those of the night.
 
-    This happens if the switching ends by day, e.g. if it is turned off in the config, or if a capture is started by hand
-    after a continuous capture. The camera would record the next night with its day settings.
+    This happens if the switching ends by day, e.g. if it is turned off in the config, or if a capture is started by
+    hand after a continuous capture. The camera would record the next night with its day settings.
 
     Arguments:
         config: [Config] RMS config object.
@@ -261,7 +261,7 @@ def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger, state=Non
 
             # Remember the day mode before anything is written, so that the night mode can be restored in any case
             if daytime:
-                writeRecord(record_path, {'mode': 'day', 'camera': camera_ip})
+                writeRecord(record_path, {'mode': 'day', 'camera': camera_ip, 'time': time.time()})
 
             result, reason, written = applyMode(cam, sections[mode_name], state['camera'])
 
@@ -270,7 +270,8 @@ def switchCameraMode(config, daytime_mode, camera_mode_switch_trigger, state=Non
 
         # The night counts only when it is confirmed
         if daytime or (result == CONFIRMED):
-            writeRecord(record_path, {'mode': mode_name, 'camera': camera_ip, 'values': state['camera']['values']})
+            writeRecord(record_path, {'mode': mode_name, 'camera': camera_ip, 'time': time.time(),
+                'values': state['camera']['values']})
 
     # Another try would not help
     except cc.CameraDeviceError as e:

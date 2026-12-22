@@ -434,6 +434,11 @@ class Config:
         # Switch camera settings between day/night modes, for when continuous_capture is enabled
         self.switch_camera_modes = False
 
+        # True if the two options above are set to "auto". They are then False here, and StartCapture turns them on if
+        #   the camera and the disk allow it (see RMS/AutoCaptureMode.py)
+        self.continuous_capture_auto = False
+        self.switch_camera_modes_auto = False
+
         ##### Upload
 
         # Flag determining if uploading is enabled or not
@@ -1016,6 +1021,24 @@ def parseSystem(config, parser):
         config.pub_elevation = parser.getfloat(section, "public_elevation")
 
 
+def readSwitch(parser, section, option):
+    """ Read an option which is true, false or auto.
+
+    Arguments:
+        parser: [ConfigParser] The config file.
+        section: [str] Name of the section.
+        option: [str] Name of the option.
+
+    Return:
+        (value, auto): [tuple of bool] The value is False if the option is auto.
+    """
+
+    if parser.get(section, option).strip().lower() == 'auto':
+        return False, True
+
+    return parser.getboolean(section, option), False
+
+
 def parseCapture(config, parser):
     section = "Capture"
     
@@ -1413,11 +1436,11 @@ def parseCapture(config, parser):
 
     # Load option to run capture continuously, during the day or night
     if parser.has_option(section, "continuous_capture"):
-        config.continuous_capture = parser.getboolean(section, "continuous_capture")
+        config.continuous_capture, config.continuous_capture_auto = readSwitch(parser, section, "continuous_capture")
 
     # Load option to switch camera settings between day/night modes, for when continuous_capture is enabled
     if parser.has_option(section, "switch_camera_modes"):
-        config.switch_camera_modes = parser.getboolean(section, "switch_camera_modes")
+        config.switch_camera_modes, config.switch_camera_modes_auto = readSwitch(parser, section, "switch_camera_modes")
 
 
 def parseUpload(config, parser):
