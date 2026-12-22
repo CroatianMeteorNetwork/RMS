@@ -472,7 +472,7 @@ class SatellitePredictor:
         Args:
             lat: Latitude in degrees.
             lon: Longitude in degrees.
-            elev: Elevation in meters.
+            elev: Height above the WGS84 ellipsoid in meters.
             time_begin: Start of the observation.
             time_end: End of the observation.
         """
@@ -765,7 +765,7 @@ if __name__ == "__main__":
         print("No TLEs loaded.")
         exit(1)
 
-    predictor = SatellitePredictor(pp.lat, pp.lon, pp.elev, t_start, t_end)
+    predictor = SatellitePredictor(pp.lat, pp.lon, pp.height_wgs84, t_start, t_end)
 
     # Compute FOV Polygon (sampling edges)
     w = pp.X_res

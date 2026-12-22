@@ -171,3 +171,21 @@ def test_merge3DLines_keeps_crossing_meteors_apart():
 
     for line_list in ([right, down], [down, right]):
         assert len(Detection.merge3DLines(line_list, 1280, 720)) == 2
+
+
+def test_mergeLines_gives_the_image_size_in_the_right_order():
+    """ Two lines of one meteor merge on a non-square image at the default distance.
+
+    compareLines(rho1, theta1, rho2, theta2, img_h, img_w) samples each line over the image height and puts
+    the samples in the middle of the image, so the height and the width must not be exchanged. mergeLines
+    called it with the width first, which sampled the lines over the width of the image instead of its
+    height and measured a larger distance between them.
+    """
+
+    # Two KHT lines 4 deg apart, overlapping in frames 10-20
+    lines = [(35.0, 45.0, 0, 20), (40.0, 49.0, 10, 30)]
+
+    # Sampled over the 720 px height the ends of the lines are about 30 px apart, over the 1280 px width
+    # about 50 px apart, so the default line_min_dist of 40 px merges them when the two image sizes reach
+    # compareLines in its own order and keeps them apart when they are swapped.
+    assert len(Detection.mergeLines(lines, 40, 1280, 720)) == 1
