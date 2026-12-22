@@ -4756,6 +4756,7 @@ class PlateTool(QtWidgets.QMainWindow):
         prev_config = self.config
         prev_img_handle = self.img_handle if self.hasData() else None
         prev_frame_times_path = getattr(self, 'frame_times_path', None)
+        prev_beginning_time = getattr(self, 'beginning_time', None)
         prev_camera_fps = getattr(self, 'camera_fps', None)
         prev_station_state = self._stationStateSnapshot()
         handles_switched = False
@@ -4765,9 +4766,11 @@ class PlateTool(QtWidgets.QMainWindow):
             self.input_path = dir_path
             self.dir_path = dir_path
 
-            # A file with the times of the frames belongs to the previous input (if there was one)
+            # A file with the times of the frames and a given beginning time belong to the previous input (if there
+            #   was one)
             if prev_img_handle is not None:
                 self.frame_times_path = None
+                self.beginning_time = None
 
             self.config = new_config
 
@@ -4784,7 +4787,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self._original_catalog_file = self.config.star_catalog_file
             self._original_band_ratios = self.config.star_catalog_band_ratios
 
-            self.detectInputType(use_fr_files=self.use_fr_files)
+            self.detectInputType(use_fr_files=self.use_fr_files, beginning_time=self.beginning_time)
 
             if self.img_handle is None:
                 raise RuntimeError("No loadable image data found in the selected folder.")
@@ -4891,6 +4894,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.dir_path = prev_dir_path
             self.config = prev_config
             self.frame_times_path = prev_frame_times_path
+            self.beginning_time = prev_beginning_time
             self.camera_fps = prev_camera_fps
             if prev_img_handle is not None:
                 self.img_handle = prev_img_handle
@@ -11309,6 +11313,10 @@ class PlateTool(QtWidgets.QMainWindow):
                 del dic[k]
 
 
+        # Keep the beginning time given by the user. The filter above removes it (a datetime inherits from a date), and
+        #   an input without a time in its name could not be opened again without it
+        dic['beginning_time'] = getattr(self, 'beginning_time', None)
+
         # Save the FF file name if the input type is FF
         if self.img_handle.input_type == 'ff':
             dic['ff_file'] = self.img_handle.name()
@@ -11656,8 +11664,8 @@ class PlateTool(QtWidgets.QMainWindow):
             state_name: [str] File name (ex. file.state).
 
         Keyword arguments:
-            beginning_time: [datetime] Datetime of the video beginning. Optional, only can be given for
-                video input formats.
+            beginning_time: [datetime] Datetime of the video beginning, used instead of the one in the state.
+                Optional, only can be given for video input formats.
             mask: [MaskStructure] The mask, if the state has none. None by default.
             frame_times: [str] Path to a file with the times of the frames, used instead of the one in the state.
                 None by default.
@@ -11672,6 +11680,10 @@ class PlateTool(QtWidgets.QMainWindow):
                 self.mask_draw_mode = False
                 self.tab.mask.setDrawMode(False)
             self.spectral_type_text_list.setInteractionEnabled(True)
+
+        # The input of this session and its beginning time, before they are replaced by the loaded ones
+        session_input_path = getattr(self, 'input_path', None)
+        session_beginning_time = getattr(self, 'beginning_time', None)
 
         variables = loadPickle(dir_path, state_name)
         for k, v in variables.items():
@@ -11924,19 +11936,22 @@ class PlateTool(QtWidgets.QMainWindow):
             self.geo_marker_scale = 1.0
 
 
-        # Update the possibly missing begin time
-        if not hasattr(self, "beginning_time"):
+        # The beginning time: the given one, or the one in the state
+        if beginning_time is not None:
             self.beginning_time = beginning_time
+
+        # A state saved before the beginning time was kept in it: the time of this session only holds for the
+        #   state if both have the same input
+        elif 'beginning_time' not in variables:
+            same_input = bool(session_input_path) and bool(self.input_path) \
+                and (os.path.realpath(session_input_path) == os.path.realpath(self.input_path))
+            self.beginning_time = session_beginning_time if same_input else None
 
 
         # Add the mask
         if not hasattr(self, "mask"):
             self.mask = mask
 
-
-        # If the previous beginning time is None and the new one is not, update the beginning time
-        if (self.beginning_time is None) and (beginning_time is not None):
-            self.beginning_time = beginning_time
 
         # The file with the times of the frames: the given one, or the one in the state (states saved before it
         #   was introduced have none)
@@ -12129,7 +12144,7 @@ class PlateTool(QtWidgets.QMainWindow):
         else:
             
             # Get and set the new img_handle
-            self.detectInputType(load=True)  
+            self.detectInputType(load=True, beginning_time=self.beginning_time)
 
             # Go to the image the state was saved on
             self._restoreStateImage(variables)
