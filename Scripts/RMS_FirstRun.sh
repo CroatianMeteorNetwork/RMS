@@ -1,6 +1,6 @@
 #!/bin/bash
 
-echo "Waiting 10 seconds to init the Pi..."
+echo "$(date): waiting 10 seconds to init the Pi..."
 echo ""
 echo "IMPORTANT: RMS will first update itself."
 echo "Do not touch any file during the update and do not close this window."
