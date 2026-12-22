@@ -2676,13 +2676,22 @@ if __name__ == "__main__":
         # Init the BufferedCapture object
         bc = BufferedCapture(sharedArray, startTime, sharedArray, startTime, config)
 
-        device = bc.createGstreamDevice('BGR', video_file_dir=None, segment_duration_sec=config.raw_video_duration)
+        # Prepare what the capture process normally sets up before it creates the device
+        Gst.init(None)
+        bc.device = None
+        bc.video_device_type = "gst"
+
+        bc.device = bc.createGstreamDevice('BGR', video_file_dir=None, segment_duration_sec=config.raw_video_duration)
+
+        if not bc.device:
+            print('Could not connect to the camera!')
+            sys.exit(1)
 
         print('GStreamer device created!')
 
         ### TEST
         print("Pulling a sample...", end=' ')
-        sample = device.emit("pull-sample")
+        sample = bc.device.emit("pull-sample")
         print('Sample pulled!')
 
         print('Mapping buffer...', end=' ')

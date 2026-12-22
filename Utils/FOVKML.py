@@ -14,8 +14,39 @@ from RMS.Routines.MaskImage import loadMask
 from RMS.Routines.FOVArea import fovArea
 
 
+# Largest distance of the plotted area from the station (m). Meteors further away are too faint to be recorded, due
+#   to the distance and the extinction close to the horizon
+FOV_MAX_RANGE = 350000
+
+
+def rangeElevationLimit(station_elev, area_ht, max_range=FOV_MAX_RANGE, elev_limit=5):
+    """ Compute the elevation above the horizon at which the line of sight reaches the given height at the largest
+        range. The lines of sight below it reach the height further away.
+
+    Arguments:
+        station_elev: [float] Height of the station (m).
+        area_ht: [float] Height of the area (m).
+
+    Keyword arguments:
+        max_range: [float] Largest range from the station (m).
+        elev_limit: [float] The smallest elevation which can be returned (deg). 5 degrees by default.
+
+    Return:
+        [float] Elevation above the horizon (deg).
+    """
+
+    # Solve the triangle between the centre of a spherical Earth, the station and the point at the largest range
+    earth_radius = 6371000.0
+    r_station = earth_radius + station_elev
+    r_area = earth_radius + area_ht
+    sin_elev = (r_area**2 - r_station**2 - max_range**2)/(2*r_station*max_range)
+
+    return max(elev_limit, np.degrees(np.arcsin(np.clip(sin_elev, -1, 1))))
+
+
 def fovKML(dir_path, platepar, mask=None, area_ht=100000, side_points=10, plot_station=True, decimal_height=False):
-    """ Given a platepar file and a mask file, make a KML file outlining the camera FOV.
+    """ Given a platepar file and a mask file, make a KML file outlining the camera FOV, up to the range of
+        FOV_MAX_RANGE from the station.
 
     Arguments:
         dir_path: [str] Path where the KML file will be saved.
@@ -36,7 +67,9 @@ def fovKML(dir_path, platepar, mask=None, area_ht=100000, side_points=10, plot_s
 
     # Find lat/lon/elev describing the view area. A side is empty when the mask covers it completely
     #   (or the whole image), and an empty side cannot be unpacked below
-    polygon_sides = [side for side in fovArea(platepar, mask, area_ht, side_points) if len(side)]
+    elev_limit = rangeElevationLimit(platepar.elev, area_ht)
+    polygon_sides = [side for side in fovArea(platepar, mask, area_ht, side_points, elev_limit=elev_limit)
+        if len(side)]
 
     # Make longitude in the same wrap region
     lon_list = []
