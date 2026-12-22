@@ -1078,7 +1078,8 @@ def _topic_mr_annotations(gui):
         "<li>Select a fragment in the tab or with its key (" + _key("1") + "-" + _key("8") + "). The cursor gets the "
         "colour of the fragment, and the info panel (" + _key("F1") + ") shows its number.</li>"
         "<li>Step through the frames and pick the fragment as usual: left click adds or moves the pick, right click "
-        "removes it. The picks of the other fragments don't change.</li>"
+        "removes it. The picks of the other fragments don't change. Start where the fragment is clearly apart: while "
+        "two of them touch, the centroid is pulled towards the other one.</li>"
         "<li>Go back to the main fragment with " + _key("0") + ".</li>"
         "</ol>"
         "<p>Every fragment has its own colour, and its number is shown next to its pick on the current frame. From the "
@@ -1107,7 +1108,7 @@ def _topic_mr_annotations(gui):
         + _defn_table([
             ("frame_number", "Frame of the row in the video or FF file."),
             ("flare, trajectory_use", "The two marks of the main fragment, True or False."),
-            ("ra1, dec1, azimuth1, ..., snr1",
+            ("ra1, dec1, ..., snr1",
              "Fragment 1, with the same columns as the main fragment, and so on for the others. The values are empty on "
              "the frames where the fragment was not picked, only its time is always there."),
         ])
