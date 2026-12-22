@@ -405,6 +405,9 @@ class FakeDetector(object):
     def updateCoreNumber(self, cores):
         pass
 
+    def limitStartDelay(self, max_wait):
+        pass
+
 
 class FakeUploadManager(object):
     def __init__(self):
@@ -451,6 +454,9 @@ class CaptureHarness(object):
         self.processed_nights = []
         self.compressor_stops = 0
 
+        # Longest waits the detectors were given at the ends of the nights
+        self.detector_waits = []
+
         # Called with the harness when a night is processed, to change the state in the meantime
         self.on_process = None
         self.timelapse_cutoffs = []
@@ -475,6 +481,9 @@ class CaptureHarness(object):
             def __init__(self, *args, **kwargs):
                 FakeDetector.__init__(self)
                 harness.events.append('detect')
+
+            def limitStartDelay(self, max_wait):
+                harness.detector_waits.append(max_wait)
 
         class FakeCompressor(FakeProcess):
             def __init__(self, night_data_dir, *args, **kwargs):
@@ -573,13 +582,13 @@ class CaptureHarness(object):
 
         monkeypatch.setattr(sc, 'RmsDateTime', FakeDateTime)
 
-    def run(self, script):
+    def run(self, script, detect_end=False):
 
         self.script = list(script)
         with pytest.raises(SystemExit):
             sc.runCapture(self.config, upload_manager=self.upload_manager, daytime_mode=self.daytime_mode,
                 camera_mode_switch_trigger=self.trigger, session_cut=self.session_cut,
-                session_cut_time=self.session_cut_time)
+                session_cut_time=self.session_cut_time, detect_end=detect_end)
 
         assert self.script == [], "Not all scripted actions were used: {}".format(self.script)
 
@@ -631,6 +640,22 @@ def test_runcapture_polar_night(monkeypatch, tmp_path):
     assert h.events == ['detect', 'compress'] \
         + ['delete', 'detect', 'stop', 'compress', 'process', 'delete', 'timelapse']*2 \
         + ['stop', 'process', 'timelapse']
+
+
+@pytest.mark.parametrize('detect_end, expected', [(True, [600, 0]), (False, [0])])
+def test_runcapture_detector_start_delay(monkeypatch, tmp_path, detect_end, expected):
+    """ With the detection held until the end of the night, it starts after postprocess_delay when the night ends on
+        its own, and right away when the capture is stopped. A detection which runs during the night is only
+        hurried when the capture is stopped. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.config.postprocess_delay = 600
+
+    # The first night ends with a split, the second one is stopped
+    h.run(['cut', 'stop'], detect_end=detect_end)
+
+    assert len(h.processed_nights) == 2
+    assert h.detector_waits == expected
 
 
 def test_runcapture_polar_night_keeps_split_night(monkeypatch, tmp_path):
