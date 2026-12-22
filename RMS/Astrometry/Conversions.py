@@ -1670,10 +1670,38 @@ def j2000ToTrueOfDateMatrix(jd):
     return np.array(columns).T
 
 
+def zenithAttractionApparentZenithDistance(zenith_dist, vg, v_init):
+    """ Zenith distance of a radiant after the Earth's gravity has bent the path of the meteor towards the
+        zenith, from the zenith distance before that.
+
+        This is the inverse of the zenith attraction (Schiaparelli's formula), where z is the zenith distance
+        after the attraction and dz is the attraction:
+
+            tan(dz/2) = k*tan(z/2),   k = (v_init - vg)/(v_init + vg)
+
+        With dz = zenith_dist - z it is a quadratic equation for tan(z/2), so no iteration is needed. The form
+        of the solution below has no singularities, thus it holds from the zenith to the nadir and at any
+        velocity (in the limit of vg = 0, the zenith distance is halved).
+
+    Arguments:
+        zenith_dist: [float] Zenith distance of the geocentric radiant (radians), 0 to pi.
+        vg: [float] Geocentric velocity (m/s).
+        v_init: [float] Velocity at the meteor, after the acceleration by the Earth (m/s). Larger than vg.
+
+    Return:
+        [float] Zenith distance of the radiant after the attraction (radians), never larger than the input.
+    """
+
+    k = (v_init - vg)/(v_init + vg)
+
+    sin_half, cos_half = math.sin(zenith_dist/2), math.cos(zenith_dist/2)
+
+    return 2*math.atan2(2*sin_half, (1 + k)*cos_half + math.sqrt(((1 + k)*cos_half)**2 + 4*k*sin_half**2))
+
+
 def geocentricToApparentRadiantAndVelocity(ra_g, dec_g, vg, lat, lon, elev, jd, include_rotation=True):
-    """ Converts the geocentric into apparent meteor radiant and velocity. The conversion is not perfect
-        as the zenith attraction correction should be done after the radiant has been derotated for Earth's
-        velocity, but it's precise to about 0.1 deg.
+    """ Converts the geocentric into apparent meteor radiant and velocity: first the zenith attraction and the
+        acceleration by the Earth's gravity are added, then the motion of the observer by the Earth's rotation.
 
     Arguments:
         ra_g: [float] Geocentric right ascension (deg).
@@ -1710,16 +1738,8 @@ def geocentricToApparentRadiantAndVelocity(ra_g, dec_g, vg, lat, lon, elev, jd, 
     # Compute the zenith angle
     eta = np.radians(90.0 - elev)
 
-    # Numerically correct for zenith attraction
-    diff = 10e-5
-    zc = eta
-    while diff > 10e-6:
-        # Update the zenith distance
-        zc -= diff
-
-        # Calculate the zenith attraction correction
-        delta_zc = 2*math.atan((v_init - vg)*math.tan(zc/2.0)/(v_init + vg))
-        diff = zc + delta_zc - eta
+    # Move the radiant towards the zenith by the zenith attraction
+    zc = zenithAttractionApparentZenithDistance(eta, vg, v_init)
 
     # Compute the uncorrected geocentric radiant for zenith attraction
     ra, dec = altAz2RADec(azim, 90.0 - np.degrees(zc), jd, lat_geocentric, lon)
