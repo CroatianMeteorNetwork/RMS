@@ -1,6 +1,7 @@
 """
 Tests of the photometry of the manual reduction picks in SkyFit2. The pixels coloured on a frame are measured on that
-frame, also when the maxpixel or the avepixel (SkyFit mode) is shown when the photometry is computed. The FF file tests run on SkyFit2 offscreen, and are skipped when Qt is not available.
+frame: also when the maxpixel or the avepixel (SkyFit mode) is shown when the photometry is computed, and before the
+picks are saved. The FF file tests run on SkyFit2 offscreen, and are skipped when Qt is not available.
 """
 
 import glob
@@ -74,6 +75,25 @@ def openPick(openTool):
     return pt, pick, signal
 
 
+def savedIntensities(dir_path):
+    """ The integrated pixel values in the ECSV file of the folder.
+
+    Arguments:
+        dir_path: [str] Path to the folder.
+
+    Return:
+        [list] The values as integers.
+    """
+
+    ecsv_path, = glob.glob(os.path.join(dir_path, "*.ecsv"))
+    with open(ecsv_path) as f:
+        lines = [line.strip().split(',') for line in f if not line.startswith('#')]
+
+    index = lines[0].index('integrated_pixel_value')
+
+    return [int(line[index]) for line in lines[1:]]
+
+
 @pytest.mark.parametrize("measured_before", [True, False])
 def test_maxpixel_view_does_not_change_the_photometry(openTool, meteorDir, measured_before):
     """ Leaving the frame with the maxpixel shown measures the pick on its frame, also if the pixels were coloured on
@@ -92,6 +112,29 @@ def test_maxpixel_view_does_not_change_the_photometry(openTool, meteorDir, measu
 
     # The maxpixel is still shown
     assert pt.img.img_showing == 'maxpixel'
+
+
+def test_saving_in_skyfit_mode_measures_the_frame(openTool, meteorDir):
+    """ Ctrl+S in SkyFit mode, where the avepixel is shown, saves the photometry of the frame every time. """
+
+    pt, pick, signal = openPick(openTool)
+    pt.changeMode('skyfit')
+
+    for _ in range(2):
+        pt.saveFTPdetectinfo(ECSV_saved=pt.saveECSV())
+        assert savedIntensities(meteorDir) == [pytest.approx(signal, rel=0.05)]
+        assert pick['intensity_sum'] == pytest.approx(signal, rel=0.05)
+
+    assert pt.img.img_showing == 'avepixel'
+
+
+def test_ecsv_has_the_photometry_of_the_shown_frame(openTool, meteorDir):
+    """ The pixels coloured on the last frame are measured when the picks are saved without leaving it. """
+
+    pt, _, signal = openPick(openTool)
+    assert pt.saveECSV()
+
+    assert savedIntensities(meteorDir) == [pytest.approx(signal, rel=0.05)]
 
 
 def test_dfn_image_is_measured_as_shown():
