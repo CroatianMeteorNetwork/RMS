@@ -54,6 +54,49 @@ log = getLogger("rmslogger")
 
 
 
+def selectStarCandidates(img_convolved, img_min, labeled, num_objects, max_star_candidates, neighborhood_size):
+    """ Select the star candidates which are fitted when there are too many of them: the most prominent ones of
+        every part of the image.
+
+    Arguments:
+        img_convolved: [ndarray] The smoothed image.
+        img_min: [ndarray] Minimum filtered smoothed image.
+        labeled: [ndarray] Image of the labels of the candidates, from 1.
+        num_objects: [int] Number of candidates.
+        max_star_candidates: [int] Number of candidates to select, smaller than the number of candidates.
+        neighborhood_size: [int] Size of the neighbourhood of the minimum filter (in pixels).
+
+    Return:
+        [ndarray] Sorted labels of the selected candidates.
+    """
+
+    labels = np.arange(1, num_objects + 1)
+
+    # The height of a candidate above its local background (the image minus its morphological opening). Unlike
+    #   the level itself, it is not larger on the glare of the Moon or on clouds, so the stars come first
+    prominence_img = img_convolved - filters.maximum_filter(img_min, neighborhood_size)
+    prominence = np.array(ndimage.maximum(prominence_img, labeled, labels))
+    positions = np.array(ndimage.maximum_position(prominence_img, labeled, labels))
+
+    # Divide the image into tiles, with about 4 or more candidates to select in each
+    n_tiles = int(np.clip(np.sqrt(max_star_candidates/4.0), 1, 8))
+    tile_y = positions[:, 0]*n_tiles//labeled.shape[0]
+    tile_x = positions[:, 1]*n_tiles//labeled.shape[1]
+    tile = tile_y*n_tiles + tile_x
+
+    # Rank the candidates by the prominence in their own tile
+    order = np.lexsort((-prominence, tile))
+    rank = np.empty(num_objects, dtype=int)
+    rank[order] = np.arange(num_objects) - np.searchsorted(tile[order], tile[order])
+
+    # Every tile gives the same number of candidates, so that the vignetted corners keep their stars and a
+    #   noisy region doesn't take them all. What the poor tiles leave is filled with the most prominent rest
+    quota = max(1, max_star_candidates//n_tiles**2)
+    selected = np.lexsort((-prominence, rank >= quota))[:max_star_candidates]
+
+    return np.sort(labels[selected])
+
+
 def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates=1000, border=10,
                  neighborhood_size=10, intensity_threshold=18,
                  segment_radius=4, roundness_threshold=0.5, max_feature_ratio=0.8, bit_depth=8,
@@ -68,8 +111,8 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
         img_median: [float] Median value of the image. If not given, it will be computed.
         mask: [ndarray] Mask image. None by default.
         gamma: [float] Gamma correction factor for the image.
-        max_star_candidates: [int] Maximum number of star candidates to process. If the number of 
-            candidates is larger than this number, the image will be skipped.
+        max_star_candidates: [int] Maximum number of star candidates to process, which limits the time of the PSF
+            fits. If there are more, only the most prominent ones of every part of the image are fitted.
         border: [int] apply a mask on the detections by removing all that are too close to the given image 
             border (in pixels)
         neighborhood_size: [int] size of the neighbourhood for the maximum search (in pixels)
@@ -140,13 +183,17 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     if extra_info is not None:
         extra_info['num_candidates'] = num_objects
 
-    # Skip the image early if there are too many maxima and no candidate plot was requested
-    if (num_objects > max_star_candidates) and (not show_candidates):
-        log.warning('Too many candidate stars to process! {:d}/{:d}'.format(num_objects, max_star_candidates))
-        return False
+    # Fit only a part of the candidates if there are too many, e.g. on the clearest images of a sensitive camera
+    #   or on noise. Skipping the image would also skip its meteor detection
+    labels = np.arange(1, num_objects + 1)
+    if num_objects > max_star_candidates:
+        log.warning('Too many candidate stars to process! {:d}/{:d}, only the most prominent ones are used'.format(
+            num_objects, max_star_candidates))
+        labels = selectStarCandidates(img_convolved, img_min, labeled, num_objects, max_star_candidates,
+                                      neighborhood_size)
 
     # Find centres of mass of each labeled objects
-    xy = np.array(ndimage.center_of_mass(img_convolved, labeled, range(1, num_objects + 1)))
+    xy = np.array(ndimage.center_of_mass(img_convolved, labeled, labels))
 
     # Remove all detection on the border
     #xy = xy[np.where((xy[:, 1] > border) & (xy[:,1] < ff.ncols - border) & (xy[:,0] > border) & (xy[:,0] < ff.nrows - border))]
@@ -163,13 +210,8 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     if show_candidates:
         plotStars(
             img, x_init, y_init, bit_depth=bit_depth,
-            title='Star candidates before PSF fitting ({:d})'.format(num_objects)
+            title='Star candidates before PSF fitting ({:d})'.format(len(x_init))
         )
-
-    # Skip PSF fitting if the diagnostic plot showed more candidates than the configured limit
-    if num_objects > max_star_candidates:
-        log.warning('Too many candidate stars to process! {:d}/{:d}'.format(num_objects, max_star_candidates))
-        return False
 
     # Fit a PSF to each star on the raw image
     (
@@ -186,7 +228,7 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     if show_candidates:
         plotStars(
             img, x_init, y_init, bit_depth=bit_depth,
-            title='PSF fitting result ({:d}/{:d} fitted)'.format(len(x_arr), num_objects),
+            title='PSF fitting result ({:d}/{:d} fitted)'.format(len(x_arr), len(x_init)),
             x_fitted=x_arr, y_fitted=y_arr
         )
     

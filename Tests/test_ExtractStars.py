@@ -189,6 +189,46 @@ def test_extract_stars_ignores_mask_of_another_size():
     assert extra_info['num_candidates'] == 2
 
 
+def test_extract_stars_with_too_many_candidates():
+    """ An image with more candidates than the limit is not skipped: stars from the whole image are extracted,
+        although a noisy bright corner has most of the candidates. """
+
+    img, stars = starField(n_stars=60, height=400, width=600)
+
+    # The glare of the Moon in a corner: a steep gradient and strong noise
+    rng = np.random.default_rng(1)
+    yy, xx = np.mgrid[0:400, 0:600]
+    glare = np.exp(-(yy**2 + xx**2)/(2*70.0**2))
+    img = np.clip(img + 150*glare + 40*glare*rng.normal(0, 1, img.shape), 0, 255).astype(np.float32)
+
+    extra_info = {}
+    limit = 80
+    status = ExtractStars.extractStars(img, max_star_candidates=limit, extra_info=extra_info)
+    assert extra_info['num_candidates'] > limit
+    assert status is not False
+    assert len(status[0]) <= limit
+
+    # Nearly all stars outside the glare are found, on every side of the image
+    found = [(y, x) for y, x, _ in stars if np.hypot(y, x) > 250]
+    found_all = len(found)
+    found = [(y, x) for y, x in found
+             if np.min(np.hypot(np.array(status[0]) - x, np.array(status[1]) - y)) < 1.5]
+    assert len(found) > 0.85*found_all
+    assert len(set((y > 200, x > 300) for y, x in found)) == 4
+
+
+def test_extract_stars_limit_does_not_change_other_images():
+    """ The extraction does not depend on the limit as long as there are not more candidates. """
+
+    img, _ = starField()
+    extra_info = {}
+    reference = ExtractStars.extractStars(img.astype(np.float32), max_star_candidates=1000, extra_info=extra_info)
+    status = ExtractStars.extractStars(img.astype(np.float32), max_star_candidates=extra_info['num_candidates'])
+
+    for ref_values, values in zip(reference, status):
+        assert np.array_equal(ref_values, values)
+
+
 def test_extract_stars_ff_uses_data_bit_depth(monkeypatch):
     """ extractStarsFF on an 8-bit FF file with config.bit_depth = 12 finds the same stars as with 8. """
 
