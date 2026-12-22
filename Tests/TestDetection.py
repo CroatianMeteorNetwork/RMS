@@ -328,6 +328,48 @@ def test_mergeDetections_keeps_a_slower_meteor_on_the_same_line_apart():
     assert len(merged) == 2
 
 
+def _blobConnected(img_thres):
+    """ The threshold connection of mergeDetections on a thresholded image, all pixels peaking in frame 60.
+
+    Arguments:
+        img_thres: [ndarray] Thresholded image, 1 above the threshold.
+
+    Return:
+        [function] connected(frame, x1, y1, x2, y2), see Detection.sameEvent.
+    """
+
+    maxframe = np.full(img_thres.shape, 60, dtype=np.uint8)
+
+    def connected(frame, x1, y1, x2, y2):
+        """ Fraction of the segment above the threshold (Detection.ffThresholdConnected). """
+        return Detection.ffThresholdConnected(img_thres, maxframe, 5, 60, x1, y1, x2, y2)
+
+    return connected
+
+
+def test_mergeDetections_joins_duplicates_inside_one_bright_object():
+    """ Two detections in the same frames, further apart than the merging distance but inside one lit object
+    (around different lines of the halo of a bright meteor), are one detection; with dark sky between them
+    they stay apart.
+    """
+
+    # Both pieces at frame 60 only for the connection, 30 px apart across the track
+    pieces = [_piece(100, 100, 0.0, 0.0, 60, 64), _piece(100, 130, 0.0, 0.0, 60, 64, intensity=50)]
+
+    lit = np.zeros((720, 1280), dtype=np.uint8)
+    lit[95:136, 95:106] = 1
+    merged = Detection.mergeDetections([_detection(c) for c in pieces], _mergeConfig(), 720, 1280,
+        connected=_blobConnected(lit))
+    assert len(merged) == 1
+
+    # Dark sky between the two pieces
+    apart = np.copy(lit)
+    apart[110:120, :] = 0
+    merged = Detection.mergeDetections([_detection(c) for c in pieces], _mergeConfig(), 720, 1280,
+        connected=_blobConnected(apart))
+    assert len(merged) == 2
+
+
 def test_mergeDetections_can_be_turned_off():
     """ With merge_detections off the detections are returned as they are. """
 

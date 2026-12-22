@@ -539,7 +539,64 @@ def frLineOf(centroids, fr):
     return None
 
 
-def sameEvent(centroids1, centroids2, config, fr_lines=(None, None)):
+def ffThresholdConnected(img_thres, maxframe, half_window, frame, x1, y1, x2, y2):
+    """ Fraction of the segment between two points which passes the threshold of the FF file, in the pixels
+        which peaked within half_window frames of the given frame (as the threshold of a time window of the
+        line search). A segment inside one extended object is lit along its whole length, a segment between
+        two separate objects is not. From windowThresholdConnected of the video-detection branch.
+
+    Arguments:
+        img_thres: [ndarray] Thresholded FF file (thresholdFF).
+        maxframe: [ndarray] Frame of the maximum of every pixel.
+        half_window: [float] Frames from the given frame of the pixels taken.
+        frame: [float] Frame of the points.
+        x1, y1, x2, y2: [float] The segment end points (image coordinates).
+
+    Return:
+        [float] Fraction of the segment above the threshold.
+    """
+
+    h, w = img_thres.shape
+
+    # Sample the segment every half pixel, at the nearest pixels
+    n = max(2, int(np.ceil(2*np.hypot(x2 - x1, y2 - y1))) + 1)
+    xs = np.clip(np.round(np.linspace(x1, x2, n)).astype(int), 0, w - 1)
+    ys = np.clip(np.round(np.linspace(y1, y2, n)).astype(int), 0, h - 1)
+
+    lit = (img_thres[ys, xs] > 0) & (np.abs(maxframe[ys, xs].astype(np.float64) - frame) <= half_window)
+
+    return np.mean(lit)
+
+
+def sameExtendedObject(centroids1, centroids2, connected):
+    """ Check if two detections in the same frames are one extended object found around different lines (the
+        halo or the train of a bright meteor): the image is above the threshold all the way between their
+        centroids in most of the shared frames (at least 90% of the segment in 80% of up to 5 sampled frames,
+        as removeDuplicateDetections of the video-detection branch).
+
+    Arguments:
+        centroids1: [ndarray] Centroids of the first detection, all columns (frame, sequence number, X, Y, ...).
+        centroids2: [ndarray] Centroids of the second detection, the same way.
+        connected: [function] connected(frame, x1, y1, x2, y2) gives the fraction of the segment between two
+            points which is above the threshold.
+
+    Return:
+        [bool] True if they are one object.
+    """
+
+    _, idx1, idx2 = np.intersect1d(np.round(centroids1[:, 0], 1), np.round(centroids2[:, 0], 1),
+        return_indices=True)
+    if len(idx1) < 0.5*min(len(centroids1), len(centroids2)):
+        return False
+
+    samples = np.unique(np.linspace(0, len(idx1) - 1, 5).astype(int))
+    lit = [connected(centroids1[idx1[k], 0], centroids1[idx1[k], 2], centroids1[idx1[k], 3],
+        centroids2[idx2[k], 2], centroids2[idx2[k], 3]) >= 0.9 for k in samples]
+
+    return np.mean(lit) >= 0.8
+
+
+def sameEvent(centroids1, centroids2, config, fr_lines=(None, None), connected=None):
     """ Check if two detections in one image are pieces of one moving object: a bright meteor found as two
         or three lines, or a plane broken up by its blinking lights.
 
@@ -567,6 +624,9 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None)):
     Keyword arguments:
         fr_lines: [tuple] FR lines holding the two detections (see frLineOf), None for a detection in none.
             (None, None) by default.
+        connected: [function] connected(frame, x1, y1, x2, y2), the fraction of the segment between two points
+            above the threshold: detections in the same frames lit all the way between them are one object
+            (see sameExtendedObject). None by default.
 
     Return:
         [bool] True if the detections are one object.
@@ -615,7 +675,11 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None)):
     carried = np.min(np.abs(centroids2[:, 0][:, None] - centroids1[:, 0][None, :]), axis=1)
     tolerance = config.merge_det_max_distance*(2 if (gap < 0) else 1) + 0.1*np.hypot(*v1)*carried
 
-    return np.percentile(residuals - tolerance, 90) <= 0
+    if np.percentile(residuals - tolerance, 90) <= 0:
+        return True
+
+    # Off the track, but in the same frames and inside one extended object
+    return (connected is not None) and (gap < 0) and sameExtendedObject(centroids1, centroids2, connected)
 
 
 def joinCentroids(centroids1, centroids2):
@@ -649,7 +713,7 @@ def joinCentroids(centroids1, centroids2):
     return np.array(joined)
 
 
-def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None):
+def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None, connected=None):
     """ Merge the detections which are pieces of one event (see sameEvent).
 
     The detection finds lines in windows of time_window_size frames and checks every line on its own, so
@@ -669,6 +733,7 @@ def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None):
             image, the CAMS line coordinates in the binned one. 1 by default.
         fr: [fr_struct] FR file of the FF file, used if merge_det_use_fr is on (see sameEvent). None by
             default.
+        connected: [function] Threshold connection between two points (see sameEvent). None by default.
 
     Return:
         [list] The detections, merged ones as one.
@@ -692,7 +757,7 @@ def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None):
             for j in range(i + 1, len(detections)):
 
                 if not sameEvent(detections[i][2], detections[j][2], config,
-                        fr_lines=(fr_lines[i], fr_lines[j])):
+                        fr_lines=(fr_lines[i], fr_lines[j]), connected=connected):
                     continue
 
                 logDebug('Merging the detection at frames {:.1f} - {:.1f} into the one at frames {:.1f} - '
@@ -2341,9 +2406,19 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
     if meteor_detections and ((config.merge_detections and config.merge_det_use_fr) or config.fr_photometry):
         fr = loadFRFile(img_handle)
 
+    # On FF files, whether two detections are inside one extended object, from the thresholded image of the
+    #   pixels which peaked near the frame
+    connected = None
+    if meteor_detections and (img_handle.input_type == 'ff'):
+        img_thres_ff = thresholdFF(img_handle.ff, config.k1_det, config.j1_det)
+        def connected(frame, x1, y1, x2, y2):
+            return ffThresholdConnected(img_thres_ff, img_handle.ff.maxframe, config.time_window_size/2.0, frame,
+                x1, y1, x2, y2)
+
     # Merge the pieces of one event found as separate detections
     meteor_detections = mergeDetections(meteor_detections, config, img_handle.ff.nrows, img_handle.ff.ncols,
-        binning=(config.detection_binning_factor if (img_handle.input_type != 'ff') else 1), fr=fr)
+        binning=(config.detection_binning_factor if (img_handle.input_type != 'ff') else 1), fr=fr,
+        connected=connected)
 
     # Centroids and photometry of the frames the FR file holds
     if (fr is not None) and config.fr_photometry:
