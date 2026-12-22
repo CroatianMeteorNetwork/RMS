@@ -51,6 +51,12 @@
     and you will need to scan your network or check your router to find out
     what its address has changed to. 
 
+    Day and night modes:
+    ==================
+    python -m Utils.CameraControl CheckModes
+    checks if RMS can switch the camera between the "day" and "night" settings in camera_settings.json. It only
+    reads from the camera. Run it while the camera has its night settings.
+
     API details : https://oppf.xmcsrv.com/#/api?md=readProtocol
 
 """
@@ -1340,7 +1346,7 @@ if __name__ == '__main__':
         'reboot', 'GetHostname', 'GetSettings','GetDeviceInformation','GetNetConfig',
         'GetCameraParams','GetEncodeParams','SetParam','SaveSettings','LoadSettings',
         'SetColor','SetOSD','SetAutoReboot','GetIP','GetAutoReboot','CloudConnection',
-        'CameraTime','SwitchMode','UpgradeFirmware'
+        'CameraTime','SwitchMode','UpgradeFirmware','CheckModes'
     ]
     opthelp = (
         'optional parameters for SetParam for example Camera ElecLevel 70 \n'
@@ -1413,6 +1419,23 @@ if __name__ == '__main__':
     if cmd not in cmd_list:
         log.info('Error: command "%s" not supported', cmd)
         exit(1)
+
+    if (cmd == 'CheckModes') and ((cml_args.ip is None) or (cml_args.config is None)):
+
+        # The check uses this module, so it can only be imported here
+        from RMS.CameraModeSupport import checkCamera, checkStationCamera, SUPPORTED, NOT_SUPPORTED
+
+        if cml_args.ip is not None:
+            check = checkCamera(cml_args.ip, cml_args.user if cml_args.user is not None else 'admin',
+                cml_args.password if cml_args.password is not None else '', './camera_settings.json')
+        else:
+            config = cr.loadConfigFromDirectory(cml_args.config, 'notused')
+            check = checkStationCamera(config, camera_user=cml_args.user, camera_pwd=cml_args.password)
+
+        log.info('Switching the camera between day and night is %s', check)
+
+        # Exit code for scripts: 0 is supported, 1 is not supported and 2 is not known
+        exit({SUPPORTED: 0, NOT_SUPPORTED: 1}.get(check.status, 2))
 
     if cml_args.ip is not None:
         # Standalone mode: drive the camera directly by IP, with no RMS config.
