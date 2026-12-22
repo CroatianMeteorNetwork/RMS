@@ -844,6 +844,284 @@ def test_runcapture_start_in_day_then_polar_night(monkeypatch, tmp_path):
     assert h.timelapse_cutoffs == [cutTime(h, 1), None]
 
 
+### REPROCESSING OF UNFINISHED NIGHTS ###
+
+class UnfinishedNights(object):
+    """ Puts nights which were interrupted into the data directory of a capture harness, and records which nights are
+        processed. Every night directory gets an FF file as soon as it is captured, so the one in use could be taken
+        for an unfinished one. """
+
+    def __init__(self, monkeypatch, harness, names):
+        """ Set up the unfinished nights.
+
+        Arguments:
+            monkeypatch: [MonkeyPatch] pytest fixture.
+            harness: [CaptureHarness] Harness which runs the capture.
+            names: [list of str] Start times of the nights, as in the directory names.
+        """
+
+        self.config = harness.config
+        self.captured_path = os.path.join(harness.config.data_dir, harness.config.captured_dir)
+        self.names = [harness.config.stationID + '_' + name for name in names]
+
+        for name in self.names:
+            os.makedirs(os.path.join(self.captured_path, name))
+        self.addFFs()
+
+        # Time left until the night or the day (s), None if there is no change ahead (polar day or night)
+        self.time_left = 8*3600
+
+        # Called with the name of a night when it is processed
+        self.on_process = None
+
+        # Names of the processed nights, 'new' for the ones captured by the harness, 'end' when the capture is stopped
+        self.order = []
+
+        harness_process, harness_wait = sc.processNight, sc.wait
+
+        def processNight(night_data_dir, config, **kwargs):
+            name = os.path.basename(night_data_dir)
+            self.order.append(name if name in self.names else 'new')
+            if self.on_process is not None:
+                self.on_process(name)
+            result = harness_process(night_data_dir, config, **kwargs)
+            rp.updateProcessingStatus(config, night_data_dir, archiving='completed')
+            return result
+
+        def wait(*args, **kwargs):
+            self.addFFs()
+            return harness_wait(*args, **kwargs)
+
+        def stopCapture(process):
+            self.order.append('end')
+            return 0
+
+        def modeAt(config, when_utc):
+            next_change = None if self.time_left is None else when_utc + timedelta(seconds=self.time_left)
+            return harness.daytime_mode.value, next_change, None
+
+        monkeypatch.setattr(sc, 'processNight', processNight)
+        monkeypatch.setattr(sc, 'wait', wait)
+        monkeypatch.setattr(sc, 'captureModeAt', modeAt)
+        monkeypatch.setattr(sc.BufferedCapture, 'stopCapture', stopCapture)
+
+    def addFFs(self):
+        """ Put an FF file into every night directory. """
+
+        for name in os.listdir(self.captured_path):
+            open(os.path.join(self.captured_path, name, 'FF_{:s}_1.fits'.format(self.config.stationID)), 'a').close()
+
+    def unfinished(self):
+        """ Find the nights which still have to be reprocessed.
+
+        Return:
+            [list of str] Names of the nights which were set up and not finished, and not tried either.
+        """
+
+        return [name for name in self.names
+            if rp.nightProcessingState(self.config, os.path.join(self.captured_path, name)).state == 'incomplete'
+            and sc.getReprocessAttempts(self.config, os.path.join(self.captured_path, name)) == 0]
+
+
+NIGHTS = ['20261001_000000_000000', '20261002_000000_000000']
+
+
+def test_reprocess_restart_at_night(monkeypatch, tmp_path):
+    """ Continuous mode started at night: the capture starts at once. The unfinished nights are reprocessed by day,
+        after the night which just ended, while the daytime capture runs. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+
+    sc.reprocessBeforeCapture(h.config, h.upload_manager, True)
+    assert nights.order == []
+
+    h.run(['day', 'stop'])
+
+    assert nights.order == ['new'] + nights.names + ['end']
+    assert nights.unfinished() == []
+
+    # Their archives are uploaded
+    for name in nights.names:
+        assert name + '_detected.tar.bz2' in h.upload_manager.files
+
+
+def test_reprocess_start_by_day(monkeypatch, tmp_path):
+    """ Continuous mode started by day: the unfinished nights are reprocessed at once, but no other one is begun after
+        nightfall, or shortly before it. The rest is found after the next night. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=True)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+
+    # The night is close
+    nights.time_left = 1800
+    sc.reprocessBeforeCapture(h.config, h.upload_manager, True)
+    assert nights.order == []
+
+    # The night falls during the first one
+    nights.time_left = 8*3600
+    nights.on_process = lambda name: setattr(h.daytime_mode, 'value', False)
+    sc.reprocessBeforeCapture(h.config, h.upload_manager, True)
+    assert nights.order == nights.names[:1]
+    assert nights.unfinished() == nights.names[1:]
+
+    nights.on_process = None
+    h.run(['day', 'stop'])
+    assert nights.order == [nights.names[0], 'new', nights.names[1], 'end']
+
+
+def test_reprocess_nightfall(monkeypatch, tmp_path):
+    """ The night falls while an unfinished night is reprocessed: the new night is captured first, and the next
+        unfinished one waits for the next day. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+
+    def nightfall(name):
+        if name == nights.names[0]:
+            h.daytime_mode.value = False
+
+    nights.on_process = nightfall
+    h.run(['day', 'day', 'stop'])
+
+    assert nights.order == ['new', nights.names[0], 'new', nights.names[1], 'end']
+    assert h.compressors == 2
+
+
+def test_reprocess_polar_night(monkeypatch, tmp_path):
+    """ Polar night: no day for weeks, so one unfinished night is reprocessed after every split, while the next night
+        is compressed. The night in use is never reprocessed. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+    nights.time_left = None
+
+    # The next night is compressed whenever one is processed
+    nights.on_process = lambda name: nights.addFFs() or running.append(h.compressors - h.compressor_stops)
+    running = []
+
+    h.run(['cut', 'cut', 'cut', 'stop'])
+
+    assert nights.order == ['new', nights.names[0], 'new', nights.names[1], 'new', 'end', 'new']
+    assert running[:-1] == [1]*5
+
+
+def test_reprocess_polar_night_sunrise(monkeypatch, tmp_path):
+    """ Sunrise while the split night is processed: the night which was started at the split is ended first. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+    nights.on_process = lambda name: setattr(h.daytime_mode, 'value', True)
+
+    h.run(['cut', 'stop'])
+
+    assert nights.order == ['new', 'new'] + nights.names + ['end']
+
+
+def test_reprocess_polar_day(monkeypatch, tmp_path):
+    """ Polar day: no night for weeks. A night whose reprocessing fails is tried again after the daily splits, up to
+        the largest number of attempts, and does not hold up the other one. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=True)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+    nights.time_left = None
+
+    def fail(name):
+        if name == nights.names[0]:
+            raise RuntimeError("Processing failed")
+
+    nights.on_process = fail
+    h.run(['cut']*5 + ['stop'])
+
+    assert h.config.auto_reprocess_max_attempts == 3
+    assert nights.order == nights.names + [nights.names[0]]*2 + ['end']
+
+
+def test_reprocess_reboot(monkeypatch, tmp_path):
+    """ With a reboot after the processing, the unfinished nights do not delay it. They are reprocessed at the start
+        after it. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+    h.config.reboot_after_processing = True
+
+    h.script = ['day']
+    sc.runCapture(h.config, upload_manager=h.upload_manager, daytime_mode=h.daytime_mode,
+        camera_mode_switch_trigger=h.trigger, session_cut=h.session_cut, session_cut_time=h.session_cut_time)
+    sc.stopPendingCapture()
+
+    assert nights.order == ['new', 'end']
+    assert nights.unfinished() == nights.names
+
+    # If it is night again after the reboot, the capture starts first
+    h.daytime_mode.value = False
+    sc.reprocessBeforeCapture(h.config, h.upload_manager, True)
+    assert nights.order == ['new', 'end']
+
+    h.daytime_mode.value = True
+    sc.reprocessBeforeCapture(h.config, h.upload_manager, True)
+    assert nights.order == ['new', 'end'] + nights.names
+
+    # Nothing is left to do at the next start
+    sc.reprocessBeforeCapture(h.config, h.upload_manager, True)
+    assert nights.order == ['new', 'end'] + nights.names
+
+
+@pytest.mark.parametrize('stopped_at', [0, 1])
+def test_reprocess_stop(monkeypatch, tmp_path, stopped_at):
+    """ Capture stopped (Ctrl+C) while the night, or the first unfinished one, is processed: no other one is begun, and
+        they are found at the next start. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+
+    def stop(name):
+        if len(nights.order) == stopped_at + 1:
+            sc.STOP_CAPTURE = True
+
+    nights.on_process = stop
+    h.run(['day'])
+
+    assert nights.order == ['new'] + nights.names[:stopped_at]
+    assert nights.unfinished() == nights.names[stopped_at:]
+
+
+def test_reprocess_failure_keeps_capture(monkeypatch, tmp_path):
+    """ An error in the search for unfinished nights must not end the capture, and the option turns it off. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+
+    def broken(*args):
+        raise OSError("Disk error")
+
+    monkeypatch.setattr(sc, 'nightProcessingState', broken)
+    h.run(['day', 'night', 'day', 'stop'])
+    assert nights.order == ['new', 'new', 'end']
+
+    # Turned off in the config
+    monkeypatch.undo()
+    h = CaptureHarness(monkeypatch, tmp_path/'off', start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+    h.config.auto_reprocess = False
+    h.run(['day', 'stop'])
+    assert nights.order == ['new', 'end']
+
+
+@pytest.mark.parametrize('start_time, expected', [(True, 0), (datetime(2026, 10, 10, 23, 0), 2)])
+def test_reprocess_standard_mode(monkeypatch, tmp_path, start_time, expected):
+    """ Guard: the standard mode reprocesses before the capture as before, if the capture should not be running. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    nights = UnfinishedNights(monkeypatch, h, NIGHTS)
+    h.config.continuous_capture = False
+    monkeypatch.setattr(sc, 'captureDuration', lambda *args, **kwargs: (start_time, 36000))
+
+    sc.reprocessBeforeCapture(h.config, h.upload_manager, start_time)
+
+    assert nights.order == nights.names[:expected]
+
+
 ### TIMELAPSES FROM FRAMES ###
 
 def makeFrame(frames_dir, station, t, daytime):

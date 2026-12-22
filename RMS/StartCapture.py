@@ -570,6 +570,65 @@ def wait(duration, compressor, buffered_capture, video_file, daytime_mode=None, 
 
 
 
+def findResumeDir(config, current_time=None):
+    """ Find the capture directory which a resumed capture (-r option) has to continue: the latest one of this
+        station, if it was started in the current night. The directory of an earlier night is never continued,
+        as the new data would be archived and uploaded under the date of that night (issue #568).
+
+    Arguments:
+        config: [Config] Configuration object.
+
+    Keyword arguments:
+        current_time: [datetime] Time of the resumed capture (UTC). None by default, the current time is used.
+
+    Return:
+        [str] Full path to the capture directory, None if there is no directory to continue.
+    """
+
+    if current_time is None:
+        current_time = RmsDateTime.utcnow()
+
+    capturedfiles_path = os.path.join(os.path.abspath(config.data_dir), config.captured_dir)
+
+    if not os.path.isdir(capturedfiles_path):
+        return None
+
+    # Take the latest directory by the start time in its name. The modification time is not used, as it changes
+    #   when an older night is reprocessed or cleaned up
+    latest_start, latest_dir = None, None
+    for dir_name in os.listdir(capturedfiles_path):
+
+        try:
+            dir_start = datetime.datetime.strptime(dir_name, str(config.stationID) + "_%Y%m%d_%H%M%S_%f")
+        except ValueError:
+            continue
+
+        dir_path = os.path.join(capturedfiles_path, dir_name)
+        if os.path.isdir(dir_path) and ((latest_start is None) or (dir_start > latest_start)):
+            latest_start, latest_dir = dir_start, dir_path
+
+    if latest_dir is None:
+        return None
+
+    # Find when the night of the directory ends. A capture starts right at the sunset, so look a minute later. A
+    #   capture of a given duration can also start during the day, it is then continued until the sunset
+    night_time = latest_start + datetime.timedelta(minutes=1)
+    next_start, duration = captureDuration(config.latitude, config.longitude, config.elevation,
+        current_time=night_time, continuous_capture=config.continuous_capture)
+
+    if isinstance(next_start, bool):
+        session_end = night_time + datetime.timedelta(seconds=duration)
+    else:
+        session_end = next_start
+
+    if current_time >= session_end:
+        log.info("The latest capture directory {:s} is not from the current night".format(latest_dir))
+        return None
+
+    return latest_dir
+
+
+
 def makeNightDataDir(config):
     """ Make a new capture directory for a night, named after the current time, and copy the used config file
         into it.
@@ -929,7 +988,8 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         upload_manager: [UploadManager object] A handle to the UploadManager, which handles uploading files to
             the central server. None by default.
         eventmonitor: [EventMonitor object]. Event monitor object. None by default.
-        resume_capture: [bool] Resume capture in the last data directory in CapturedFiles. False by default.
+        resume_capture: [bool] Resume capture in the last data directory in CapturedFiles, if it is from the
+            current night. False by default.
         daytime_mode: [multiprocessing.Value] shared boolean variable to keep track of camera day/night mode switching. None by default.
         session_cut: [multiprocessing.Value] shared int, incremented by the capture mode switcher when the
             capture session should be split once a day during polar day or night (continuous capture only).
@@ -949,32 +1009,14 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
         log.info("Resuming capture in the last capture directory...")
 
-        # Find the latest capture directory
-        capturedfiles_path = os.path.join(os.path.abspath(config.data_dir), config.captured_dir)
-        most_recent_dir_time = 0
-        for dir_name in sorted(os.listdir(capturedfiles_path)):
+        # Find the directory of the current night, which was interrupted
+        night_data_dir = findResumeDir(config)
 
-            dir_path_check = os.path.join(capturedfiles_path, dir_name)
-
-            # Check it's a directory
-            if os.path.isdir(dir_path_check):
-
-                # Check if it starts with the correct station code
-                if dir_name.startswith(str(config.stationID)):
-
-                    dir_mod_time = os.path.getmtime(dir_path_check)
-
-                    # Check that it is the most recent directory
-                    if (night_data_dir_name is None) or (dir_mod_time > most_recent_dir_time):
-                        night_data_dir_name = dir_name
-                        night_data_dir = dir_path_check
-                        most_recent_dir_time = dir_mod_time
-
-
-        if night_data_dir_name is None:
-            log.info("Previous capture directory could not be found! Creating a new one...")
+        if night_data_dir is None:
+            log.info("No capture directory of the current night could be found! Creating a new one...")
 
         else:
+            night_data_dir_name = os.path.basename(night_data_dir)
             log.info("Previous capture directory found: {:s}".format(night_data_dir))
 
 
@@ -1697,6 +1739,21 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 disk_full = True
 
 
+        # Continuous mode: reprocess the nights which were left unfinished, e.g. interrupted by a power cut, while the
+        #   capture goes on. If the computer reboots after the night, that is done after the reboot, at the start
+        if config.continuous_capture and (not disk_full) and (daytime_mode_prev
+                or (not config.reboot_after_processing)):
+
+            # The night which was just processed is not tried again right away if it failed
+            skip_dirs = [] if daytime_mode_prev else [night_data_dir]
+
+            # The next night is already being captured into its directory
+            if next_night is not None:
+                skip_dirs.append(next_night[0])
+
+            reprocessDuringCapture(config, upload_manager, skip_dirs, next_night_started=(next_night is not None))
+
+
         # If capture is terminated manually, or the disk is full, exit program
         if STOP_CAPTURE or (disk_full):
 
@@ -1802,13 +1859,121 @@ REPROCESSED_FOR_MISSING_ARCHIVE = 'reprocessed_for_missing_archive'
 
 
 
-def processIncompleteCaptures(config, upload_manager):
+# Continuous mode: how much of the day (s) has to be left to start reprocessing another unfinished night. The night
+#   capture cannot begin before it is done
+REPROCESS_DAY_LEFT = 2*3600
+
+
+
+def dayLeftToReprocess(config):
+    """ Check if another unfinished night can be reprocessed in the continuous mode: the capture is not stopped, it
+        is day, and the night is not close.
+
+    Arguments:
+        config: [Config] Configuration object.
+
+    Return:
+        [bool] True if there is time to reprocess a night.
+    """
+
+    if STOP_CAPTURE:
+        return False
+
+    current_time = RmsDateTime.utcnow()
+    daytime, next_change, _ = captureModeAt(config, current_time)
+
+    # During the polar day there is no night ahead
+    return daytime and ((next_change is None)
+        or ((next_change - current_time).total_seconds() > REPROCESS_DAY_LEFT))
+
+
+
+def reprocessBeforeCapture(config, upload_manager, start_time, resume=False):
+    """ Reprocess the unfinished nights when RMS starts, while there is no night to capture.
+
+    Arguments:
+        config: [Config] Configuration object.
+        upload_manager: [UploadManager] Handle to the upload manager, or None.
+        start_time: [datetime or bool] Start time of the next capture (see captureDuration), a bool if the capture
+            should be running already.
+
+    Keyword arguments:
+        resume: [bool] The capture will be resumed in the directory of the current night. False by default.
+    """
+
+    # Standard mode: only while waiting for the night
+    if (not config.auto_reprocess) or (isinstance(start_time, bool) and (not config.continuous_capture)):
+        return
+
+    # The night into which the capture will be resumed is left alone
+    skip_dirs = [findResumeDir(config)] if resume else None
+
+    # Continuous mode: at night the capture has to start at once, the unfinished nights are then reprocessed by day
+    #   (see reprocessDuringCapture)
+    processIncompleteCaptures(config, upload_manager, skip_dirs=skip_dirs,
+        may_continue=((lambda: dayLeftToReprocess(config)) if config.continuous_capture else None))
+
+
+
+def reprocessDuringCapture(config, upload_manager, skip_dirs, next_night_started=False):
+    """ Continuous mode: reprocess the unfinished nights after a capture session was processed. The capture goes on
+        in the meantime. What cannot be done now is found again after the next session.
+
+    Arguments:
+        config: [Config] Configuration object.
+        upload_manager: [UploadManager] Handle to the upload manager, or None.
+        skip_dirs: [list of str] Capture directories to leave alone: the night which was just processed, and the one
+            which is being captured.
+
+    Keyword arguments:
+        next_night_started: [bool] The next night is already being captured (polar night split). False by default.
+    """
+
+    if (not config.auto_reprocess) or STOP_CAPTURE:
+        return
+
+    # Polar night: there is no day for weeks, but the next night is already being compressed. One directory per
+    #   session, so the next split is not held up for long. Not after sunrise, that night then has to be ended first
+    if next_night_started:
+        max_dirs = 1
+        may_continue = lambda: (not STOP_CAPTURE) and (not captureModeAt(config, RmsDateTime.utcnow())[0])
+
+    else:
+        max_dirs = None
+        may_continue = lambda: dayLeftToReprocess(config)
+
+    # A failure here must not end the capture
+    try:
+        processIncompleteCaptures(config, upload_manager, skip_dirs=skip_dirs, may_continue=may_continue,
+            max_dirs=max_dirs)
+
+    except Exception:
+        log.exception('Reprocessing the unfinished nights failed')
+
+
+
+def processIncompleteCaptures(config, upload_manager, skip_dirs=None, may_continue=None, max_dirs=None):
     """ Reprocess broken capture folders.
     Arguments:
         config: [config object] Configuration read from the .config file.
         upload_manager: [UploadManager object] A handle to the UploadManager, which handles uploading files to
             the central server.
+
+    Keyword arguments:
+        skip_dirs: [list of str] Paths to capture directories which are not to be reprocessed, e.g. because the
+            capture will be resumed into them. None by default.
+        may_continue: [function] Called before every directory which needs reprocessing. If it returns False, this
+            and the remaining directories are left for the next time. None by default, there is no such check.
+        max_dirs: [int] Largest number of directories to reprocess. None by default, there is no limit.
     """
+
+    skip_paths = [os.path.abspath(path) for path in (skip_dirs or []) if path is not None]
+    dirs_reprocessed = 0
+
+    # Don't hold up the capture with the search either
+    if (may_continue is not None) and (not may_continue()):
+        log.info("The capture has priority now, any unfinished nights are reprocessed later by day")
+        return
 
     log.debug('Checking for folders containing partially-processed data')
 
@@ -1818,6 +1983,11 @@ def processIncompleteCaptures(config, upload_manager):
     for captured_dir_name in sorted(os.listdir(captured_data_path)):
 
         captured_dir_path = os.path.join(captured_data_path, captured_dir_name)
+
+        # E.g. a night which is about to be resumed, or is being captured, is not over yet
+        if os.path.abspath(captured_dir_path) in skip_paths:
+            log.info("Leaving out {:s}, it is in use or was just processed".format(captured_dir_name))
+            continue
 
         # Check that the dir starts with the correct station code, that it really is a directory, and that
         #   there are some FF files inside
@@ -1888,6 +2058,12 @@ def processIncompleteCaptures(config, upload_manager):
             continue
 
 
+        # Check again before every directory. No attempt is counted for it, so it is found again the next time
+        if (may_continue is not None) and (not may_continue()):
+            log.info("Not reprocessing {:s} now, the capture has priority".format(captured_subdir))
+            break
+
+
         log.info("Found partially-processed data in {:s}".format(captured_dir_path))
 
         # Count the attempt up front, so a hard crash during reprocessing is counted too
@@ -1943,6 +2119,11 @@ def processIncompleteCaptures(config, upload_manager):
             if isinstance(start_time, bool):
                 log.info("Capture should have started, do not start reprocessing another directory")
                 break
+
+        # Leave the other directories for the next time
+        dirs_reprocessed += 1
+        if (max_dirs is not None) and (dirs_reprocessed >= max_dirs):
+            break
 
 
 
@@ -2130,7 +2311,7 @@ if __name__ == "__main__":
         end of the night, after capture finishes. """)
 
     arg_parser.add_argument('-r', '--resume', action="store_true", \
-        help="""Resume capture into the last night directory in CapturedFiles. """)
+        help="""Resume capture into the last night directory in CapturedFiles, if it is from the current night. """)
     
     arg_parser.add_argument('--num_cores', metavar='NUM_CORES', type=int, default=None, \
         help="Number of cores to use for detection. Default is what is specific in the config file. " 
@@ -2391,15 +2572,9 @@ if __name__ == "__main__":
             continue
 
 
-        # Run auto-reprocessing only if the config option is set
-        if config.auto_reprocess:
-
-            # In case of continuous capture, start processing incomplete captures
-            if not isinstance(start_time, bool) or config.continuous_capture:
-
-                # Check if there's a folder containing unprocessed data.
-                # This may happen if the system crashed during processing.
-                processIncompleteCaptures(config, upload_manager)
+        # Check if there's a folder containing unprocessed data.
+        # This may happen if the system crashed during processing.
+        reprocessBeforeCapture(config, upload_manager, start_time, resume=cml_args.resume)
 
 
         # Wait to start capturing and initialize last night's slideshow

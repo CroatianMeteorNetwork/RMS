@@ -64,6 +64,10 @@ GST_TEARDOWN_TIMEOUT = 10
 # Tries of the one-time camera setup by one capture process, one at every connection of the camera
 CAMERA_INIT_ATTEMPTS = 3
 
+# The largest believable frame time of a running pipeline (24 hours, in nanoseconds). A camera which restarts its
+# clock can send wild times for a moment
+MAX_EXPECTED_PTS_NS = 24*60*60*1e9
+
 if sys.version_info[0] < 3:
     # py2
     from urlparse import urlparse
@@ -655,8 +659,7 @@ class BufferedCapture(Process):
                 gst_timestamp_ns = buffer.pts  # GStreamer timestamp in nanoseconds
 
                 # Sanity check for pts value
-                max_expected_ns = 24*60*60*1e9  # 24 hours in nanoseconds
-                if not (0 < gst_timestamp_ns <= max_expected_ns):
+                if not (0 < gst_timestamp_ns <= MAX_EXPECTED_PTS_NS):
                     log.info("Unexpected PTS value: {}.".format(gst_timestamp_ns))
                     return False, None, None
 
@@ -987,6 +990,11 @@ class BufferedCapture(Process):
                             if converted != Gst.CLOCK_TIME_NONE:
                                 running_time_ns = converted
 
+                # Don't trust a time which the frames would be rejected for as well (see read)
+                if (running_time_ns is not None) and not (0 <= running_time_ns <= MAX_EXPECTED_PTS_NS):
+                    log.warning("Unexpected time of video segment #{}: {} ns".format(fragment_id, running_time_ns))
+                    running_time_ns = None
+
                 if running_time_ns is not None:
                     corrected_running_time_ns = running_time_ns + self.last_pts_correction_ns
                     segment_timestamp = self.start_timestamp + (corrected_running_time_ns / 1e9)
@@ -998,13 +1006,13 @@ class BufferedCapture(Process):
             corrected_running_time_ns = self.last_running_time_ns + self.last_pts_correction_ns
             segment_timestamp = self.start_timestamp + (corrected_running_time_ns / 1e9)
 
-        if segment_timestamp is not None:
-            segment_time = UTCFromTimestamp.utcfromtimestamp(segment_timestamp)
-            self.last_segment_savetime = segment_timestamp
-        else:
-            # Fallback to previous behaviour using wall-clock time
-            segment_time = UTCFromTimestamp.utcfromtimestamp(self.last_segment_savetime)
-            self.last_segment_savetime = time.time()
+        # Without any usable time, name the segment by the current time: it starts about now, and the name is not
+        #   the one of an earlier segment, which would be overwritten
+        if segment_timestamp is None:
+            log.warning("No time for video segment #{}, using the current time".format(fragment_id))
+            segment_timestamp = time.time()
+
+        segment_time = UTCFromTimestamp.utcfromtimestamp(segment_timestamp)
 
         segment_filename = segment_time.strftime("{}_%Y%m%d_%H%M%S_%f_video.mkv".format(self.config.stationID))
         segment_subpath = os.path.join(self.config.data_dir, self.config.video_dir, segment_time.strftime(FRAME_DIR_FORMAT))
@@ -2049,10 +2057,6 @@ class BufferedCapture(Process):
                 # For testing ft files
                 # self.ft_test_time = time.time()
 
-            # Initialize segment saving time for raw video saving
-            if self.config.raw_video_save:
-                self.last_segment_savetime = time.time()
-
             log.debug("Process-specific initialization complete")
 
             # An earlier capture may have left the camera in its day mode, which would spoil the night
@@ -2734,13 +2738,22 @@ if __name__ == "__main__":
         # Init the BufferedCapture object
         bc = BufferedCapture(sharedArray, startTime, sharedArray, startTime, config)
 
-        device = bc.createGstreamDevice('BGR', video_file_dir=None, segment_duration_sec=config.raw_video_duration)
+        # Prepare what the capture process normally sets up before it creates the device
+        Gst.init(None)
+        bc.device = None
+        bc.video_device_type = "gst"
+
+        bc.device = bc.createGstreamDevice('BGR', video_file_dir=None, segment_duration_sec=config.raw_video_duration)
+
+        if not bc.device:
+            print('Could not connect to the camera!')
+            sys.exit(1)
 
         print('GStreamer device created!')
 
         ### TEST
         print("Pulling a sample...", end=' ')
-        sample = device.emit("pull-sample")
+        sample = bc.device.emit("pull-sample")
         print('Sample pulled!')
 
         print('Mapping buffer...', end=' ')
