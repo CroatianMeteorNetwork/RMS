@@ -13,6 +13,7 @@ except ImportError:
     
 from RMS.Astrometry.Conversions import AER2LatLonAlt
 from RMS.Formats.FFfile import reconstructFrame as reconstructFrameFF
+from RMS.Formats.FRbin import validFRName
 from RMS.Routines import Image
 from RMS.Routines.DebruijnSequence import findAllInDeBruijnSequence, generateDeBruijnSequence
 from RMS.Routines.SkyFitHelp import HELP_STYLE, buildHelpHome, buildHelpTopic, shortcutsTopicId
@@ -609,7 +610,7 @@ class ImageItem(pg.ImageItem):
         maxpixel = self.img_handle.loadChunk().maxpixel
 
         # adding background to FR files
-        if self.img_handle.name()[:2] == 'FR':
+        if validFRName(self.img_handle.name()):
             original_index = self.img_handle.current_ff_index
             original_time = self.img_handle.currentTime()
             for index in range(len(self.img_handle.ff_list)):
@@ -637,7 +638,7 @@ class ImageItem(pg.ImageItem):
         avepixel = self.img_handle.loadChunk().avepixel
 
         # adding background to FR files
-        if self.img_handle.name()[:2] == 'FR':
+        if validFRName(self.img_handle.name()):
             original_index = self.img_handle.current_ff_index
             original_time = self.img_handle.currentTime()
             for index in range(len(self.img_handle.ff_list)):
@@ -728,7 +729,7 @@ class ImageItem(pg.ImageItem):
         if frame is not None:
 
             # Adding background to FR files
-            if self.img_handle.name()[:2] == 'FR':
+            if validFRName(self.img_handle.name()):
 
                 # Save the original frame number
                 current_frame = self.img_handle.current_frame
