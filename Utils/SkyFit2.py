@@ -17935,7 +17935,8 @@ class PlateTool(QtWidgets.QMainWindow):
                     z_array = [z_array]
 
                 # Keep only the arc not farther from the FOV centre than the image corners, as the distortion
-                #   folds the rest of the circle back into the image
+                #   folds the rest of the circle back into the image. The picks are always within the arc, also
+                #   if the distortion is not valid in the corners (a lens which does not fill the image)
                 jd_now = datetime2JD(self.img_handle.currentFrameTime(dt_obj=True))
                 x_res, y_res = self.platepar.X_res, self.platepar.Y_res
                 _, ra_fov, dec_fov, _ = xyToRaDecPP(5*[jd_now], [x_res/2, 0, x_res, 0, x_res], \
@@ -17943,7 +17944,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     jd_time=True)
                 centre, *corners = [raDec2Vector(ra, dec) for ra, dec in zip(ra_fov, dec_fov)]
                 keep = np.flatnonzero(np.dot(np.c_[x_array, y_array, z_array], centre) \
-                    >= np.min(np.dot(corners, centre)))
+                    >= np.min(np.dot(np.vstack([corners, cartesian_points]), centre)))
                 x_array, y_array, z_array = x_array[keep], y_array[keep], z_array[keep]
 
                 # Compute RA/Dec of every points
@@ -17960,8 +17961,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 # Compute image coordinates. The circle was fitted to measured directions of the picks
                 #   (measurement=True above), which are not aberrated, so it is projected the same way
-                x_array, y_array = raDecToXYPP(ra_array, dec_array, \
-                    jd_now, self.platepar, measurement=True)
+                x_array, y_array = raDecToXYPP(ra_array, dec_array, jd_now, self.platepar, measurement=True)
 
                 # Remove points outside the image
                 filter_arr = (x_array >= 0) & (x_array <= self.platepar.X_res) & (y_array >= 0) \
