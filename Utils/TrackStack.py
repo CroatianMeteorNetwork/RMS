@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import print_function
 
 import os, sys
@@ -15,7 +14,7 @@ import RMS.ConfigReader as cr
 from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP
 from RMS.Astrometry.Conversions import date2JD, jd2Date
 from RMS.Formats.FFfile import validFFName, getMiddleTimeFF
-from RMS.Formats.FTPdetectinfo import readFTPdetectinfo, validDefaultFTPdetectinfo
+from RMS.Formats.FTPdetectinfo import readFTPdetectinfo
 from RMS.Formats.FFfile import read as readFF
 from RMS.Formats.Platepar import Platepar
 from RMS.Math import angularSeparation
@@ -29,30 +28,76 @@ from RMS.Misc import setMultiprocessingStartMethod
 import time
 import datetime
 
+
+# Distance from the meteor track which is kept by the meteor mask, as a fraction of the shorter image side
+METEOR_MASK_RADIUS = 0.1
+
+
 def findFTPFile(dir_path, config):
-    if os.path.isfile(os.path.join(dir_path,'.config')):
-        tmpcfg = cr.loadConfigFromDirectory('.config', dir_path)
-    else:
-        tmpcfg = config
-    ftp_list = glob(os.path.join(dir_path, 'FTPdetectinfo_{}*.txt'.format(tmpcfg.stationID)))
-    ftp_list = [x for x in ftp_list if 'backup' not in x and 'unfiltered' not in x]
-    ftp_list.sort()
+    """ Find the FTPdetectinfo file of a night directory.
+
+    Arguments:
+        dir_path: [str] Path to the night directory.
+        config: [Config] Used for the station code if there is no .config in the directory.
+
+    Return:
+        [str] Path to the FTPdetectinfo file, None if there is none.
+    """
+
+    # The station code of the night, which can be of another camera than the given config
+    if os.path.isfile(os.path.join(dir_path, '.config')):
+        config = cr.loadConfigFromDirectory('.config', dir_path)
+
+    # Skip the copies made before the recalibration and the machine learning filter
+    ftp_list = glob(os.path.join(dir_path, 'FTPdetectinfo_{}*.txt'.format(config.stationID)))
+    ftp_list = sorted(x for x in ftp_list if ('backup' not in x) and ('unfiltered' not in x))
 
     if len(ftp_list) < 1:
-        raise FileNotFoundError('unable to find FTPdetect file in {}'.format(dir_path))
+        print('unable to find FTPdetect file in {}'.format(dir_path))
+        return None
 
     return ftp_list[0]
 
-def makeMeteorMask(ftp_points_list, initial_mask):
-    """Make a mask in which only the meteor is visible"""
-    meteor_mask = np.zeros_like(initial_mask)
 
-    for ftp_points in ftp_points_list:
-        pts = np.array([[round(p[2]), round(p[3])] for p in ftp_points], dtype=np.int32)
-        meteor_mask = cv2.polylines(meteor_mask, [pts], False, 255, 1)
+def makeMeteorMask(tracks, mask_img):
+    """ Mask everything except the surroundings of the meteor tracks.
 
-    meteor_mask = cv2.dilate(meteor_mask, np.ones((150, 150), np.uint8))
-    return np.minimum(meteor_mask, initial_mask)
+    Arguments:
+        tracks: [list] A list of (x, y) image coordinates for every meteor on the image.
+        mask_img: [ndarray] Mask of the camera (0 is masked).
+
+    Return:
+        [ndarray] The mask of the camera, also 0 away from the meteors (everywhere if there are none).
+    """
+
+    meteor_mask = np.zeros_like(mask_img)
+
+    # Draw the tracks as lines with the thickness of the area which is kept
+    radius = max(1, int(METEOR_MASK_RADIUS*min(mask_img.shape)))
+    for track in tracks:
+        points = np.round(np.array(track)).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(meteor_mask, [points], False, 255, thickness=2*radius)
+
+    return np.minimum(meteor_mask, mask_img)
+
+
+def flattenOutsideMask(img, mask_img):
+    """ Remove everything which is brighter than the noise outside the mask. The noise itself is left, as the
+        areas inside the mask would otherwise be seen as brighter patches on the stack.
+
+    Arguments:
+        img: [ndarray] The maximum minus the average image.
+        mask_img: [ndarray] Mask, the image is not changed where it is not 0.
+
+    Return:
+        [ndarray] The changed copy of the image.
+    """
+
+    # Nearly all pixels of the image are noise, so a high percentile is the upper end of the noise
+    noise_level = np.percentile(img, 95).astype(img.dtype)
+
+    return np.where(mask_img > 0, img, np.minimum(img, noise_level))
+
 
 def trackStack(dir_paths, config, border=5, background_compensation=True, 
         hide_plot=False, showers=None, darkbackground=False, out_dir=None,
@@ -78,7 +123,8 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
         draw_constellations: [bool] Show constellation lines on stacked image
         one_core_free: [bool] leave one core free whilst processing
         textoption: [int] 0 - no text, 1 - filename, 2 - stationID, date, meteor count overlayed
-        mask_meteors: [bool] use only a portion of the image around a detection
+        mask_meteors: [bool] Only stack the parts of the images around the detected meteors, which leaves out
+            aircraft and other moving objects. False by default.
     """
     start_time = time.time()
     # normalise the path in a platform neutral way
@@ -116,10 +162,8 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
         # Get FTP file so we can filter by shower
         for dir_path in dir_paths: 
 
-            try:
-                ftp_file = findFTPFile(dir_path, config)
-            except FileNotFoundError as e:
-                print(e)
+            ftp_file = findFTPFile(dir_path, config)
+            if ftp_file is None:
                 return False
 
             print('Performing shower association using {}'.format(ftp_file))
@@ -142,17 +186,22 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
                     ff_list.append(file_name)    
     ff_list = list(set(ff_list))
 
+    # Collect the tracks of the meteors on every FF file, only of the chosen showers if they are given
     ftp_points = {}
     if mask_meteors:
         for dir_path in dir_paths:
-            try:
-                ftp_file = findFTPFile(dir_path, config)
-            except FileNotFoundError as e:
-                print(e)
+
+            ftp_file = findFTPFile(dir_path, config)
+            if ftp_file is None:
                 return False
 
-            for ftp_entry in readFTPdetectinfo(os.path.dirname(ftp_file), os.path.basename(ftp_file)):
-                ftp_points.setdefault(ftp_entry[0], []).append(ftp_entry[-1])
+            for meteor in readFTPdetectinfo(*os.path.split(ftp_file)):
+
+                ff_name, meteor_no, meteor_meas = meteor[0], meteor[2], meteor[-1]
+                if not shouldInclude(showers, ff_name, associations, meteor_no=meteor_no):
+                    continue
+
+                ftp_points.setdefault(ff_name, []).append([(entry[2], entry[3]) for entry in meteor_meas])
 
     # Take the platepar with the middle time as the reference one
     ff_found_list = []
@@ -458,10 +507,9 @@ def stackFrame(ff_name, recalibrated_platepars, mask, border, pp_ref, img_size, 
     # Compute deaveraged maxpixel image
     max_deavg = maxpixel - avepixel
 
+    # Keep only the surroundings of the meteors. The average image, which gives the background, is not masked
     if mask_meteors:
-        meteor_tracks = ftp_points.get(ff_basename, [])
-        ff_mask = makeMeteorMask(meteor_tracks, mask.img)
-        max_deavg[ff_mask == 0] = 0
+        max_deavg = flattenOutsideMask(max_deavg, makeMeteorMask(ftp_points.get(ff_basename, []), mask.img))
 
     # Normalize the background brightness by applying a large-kernel median filter to avepixel
     if background_compensation:
@@ -502,13 +550,27 @@ def stackFrame(ff_name, recalibrated_platepars, mask, border, pp_ref, img_size, 
     printProgress(finished_count.value, num_ffs)
 
 
-def shouldInclude(shower_list, ff_name, associations):
+def shouldInclude(shower_list, ff_name, associations, meteor_no=1.0):
+    """ Check if a meteor belongs to one of the chosen showers.
+
+    Arguments:
+        shower_list: [list] Codes of the chosen showers, None to include everything.
+        ff_name: [str] Name or path of the FF file.
+        associations: [dict] Associations of the meteors to the showers, from showerAssociation.
+
+    Keyword arguments:
+        meteor_no: [float] Number of the meteor on the FF file. 1 by default.
+
+    Return:
+        [bool] True if the meteor should be included.
+    """
+
     if shower_list is None:
         return True
     else:
         ff_basename = os.path.basename(ff_name)
         try:
-            shower = associations[(ff_basename, 1.0)][1]
+            shower = associations[(ff_basename, meteor_no)][1]
             return shower.name in shower_list
         except:
             return False
@@ -575,7 +637,7 @@ if __name__ == "__main__":
                             help="""Leave at least one core free""")
 
     arg_parser.add_argument('--mask-meteors', action="store_true",
-                            help="""Render only the part of the image around the meteor to suppress planes and satellites (works best for large trackstacks)""")
+                            help="""Only stack the parts of the images around the detected meteors, which leaves out aircraft and other moving objects.""")
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
