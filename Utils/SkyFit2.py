@@ -6116,7 +6116,7 @@ class PlateTool(QtWidgets.QMainWindow):
         return [row for row in rows if row is not None]
 
 
-    def measureStar(self, x, y, settings, search_radius=None):
+    def measureStar(self, x, y, settings, search_radius=STAR_MARK_MATCH_RADIUS):
         """ Measure a star at the given position of the current image with the star fit of the star extractor, so
             its intensity, size and S/N are on the same scale as those of the detected stars. The limits on the
             shape are not applied, a star may have been missed because of them.
@@ -6127,8 +6127,8 @@ class PlateTool(QtWidgets.QMainWindow):
             settings: [tuple] (segment_radius, roundness_threshold, max_feature_ratio, gamma) of the star fit.
 
         Keyword arguments:
-            search_radius: [float] Take the brightest star within this radius (px). None by default, the position
-                is the one of the star.
+            search_radius: [float] Take the brightest star within this radius (px). By default only the star at
+                the given position, a larger radius is for the click of the user.
 
         Return:
             [list] The star in the CALSTARS columns, None if no star could be fitted there.
@@ -6141,30 +6141,25 @@ class PlateTool(QtWidgets.QMainWindow):
         bit_depth = effectiveBitDepth(img, self.config.bit_depth)
         img = img.astype(np.float32)
 
-        # Start the fit at the position of the star
-        x_init, y_init, max_dist = x, y, STAR_MARK_MATCH_RADIUS
-
-        # Or start it at the brightest place within the radius, on the image smoothed as in the extractor (the
-        #   smoothing with 2x2 pixels shifts it by half a pixel)
-        if search_radius is not None:
-            radius = max(int(round(search_radius)), 1)
-            x_min, y_min = max(int(round(x)) - radius, 0), max(int(round(y)) - radius, 0)
-            segment = img[y_min:int(round(y)) + radius + 1, x_min:int(round(x)) + radius + 1]
-            if segment.size == 0:
-                return None
-            smoothed = scipy.ndimage.convolve(segment, weights=np.full((2, 2), 1.0/4))
-            y_peak, x_peak = np.unravel_index(np.argmax(smoothed), smoothed.shape)
-            x_init, y_init, max_dist = x_min + x_peak + 0.5, y_min + y_peak + 0.5, search_radius
+        # Start the fit at the brightest place within the radius, on the image smoothed as in the extractor (the
+        #   smoothing with 2x2 pixels shifts it by half a pixel). The fit depends a bit on the pixel it starts at
+        radius = max(int(round(search_radius)), 1)
+        x_min, y_min = max(int(round(x)) - radius, 0), max(int(round(y)) - radius, 0)
+        segment = img[y_min:int(round(y)) + radius + 1, x_min:int(round(x)) + radius + 1]
+        if segment.size == 0:
+            return None
+        smoothed = scipy.ndimage.convolve(segment, weights=np.full((2, 2), 1.0/4))
+        y_peak, x_peak = np.unravel_index(np.argmax(smoothed), smoothed.shape)
 
         # Fit the star
         (
             x_arr, y_arr, amplitude, intensity,
             sigma_y, sigma_x, background, snr, saturated_count
-        ) = fitPSF(img, np.median(img), [x_init], [y_init], gamma=gamma,
+        ) = fitPSF(img, np.median(img), [x_min + x_peak + 0.5], [y_min + y_peak + 0.5], gamma=gamma,
             segment_radius=segment_radius, roundness_threshold=0, max_feature_ratio=np.inf, bit_depth=bit_depth)
 
         # Nothing was fitted, or the fit went to another star
-        if (len(x_arr) == 0) or (np.hypot(x_arr[0] - x, y_arr[0] - y) > max_dist):
+        if (len(x_arr) == 0) or (np.hypot(x_arr[0] - x, y_arr[0] - y) > search_radius):
             return None
 
         # The size and the S/N as in the extractor, the S/N on the scale of the loaded CALSTARS file
@@ -6265,7 +6260,7 @@ class PlateTool(QtWidgets.QMainWindow):
         if "_placeholder" in ff_name:
             return
 
-        # Only a place where a star can be measured is marked, also when the fit starts at its position
+        # Only a place where a star can be measured is marked, also when only the star itself is searched
         settings = tuple(self.activeStarFitSettings())
         star = self.measureStar(self.mouse_x - 0.5, self.mouse_y - 0.5, settings,
             search_radius=self.star_aperture_radius)
