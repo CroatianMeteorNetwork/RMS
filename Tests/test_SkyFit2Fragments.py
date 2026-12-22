@@ -20,6 +20,7 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 import Utils.SkyFit2 as SF
 from RMS.Astrometry.ApplyAstrometryECSV import applyAstrometryECSV
 from RMS.Formats import FFfile
+from RMS.Formats.FTPdetectinfo import readFTPdetectinfo
 
 # The offscreen SkyFit2 on a synthetic night (fixtures)
 from Tests.test_SkyFit2StateBeginningTime import STATE_NAME, openTool, qapp, quietMessages, stationDir
@@ -725,3 +726,40 @@ def test_new_astrometry_of_the_fragments(pt, fireballDir):
     moved = Table.read(path, format='ascii.ecsv')
     for name in ('ra', 'ra1', 'ra2'):
         assert np.ma.min(np.ma.abs(moved[name] - before[name])) > 0.5
+
+
+def test_fragments_are_separate_meteors_in_ftpdetectinfo(pt, fireballDir):
+    """ In the FTPdetectinfo file fragment k is meteor k + 1, also if a number in between is not used, and the main
+        picks which are not used in the trajectory are left out. All of them have sky coordinates. """
+
+    pickFragment(pt, 0, FRAMES, colour=True)
+    pickFragment(pt, 1, FRAMES[2:], colour=True)
+    pickFragment(pt, 3, FRAMES[:2])
+
+    # A main pick with a poor position
+    select(pt, 0)
+    goTo(pt, FRAMES[3])
+    pt.tab.annotations.trajectory_use.click()
+
+    assert not pt.saveFTPdetectinfo()
+    name, = [name for name in os.listdir(fireballDir) if name.endswith("_manual.txt")]
+    meteors = {int(meteor[2]): np.array(meteor[11], dtype=float) for meteor in readFTPdetectinfo(fireballDir, name)}
+
+    assert sorted(meteors) == [1, 2, 4]
+    expected = {1: (0, FRAMES[:3] + FRAMES[4:]), 2: (1, FRAMES[2:]), 4: (3, FRAMES[:2])}
+    for number, (fragment_id, frames) in expected.items():
+
+        # The columns are the calibration status, frame, X, Y, RA, Dec, ...
+        measurements = meteors[number]
+        np.testing.assert_allclose(measurements[:, 1], frames)
+        np.testing.assert_allclose(measurements[:, 2:4], [position(frame, fragment_id) for frame in frames], atol=0.01)
+        assert np.all(measurements[:, 4:6] != 0)
+
+
+def test_ftpdetectinfo_without_a_main_fragment(pt, fireballDir):
+    """ If only an additional fragment was picked, it keeps its number. """
+
+    pickFragment(pt, 1, FRAMES)
+    assert not pt.saveFTPdetectinfo()
+    name, = [name for name in os.listdir(fireballDir) if name.endswith("_manual.txt")]
+    assert [int(meteor[2]) for meteor in readFTPdetectinfo(fireballDir, name)] == [2]

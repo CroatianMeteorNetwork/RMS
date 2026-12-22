@@ -19891,7 +19891,9 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def saveFTPdetectinfo(self, ECSV_saved=True):
-        """ Saves the picks to a FTPdetectinfo file in the same folder where the first given file is. """
+        """ Saves the picks to a FTPdetectinfo file in the same folder where the first given file is. Every fragment
+            is a separate meteor: the main one is meteor 1, and the additional fragment k is meteor k + 1.
+        """
 
         # Compute the intensity sum done on the previous frame
         self.computeIntensitySum()
@@ -19916,49 +19918,52 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.perFrameTimes():
             ftp_fps = writtenFPS(ftp_fps)
 
-        # Create the list of picks for saving
-        centroids = []
-        for frame, pick in sorted(self.pick_list.items(), key=lambda x: x[0]):
+        # Make a meteor of the picks of every fragment. The numbers are kept if a fragment has no picks, as the same
+        #   number is the same fragment at all stations
+        meteor_list = []
+        for fragment_id in self.allPicks():
 
-            # Make sure to centroid is picked and is not just the photometry
-            if pick['x_centroid'] is None:
-                continue
+            # Leave out the picks which are not used in the trajectory, the file has no place to mark them
+            centroids = []
+            for frame, pick in self.goodPicks(fragment_id).items():
+                if not pick.get('trajectory_use', True):
+                    continue
 
-            # Only store real picks, and not gaps
-            if pick['mode'] == 0:
-                continue
+                # With the times of the frames, the frame number which gives the time of the pick when read back with
+                #   the FF name and the frame rate of the file (not rounded, the frames are not evenly spaced)
+                if self.perFrameTimes():
+                    frame_no = timesToFrames([self.pickTime(frame, pick)], ff_name_ftp, ftp_fps)[0]
 
-            # With the times of the frames, the frame number which gives the time of the pick when read back with
-            #   the FF name and the frame rate of the file (not rounded, the frames are not evenly spaced)
-            if self.perFrameTimes():
-                frame_no = timesToFrames([self.pickTime(frame, pick)], ff_name_ftp, ftp_fps)[0]
+                else:
 
-            else:
+                    # Normalize the frame number to the actual time
+                    frame_dt = self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)
+                    frame_no = (frame_dt - self.img_handle.beginning_datetime).total_seconds()*self.img_handle.fps
 
-                # Normalize the frame number to the actual time
-                frame_dt = self.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)
-                frame_no = (frame_dt - self.img_handle.beginning_datetime).total_seconds()*self.img_handle.fps
+                    # Get the rolling shutter corrected (or not, depending on the config) frame number
+                    if self.config.deinterlace_order == -1:
+                        frame_no = self.getRollingShutterCorrectedFrameNo(frame_no, pick)
 
-                # Get the rolling shutter corrected (or not, depending on the config) frame number
-                if self.config.deinterlace_order == -1:
-                    frame_no = self.getRollingShutterCorrectedFrameNo(frame_no, pick)
+                    # If the global shutter is used, the frame number can only be an integer
+                    if self.config.deinterlace_order == -2:
+                        frame_no = round(frame_no, 0)
 
-                # If the global shutter is used, the frame number can only be an integer
-                if self.config.deinterlace_order == -2:
-                    frame_no = round(frame_no, 0)
+                # If the intensity sum is masked, assume it's 1
+                if np.ma.is_masked(pick['intensity_sum']):
+                    pick['intensity_sum'] = 1
 
-            # If the intensity sum is masked, assume it's 1
-            if np.ma.is_masked(pick['intensity_sum']):
-                pick['intensity_sum'] = 1
+                centroids.append([
+                    frame_no, 
+                    pick['x_centroid'], pick['y_centroid'], 
+                    pick['intensity_sum'], pick['background_intensity'], pick['snr'], pick['saturated']
+                    ])
 
-            centroids.append([
-                frame_no, 
-                pick['x_centroid'], pick['y_centroid'], 
-                pick['intensity_sum'], pick['background_intensity'], pick['snr'], pick['saturated']
-                ])
+            # Sort by frame number
+            if len(centroids):
+                meteor_list.append([ff_name_ftp, fragment_id + 1, 0, 0, sorted(centroids, key=lambda x: x[0])])
 
         # If there are no centroids, don't save anything
-        if len(centroids) == 0:
+        if len(meteor_list) == 0:
             
             # If FTP not saved, ECSV was saved
             if ECSV_saved:
@@ -19979,12 +19984,6 @@ class PlateTool(QtWidgets.QMainWindow):
             qmessagebox(title='ECSV saving error',
                         message='No centroids to save! ECSV saving aborted.',
                         message_type="info")
-
-        # Sort by frame number
-        centroids = sorted(centroids, key=lambda x: x[0])
-
-        # Construct the meteor
-        meteor_list = [[ff_name_ftp, 1, 0, 0, centroids]]
 
         # Remove the file extension of the image file
         ff_name_ftp = ff_name_ftp.replace('.bin', '').replace('.fits', '')

@@ -1112,9 +1112,10 @@ def _topic_mr_annotations(gui):
              "Fragment 1, with the same columns as the main fragment, and so on for the others. The values are empty on "
              "the frames where the fragment was not picked, only its time is always there."),
         ])
-        + _callout("The FTPdetectinfo file has no place for this. It only has the main fragment, also the picks which "
-                   "are left out of the trajectory in the ECSV file. The coloured pixels are only kept in the state "
-                   "file.", kind="note")
+        + "<p>In the FTPdetectinfo file every fragment is a separate meteor: the main fragment is meteor 1, fragment 1 "
+        "is meteor 2, and so on. The picks which are not used in the main trajectory are left out, as they can't be "
+        "marked in that file, and the flares are not marked either.</p>"
+        + _callout("The coloured pixels are only kept in the state file.", kind="note")
         + _nav_links(related=[('mr_picking', 'Pick meteor positions'),
                               ('mr_fireballs', 'Measuring fireballs')])
     )
