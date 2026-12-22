@@ -308,6 +308,7 @@ def _makeGstCapture(protocol='tcp'):
     bc.pipeline = None
     bc._bus_thread = None
     bc.start_timestamp = 0
+    bc.last_raw_pts = None
     bc.frame_shape = (48, 64, 3)
     bc.config = types.SimpleNamespace(media_backend='gst', protocol=protocol, fps=25.0, camera_buffer=1,
         camera_latency=0.05, deviceID='rtsp://127.0.0.1/test', udp_buffer_size=524288, gst_queue_size=100,
@@ -352,6 +353,45 @@ def testReadBridgesShortStall(protocol, stall):
 
     assert ret
     assert frame.shape == (48, 64, 3)
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('wait, jump, expected', [(1.2, 1.24, False), (1.2, 0.08, True), (0, 1.24, True)])
+def testLongStallIsADisconnection(wait, jump, expected):
+    """ With UDP, packets which were held up for more than 1 s start the clock of the stream anew: the frame comes after
+        a wait and its PTS has jumped. A lost packet has no jump, and a slow reader does not wait. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    bc = _makeGstCapture('udp')
+    bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
+        "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    bc.device = bc.pipeline.get_by_name("appsink")
+    bc.pipeline.set_state(Gst.State.PLAYING)
+
+    # Two frames, the second one after the wait
+    def pushFrames():
+        for delay, pts in ((0, 1), (wait, 1 + jump)):
+            time.sleep(delay)
+            buf = Gst.Buffer.new_wrapped(b"\x10"*(64*48*3))
+            buf.pts = int(pts*Gst.SECOND)
+            bc.pipeline.get_by_name("src").emit("push-buffer", buf)
+
+    source = threading.Thread(target=pushFrames)
+    source.start()
+
+    try:
+        assert bc.read()[0]
+
+        # Without a wait, the second frame is there before it is read
+        if wait == 0:
+            source.join()
+            time.sleep(0.2)
+        assert bc.read()[0] == expected
+    finally:
+        source.join()
+        bc.pipeline.set_state(Gst.State.NULL)
 
 
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")

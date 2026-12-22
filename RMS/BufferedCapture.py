@@ -70,6 +70,11 @@ GST_READ_TIMEOUT_TCP = 1000
 # UDP: the jitter buffer holds the stream for up to 2 s (the default latency of rtspsrc) to wait for a lost packet
 GST_READ_TIMEOUT_UDP = 3000
 
+# If packets were held up instead of lost, the jitter buffer starts its clock anew with UDP too. This shows as a wait
+#   (s) for a frame whose PTS is far (ns) after the last one, and is taken as a disconnection
+GST_STALL_WAIT = 0.5
+GST_STALL_PTS_JUMP = 1e9
+
 if sys.version_info[0] < 3:
     # py2
     from urlparse import urlparse
@@ -280,6 +285,9 @@ class BufferedCapture(Process):
         # Timestamp correction between smoothed PTS and pipeline running time
         self.last_pts_correction_ns = 0
         self.last_running_time_ns = None
+
+        # PTS of the last frame read from the running pipeline
+        self.last_raw_pts = None
 
         # handle for the Gst bus-poller thread
         self._bus_should_exit = False
@@ -638,7 +646,9 @@ class BufferedCapture(Process):
 
                 # Pull a frame from the GStreamer pipeline, waiting out the stalls which don't lose the stream
                 read_timeout = GST_READ_TIMEOUT_UDP if self.config.protocol == 'udp' else GST_READ_TIMEOUT_TCP
+                read_start = time.monotonic()
                 sample = self.device.emit("try-pull-sample", read_timeout*Gst.MSECOND)
+                read_wait = time.monotonic() - read_start
                 if not sample:
                     log.info("GStreamer pipeline did not emit a sample.")
                     return False, None, None
@@ -655,6 +665,16 @@ class BufferedCapture(Process):
                 max_expected_ns = 24*60*60*1e9  # 24 hours in nanoseconds
                 if not (0 < gst_timestamp_ns <= max_expected_ns):
                     log.info("Unexpected PTS value: {}.".format(gst_timestamp_ns))
+                    return False, None, None
+
+                # After a long stall the clock of the stream was started anew, and all frame times would be late by the
+                #   length of the stall. A jump without a wait is not a stall: this process was slow to read the frames
+                last_raw_pts, self.last_raw_pts = self.last_raw_pts, gst_timestamp_ns
+                if (last_raw_pts is not None) and (read_wait > GST_STALL_WAIT) \
+                    and (gst_timestamp_ns - last_raw_pts > GST_STALL_PTS_JUMP):
+
+                    log.info("The video stalled for {:.1f} s, the frame times are not reliable any more.".format(
+                        (gst_timestamp_ns - last_raw_pts)/1e9))
                     return False, None, None
 
                 ret, map_info = buffer.map(Gst.MapFlags.READ)
@@ -1547,6 +1567,7 @@ class BufferedCapture(Process):
                 self.last_m_err_n = 0
                 self.last_pts_correction_ns = 0
                 self.last_running_time_ns = None
+                self.last_raw_pts = None
 
 
                 try:
@@ -1997,6 +2018,7 @@ class BufferedCapture(Process):
             self.convert_to_gray = not (self.daytime_mode.value if self.daytime_mode is not None else False)
             self.last_pts_correction_ns = 0
             self.last_running_time_ns = None
+            self.last_raw_pts = None
 
             # Initialize smoothing variables
             self.startup_flag = True
