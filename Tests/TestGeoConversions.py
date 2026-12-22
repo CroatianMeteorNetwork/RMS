@@ -160,7 +160,7 @@ def test_ground_point_is_on_the_line_of_sight_of_the_pixel(alt_centre):
     up = elev > 5.0
     assert np.count_nonzero(up) >= 10
     x, y, h, azim, elev = x[up], y[up], h[up], azim[up], elev[up]
-    lat_los, lon_los = AEGeoidH2LatLonAlt(azim, elev, h, LAT, LON, ALT)
+    lat_los, lon_los = AEGeoidH2LatLonAlt(azim, elev, h, LAT, LON, pp.height_wgs84)
 
     # The ground projection of the same pixels
     lat_g, lon_g = xyHt2Geo(pp, x, y, h)
