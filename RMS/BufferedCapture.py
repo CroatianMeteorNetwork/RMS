@@ -2201,6 +2201,10 @@ class BufferedCapture(Process):
             # Update heartbeat timestamp for watchdog to detect hangs
             self.heartbeat.value = time.time()
 
+            # The mode of the whole block. If it changes on the way, the block is not compressed: its buffer would hold
+            #   frames of the day, or in the places of the frames read by day those of an earlier night
+            block_daytime = self.daytime_mode.value
+
             for i in range(block_frames):
 
                 # Read the frame (keep track how long it took to grab it), and check for color if saving raw frame
@@ -2490,7 +2494,7 @@ class BufferedCapture(Process):
                 
 
                 ### Convert the frame to grayscale ###  (Not to be done in case of daytime mode)
-                if not self.daytime_mode.value:
+                if not block_daytime:
 
                     t1_convert = time.time()
 
@@ -2557,8 +2561,9 @@ class BufferedCapture(Process):
                 break
 
 
+            # FF files are only wanted at night, so only a block recorded completely at night is handed over
             if (not wait_for_reconnect
-                and not self.daytime_mode.value
+                and (not block_daytime) and (not self.daytime_mode.value)
                 and first_frame_timestamp is not None):
 
                 # Set the starting value of the frame block, which indicates to the compression that the
