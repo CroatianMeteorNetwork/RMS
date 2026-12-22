@@ -20,6 +20,7 @@ import Utils.SkyFit2 as SF
 from pyqtgraph.Qt import QtCore, QtTest
 from RMS.ExtractStars import extractStarsFF
 from RMS.Formats import FFfile
+from RMS.Routines.Image import FlatStruct
 
 # The offscreen SkyFit2 on a synthetic night (fixtures)
 from Tests.test_SkyFit2StateBeginningTime import HEIGHT, STATE_NAME, STATION_ID, WIDTH, openTool, qapp, \
@@ -381,3 +382,109 @@ def testMarkOnImageWithoutDetections(tool, override):
 
     pt.unmarkStar()
     assert len(pt.getDetectedStars()) == 0
+
+
+def addStar(pt, x, y, peak, sigma=1.3):
+    """ Put a star into the average pixel of the current image. """
+
+    ff = pt.img_handle.ff
+    y_ind, x_ind = np.indices(ff.avepixel.shape)
+    img = ff.avepixel + peak*np.exp(-((x_ind - x)**2 + (y_ind - y)**2)/(2*sigma**2))
+    ff.avepixel = np.clip(np.round(img), 0, 255).astype(np.uint8)
+
+
+def testMarkedStarStaysTheSameNextToABrighterOne(tool):
+    """ A marked star is not replaced by a brighter one next to it when it is measured again with a larger aperture. """
+
+    pt, _ = tool
+    addStar(pt, 300, 240, 40)
+    addStar(pt, 308, 240, 150)
+    pt.star_aperture_radius = 5
+    for x in (300, 308):
+        pointAt(pt, x, 240)
+        pt.markStar()
+
+    pt.star_aperture_radius = 9
+    pt.star_detection_marked_data.clear()
+    stars, is_marked = pt.getDetectedStars(return_marked=True)
+    np.testing.assert_allclose(np.sort(stars[is_marked, 1]), [300, 308], atol=0.5)
+
+
+def testMarkedStarIsMeasuredAgainWithTheFlat(tool):
+    """ After a flat was loaded, a marked star is measured with it, as the re-detected stars are. """
+
+    pt, rows = tool
+    pointAt(pt, *STARS[0][:2])
+    pt.markStar()
+    without_flat = pt.getDetectedStars()[-1, 2]
+
+    # The star is where the flat is darker
+    flat = np.where(np.indices((HEIGHT, WIDTH))[1] < 150, 100.0, 130.0)
+    pt.flat_struct = FlatStruct(flat.T)
+    with_flat = pt.getDetectedStars()[-1, 2]
+    assert with_flat/without_flat > 1.1
+
+    pt.redetectStars()
+    stars = np.array(pt.star_detection_override_data[FF_NAME])
+    redetected = stars[np.argmin(np.hypot(stars[:, 1] - STARS[0][0], stars[:, 0] - STARS[0][1])), 2]
+    assert with_flat == pytest.approx(redetected, rel=0.005)
+
+
+def testMarkedStarsAreOnlyMeasuredOnTheAveragePixel(tool, monkeypatch):
+    """ In the manual reduction another image may be shown, so the marked stars keep their measurements there. """
+
+    pt, rows = tool
+    pointAt(pt, *STARS[0][:2])
+    pt.markStar()
+
+    # Other settings of the star fit, with another image on the screen
+    pt.star_detection_override_data[FF_NAME] = rows[2:].tolist()
+    pt.star_detection_override_settings[FF_NAME] = (pt.config.segment_radius, pt.config.roundness_threshold,
+        pt.config.max_feature_ratio, 0.8)
+    pt.star_detection_override_enabled = True
+    pt.changeMode('manualreduction')
+    with monkeypatch.context() as patch:
+        patch.setattr(pt, "limitingMagnitudeImage", lambda: np.zeros((HEIGHT, WIDTH), dtype=np.uint8))
+        assert len(pt.getDetectedStars()) == 5
+
+    pt.changeMode('skyfit')
+    stars = pt.getDetectedStars()
+    assert len(stars) == 5
+    np.testing.assert_allclose(stars[-1, :2], rows[0, :2], atol=0.05)
+
+
+def testRightClickRemovesTheNearestStar(tool):
+    """ A false detection next to a marked star is removed, and the star stays. The mark of a star which was detected
+        later does not come back when the detection is removed. """
+
+    pt, rows = tool
+    pt.star_aperture_radius = 5
+    pointAt(pt, *STARS[0][:2])
+    pt.markStar()
+
+    # The marked star is detected too now, with a false detection 4 px away
+    false = rows[0] + [4, 0, 0, 0, 0, 0, 0, 0]
+    pt.calstars = {FF_NAME: np.vstack([rows, false]).tolist()}
+    pointAt(pt, false[1], false[0])
+    pt.unmarkStar()
+    np.testing.assert_array_equal(pt.getDetectedStars(), rows)
+
+    pointAt(pt, *STARS[0][:2])
+    pt.unmarkStar()
+    np.testing.assert_array_equal(pt.getDetectedStars(), rows[1:])
+
+
+def testRemovedDetectionNextToAnotherOneIsBroughtBack(tool):
+    """ A left click on a removed detection brings it back, also with another star within the aperture. """
+
+    pt, rows = tool
+    pt.star_aperture_radius = 5
+    near = rows[2] + [4, 0, 0, 0, 0, 0, 0, 0]
+    pt.calstars = {FF_NAME: np.vstack([rows[2:], near]).tolist()}
+    detected = pt.getDetectedStars()
+
+    pointAt(pt, near[1], near[0])
+    pt.unmarkStar()
+    assert len(pt.getDetectedStars()) == len(detected) - 1
+    pt.markStar()
+    np.testing.assert_array_equal(pt.getDetectedStars(), detected)
