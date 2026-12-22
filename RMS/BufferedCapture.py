@@ -1085,6 +1085,32 @@ class BufferedCapture(Process):
             return False, None
 
 
+    def pipelineStartTime(self):
+        """ Get the wall-clock time from which the frame times (PTS) of the running pipeline are counted.
+
+        Return:
+            [float] Unix time of the pipeline base time, or None if the pipeline has no clock yet.
+        """
+
+        clock = self.pipeline.get_clock()
+        base_time = self.pipeline.get_base_time()
+
+        if (clock is None) or (base_time == Gst.CLOCK_TIME_NONE):
+            return None
+
+        # Read the pipeline clock between two readings of the wall clock and keep the tightest set, as the process can
+        #   be interrupted between the readings
+        readings = []
+        for _ in range(10):
+            t_before = time.time()
+            clock_time = clock.get_time()
+            t_after = time.time()
+
+            readings.append((t_after - t_before, (t_before + t_after)/2 - (clock_time - base_time)/1e9))
+
+        return min(readings)[1]
+
+
     def shouldSaveFrame(self, ts):
         """
         Return True for the first frame that lies within half a frame of
@@ -1314,6 +1340,14 @@ class BufferedCapture(Process):
                 success, _ = self.handleStateChange(self.pipeline, Gst.State.PLAYING)
                 if not success:
                     raise ValueError("Failed to transition pipeline to PLAYING state")
+
+                # The frame times are counted from the base time, which was set at the change to PLAYING, a few ms after
+                #   start_time (tens of ms on a busy computer). Leave this delay out of the frame times
+                pipeline_start_time = self.pipelineStartTime()
+                if (start_time is not None) and (pipeline_start_time is not None):
+                    self.start_timestamp += pipeline_start_time - start_time
+                    log.info("The pipeline clock started {:.1f} ms after the pipeline".format(
+                        1000*(pipeline_start_time - start_time)))
 
                 # Log start time
                 start_time_str = (UTCFromTimestamp.utcfromtimestamp(self.start_timestamp)

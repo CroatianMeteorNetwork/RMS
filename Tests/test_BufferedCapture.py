@@ -354,6 +354,54 @@ def testReadBridgesShortStall(protocol, stall):
     assert frame.shape == (48, 64, 3)
 
 
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testFrameTimeWithoutStartDelay(monkeypatch):
+    """ The time the pipeline takes from its start to PLAYING, where its clock starts, is not in the frame times. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    delay = 0.5
+    bc = _makeGstCapture()
+
+    # A live test source instead of the camera, which notes when each frame was taken
+    pipeline = Gst.parse_launch("videotestsrc name=src is-live=true ! "
+        "video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    taken = {}
+
+    def noteTime(pad, info):
+        taken[info.get_buffer().pts] = time.time()
+        return Gst.PadProbeReturn.OK
+
+    pipeline.get_by_name("src").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, noteTime)
+    monkeypatch.setattr(Gst, 'parse_launch', lambda pipeline_str: pipeline)
+
+    # A slow computer: the pipeline waits before the change to PLAYING
+    def slowStateChange(pipeline, target_state, timeout=60):
+        if target_state == Gst.State.PLAYING:
+            time.sleep(delay)
+        return BufferedCapture.handleStateChange(bc, pipeline, target_state, timeout)
+
+    bc.handleStateChange = slowStateChange
+
+    pts_read = []
+    bc.smoothPTS = lambda pts: pts_read.append(pts) or pts
+
+    errors = []
+    try:
+        bc.device = bc.createGstreamDevice('BGR', max_retries=1)
+        for _ in range(10):
+            ret, _, timestamp = bc.read()
+            assert ret
+            errors.append(timestamp - taken[pts_read[-1]])
+    finally:
+        bc._bus_should_exit = True
+        pipeline.set_state(Gst.State.NULL)
+
+    # Only the configured camera delay is subtracted: 1 frame at 25 fps and 0.05 s
+    assert abs(np.median(errors) + 0.09) < 0.1, errors
+
+
 ### GStreamer messages in the log ###
 
 def _runGstLogging(gst_python):
