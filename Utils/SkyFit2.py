@@ -4741,6 +4741,25 @@ class PlateTool(QtWidgets.QMainWindow):
         self.updatePanningEnabled()
 
 
+    def resetSaturationMask(self):
+        """ Make an empty saturation mask with the size of the loaded images. It has to be done before an image of
+            another size is shown, as the mask is filled when the image is set. """
+
+        maxpixel = self.img_handle.loadChunk().maxpixel
+        self.saturation_mask_img = np.zeros(maxpixel.T.shape + (4,), dtype='uint8')
+        self.saturation_mask.setImage(self.saturation_mask_img)
+
+
+    def updateViewLimits(self):
+        """ Limit the panning to the size of the shown image, along the axis which fills the window. """
+
+        img_width, img_height = self.img.data.shape[:2]
+        if img_height/img_width < self.img_frame.height()/self.img_frame.width():
+            self.img_frame.setLimits(xMin=0, xMax=img_width, yMin=None, yMax=None)
+        else:
+            self.img_frame.setLimits(xMin=None, xMax=None, yMin=0, yMax=img_height)
+
+
     def changeStation(self, dir_path=None, config_override=None):
         """
         Load a new station folder and reload everything. If dir_path is None, a folder picker is shown.
@@ -4827,9 +4846,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 raise RuntimeError("No loadable image data found in the selected folder.")
 
             # Recreate saturation mask with new image dimensions
-            saturation_mask_img = np.zeros_like(self.img_handle.loadChunk().maxpixel).T
-            self.saturation_mask_img = np.zeros(saturation_mask_img.shape + (4,), dtype='uint8')
-            self.saturation_mask.setImage(self.saturation_mask_img)
+            self.resetSaturationMask()
 
             # Update ImageItems with new handle before loading platepar (which triggers drawing)
             self.img.changeHandle(self.img_handle)
@@ -4864,12 +4881,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.settings.populateCatalogList()
 
             # Update view limits based on actual image dimensions
-            img_width = self.img.data.shape[0]
-            img_height = self.img.data.shape[1]
-            if img_height/img_width < self.img_frame.height()/self.img_frame.width():
-                self.img_frame.setLimits(xMin=0, xMax=img_width, yMin=None, yMax=None)
-            else:
-                self.img_frame.setLimits(xMin=None, xMax=None, yMin=0, yMax=img_height)
+            self.updateViewLimits()
 
             self.img_frame.autoRange(padding=0)
 
@@ -11757,10 +11769,14 @@ class PlateTool(QtWidgets.QMainWindow):
             if not hasattr(self, k):
                 setattr(self, k, v)
 
-        # From a running session, what was computed for the stars of its catalog doesn't match the catalog of the state
-        for k in [k for k in vars(self) if k.startswith('catalog_stars_') and (k not in variables)]:
-            setattr(self, k, None)
+        # The names, types and magnitudes of the catalog stars are arrays along the catalog. The ones of this session
+        #   do not match the catalog of a state which was saved without them (older versions), so drop them
+        for name in ('spectral_type', 'preferred_names', 'common_names', 'bayer_names', 'simbad_otypes', 'g', 'bp',
+                     'rp', 'B', 'V', 'R', 'Ic'):
+            if 'catalog_stars_' + name not in variables:
+                setattr(self, 'catalog_stars_' + name, None)
 
+        # The same for the labels made from them, which start empty below
         for k in ('_star_label_cache', '_star_label_html_spectral', '_star_label_html_name',
                   '_filtered_original_indices'):
             if hasattr(self, k) and (k not in variables):
@@ -12186,9 +12202,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self._restoreStateImage(variables)
 
             # Recreate the saturation mask with the image size of the state
-            saturation_mask_img = np.zeros_like(self.img_handle.loadChunk().maxpixel).T
-            self.saturation_mask_img = np.zeros(saturation_mask_img.shape + (4,), dtype='uint8')
-            self.saturation_mask.setImage(self.saturation_mask_img)
+            self.resetSaturationMask()
 
             self.img.changeHandle(self.img_handle)
             self.img_zoom.changeHandle(self.img_handle)
@@ -12202,12 +12216,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.img_zoom.setLevels(self.tab.hist.getLevels())
 
             # Update the view limits to the image size of the state
-            img_width = self.img.data.shape[0]
-            img_height = self.img.data.shape[1]
-            if img_height/img_width < self.img_frame.height()/self.img_frame.width():
-                self.img_frame.setLimits(xMin=0, xMax=img_width, yMin=None, yMax=None)
-            else:
-                self.img_frame.setLimits(xMin=None, xMax=None, yMin=0, yMax=img_height)
+            self.updateViewLimits()
 
             self.img_frame.autoRange(padding=0)
 
