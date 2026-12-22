@@ -235,24 +235,28 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
         a = -np.tan(theta)
         b = rho/np.cos(theta)
          
-        for y in range(int(-hh), int(hh)):
+        # Iterate over the image rows directly; for an odd image height hh is a half-integer, so
+        # iterating over integer offsets from the centre would give half-integer row indices which
+        # are truncated when converted to uint16, shifting the stripe and dropping the last row.
+        for yi in range(img_h):
+            y = yi - hh
 
             x0 = a*y + b
-             
+
             x1 = int(x0 - half_limit + hw)
             x2 = int(x0 + half_limit + hw)
-             
+
             if x1 > x2:
                 x1, x2 = x2, x1
-             
+
             if x2 < 0 or x1 >= img_w:
                 continue
-            
+
             for x in range(x1, x2):
                 if x < 0 or x >= img_w:
                     continue
-                 
-                indicesy.append(y + hh)
+
+                indicesy.append(yi)
                 indicesx.append(x)
                  
     else:
@@ -263,24 +267,29 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
         a = -1/np.tan(theta)
         b = rho/np.sin(theta)
          
-        for x in range(int(-hw), int(hw)):
+        # Iterate over the image columns directly; for an odd image width hw is a half-integer, so
+        # iterating over integer offsets from the centre would give half-integer column indices
+        # which are truncated when converted to uint16, shifting the stripe and dropping the last
+        # column.
+        for xi in range(img_w):
+            x = xi - hw
             y0 = a*x + b
-             
+
             y1 = int(y0 - half_limit + hh)
             y2 = int(y0 + half_limit + hh)
-             
+
             if y1 > y2:
                 y1, y2 = y2, y1
-             
+
             if y2 < 0 or y1 >= img_h:
                 continue
-                
+
             for y in range(y1, y2):
                 if y < 0 or y >= img_h:
                     continue
-                 
+
                 indicesy.append(y)
-                indicesx.append(x + hw)
+                indicesx.append(xi)
 
     # Convert indices to integer
     indicesx = np.array(indicesx, dtype=np.uint16)
