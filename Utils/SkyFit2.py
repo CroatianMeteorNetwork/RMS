@@ -657,7 +657,7 @@ from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP, \
     rotationWrtStandard, rotationWrtStandardToPosAngle, correctVignetting, \
     extinctionCorrectionTrueToApparent, applyAstrometryFTPdetectinfo, getFOVSelectionRadius, \
     limitingMagnitude, limitingMagnitudeExcludeMask, screenNudgeToAzAltDelta, fovCentreZenithDirection, \
-    targetRaDecToPlateRaDec
+    targetRaDecToPlateRaDec, refractionMeta
 from RMS.Astrometry.AtmosphericExtinction import atmosphericExtinctionCorrection
 from RMS.Astrometry.StarClasses import CatalogStar, GeoPoint, PlanetPoint, PairedStars
 from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars, catalogInFOVMask
@@ -3841,7 +3841,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.image_navigation_slider.setValue(1)
         self.image_navigation_slider.setMinimumWidth(200)
         self.image_navigation_slider.setMaximumWidth(400)
-        self.image_navigation_slider.setToolTip("Drag or click to navigate through images")
+        self.image_navigation_slider.setToolTip("Drag or click to navigate through images (frames in manual reduction)")
         self.image_navigation_slider.valueChanged.connect(self.jumpToImage)
         self.status_bar.addPermanentWidget(self.image_navigation_slider)
 
@@ -4737,8 +4737,30 @@ class PlateTool(QtWidgets.QMainWindow):
         if (not first_time) and self.isMaskTabCurrent():
             self.onTabChanged(-1, self.tab.indexOf(self.tab.mask))
 
+        # The navigation slider moves through the images in SkyFit, and through the frames in manual reduction
+        self.updateImageNavigationDisplay()
+
         # Check the panning lock again, now that the tabs of the new mode decide which tab is open
         self.updatePanningEnabled()
+
+
+    def resetSaturationMask(self):
+        """ Make an empty saturation mask with the size of the loaded images. It has to be done before an image of
+            another size is shown, as the mask is filled when the image is set. """
+
+        maxpixel = self.img_handle.loadChunk().maxpixel
+        self.saturation_mask_img = np.zeros(maxpixel.T.shape + (4,), dtype='uint8')
+        self.saturation_mask.setImage(self.saturation_mask_img)
+
+
+    def updateViewLimits(self):
+        """ Limit the panning to the size of the shown image, along the axis which fills the window. """
+
+        img_width, img_height = self.img.data.shape[:2]
+        if img_height/img_width < self.img_frame.height()/self.img_frame.width():
+            self.img_frame.setLimits(xMin=0, xMax=img_width, yMin=None, yMax=None)
+        else:
+            self.img_frame.setLimits(xMin=None, xMax=None, yMin=0, yMax=img_height)
 
 
     def changeStation(self, dir_path=None, config_override=None):
@@ -4827,9 +4849,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 raise RuntimeError("No loadable image data found in the selected folder.")
 
             # Recreate saturation mask with new image dimensions
-            saturation_mask_img = np.zeros_like(self.img_handle.loadChunk().maxpixel).T
-            self.saturation_mask_img = np.zeros(saturation_mask_img.shape + (4,), dtype='uint8')
-            self.saturation_mask.setImage(self.saturation_mask_img)
+            self.resetSaturationMask()
 
             # Update ImageItems with new handle before loading platepar (which triggers drawing)
             self.img.changeHandle(self.img_handle)
@@ -4864,12 +4884,7 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.settings.populateCatalogList()
 
             # Update view limits based on actual image dimensions
-            img_width = self.img.data.shape[0]
-            img_height = self.img.data.shape[1]
-            if img_height/img_width < self.img_frame.height()/self.img_frame.width():
-                self.img_frame.setLimits(xMin=0, xMax=img_width, yMin=None, yMax=None)
-            else:
-                self.img_frame.setLimits(xMin=None, xMax=None, yMin=0, yMax=img_height)
+            self.updateViewLimits()
 
             self.img_frame.autoRange(padding=0)
 
@@ -11204,11 +11219,19 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def jumpToImage(self, image_num):
-        """ Jump directly to a specific image number (1-indexed).
+        """ Jump directly to a specific image number (1-indexed), or to a frame in manual reduction.
 
         Arguments:
-            image_num: [int] Target image number (1-indexed, 1 to total_images)
+            image_num: [int] Target image number (1-indexed, 1 to total_images), or the frame number (from 0) in
+                manual reduction.
         """
+
+        # In manual reduction the slider moves through the frames
+        if self.mode == 'manualreduction':
+            if self.hasData() and (image_num != self.img.getFrame()):
+                self.nextImg(n=(image_num - self.img.getFrame()))
+            return
+
         # Only works in skyfit mode with multiple images
         if self.mode != 'skyfit':
             return
@@ -11231,9 +11254,31 @@ class PlateTool(QtWidgets.QMainWindow):
 
 
     def updateImageNavigationDisplay(self):
-        """ Update the image navigation slider and label to show current position. """
+        """ Update the image navigation slider and label to show current position: the image in SkyFit mode, the
+            frame in manual reduction. """
 
         if not self.hasData():
+            return
+
+        # In manual reduction a drag only shows the frame where the slider is released, as reading every frame on
+        #   the way is slow on long videos
+        self.image_navigation_slider.setTracking(self.mode != 'manualreduction')
+
+        if self.mode == 'manualreduction':
+
+            # On DFN and single images the frame can only change next to the picks, so there is nothing to slide
+            show_slider = (self.img_handle.input_type != 'dfn') and (self.img_handle.total_frames > 1) \
+                and not getattr(self.img_handle, 'single_image_mode', False)
+            self.image_navigation_slider.setVisible(show_slider)
+            self.image_navigation_label.setVisible(show_slider)
+
+            last_frame = self.img_handle.total_frames - 1
+            self.image_navigation_slider.blockSignals(True)
+            self.image_navigation_slider.setRange(0, last_frame)
+            self.image_navigation_slider.setValue(self.img.getFrame())
+            self.image_navigation_slider.blockSignals(False)
+            self.image_navigation_label.setText('Frame: {:d} / {:d}'.format(self.img.getFrame(), last_frame))
+
             return
 
         # Only update if we have a multi-image handle with ff_list
@@ -11251,7 +11296,7 @@ class PlateTool(QtWidgets.QMainWindow):
         current_index = self.img_handle.current_ff_index
 
         self.image_navigation_slider.blockSignals(True)
-        self.image_navigation_slider.setMaximum(total_images)
+        self.image_navigation_slider.setRange(1, total_images)
         self.image_navigation_slider.setValue(current_index + 1)  # 1-indexed display
         self.image_navigation_slider.blockSignals(False)
 
@@ -11757,6 +11802,19 @@ class PlateTool(QtWidgets.QMainWindow):
             if not hasattr(self, k):
                 setattr(self, k, v)
 
+        # The names, types and magnitudes of the catalog stars are arrays along the catalog. The ones of this session
+        #   do not match the catalog of a state which was saved without them (older versions), so drop them
+        for name in ('spectral_type', 'preferred_names', 'common_names', 'bayer_names', 'simbad_otypes', 'g', 'bp',
+                     'rp', 'B', 'V', 'R', 'Ic'):
+            if 'catalog_stars_' + name not in variables:
+                setattr(self, 'catalog_stars_' + name, None)
+
+        # The same for the labels made from them, which start empty below
+        for k in ('_star_label_cache', '_star_label_html_spectral', '_star_label_html_name',
+                  '_filtered_original_indices'):
+            if hasattr(self, k) and (k not in variables):
+                delattr(self, k)
+
         # Init matplotlib figure references (stripped from saved state, not picklable)
         if not hasattr(self, 'fig_astrometry'):
             self.fig_astrometry = None
@@ -11854,8 +11912,8 @@ class PlateTool(QtWidgets.QMainWindow):
             self.star_aperture_radius = self.star_aperature_radius
 
 
-        # Update img_handle parameters
-        if hasattr(self, "img_handle"):
+        # Update img_handle parameters (a session started with no input has none to update)
+        if getattr(self, "img_handle", None) is not None:
 
             # Update the dir path
             self.img_handle.dir_path = dir_path
@@ -12176,6 +12234,9 @@ class PlateTool(QtWidgets.QMainWindow):
             # Go to the image the state was saved on
             self._restoreStateImage(variables)
 
+            # Recreate the saturation mask with the image size of the state
+            self.resetSaturationMask()
+
             self.img.changeHandle(self.img_handle)
             self.img_zoom.changeHandle(self.img_handle)
 
@@ -12186,6 +12247,9 @@ class PlateTool(QtWidgets.QMainWindow):
             #   min/max levels, and an unchanged histogram won't re-emit them)
             self.img.setLevels(self.tab.hist.getLevels())
             self.img_zoom.setLevels(self.tab.hist.getLevels())
+
+            # Update the view limits to the image size of the state
+            self.updateViewLimits()
 
             self.img_frame.autoRange(padding=0)
 
@@ -12205,7 +12269,9 @@ class PlateTool(QtWidgets.QMainWindow):
             self.updatePanningEnabled()
             self.updateMaskDisplay()
 
+            self.updatePicks()
             self.updateLeftLabels()
+            self.updateImageNavigationDisplay()
 
 
         # Update the FPS if forced
@@ -17901,6 +17967,19 @@ class PlateTool(QtWidgets.QMainWindow):
                     y_array = [y_array]
                     z_array = [z_array]
 
+                # Keep only the arc not farther from the FOV centre than the image corners, as the distortion
+                #   folds the rest of the circle back into the image. The picks are always within the arc, also
+                #   if the distortion is not valid in the corners (a lens which does not fill the image)
+                jd_now = datetime2JD(self.img_handle.currentFrameTime(dt_obj=True))
+                x_res, y_res = self.platepar.X_res, self.platepar.Y_res
+                _, ra_fov, dec_fov, _ = xyToRaDecPP(5*[jd_now], [x_res/2, 0, x_res, 0, x_res], \
+                    [y_res/2, 0, 0, y_res, y_res], np.ones(5), self.platepar, extinction_correction=False, \
+                    jd_time=True)
+                centre, *corners = [raDec2Vector(ra, dec) for ra, dec in zip(ra_fov, dec_fov)]
+                keep = np.flatnonzero(np.dot(np.c_[x_array, y_array, z_array], centre) \
+                    >= np.min(np.dot(np.vstack([corners, cartesian_points]), centre)))
+                x_array, y_array, z_array = x_array[keep], y_array[keep], z_array[keep]
+
                 # Compute RA/Dec of every points
                 ra_array = []
                 dec_array = []
@@ -17915,8 +17994,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 # Compute image coordinates. The circle was fitted to measured directions of the picks
                 #   (measurement=True above), which are not aberrated, so it is projected the same way
-                x_array, y_array = raDecToXYPP(ra_array, dec_array, \
-                    datetime2JD(self.img_handle.currentFrameTime(dt_obj=True)), self.platepar, measurement=True)
+                x_array, y_array = raDecToXYPP(ra_array, dec_array, jd_now, self.platepar, measurement=True)
 
                 # Remove points outside the image
                 filter_arr = (x_array >= 0) & (x_array <= self.platepar.X_res) & (y_array >= 0) \
@@ -17924,20 +18002,8 @@ class PlateTool(QtWidgets.QMainWindow):
                 x_array = x_array[filter_arr]
                 y_array = y_array[filter_arr]
 
-                connect = np.ones_like(x_array)
-                if np.any(~filter_arr):
-
-                    # Find the break in pixel coordinates and create breaks there
-                    x_diff = np.abs(np.diff(x_array))
-                    y_diff = np.abs(np.diff(y_array))
-                    if np.max(x_diff) > np.max(y_diff):
-                        break_indx = np.argmax(x_diff)
-                    else:
-                        break_indx = np.argmax(y_diff)
-
-                    # Find the index where the array breaks
-                    connect[break_indx] = 0
-                    connect[break_indx-1] = 0
+                # Break the line wherever samples were removed
+                connect = np.append(np.diff(keep[filter_arr]) == 1, False)
 
                 
                 self.great_circle_line.setData(x=x_array + 0.5, y=y_array + 0.5, connect=connect)
@@ -18784,6 +18850,14 @@ class PlateTool(QtWidgets.QMainWindow):
                 pick['intensity_sum'] = 1
                 return None
 
+            # The picks are measured on their frame, also while the avepixel (SkyFit mode) or the maxpixel is shown
+            #   instead of it. A DFN image has no frames, so it is measured as it is shown
+            img_data = self.img.data
+            if self.img.img_showing != 'frame':
+                frame_img = self.img.frameImage()
+                if frame_img is not None:
+                    img_data = frame_img
+
             x_arr_global, y_arr_global = photom_pixels.T
 
             # Compute the centre of the colored pixels
@@ -18801,14 +18875,14 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Limit the size to be within the bounds
             if x_min < 0: x_min = 0
-            if x_max > self.img.data.shape[0]: x_max = self.img.data.shape[0]
+            if x_max > img_data.shape[0]: x_max = img_data.shape[0]
             if y_min < 0: y_min = 0
-            if y_max > self.img.data.shape[1]: y_max = self.img.data.shape[1]
+            if y_max > img_data.shape[1]: y_max = img_data.shape[1]
 
             if x_max <= x_min:
-                x_max = min(self.img.data.shape[0], x_min + 1)
+                x_max = min(img_data.shape[0], x_min + 1)
             if y_max <= y_min:
-                y_max = min(self.img.data.shape[1], y_min + 1)
+                y_max = min(img_data.shape[1], y_min + 1)
 
             x_arr = (x_arr_global - x_min).astype(np.int64, copy=False)
             y_arr = (y_arr_global - y_min).astype(np.int64, copy=False)
@@ -18830,9 +18904,9 @@ class PlateTool(QtWidgets.QMainWindow):
             pick['photometry_pixels'] = list(map(tuple, np.stack([x_arr_global, y_arr_global], axis=-1)))
 
             # Take only the colored part
-            mask_img = np.ones(self.img.data.shape, dtype=bool)
+            mask_img = np.ones(img_data.shape, dtype=bool)
             mask_img[x_arr_global, y_arr_global] = False
-            masked_img = np.ma.masked_array(self.img.data, mask_img)
+            masked_img = np.ma.masked_array(img_data, mask_img)
             crop_img = masked_img[x_min:x_max, y_min:y_max]
 
             # Perform gamma correction on the colored part
@@ -18843,11 +18917,11 @@ class PlateTool(QtWidgets.QMainWindow):
                 )
 
             # Mask out the colored in pixels
-            mask_img_bg = np.zeros(self.img.data.shape, dtype=bool)
+            mask_img_bg = np.zeros(img_data.shape, dtype=bool)
             mask_img_bg[x_arr_global, y_arr_global] = True
 
             # Take the image where the colored part is masked out and crop the surroundings
-            masked_img_bg = np.ma.masked_array(self.img.data, mask_img_bg)
+            masked_img_bg = np.ma.masked_array(img_data, mask_img_bg)
             crop_bg = masked_img_bg[x_min:x_max, y_min:y_max]
 
             # Perform gamma correction on the background
@@ -18995,7 +19069,7 @@ class PlateTool(QtWidgets.QMainWindow):
             wp = float(2**self.config.bit_depth - 1)
             footprint = ~np.ma.getmaskarray(crop_img)
             cam_mask = getattr(self, 'mask', None)
-            if (cam_mask is not None) and (cam_mask.img.T.shape == self.img.data.shape):
+            if (cam_mask is not None) and (cam_mask.img.T.shape == img_data.shape):
                 cam_valid = cam_mask.img.T != 0
             else:
                 cam_valid = None
@@ -19006,8 +19080,8 @@ class PlateTool(QtWidgets.QMainWindow):
             # Measure local sky scatter in a wider neighbourhood (+/- 20 px outside the photometry pixels)
             #   so local noise scaling is stable even on spatially correlated noise
             pad_loc = 20
-            lx0, lx1 = max(0, x_min - pad_loc), min(self.img.data.shape[0], x_max + pad_loc)
-            ly0, ly1 = max(0, y_min - pad_loc), min(self.img.data.shape[1], y_max + pad_loc)
+            lx0, lx1 = max(0, x_min - pad_loc), min(img_data.shape[0], x_max + pad_loc)
+            ly0, ly1 = max(0, y_min - pad_loc), min(img_data.shape[1], y_max + pad_loc)
             local_sky_mask = ~mask_img_bg[lx0:lx1, ly0:ly1]
             if cam_valid is not None:
                 local_sky_mask = local_sky_mask & cam_valid[lx0:lx1, ly0:ly1]
@@ -19050,7 +19124,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     noise_bg = noise_bg*math.sqrt(1.0 + (math.pi/2.0)*float(source_px_count)/float(bg_px_count))
 
             elif background_lvl == 0:
-                gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                gamma_img = gammaCorrectionImage(img_data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
                 loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
                 loc_std = robustStd(loc_vals)
@@ -19059,7 +19133,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     local_bg_std=local_bg_std)
 
             elif is_peripheral:
-                gamma_img = gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                gamma_img = gammaCorrectionImage(img_data, self.config.gamma, bp=0, wp=wp,
                     out_type=np.float32)
                 loc_vals = gamma_img[lx0:lx1, ly0:ly1][local_sky_mask]
                 loc_std = robustStd(loc_vals)
@@ -19073,7 +19147,7 @@ class PlateTool(QtWidgets.QMainWindow):
                     valid_mask = valid_mask & cam_valid
 
                 diff_img = (
-                    gammaCorrectionImage(self.img.data, self.config.gamma, bp=0, wp=wp,
+                    gammaCorrectionImage(img_data, self.config.gamma, bp=0, wp=wp,
                         out_type=np.float32)
                     - gammaCorrectionImage(avepixel, self.config.gamma, bp=0, wp=wp,
                         out_type=np.float32)
@@ -20067,6 +20141,10 @@ class PlateTool(QtWidgets.QMainWindow):
     def saveECSV(self):
         """ Save the picks into the GDEF ECSV standard. """
 
+        # Compute the intensity sum done on the current frame (the ECSV is saved before the FTPdetectinfo,
+        #   so it would otherwise be written without the photometry colored on the frame being shown)
+        self.computeIntensitySum()
+
         # If no picks, save nothing and send no-picks to FTPDetectionInfo save
         if [key for key, val in self.pick_list.items() if (val['x_centroid'] is not None)] == []:
             return False
@@ -20124,6 +20202,12 @@ class PlateTool(QtWidgets.QMainWindow):
             'fov_vert': fov_vert,                                     # Vertical extent of the field of view, decimal degrees
             'snr_definition': 'background_limited',                   # Definition of the reported SNR column
            }
+
+        # The refraction of the stars and of the picks, the latter with the platepar they are converted with below
+        pp_meta = copy.deepcopy(self.platepar)
+        if self.meas_ground_points:
+            pp_meta.switchToGroundPicks()
+        meta_dict.update(refractionMeta(self.platepar, measurement_platepar=pp_meta))
 
 
         # Write the header
