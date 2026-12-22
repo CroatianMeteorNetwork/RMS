@@ -137,14 +137,24 @@ def _installed(config, output_dir):
     return None if platepar is None else platepar.mag_lev
 
 
-def test_off_by_default(monitor, tmp_path):
-    """ The option is off by default and in the default config file, and then the report refits nothing. """
+def test_on_by_default_only_with_auto_calibration(monitor, tmp_path):
+    """ The option is on by default and in the default config file, and the report refits nothing when it is off, or
+        without the automatic calibration (itself off by default).
+    """
 
     config, output_dir, plan = monitor
 
-    assert cr.Config().monitor_auto_calibration_periodic_refit is False
-    assert cr.parse(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.config')) \
-        .monitor_auto_calibration_periodic_refit is False
+    # A config file which doesn't have the option gets the default too
+    repo_config = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.config')
+    with open(repo_config) as f:
+        text = f.read()
+    without_path = str(tmp_path/'without.config')
+    with open(without_path, 'w') as f:
+        f.write('\n'.join(line for line in text.splitlines()
+                          if not line.startswith('monitor_auto_calibration_periodic_refit')))
+    for default in (cr.Config(), cr.parse(repo_config), cr.parse(without_path)):
+        assert default.monitor_auto_calibration_periodic_refit is True
+        assert default.monitor_auto_calibration is False
 
     config.monitor_auto_calibration_periodic_refit = False
     assert mnr.periodicRefit(output_dir, NIGHT, config, now=NOW) is None
@@ -169,10 +179,10 @@ def test_option_read_from_the_config_file(tmp_path):
         text = f.read()
     config_path = str(tmp_path/'test.config')
     with open(config_path, 'w') as f:
-        f.write(text.replace('monitor_auto_calibration_periodic_refit: false',
-                             'monitor_auto_calibration_periodic_refit: true'))
+        f.write(text.replace('monitor_auto_calibration_periodic_refit: true',
+                             'monitor_auto_calibration_periodic_refit: false'))
 
-    assert cr.parse(config_path).monitor_auto_calibration_periodic_refit is True
+    assert cr.parse(config_path).monitor_auto_calibration_periodic_refit is False
 
 
 def test_runs_once_per_interval_on_the_newest_nights(monitor):
