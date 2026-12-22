@@ -50,7 +50,11 @@ If you want to run RMS natively on a dedicated Linux PC or configure a multi-cam
 
 **NOTE: These instructions are intended ONLY for advanced users, developers, or highly custom installations. Standard users should use the Wiki links above.**
 
-If you are using Anaconda Python on your Windows or Linux PC and want to install the libraries manually, run the following commands in your Anaconda environment:
+**Windows only:** first install the [Visual C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/), which are needed to compile parts of RMS. In the installer, select the workload "Desktop development with C++"; the testing tools, AddressSanitizer and vcpkg on the right can be unselected. The tools take several GB of disk space.
+
+On all platforms you need [Git](https://git-scm.com/downloads) and either Anaconda or Miniconda (smaller and enough for RMS), see the [installation instructions](https://www.anaconda.com/docs/getting-started/installation).
+
+Then run the following commands in a terminal with conda (on Windows the "Anaconda Prompt"):
 
 ```bash
 conda create -y -n rms -c conda-forge python==3.11.6
@@ -64,7 +68,12 @@ conda install -y -c conda-forge imageio
 conda install -y -c conda-forge pygobject
 conda install -y -c conda-forge opencv
 conda install -y -c astropy astropy
-pip install rawpy'<0.22'
+pip install "rawpy<0.22"
+```
+
+On Linux and macOS also install the local plate solver (the `astrometry` package is not available for Windows, where RMS uses an online service instead):
+
+```bash
 pip install astrometry
 ```
 
@@ -81,6 +90,8 @@ git clone https://github.com/CroatianMeteorNetwork/RMS.git
 cd RMS
 pip install .
 ```
+
+**Note:** in every new terminal, run `conda activate rms` before running any RMS module.
 
 ---
 

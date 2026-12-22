@@ -301,7 +301,7 @@ class Client(object):
 
 
 def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None, fov_w_range=None,
-    api_key=None, x_center=None, y_center=None, api_url=None):
+    api_key=None, x_center=None, y_center=None, api_url=None, position_hint=None):
     """ Find an astrometric solution of X, Y image coordinates of stars detected on an image using the
         nova.astrometry.net service or a compatible API.
 
@@ -318,6 +318,8 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
         y_center: [float] Y coordinate of the image center. If not given, the image center will be used.
         api_url: [str] Custom API URL. None by default, in which case nova.astrometry.net will be used.
             Can be set to use alternative servers like 'https://astro.contrailcast.com/api/'.
+        position_hint: [tuple] (ra, dec, radius) in degrees: only search within the radius of the given pointing.
+            None by default (the whole sky).
 
     Return:
         (ra, dec, orientation, scale, fov_w, fov_h, star_data): [tuple of floats] All in degrees,
@@ -409,6 +411,12 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
         kwargs['scale_upper'] = scale_upper
         kwargs['scale_units'] = 'degwidth'  # FOV range is in degrees
 
+    # Only search around the pointing if it is roughly known (the server stops a search after about a minute)
+    if position_hint is not None:
+        ra_hint, dec_hint, radius_hint = position_hint
+        kwargs['center_ra'] = float(ra_hint)%360.0
+        kwargs['center_dec'] = float(dec_hint)
+        kwargs['radius'] = float(radius_hint)
 
     # Upload image or the list of stars
     if file_handle is not None:
@@ -446,7 +454,8 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
         print('Upload failed: status', stat)
         print(upres)
 
-        return False
+        # No solution, like the other failures, so that the caller tries the next server
+        return None
 
     # Submission ID
     sub_id = upres['subid']
