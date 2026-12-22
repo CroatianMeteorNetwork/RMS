@@ -61,6 +61,15 @@ log = getLogger("rmslogger")
 # stuck teardown be abandoned so capture keeps its heartbeat and is never force-killed.
 GST_TEARDOWN_TIMEOUT = 10
 
+# Longest wait for a frame from GStreamer (ms), after which the camera is taken as disconnected and the pipeline is
+#   built again, which costs about 15 s of video. When the stream has ended, the read returns at once.
+# TCP: bridges a short stall of the network or the computer, in which no frame is lost. It has to stay at 1 s, as after
+#   a longer stall the jitter buffer starts its clock anew and the frame times are late by the length of the stall
+GST_READ_TIMEOUT_TCP = 1000
+
+# UDP: the jitter buffer holds the stream for up to 2 s (the default latency of rtspsrc) to wait for a lost packet
+GST_READ_TIMEOUT_UDP = 3000
+
 if sys.version_info[0] < 3:
     # py2
     from urlparse import urlparse
@@ -627,8 +636,9 @@ class BufferedCapture(Process):
             # GStreamer
             if GST_IMPORTED and (self.config.media_backend == 'gst') and (not self.media_backend_override):
 
-                # Pull a frame from the GStreamer pipeline with a .5 sec timeout
-                sample = self.device.emit("try-pull-sample", 500 * Gst.MSECOND)
+                # Pull a frame from the GStreamer pipeline, waiting out the stalls which don't lose the stream
+                read_timeout = GST_READ_TIMEOUT_UDP if self.config.protocol == 'udp' else GST_READ_TIMEOUT_TCP
+                sample = self.device.emit("try-pull-sample", read_timeout*Gst.MSECOND)
                 if not sample:
                     log.info("GStreamer pipeline did not emit a sample.")
                     return False, None, None

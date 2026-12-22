@@ -1,5 +1,5 @@
 """ Tests of small BufferedCapture helpers: the check of the video_crop config value, the release of the
-    raw frame arrays, and the opening of a video file as the video source.
+    raw frame arrays, the opening of a video file as the video source, and the reading of a live GStreamer pipeline.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -7,6 +7,7 @@ from __future__ import print_function, division, absolute_import
 import os
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -267,3 +268,68 @@ def testVideoFileOpensWithGStreamer(tmp_path):
         pytest.fail("Reading the video file with GStreamer blocked")
 
     assert "RESULT True gst (48, 64) 300 300 False" in out, out
+
+
+### Reading a live GStreamer pipeline ###
+
+def _makeGstCapture(protocol='tcp'):
+    """ A capture object which reads frames of 64x48 px from a GStreamer pipeline, without starting a process.
+
+    Keyword arguments:
+        protocol: [str] Transport of the RTSP stream, tcp or udp.
+
+    Return:
+        bc: [BufferedCapture]
+    """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    bc.video_file = None
+    bc.media_backend_override = False
+    bc.device = None
+    bc.pipeline = None
+    bc._bus_thread = None
+    bc.start_timestamp = 0
+    bc.frame_shape = (48, 64, 3)
+    bc.config = types.SimpleNamespace(media_backend='gst', protocol=protocol, fps=25.0, camera_buffer=1,
+        camera_latency=0.05, deviceID='rtsp://127.0.0.1/test', udp_buffer_size=524288, gst_queue_size=100,
+        video_scale_width=None, video_scale_height=None, video_crop=None)
+
+    # The smoothing of the frame times has its own state and is not tested here
+    bc.smoothPTS = lambda pts: pts
+
+    return bc
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('protocol, stall', [('tcp', 0.75), ('udp', 2.2)])
+def testReadBridgesShortStall(protocol, stall):
+    """ A stall which does not lose the stream is waited out: up to 1 s, and with UDP the 2 s for which the jitter
+        buffer holds the stream after a lost packet. A failed read builds the pipeline again and loses about 15 s. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    bc = _makeGstCapture(protocol)
+    bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
+        "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    bc.device = bc.pipeline.get_by_name("appsink")
+    bc.pipeline.set_state(Gst.State.PLAYING)
+
+    # The next frame of the stream comes after the stall
+    def pushFrame():
+        time.sleep(stall)
+        buf = Gst.Buffer.new_wrapped(b"\x10"*(64*48*3))
+        buf.pts = Gst.SECOND
+        bc.pipeline.get_by_name("src").emit("push-buffer", buf)
+
+    source = threading.Thread(target=pushFrame)
+    source.start()
+
+    try:
+        ret, frame, _ = bc.read()
+    finally:
+        source.join()
+        bc.pipeline.set_state(Gst.State.NULL)
+
+    assert ret
+    assert frame.shape == (48, 64, 3)
