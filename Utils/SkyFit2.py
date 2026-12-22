@@ -4214,6 +4214,9 @@ class PlateTool(QtWidgets.QMainWindow):
         self.pick_marker.setZValue(5)
         self.img_frame.addItem(self.pick_marker)
 
+        # Pens of the pick markers, see pickPen
+        self.pick_pens = {}
+
         # Plus symbol for the annotated picks, whose lines can be dotted
         self.dotted_pick_symbol = Plus(dotted=True)
 
@@ -8586,14 +8589,44 @@ class PlateTool(QtWidgets.QMainWindow):
     ###################################################################################################
 
 
+    def pickPen(self, color, width=1, dotted=False):
+        """ The pen of the markers of the picks. Every pen is only made once: the markers keep an image of every pen
+            they were ever drawn with, and fail when they are full.
+
+        Arguments:
+            color: [tuple] (R, G, B).
+
+        Keyword arguments:
+            width: [int] Width of the line (px). 1 by default.
+            dotted: [bool] Draw dotted lines. False by default.
+
+        Return:
+            [QPen] The pen.
+        """
+
+        key = (color, width, dotted)
+        if key not in self.pick_pens:
+
+            pen = pg.mkPen(color, width=width)
+
+            # Dots 2 px apart (the pattern is in units of the width). Flat caps keep them from growing
+            if dotted:
+                pen.setDashPattern([2/pen.widthF(), 2/pen.widthF()])
+                pen.setCapStyle(QtCore.Qt.PenCapStyle.FlatCap)
+
+            self.pick_pens[key] = pen
+
+        return self.pick_pens[key]
+
+
     def updatePicks(self):
         """ Draw pick markers for manualreduction """
 
         if not self.hasData():
             return
 
-        pick_color = pg.mkPen((255, 0, 0)) # red
-        gap_color = pg.mkPen((255, 215, 0)) # gold
+        pick_color = self.pickPen((255, 0, 0)) # red
+        gap_color = self.pickPen((255, 215, 0)) # gold
 
         current = []
         current_pen = pick_color
@@ -8614,15 +8647,8 @@ class PlateTool(QtWidgets.QMainWindow):
                 # Flares are drawn with thicker lines, and picks not used in the main trajectory with dotted lines
                 flare, used = pick.get('flare', False), pick.get('trajectory_use', True)
                 if (pick['mode'] == 1) and (flare or (not used)):
-
-                    pen = pg.mkPen((255, 0, 0), width=(3 if flare else 1))
-
-                    # Dots 2 px apart (the pattern is in units of the width). Flat caps keep them from growing
-                    if not used:
-                        pen.setDashPattern([2/pen.widthF(), 2/pen.widthF()])
-                        pen.setCapStyle(QtCore.Qt.PenCapStyle.FlatCap)
-
-                    spots.append({'pos': (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5), 'pen': pen,
+                    spots.append({'pos': (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5),
+                                  'pen': self.pickPen((255, 0, 0), width=(3 if flare else 1), dotted=(not used)),
                                   'size': 30 if (self.img.getFrame() == frame) else 10,
                                   'symbol': self.dotted_pick_symbol})
 
@@ -8679,7 +8705,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 current = (self.img.getFrame() == frame)
                 pos = (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5)
                 spots.append({'pos': pos, 'size': 20 if current else 8,
-                              'pen': pg.mkPen(FRAGMENT_COLORS[fragment_id])})
+                              'pen': self.pickPen(FRAGMENT_COLORS[fragment_id])})
 
                 if current:
                     self.fragment_labels[fragment_id].setPos(*pos)
