@@ -1494,6 +1494,15 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
                 try:
 
+                    # The capture is over, so the detection does not wait for the planned end of the night any more.
+                    #   Without this, a capture stopped early would leave the detector waiting for hours
+                    if STOP_CAPTURE:
+                        detector.limitStartDelay(0)
+
+                    elif detect_end:
+                        detector.limitStartDelay(config.postprocess_delay)
+
+
                     # If there are some more files to process, process them on more cores
                     if detector.input_queue.qsize() > 0:
 
