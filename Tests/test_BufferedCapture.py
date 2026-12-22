@@ -4,6 +4,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import datetime
 import os
 import subprocess
 import sys
@@ -267,3 +268,103 @@ def testVideoFileOpensWithGStreamer(tmp_path):
         pytest.fail("Reading the video file with GStreamer blocked")
 
     assert "RESULT True gst (48, 64) 300 300 False" in out, out
+
+
+# The time value of GStreamer which stands for no time
+GST_NO_TIME = 2**64 - 1
+
+
+def _makeSegmentCapture(tmp_path, monkeypatch, start_timestamp):
+    """ Make a capture object as it is while a pipeline which saves the raw video runs, with a stub of GStreamer.
+
+    Arguments:
+        tmp_path: [Path] Data directory of the station.
+        monkeypatch: [MonkeyPatch] pytest fixture to replace the GStreamer module with the stub.
+        start_timestamp: [float] Unix time of the start of the pipeline (s).
+
+    Return:
+        [BufferedCapture] The capture object, its process is not started.
+    """
+
+    monkeypatch.setattr(BufferedCaptureModule, 'Gst', types.SimpleNamespace(CLOCK_TIME_NONE=GST_NO_TIME,
+        Format=types.SimpleNamespace(TIME=3)), raising=False)
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    bc.config = types.SimpleNamespace(stationID='XX0001', data_dir=str(tmp_path), video_dir='VideoFiles')
+    bc.start_timestamp = start_timestamp
+    bc.last_pts_correction_ns = 0
+    bc.last_running_time_ns = None
+    bc.last_segment_savetime = start_timestamp
+
+    return bc
+
+
+def _makeSample(pts):
+    """ Make a stub of the first GStreamer sample of a video segment, with the running time equal to its PTS.
+
+    Arguments:
+        pts: [int] Presentation time of the sample (ns).
+
+    Return:
+        [SimpleNamespace] The sample.
+    """
+
+    return types.SimpleNamespace(get_buffer=lambda: types.SimpleNamespace(pts=pts),
+        get_segment=lambda: types.SimpleNamespace(to_running_time=lambda time_format, value: value))
+
+
+def _segmentTime(path):
+    """ Read the time of a video segment from its file name.
+
+    Arguments:
+        path: [str] Path of the segment.
+
+    Return:
+        [float] Unix time (s).
+    """
+
+    name_time = datetime.datetime.strptime(os.path.basename(path), 'XX0001_%Y%m%d_%H%M%S_%f_video.mkv')
+
+    return (name_time - datetime.datetime(1970, 1, 1)).total_seconds()
+
+
+@pytest.mark.parametrize('pts', [0, 40*10**6, 30*10**9, 23*3600*10**9])
+def testVideoSegmentNamedByItsFirstSample(tmp_path, monkeypatch, pts):
+    """ Guard: a segment with a good time is named by the start of the pipeline plus the time of its first sample. """
+
+    start_timestamp = 1790000000.25
+    bc = _makeSegmentCapture(tmp_path, monkeypatch, start_timestamp)
+
+    path = bc.moveSegment(None, 0, _makeSample(pts))
+
+    assert _segmentTime(path) == pytest.approx(start_timestamp + pts/1e9, abs=2e-6)
+    assert os.path.isdir(os.path.dirname(path))
+
+
+def testVideoSegmentWithWildTimeIsFiledNow(tmp_path, monkeypatch):
+    """ A wild time of the first sample (a camera which restarted its clock) must not put the segment into a directory
+        centuries ahead (or raise, with a 32-bit time_t), it is named by the last good frame, or the current time.
+    """
+
+    now = time.time()
+    bc = _makeSegmentCapture(tmp_path, monkeypatch, now - 60)
+
+    # No frame was read yet: the current time
+    assert abs(_segmentTime(bc.moveSegment(None, 0, _makeSample(2**63))) - now) < 30
+
+    # The last frame read was 50 s after the start
+    bc.last_running_time_ns = 50*10**9
+    assert _segmentTime(bc.moveSegment(None, 1, _makeSample(2**63))) == pytest.approx(now - 10, abs=1e-3)
+
+
+def testVideoSegmentWithoutTimeKeepsTheEarlierSegment(tmp_path, monkeypatch):
+    """ A segment without a time after a restart of the pipeline must not get the name of the segment before it, which
+        would be overwritten.
+    """
+
+    bc = _makeSegmentCapture(tmp_path, monkeypatch, time.time() - 60)
+
+    first_path = bc.moveSegment(None, 0, _makeSample(30*10**9))
+    second_path = bc.moveSegment(None, 0, _makeSample(GST_NO_TIME))
+
+    assert second_path != first_path
