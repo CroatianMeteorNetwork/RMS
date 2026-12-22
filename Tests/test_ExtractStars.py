@@ -1,6 +1,6 @@
 """
-Tests of the star extraction at the bit depth of the image data (ExtractStars, Image.effectiveBitDepth), and
-of the table of stars printed by the ExtractStars command line.
+Tests of the star extraction at the bit depth of the image data (ExtractStars, Image.effectiveBitDepth), of
+the border and of the user mask, and of the table of stars printed by the ExtractStars command line.
 
 The intensity threshold, the too-bright cutoff and the saturation level of the star extraction are given for
 8-bit data and scaled to the bit depth. The configured bit depth describes the camera, but FF files from live
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 
 import RMS.ExtractStars as ExtractStars
-from RMS.Routines import Image
+from RMS.Routines import Image, MaskImage
 
 
 def starField(n_stars=40, height=200, width=300, scale=1, dtype=np.uint8, seed=3):
@@ -50,6 +50,32 @@ def starField(n_stars=40, height=200, width=300, scale=1, dtype=np.uint8, seed=3
     img = np.clip(img, 0, np.iinfo(dtype).max).astype(dtype)
 
     return img, stars
+
+
+def starFieldAt(positions, height=200, width=300, amplitude=150, sigma=1.3):
+    """ A noiseless star field of Gaussian stars at the given positions on a flat background.
+
+    Arguments:
+        positions: [list] (y, x) position of every star in pixels.
+
+    Keyword arguments:
+        height: [int] Image height in pixels. 200 by default.
+        width: [int] Image width in pixels. 300 by default.
+        amplitude: [float] Amplitude of every star in 8-bit units. 150 by default.
+        sigma: [float] Sigma of the Gaussian profile of a star. 1.3 by default.
+
+    Return:
+        [ndarray] The image.
+    """
+
+    yy, xx = np.mgrid[0:height, 0:width]
+
+    # Place Gaussian stars on a flat background
+    img = np.zeros((height, width)) + 30.0
+    for y, x in positions:
+        img += amplitude*np.exp(-((yy - y)**2 + (xx - x)**2)/(2*sigma**2))
+
+    return np.clip(img, 0, np.iinfo(np.uint8).max).astype(np.uint8)
 
 
 def starConfig(bit_depth):
@@ -115,6 +141,52 @@ def test_extract_stars_ignores_config_bit_depth_above_data_depth():
         assert np.allclose(res[0], ref[0])
         assert np.allclose(res[1], ref[1])
         assert np.allclose(res[3], ref[3])
+
+
+def test_extract_stars_border_does_not_add_a_candidate():
+    """ The border mask removes the candidates in the border and does not mark the whole masked border as
+        one more candidate. """
+
+    # Two stars in the middle of the image and one close to the left border
+    img = starFieldAt([(60, 60), (140, 220), (30, 5)])
+    extra_info = {}
+
+    ExtractStars.extractStars(img, img_median=np.median(img), border=10, extra_info=extra_info)
+
+    # Only the two stars in the middle of the image are candidates
+    assert extra_info['num_candidates'] == 2
+
+
+def test_extract_stars_mask_does_not_add_a_candidate():
+    """ The user mask removes the stars under it and does not mark the whole masked region as one more
+        candidate. """
+
+    # Two stars, and a mask which keeps only the first of them
+    img = starFieldAt([(60, 60), (140, 220)])
+    mask_img = np.zeros(img.shape, dtype=np.uint8)
+    mask_img[50:70, 50:70] = 255
+    extra_info = {}
+
+    ExtractStars.extractStars(img, img_median=np.median(img), border=10,
+                              mask=MaskImage.MaskStructure(mask_img), extra_info=extra_info)
+
+    # Only the star in the kept part of the mask is a candidate
+    assert extra_info['num_candidates'] == 1
+
+
+def test_extract_stars_ignores_mask_of_another_size():
+    """ A mask which does not have the size of the image is ignored and does not raise an error. """
+
+    # Two stars, and a mask of another size
+    img = starFieldAt([(60, 60), (140, 220)])
+    extra_info = {}
+
+    ExtractStars.extractStars(img, img_median=np.median(img), border=10,
+                              mask=MaskImage.MaskStructure(np.full((100, 100), 255, dtype=np.uint8)),
+                              extra_info=extra_info)
+
+    # Both stars are candidates
+    assert extra_info['num_candidates'] == 2
 
 
 def test_extract_stars_ff_uses_data_bit_depth(monkeypatch):
