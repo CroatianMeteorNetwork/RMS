@@ -64,6 +64,22 @@ def testReleaseRawArraysClearsShape():
     assert bc.raw_array_shape is None
 
 
+def testSingleChannelFrameIsGrayscale():
+    """ A GRAY8 frame is reported as grayscale, not as a color frame because its columns differ. """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    gray = np.random.RandomState(0).randint(0, 255, (720, 1280), dtype=np.uint8)
+    color = np.random.RandomState(0).randint(0, 255, (720, 1280, 3), dtype=np.uint8)
+
+    assert bc.isGrayscale(gray) is True
+    assert bc.isGrayscale(np.zeros((720, 1280), dtype=np.uint8)) is True
+
+    # The channels of a color camera are compared as before
+    assert bc.isGrayscale(np.dstack([gray]*3))
+    assert not bc.isGrayscale(color)
+    assert bc.isGrayscale(np.zeros((720, 1280, 3), dtype=np.uint8)) is None
+
+
 ### Video file as the video source ###
 
 def _makeVideoFileCapture(video_file, media_backend='cv2'):

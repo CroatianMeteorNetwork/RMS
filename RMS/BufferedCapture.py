@@ -869,7 +869,7 @@ class BufferedCapture(Process):
         """
         Quickly check if a frame is grayscale by sampling pixels along the diagonal.
         If all three channels match on those diagonal samples, return True.
-        If an IndexError is raised (i.e., frame is single-channel), also return True.
+        A single-channel frame is always reported as grayscale.
         This trades completeness for speed, as only the diagonal is checked.
 
         Args:
@@ -884,9 +884,9 @@ class BufferedCapture(Process):
         if frame is None:
             raise ValueError("isGrayscale() called with frame=None")
 
-        # We don't explicitly check frame.shape first; instead we rely on an IndexError
-        # if 'frame' is single-channel (which is inherently grayscale).
-        # This is faster than an extra dimension check for most BGR GMN stations
+        # A single-channel frame is grayscale. The indexing below would compare its columns instead of its channels
+        if frame.ndim == 2:
+            return True
 
         try:
             # If diagonal samples are not identical, frame is color
@@ -900,7 +900,7 @@ class BufferedCapture(Process):
                 return None
 
         except IndexError:
-             # If IndexError, frame is grayscale
+            # Fewer than 3 channels
             is_gray = True
 
         return is_gray
