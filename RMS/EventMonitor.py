@@ -103,6 +103,11 @@ EVENT_MONITOR_DOWNLOAD_DEADLINE = 120
 #   server never keeps the monitor asleep for hours
 EVENT_MONITOR_UPLOAD_ATTEMPTS_PER_CHECK = 3
 
+# Number of checks which may try one event (its upload failed, or the check itself did) before the monitor gives up
+#   on it, so an event which can not be uploaded is not assembled again and again. Files which can not be
+#   assembled, e.g. on a full disk, are tried only once
+EVENT_MONITOR_MAX_TRIES = 10
+
 # Heartbeat of the monitor process: updated at every step of a check and every EVENT_MONITOR_HEARTBEAT_INTERVAL s
 #   of a wait. SupervisedEventMonitor restarts a monitor whose heartbeat is older than twice the check interval
 #   plus EVENT_MONITOR_STALE_MARGIN s, which covers the download timeout and the longest single step of a check
@@ -1124,6 +1129,14 @@ class EventMonitor(multiprocessing.Process):
         #   trajectories again, so the match does not depend on another random draw
         self.uploads_matched = {}
 
+        # Number of checks which tried each event (keyed by the UUID), also kept in the database so that a restart
+        #   does not start the count again, and the events counted in the current check
+        self.event_tries = {}
+        self.tries_counted = set()
+
+        # Events the monitor gave up on. Kept in memory too, in case the database can not be written
+        self.events_given_up = set()
+
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
@@ -1262,6 +1275,10 @@ class EventMonitor(multiprocessing.Process):
         # Commit the changes
         conn.commit()
 
+        # Add the columns of later releases, so events can be added to a database which was created again after
+        #   an error
+        self.upgradeDB(conn)
+
         # Set the connection
         self.db_conn = conn
         return conn
@@ -1338,6 +1355,10 @@ class EventMonitor(multiprocessing.Process):
         if not self.checkDBcol(conn,"RequireFR"):
             log.info("Missing db column RequireFR")
             self.addDBcol("RequireFR","bool")
+
+        if not self.checkDBcol(conn,"UploadTries"):
+            log.info("Missing db column UploadTries")
+            self.addDBcol("UploadTries","INTEGER")
 
 
     def addDBcol(self, column, coltype):
@@ -1617,6 +1638,83 @@ class EventMonitor(multiprocessing.Process):
         except:
             log.info("Database error")
             self.recoverFromDatabaseError()
+
+    def eventTries(self, event):
+
+        """ Number of checks which have tried an event, including those before a restart of the monitor.
+
+        Arguments:
+            event: [event] Event to be queried
+
+        Return:
+            tries: [int] Number of checks.
+        """
+
+        tries = self.event_tries.get(event.uuid, 0)
+
+        # A run without uploads (-n) keeps its own count
+        if getattr(self, 'no_upload', False):
+            return tries
+
+        # The count in memory is the higher one if the database could not be written
+        try:
+            row = self.db_conn.cursor().execute("SELECT UploadTries FROM event_monitor WHERE uuid = ?",
+                                                (event.uuid,)).fetchone()
+            if (row is not None) and (row[0] is not None):
+                tries = max(tries, row[0])
+
+        except sqlite3.Error as e:
+            log.warning("Could not read the number of tries of the event at {}: {}".format(event.dt, e))
+
+        return tries
+
+    def countEventTry(self, event):
+
+        """ Count a try of an event, once per check.
+
+        Arguments:
+            event: [event] Event which is tried
+
+        Return:
+            None
+        """
+
+        if event.uuid in self.tries_counted:
+            return
+
+        self.tries_counted.add(event.uuid)
+        self.event_tries[event.uuid] = self.eventTries(event) + 1
+
+        if getattr(self, 'no_upload', False):
+            return
+
+        # A failed write is not taken for a damaged database, which would be deleted: the disk may just be full
+        try:
+            self.db_conn.cursor().execute("UPDATE event_monitor SET UploadTries = ? WHERE uuid = ?",
+                                          (self.event_tries[event.uuid], event.uuid))
+            self.db_conn.commit()
+
+        except sqlite3.Error as e:
+            log.warning("Could not save the number of tries of the event at {}: {}".format(event.dt, e))
+
+    def giveUpOnEvent(self, event, reason):
+
+        """ Stop trying an event which can not be uploaded. It is marked as processed, so no later check and no
+            restarted monitor tries it again.
+
+        Arguments:
+            event: [event] Event to give up on
+            reason: [string] Why, for the log
+
+        Return:
+            None
+        """
+
+        log.error("Giving up on the event at {}: {}".format(event.dt, reason))
+
+        self.events_given_up.add(event.uuid)
+        self.uploads_deferred.discard(event.uuid)
+        self.markEventAsProcessed(event)
 
     def eventProcessed(self, uuid):
 
@@ -2200,87 +2298,27 @@ class EventMonitor(multiprocessing.Process):
         pts_in_FOV, sta_dist, sta_ang, end_dist, end_ang, fov_RA, fov_DEC = self.trajectoryVisible(rp, event)
         return pts_in_FOV, sta_dist, sta_ang, end_dist, end_ang, fov_RA, fov_DEC
 
-    def doUpload(self, event, evcon, file_list, keep_files=None, no_upload=None, test_mode=False, write_log=False):
+    def assembleEventFiles(self, event, file_list, event_monitor_directory, upload_filename, this_event_directory,
+                           keep_files=False, test_mode=False, write_log=False):
 
-        """Move all the files to a single directory. Make MP4s, stacks and jpgs
-           Archive into a bz2 file and upload, using paramiko. Delete all working folders.
+        """ Copy the files of an event to one directory, make MP4s, stacks and jpgs, and pack them into an archive.
 
         Arguments:
             event: [event] the event to be uploaded.
-            evcon: [path] path to the config file for the event.
             file_list: [list of paths] the files to be uploaded.
-            keep_files: [bool] keep the files after upload. None (default) uses the setting of the monitor.
-            no_upload: [bool] if True do everything apart from uploading. None (default) uses the setting of the
-                monitor.
-            test_mode: [bool] if True prevents upload.
+            event_monitor_directory: [path] the working directory, where the archive is made.
+            upload_filename: [string] name of the archive without the extension.
+            this_event_directory: [path] the directory in which the files are assembled.
+
+        Keyword arguments:
+            keep_files: [bool] keep the directory with the files.
+            test_mode: [bool] if True no archive is made.
+            write_log: [bool] log more information.
 
         Return:
-            uploadstatus: [bool] status of upload.
+            [bool] False if the files are too large to be uploaded, True otherwise.
 
         """
-
-        # Use the settings of the monitor unless the caller sets them
-        if keep_files is None:
-            keep_files = getattr(self, 'keep_files', False)
-        if no_upload is None:
-            no_upload = getattr(self, 'no_upload', False)
-
-        if self.eventUploaded(event.uuid):
-            log.warning("Call to doUpload for already uploaded event {}".format(event.dt))
-
-        if self.eventProcessed(event.uuid):
-            log.warning("Call to doUpload for already processed event {}".format(event.dt))
-
-        # A run without uploads (-n) leaves the event unprocessed, so the station's own monitor still uploads it,
-        #   and assembles its files only once. The event counts as assembled only once its archive is made, so
-        #   an assembly which fails is tried again at the next check
-        previews_done = None
-        if no_upload and (not test_mode):
-            self.uploads_deferred.add(event.uuid)
-
-            previews_done = getattr(self, 'previews_done', None)
-            if (previews_done is not None) and (event.uuid in previews_done):
-                log.info("Run without uploads - the files of the event at {} were already assembled".format(
-                    event.dt))
-                return False
-
-        # Leave the upload to the next check if this check has used up its upload attempts, before the files
-        #   are assembled
-        if (not no_upload) and (not test_mode) and (self.upload_attempts_left <= 0):
-            log.info("No upload attempts left in this check, the upload of the event at {} is left to the next "
-                     "check".format(event.dt))
-            self.uploads_deferred.add(event.uuid)
-            return False
-
-        # A run without uploads works in its own directory, so the files it keeps are not removed by the uploads
-        #   of the station's monitor
-        if no_upload:
-            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitorNoUpload"))
-        else:
-            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitor"))
-        upload_filename = "{}_{}_{}".format(evcon.stationID, event.dt, sanitise(event.suffix))
-        # Try and bake the camera network name and group name into the path structure of the archive
-        if evcon.network_name is not None and evcon.camera_group_name is not None:
-            #create path for this_event_directory
-            #get rid of spaces from network name and group name
-            this_event_directory = os.path.join(event_monitor_directory,
-                                                    upload_filename,
-                                                        sanitise(evcon.network_name),
-                                                            sanitise(evcon.camera_group_name),
-                                                                sanitise(evcon.stationID))
-
-            log.info("Network {} and group {} so creating {}"
-                                .format(sanitise(evcon.network_name),sanitise(evcon.camera_group_name), this_event_directory))
-        else:
-            this_event_directory = os.path.join(event_monitor_directory, upload_filename, sanitise(evcon.stationID))
-            if write_log:
-                log.info("Network and group not defined so creating {}".format(this_event_directory))
-
-        # get rid of the eventdirectory, should never be needed
-        if not keep_files:
-            if os.path.exists(this_event_directory) and event_monitor_directory != "" and upload_filename != "":
-                shutil.rmtree(this_event_directory)
-
 
         # create a new event directory
         if not os.path.exists(this_event_directory):
@@ -2299,12 +2337,9 @@ class EventMonitor(multiprocessing.Process):
         if write_log:
             log.info("File pack ({:.0f}MB) assembly started".format(pack_size/1024/1024))
 
-        # Don't upload things which are too large. The size won't change, so a run without uploads doesn't try
-        #   to assemble them again
+        # Don't upload things which are too large
         if pack_size > 1000*1024*1024:
             log.warning("File pack too large")
-            if previews_done is not None:
-                previews_done.add(event.uuid)
             return False
 
         for file in file_list:
@@ -2381,6 +2416,122 @@ class EventMonitor(multiprocessing.Process):
             if os.path.exists(this_event_directory) and this_event_directory != "":
                 shutil.rmtree(this_event_directory)
 
+        return True
+
+    def doUpload(self, event, evcon, file_list, keep_files=None, no_upload=None, test_mode=False, write_log=False):
+
+        """Move all the files to a single directory. Make MP4s, stacks and jpgs
+           Archive into a bz2 file and upload, using paramiko. Delete all working folders.
+
+        Arguments:
+            event: [event] the event to be uploaded.
+            evcon: [path] path to the config file for the event.
+            file_list: [list of paths] the files to be uploaded.
+            keep_files: [bool] keep the files after upload. None (default) uses the setting of the monitor.
+            no_upload: [bool] if True do everything apart from uploading. None (default) uses the setting of the
+                monitor.
+            test_mode: [bool] if True prevents upload.
+
+        Return:
+            uploadstatus: [bool] status of upload.
+
+        """
+
+        # Use the settings of the monitor unless the caller sets them
+        if keep_files is None:
+            keep_files = getattr(self, 'keep_files', False)
+        if no_upload is None:
+            no_upload = getattr(self, 'no_upload', False)
+
+        if self.eventUploaded(event.uuid):
+            log.warning("Call to doUpload for already uploaded event {}".format(event.dt))
+
+        if self.eventProcessed(event.uuid):
+            log.warning("Call to doUpload for already processed event {}".format(event.dt))
+
+        # A run without uploads (-n) leaves the event unprocessed, so the station's own monitor still uploads it,
+        #   and assembles its files only once
+        previews_done = None
+        if no_upload and (not test_mode):
+            self.uploads_deferred.add(event.uuid)
+
+            previews_done = getattr(self, 'previews_done', None)
+            if (previews_done is not None) and (event.uuid in previews_done):
+                log.info("Run without uploads - the files of the event at {} were already assembled".format(
+                    event.dt))
+                return False
+
+        # Leave the upload to the next check if this check has used up its upload attempts, before the files
+        #   are assembled
+        if (not no_upload) and (not test_mode) and (self.upload_attempts_left <= 0):
+            log.info("No upload attempts left in this check, the upload of the event at {} is left to the next "
+                     "check".format(event.dt))
+            self.uploads_deferred.add(event.uuid)
+            return False
+
+        # A run without uploads works in its own directory, so the files it keeps are not removed by the uploads
+        #   of the station's monitor
+        if no_upload:
+            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitorNoUpload"))
+        else:
+            event_monitor_directory = os.path.expanduser(os.path.join(self.syscon.data_dir, "EventMonitor"))
+        upload_filename = "{}_{}_{}".format(evcon.stationID, event.dt, sanitise(event.suffix))
+        # Try and bake the camera network name and group name into the path structure of the archive
+        if evcon.network_name is not None and evcon.camera_group_name is not None:
+            #create path for this_event_directory
+            #get rid of spaces from network name and group name
+            this_event_directory = os.path.join(event_monitor_directory,
+                                                    upload_filename,
+                                                        sanitise(evcon.network_name),
+                                                            sanitise(evcon.camera_group_name),
+                                                                sanitise(evcon.stationID))
+
+            log.info("Network {} and group {} so creating {}"
+                                .format(sanitise(evcon.network_name),sanitise(evcon.camera_group_name), this_event_directory))
+        else:
+            this_event_directory = os.path.join(event_monitor_directory, upload_filename, sanitise(evcon.stationID))
+            if write_log:
+                log.info("Network and group not defined so creating {}".format(this_event_directory))
+
+        # get rid of the eventdirectory, should never be needed
+        if not keep_files:
+            if os.path.exists(this_event_directory) and event_monitor_directory != "" and upload_filename != "":
+                shutil.rmtree(this_event_directory)
+
+
+        # Give up on an event which has used up its tries. A try is counted before the work starts, so an event
+        #   which kills the monitor every time (e.g. out of memory) is given up as well
+        if not test_mode:
+            if self.eventTries(event) >= EVENT_MONITOR_MAX_TRIES:
+                self.giveUpOnEvent(event, "it was tried in {:d} checks".format(EVENT_MONITOR_MAX_TRIES))
+                return False
+
+            self.countEventTry(event)
+
+        # Assemble the files only once: a failure such as a full disk would repeat at every check, and every try
+        #   writes all the files again
+        try:
+            assembled = self.assembleEventFiles(event, file_list, event_monitor_directory, upload_filename,
+                this_event_directory, keep_files=keep_files, test_mode=test_mode, write_log=write_log)
+            failure = None if assembled else "its files are too large"
+
+        except Exception:
+            if test_mode:
+                raise
+            log.exception("Assembling the files of the event at {} failed".format(event.dt))
+            failure = "its files could not be assembled"
+
+        if failure is not None:
+
+            # Free the disk space first, the database can not be written on a full disk
+            if not keep_files:
+                shutil.rmtree(event_monitor_directory, ignore_errors=True)
+
+            if not test_mode:
+                self.giveUpOnEvent(event, failure)
+
+            return False
+
         # The files of a run without uploads are now assembled, and are not assembled again in this run
         if previews_done is not None:
             previews_done.add(event.uuid)
@@ -2430,8 +2581,13 @@ class EventMonitor(multiprocessing.Process):
                 else:
                     log.error("Upload failed on attempt {}. No upload attempts left in this check".format(retry))
 
+            # Give up on an upload which failed in too many checks, but not because the monitor was stopped
+            if (not upload_status) and (self.eventTries(event) >= EVENT_MONITOR_MAX_TRIES) \
+                and (not self.exit.is_set()):
+                self.giveUpOnEvent(event, "its upload failed in {:d} checks".format(EVENT_MONITOR_MAX_TRIES))
+
             # A failed upload is tried again at the next check, the event stays unprocessed until then
-            if not upload_status:
+            elif not upload_status:
                 log.info("The upload of the event at {} is left to the next check".format(event.dt))
                 self.uploads_deferred.add(event.uuid)
         else:
@@ -2653,6 +2809,10 @@ class EventMonitor(multiprocessing.Process):
                 else:
                     log.error("Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
 
+                    # No other version of the trajectory can be uploaded either
+                    if observed_event.uuid in self.events_given_up:
+                        break
+
                     # The next check uploads this version of the trajectory again, no other version is needed
                     if observed_event.uuid in self.uploads_deferred:
                         self.uploads_matched[observed_event.uuid] = event
@@ -2681,6 +2841,10 @@ class EventMonitor(multiprocessing.Process):
                     else:
                         log.error(
                             "Upload failed for event at {}. Event retained in database for retry.".format(event.dt))
+
+                        # No other version of the trajectory can be uploaded either
+                        if observed_event.uuid in self.events_given_up:
+                            break
 
                         # The next check uploads the event again, no other version of the trajectory is needed
                         if observed_event.uuid in self.uploads_deferred:
@@ -2876,8 +3040,15 @@ class EventMonitor(multiprocessing.Process):
         self.uploads_deferred = set()
         self.uploads_done = 0
 
-        # Forget the upload attempts and the matches of events which are no longer waiting (processed or purged)
+        self.tries_counted = set()
+
+        # Leave out the events given up on which are still unprocessed in the database (a run without uploads never
+        #   changes it, and a write may have failed)
+        unprocessed = [ev for ev in unprocessed if ev.uuid not in self.events_given_up]
+
+        # Forget the tries, upload attempts and matches of events which are no longer waiting (processed or purged)
         unprocessed_uuids = set(ev.uuid for ev in unprocessed)
+        self.event_tries = {uuid: n for uuid, n in self.event_tries.items() if uuid in unprocessed_uuids}
         self.upload_tried_at = {uuid: n for uuid, n in getattr(self, 'upload_tried_at', {}).items()
                                 if uuid in unprocessed_uuids}
         self.uploads_matched = {uuid: ev for uuid, ev in getattr(self, 'uploads_matched', {}).items()
@@ -2897,7 +3068,7 @@ class EventMonitor(multiprocessing.Process):
             check_time_start = RmsDateTime.utcnow()
 
             # A failure in one event is logged and the event stays unprocessed for the next check, so it does not
-            #   hold up the other events
+            #   hold up the other events. An event which fails in too many checks is given up
             try:
                 if observed_event.lat != 0 and observed_event.lon !=0:
                     log.info("Working on a lat, lon style event")
@@ -2911,8 +3082,14 @@ class EventMonitor(multiprocessing.Process):
                             continue
 
             except Exception:
-                log.exception("The check of the event at {} failed, it is tried again at the next check".format(
-                    observed_event.dt))
+                log.exception("The check of the event at {} failed".format(observed_event.dt))
+
+                if not test_mode:
+                    self.countEventTry(observed_event)
+                    if self.eventTries(observed_event) >= EVENT_MONITOR_MAX_TRIES:
+                        self.giveUpOnEvent(observed_event,
+                            "its check failed, it was tried in {:d} checks".format(EVENT_MONITOR_MAX_TRIES))
+
                 continue
 
             # End of the processing loop for this event
@@ -2921,6 +3098,9 @@ class EventMonitor(multiprocessing.Process):
                 check_time_end = RmsDateTime.utcnow()
                 check_time_seconds = (check_time_end - check_time_start).total_seconds()
                 log.info("Check of trajectories time elapsed {:.2f} seconds".format(check_time_seconds))
+
+            elif observed_event.uuid in self.events_given_up:
+                log.info("Reached end of checks - {} is not tried again".format(observed_event.dt))
 
             # An event whose upload failed stays unprocessed, so the next check tries it again
             elif observed_event.uuid in self.uploads_deferred:
