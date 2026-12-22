@@ -4224,8 +4224,9 @@ class PlateTool(QtWidgets.QMainWindow):
         #   hard to tell apart for many people
         self.fragment_labels = {}
         for fragment_id in range(1, len(FRAGMENT_COLORS)):
-            label = TextItem(str(fragment_id), color=FRAGMENT_COLORS[fragment_id], anchor=(-0.3, 1.0),
-                             interaction=False)
+            label = TextItem(str(fragment_id), color=FRAGMENT_COLORS[fragment_id], anchor=(-1.5, 1.3),
+                             fill=(0, 0, 0, 150), interaction=False)
+            label.setFont(QtGui.QFont('Sans', 12, QtGui.QFont.Weight.Bold))
             label.hide()
 
             # The labels are shown and hidden with the markers
@@ -19561,18 +19562,19 @@ class PlateTool(QtWidgets.QMainWindow):
             mag_data += self.computeExposureRatioCorrection()
 
             # Plot the magnitudes, the main fragment in black and the others in their colours (darker, as the
-            #   background is white) with their numbers as the markers
-            style = {'color': 'k'}
+            #   background is white) with their numbers on the line and thin error bars
+            style = {'color': 'k', 'capsize': 5}
             if fragment_id > 0:
-                style = {'color': 0.7*np.array(FRAGMENT_COLORS[fragment_id])/255, 'linewidth': 1,
-                         'marker': '${:d}$'.format(fragment_id), 'markersize': 8}
+                style = {'color': 0.7*np.array(FRAGMENT_COLORS[fragment_id])/255, 'elinewidth': 0.5,
+                         'marker': '${:d}$'.format(fragment_id), 'markersize': 10,
+                         'markevery': max(len(frames)//5, 1)}
 
-            ax_p.errorbar(frames, mag_data, yerr=mag_err_total, capsize=(2 if fragment_id else 5),
+            ax_p.errorbar(frames, mag_data, yerr=mag_err_total,
                           label=('Fragment {:d}'.format(fragment_id) if fragment_id else 'Main fragment'), **style)
 
-            # Mark saturated points in red
+            # Mark saturated points in red, on top of the flares
             if np.any(saturated):
-                ax_p.scatter(frames[saturated], mag_data[saturated], color='r', zorder=3, alpha=0.5)
+                ax_p.scatter(frames[saturated], mag_data[saturated], color='r', zorder=5, alpha=0.5)
 
             # Mark the flares of the main fragment
             flares = [bool(self.allPicks()[fragment_id][int(fr)].get('flare', False)) for fr in frames]

@@ -2084,7 +2084,8 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         layout.addWidget(QtWidgets.QLabel('Fragment to pick (keys 0-{:d})'.format(len(FRAGMENT_COLORS) - 1)))
         self.fragment = QtWidgets.QComboBox()
         self.fragment.setToolTip("Left click, right click and SHIFT + click on the image work on this fragment. "
-            "Give a fragment the same number at all stations of the event.")
+            "Give a fragment the same number at all stations of the event. The first and the last frame of its "
+            "picks are shown after their number.")
         for fragment_id, color in enumerate(FRAGMENT_COLORS):
 
             # Show the marker color of the fragment as a dot next to its name
@@ -2103,7 +2104,7 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         # The fragments are only matched between the stations by their numbers, so a wrong number has to be easy to
         #   correct after the picking
-        self.change_number = QtWidgets.QPushButton('Change the number of this fragment...')
+        self.change_number = QtWidgets.QPushButton('Change its number...')
         self.change_number.setToolTip("Give the picks of this fragment another number, e.g. to match the other "
             "stations. If the new number is taken, the two fragments change places.")
         self.change_number.clicked.connect(self.onChangeNumber)
@@ -2157,10 +2158,10 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         # Show how many picks every fragment has and on which frames
         for fragment_id in range(self.fragment.count()):
 
-            text = '{:d} - {:s}'.format(fragment_id, 'Fragment {:d}'.format(fragment_id) if fragment_id else 'Main')
+            text = '{:d} - {:s}'.format(fragment_id, 'Fragment' if fragment_id else 'Main')
             frames = list(self.gui.goodPicks(fragment_id))
             if frames:
-                text += ' ({:d} picks, frames {:d}-{:d})'.format(len(frames), frames[0], frames[-1])
+                text += ' ({:d} picks, {:d}-{:d})'.format(len(frames), frames[0], frames[-1])
 
             self.fragment.setItemText(fragment_id, text)
 

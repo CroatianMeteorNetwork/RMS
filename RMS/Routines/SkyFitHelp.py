@@ -1085,7 +1085,7 @@ def _topic_mr_annotations(gui):
         "second pick on, it has its own great circle. The tab shows how many picks every fragment has.</p>"
         + _callout("<b>Use the same number for the same fragment at every station.</b> The trajectory solver only knows "
                    "from the number which picks belong together. To correct a number, select the fragment and click "
-                   "<i>Change the number of this fragment</i>.", kind="note")
+                   "<i>Change its number</i>.", kind="note")
         + "<h3>Photometry of the fragments</h3>"
         "<p>" + _key("SHIFT") + " + click colours the pixels of the selected fragment, with "
         "<i>Single Click Photometry</i> they are coloured with the pick. The pixels of the selected fragment are "
