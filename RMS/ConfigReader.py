@@ -450,6 +450,12 @@ class Config:
         # Delay upload after files are added to the queue by the given number of minutes
         self.upload_delay = 0
 
+        # Daily time window of the uploads, e.g. "22:00-06:00". Empty for any time (see RMS/UploadWindow.py)
+        self.upload_window = ""
+
+        # Time zone of the upload window: "local" (of the computer), "utc", or a name such as America/Toronto
+        self.upload_window_timezone = "local"
+
         # Address of the upload server
         self.hostname = ''
 
@@ -1440,6 +1446,13 @@ def parseUpload(config, parser):
     # Enable/disable upload
     if parser.has_option(section, "upload_enabled"):
         config.upload_enabled = parser.getboolean(section, "upload_enabled")
+
+    # Time window of the uploads and its time zone, checked by the upload manager when it starts
+    if parser.has_option(section, "upload_window"):
+        config.upload_window = parser.get(section, "upload_window").strip()
+
+    if hasNonEmptyOption(parser, section, "upload_window_timezone"):
+        config.upload_window_timezone = parser.get(section, "upload_window_timezone").strip()
 
     # Enable uploading images in one archive and data derived from images in another
     if parser.has_option(section, "upload_split"):

@@ -22,6 +22,7 @@ from RMS.ConfigReader import loadConfigFromDirectory
 from RMS.FrameRequests import keepFramesFrom
 from RMS.Logger import LoggingManager, getLogger
 from RMS.Misc import FRAME_DIR_FORMAT, RmsDateTime, UTCFromTimestamp
+from RMS.UploadManager import queuedFiles
 from Utils.GenerateTimelapse import IMAGE_PATTERN
 
 # Get the logger from the main module
@@ -34,6 +35,10 @@ RAW_FRAME_DAYS_MIN = 2
 
 # Directory in the data directory with the uploaded event archives which are kept (see event_monitor_keep_days)
 EVENT_ARCHIVE_DIR = "EventMonitorArchive"
+
+# An archive which waits for the upload window is not deleted by the number of files to keep or the quotas during
+#   this many days. After that the window is too short, and the archives must not pile up without a limit
+UPLOAD_WAIT_DAYS = 7
 
 
 # Python 2 doesn't have the timestamp function, so make one
@@ -495,6 +500,30 @@ def isKept(path, keep):
     """
 
     return bool(keep) and (os.path.realpath(path) in keep)
+
+
+def filesWaitingForWindow(config):
+    """ Find the files which wait for the upload window and must not be deleted meanwhile.
+
+    Arguments:
+        config: [Config] Station configuration.
+
+    Return:
+        [list] Paths of the files in the upload queue which are not older than UPLOAD_WAIT_DAYS. Empty without an
+            upload window.
+    """
+
+    if not (config.upload_enabled and config.upload_window):
+        return []
+
+    try:
+        oldest_time = time.time() - 86400*UPLOAD_WAIT_DAYS
+        return [path for path in queuedFiles(config)
+            if os.path.isfile(path) and (os.path.getmtime(path) >= oldest_time)]
+
+    except (OSError, ValueError) as e:
+        log.warning("The files waiting for the upload could not be read: {}".format(e))
+        return []
 
 
 def getEventArchives(data_dir, station_id):
@@ -1166,7 +1195,10 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
 
     # next purge out any old ArchivedFiles folders, compressed files, and video clips
     log.info('clearing down old data')
-    deleteOldDirs(data_dir, config, keep=keep)
+    # The files waiting for the upload window are kept here and by the quotas, but not when the space for the next
+    #   night has to be freed below
+    keep_waiting = keep | keptPathSet(filesWaitingForWindow(config))
+    deleteOldDirs(data_dir, config, keep=keep_waiting)
 
 
     if config.quota_management_enabled:
@@ -1188,7 +1220,7 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
                 log.warning("No quota allocation remains for captured directories, please increase rms_data_quota")
                 capt_dir_quota = 0
 
-            deleteByQuota(archived_dir, capt_dir_quota, captured_dir, config, keep=keep)
+            deleteByQuota(archived_dir, capt_dir_quota, captured_dir, config, keep=keep_waiting)
 
     # Calculate the approximate needed disk space for the next night
 
