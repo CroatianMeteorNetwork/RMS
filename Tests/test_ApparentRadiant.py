@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from RMS.Astrometry.Conversions import date2JD, geo2Cartesian, geocentricToApparentRadiantAndVelocity, \
-    raDec2AltAz, zenithAttractionApparentZenithDistance
+    trueRaDec2ApparentAltAz, zenithAttractionApparentZenithDistance
 from RMS.Math import angularSeparation
 
 
@@ -110,7 +110,8 @@ def testRadiantMovesByTheWholeZenithAttraction(vg):
         # Apparent zenith distance, from the geocentric vertical
         pos = np.array(geo2Cartesian(lat, lon, 100000, jd))
         lat_geocentric = np.degrees(np.arctan2(pos[2], np.hypot(pos[0], pos[1])))
-        zenith_dist = np.radians(90 - raDec2AltAz(ra, dec, jd, lat_geocentric, lon)[1])
+        zenith_dist = np.radians(90 - trueRaDec2ApparentAltAz(ra, dec, jd, lat_geocentric, lon,
+            refraction=False)[1])
         if zenith_dist > np.radians(85):
             continue
 
@@ -120,7 +121,7 @@ def testRadiantMovesByTheWholeZenithAttraction(vg):
         attraction = np.arctan2(radiant[0], radiant[2]) - zenith_dist
 
         moved = angularSeparation(np.radians(ra_g), np.radians(dec_g), np.radians(ra), np.radians(dec))
-        assert np.degrees(moved) == pytest.approx(np.degrees(attraction), abs=0.05)
+        assert np.degrees(moved) == pytest.approx(np.degrees(attraction), abs=0.001)
         n_tested += 1
 
     assert n_tested > 50
