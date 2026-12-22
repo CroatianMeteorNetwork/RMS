@@ -374,8 +374,8 @@ copied with `cp -p`, `rsync` or `scp`, which keep the old time. While the automa
 installed platepar on trial, the report doesn't carry its platepar forward, so the platepar on trial stays in use
 until its test on the following data decides whether it is kept.
 
-With the automatic calibration (`monitor_auto_calibration`) and `monitor_auto_calibration_periodic_refit: true`
-(off by default), the night report also refits the lens distortion of the platepar in use on the recent nights,
+With the automatic calibration (`monitor_auto_calibration`), and unless it is turned off with
+`monitor_auto_calibration_periodic_refit: false`, the night report also refits the lens distortion of the platepar in use on the recent nights,
 as a classic station does: every `auto_calibration_refit_days` days (7 by default) on the newest
 `auto_calibration_refit_nights` nights (14 by default) with at least 1 h of clear sky, at least 4 of them. Every
 few nights are held out of the fit, and the refit is used only if it meets the quality control of the fit and is

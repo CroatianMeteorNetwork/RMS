@@ -964,8 +964,9 @@ class Config:
         self.monitor_auto_calibration_dry_run = False
 
         # Refit the lens distortion on the recent nights at the night report, every auto_calibration_refit_days
-        #   days on the newest auto_calibration_refit_nights nights (see MonitorNightReport.periodicRefit)
-        self.monitor_auto_calibration_periodic_refit = False
+        #   days on the newest auto_calibration_refit_nights nights (see MonitorNightReport.periodicRefit). Only
+        #   with monitor_auto_calibration
+        self.monitor_auto_calibration_periodic_refit = True
 
         # Save every calibrated detection as an ECSV file (in the ECSV directory of the night)
         self.monitor_save_ecsv = False
