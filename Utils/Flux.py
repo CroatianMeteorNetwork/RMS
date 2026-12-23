@@ -38,8 +38,8 @@ from RMS.Astrometry.ApplyAstrometry import (
     xyToRaDecPP,
 )
 from RMS.Astrometry.ApplyRecalibrate import applyRecalibrate, loadRecalibratedPlatepar, recalibrateSelectedFF
-from RMS.Astrometry.Conversions import J2000_JD, areaGeoPolygon, date2JD, datetime2JD, jd2Date, raDec2AltAz, \
-    trueRaDec2ApparentAltAz
+from RMS.Astrometry.Conversions import AEH2Range, J2000_JD, areaGeoPolygon, date2JD, datetime2JD, jd2Date, \
+    raDec2AltAz, trueRaDec2ApparentAltAz
 from RMS.ExtractStars import extractStarsAndSave
 from RMS.Formats import FFfile, Platepar, StarCatalog
 from RMS.Formats.CALSTARS import readCALSTARS
@@ -67,6 +67,11 @@ FIXED_BINS_NAME = "flux_fixed_bins"
 FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 #
+
+
+# Version of the per-block geometry. It names the folders and is written in the tables of the flux products
+#   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
+BLOCK_GEOMETRY = 'block-v2'
 
 
 class FluxConfig(object):
@@ -98,6 +103,12 @@ class FluxConfig(object):
 
         # Opt in only when using a separate set of flux products.
         self.block_geometry = False
+
+        # Share of the trailing loss (in magnitudes) which the detector really has, used by the per-block
+        #   geometry. A faster meteor has a lower surface brightness, but its longer trail is easier to find,
+        #   so the loss is smaller than the drop in brightness (1.0). Measured with simultaneous cameras and
+        #   with the positions of meteors in the field of view.
+        self.trail_loss_share = 0.4
 
         # Minimum distance of the end of the meteor to the radiant (deg)
         self.rad_dist_min = 15
@@ -333,8 +344,8 @@ class FluxMeasurements(object):
 
         # The reference magnitude includes the index dependence of the entire collecting area.
         #   Retain the field centre limit separately for diagnostics and the area conversion.
-        if self.table.meta.get('geometry') == 'block-v1':
-            self.table.meta['format_version'] = "1.001 (block-v1)"
+        if self.table.meta.get('geometry') == BLOCK_GEOMETRY:
+            self.table.meta['format_version'] = "1.002 ({:s})".format(BLOCK_GEOMETRY)
             self.table['reference_mag'] = astropy.units.Quantity(self.reference_mag_data,
                 unit=astropy.units.mag)
             self.table['reference_mag'].info.description = "Magnitude of least local index dependence"
@@ -420,7 +431,8 @@ def saveEmptyECSVTable(ecsv_file_path, shower_code, mass_index, flux_config, con
     # Save empty flux files
     flux_table = FluxMeasurements()
     if flux_config.block_geometry:
-        flux_table.table.meta['geometry'] = 'block-v1'
+        flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
+        flux_table.table.meta['trail_loss_share'] = flux_config.trail_loss_share
     flux_table.initMetadata(shower_code, mass_index, calculatePopulationIndex(mass_index), \
         flux_config.gamma, 0, 0, 0, 0, 0, 0, confidence_interval)
 
@@ -1001,7 +1013,7 @@ def _readForcedBinFluxData(dir_path, file_name):
 
     data = (sol_bins, dt_bins, meteor_list, area_list, time_list, meteor_lm_list, rad_elev_list,
         rad_dist_list, ang_vel_list, v_init_list)
-    if flux_table.table.meta.get('geometry') == 'block-v1':
+    if flux_table.table.meta.get('geometry') == BLOCK_GEOMETRY:
         return data + (flux_table.table['reference_mag'].data.tolist(),)
     return data
 
@@ -2189,14 +2201,19 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
         # Preserve the existing convention for published products.
         range_corr = (1e5/distance)**2
         speed_corr = ang_vel/ang_vel_mid
+        total = (sensitivity*range_corr*elevation_corr*speed_corr)**(mass_index - 1)
     else:
         # The centre limiting magnitude already includes inverse square and trailing losses.
         #   Replace those factors by the local ones. A sub-PSF trail gives no sensitivity gain.
         range_corr = (centre_range/distance)**2
-        centre_trail = max(1., trail_scale*np.degrees(ang_vel_mid))
-        speed_corr = centre_trail/np.maximum(1., trail_scale*np.degrees(ang_vel))
+        centre_loss = max(1., trail_scale*np.degrees(ang_vel_mid))**flux_config.trail_loss_share
+        local_loss = np.maximum(1., trail_scale*np.degrees(ang_vel))**flux_config.trail_loss_share
+        speed_corr = centre_loss/local_loss
 
-    total = (sensitivity*range_corr*elevation_corr*speed_corr)**(mass_index - 1)
+        # The sensitivity, range and trailing change the limiting magnitude, so their effect on the number of
+        #   meteors depends on the mass index. The zenith exponent is defined for the number of meteors itself.
+        total = elevation_corr*(sensitivity*range_corr*speed_corr)**(mass_index - 1)
+
     contributions = weighted_area*total
     result = (np.sum(contributions), np.mean(sensitivity), np.mean(range_corr),
         elevation_corr, np.mean(speed_corr), np.median(total))
@@ -2205,11 +2222,12 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
 
     # r = 10**((s - 1)/2.5). Differentiating log exposure with respect to log r gives
     #   the exposure-weighted magnitude offset. Exclude zero throughput before taking logs.
+    #   The radiant elevation doesn't depend on r, so it's left out.
     offset = np.nan
     if result[0] > 0:
         valid = contributions > 0
-        absolute = sensitivity[valid]*range_corr[valid]*elevation_corr*speed_corr[valid]
-        absolute *= (1e5/centre_range)**2/centre_trail
+        absolute = sensitivity[valid]*range_corr[valid]*speed_corr[valid]
+        absolute *= (1e5/centre_range)**2/centre_loss
         offset = 2.5*np.dot(contributions[valid], np.log10(absolute))/result[0]
     return result + (offset,)
 
@@ -2298,7 +2316,8 @@ def computeFluxCorrectionsOnBins(
     #   the computed below)
     flux_table = FluxMeasurements()
     if flux_config.block_geometry:
-        flux_table.table.meta['geometry'] = 'block-v1'
+        flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
+        flux_table.table.meta['trail_loss_share'] = flux_config.trail_loss_share
     flux_table.initMetadata(shower.name, mass_index, population_index, flux_config.gamma, v_init/1000, 
         meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
 
@@ -2565,6 +2584,10 @@ def computeFluxCorrectionsOnBins(
             if d_m_ang_vel_loss > 0:
                 d_m_ang_vel_loss = 0
 
+            # The per-block geometry uses the part of the loss which the detector really has
+            if flux_config.block_geometry:
+                d_m_ang_vel_loss *= flux_config.trail_loss_share
+
 
             # Add all magnitude losses and compute the apparent magnitude
             lm_m = lm_s + d_m_range + d_m_ang_vel_loss
@@ -2769,8 +2792,50 @@ def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced
         if spacing <= 0:
             raise ValueError("Expected increasing solar longitude edges")
         phase = round(float(edges[0]/spacing)%1, 5)%1
-    return "block-v1_s={}_h={}_sd={}_w={}_step={}_phase={}".format(
-        float(mass_index), ref_height, ht_std_percent, default_fwhm, spacing, phase)
+    return "{:s}_s={}_h={}_sd={}_w={}_step={}_phase={}".format(
+        BLOCK_GEOMETRY, float(mass_index), ref_height, ht_std_percent, default_fwhm, spacing, phase)
+
+
+def _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, platepar, flux_config):
+    """ Check that the middle of a meteor is inside the limits of the collecting area.
+
+    The area leaves out the parts of the field of view which are close to the horizon or the radiant, or where
+    the meteors move too slowly. The meteors have to be selected in the same way, otherwise they are counted
+    over a different part of the sky than the one the flux is computed for.
+
+    Arguments:
+        meteor: [MeteorSingleStation object] Meteor with the apparent begin and end coordinates.
+        radiant_azim: [float] Apparent radiant azimuth in degrees.
+        radiant_elev: [float] Apparent radiant elevation in degrees.
+        v_init: [float] Apparent speed in metres per second.
+        meteor_ht: [float] Reference meteor height in metres.
+        platepar: [Platepar object] Used for the location of the station.
+        flux_config: [FluxConfig] Limits of the collecting area.
+
+    Return:
+        [bool] True if the meteor should be counted.
+    """
+
+    # Average the unit vectors of the begin and the end point to get the direction of the middle
+    azim = np.radians([meteor.beg_azim, meteor.end_azim])
+    elev = np.radians([meteor.beg_alt, meteor.end_alt])
+    east = np.sum(np.cos(elev)*np.sin(azim))
+    north = np.sum(np.cos(elev)*np.cos(azim))
+    azim_mid = np.arctan2(east, north)
+    elev_mid = np.arctan2(np.sum(np.sin(elev)), np.hypot(east, north))
+
+    if np.degrees(elev_mid) <= flux_config.elev_limit:
+        return False
+
+    # Compute the angular speed in the same way as for the blocks, from the shower and not from the noisy
+    #   measured positions
+    rad_dist = angularSeparation(np.radians(radiant_azim), np.radians(radiant_elev), azim_mid, elev_mid)
+    distance = AEH2Range(np.degrees(azim_mid), np.degrees(elev_mid), meteor_ht, platepar.lat, platepar.lon, \
+        platepar.elev)
+    ang_vel = v_init*np.sin(rad_dist)/distance
+
+    return bool((np.degrees(rad_dist) >= flux_config.rad_dist_min)
+        and (np.degrees(ang_vel) >= flux_config.ang_vel_min))
 
 
 def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_end, mass_index, \
@@ -2821,7 +2886,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             used.
         verbose: [bool] Print additional debug information. False by default.
         block_geometry: [bool] Use local range and trailing losses. Append a reference magnitude
-            vector to the fixed bin information and isolate the output tables in block-v1.
+            vector to the fixed bin information and keep the output tables in their own folder.
 
     Return:
         [tuple] sol_data, flux_lm_6_5_data, flux_lm_6_5_ci_lower_data, flux_lm_6_5_ci_upper_data, bin_information
@@ -3108,12 +3173,13 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         ### ###
 
 
-        # Remove all meteors which begin below the limit height
+        # Remove all meteors which begin below the limit height. The per-block geometry selects the meteors by
+        #   their middle instead, together with the other limits of the area.
         filtered_associations = {}
         for key in associations:
             meteor, shower = associations[key]
 
-            if meteor.beg_alt > flux_config.elev_limit:
+            if block_geometry or (meteor.beg_alt > flux_config.elev_limit):
                 filtered_associations[key] = (meteor, shower)
 
         associations = filtered_associations
@@ -3176,28 +3242,32 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         for meteor, shower in associations.values():
             meteor_date = jd2Date(meteor.jdt_ref, dt_obj=True)
 
-            # Filter out meteors ending too close to the radiant
-            ra, dec, _ = shower.computeApparentRadiant(platepar.lat, platepar.lon, meteor.jdt_ref, \
-                meteor_fixed_ht=meteor_ht)
-            radiant_azim, radiant_elev = trueRaDec2ApparentAltAz(ra, dec, meteor.jdt_ref, platepar.lat, \
-                platepar.lon, refraction=False)
-
-            # Skip meteors don't belonging to the shower, outside the bin, and too close to the radiant
+            # Skip meteors which don't belong to the shower or which are outside of the bin
             if (
                 shower is None
                 or (shower.name != shower_code)
                 or (meteor_date < dt_beg)
                 or (meteor_date > dt_end)
-                or np.degrees(
-                    angularSeparation(
-                        np.radians(radiant_azim),
-                        np.radians(radiant_elev),
-                        np.radians(meteor.end_azim),
-                        np.radians(meteor.end_alt),
-                    )
-                )
-                < flux_config.rad_dist_min
             ):
+                continue
+
+            # Get the apparent radiant at the time of the meteor
+            ra, dec, v_init = shower.computeApparentRadiant(platepar.lat, platepar.lon, meteor.jdt_ref, \
+                meteor_fixed_ht=meteor_ht)
+            radiant_azim, radiant_elev = trueRaDec2ApparentAltAz(ra, dec, meteor.jdt_ref, platepar.lat, \
+                platepar.lon, refraction=False)
+
+            # Count the meteors over the same part of the sky as the collecting area
+            if block_geometry:
+                counted = _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, platepar, \
+                    flux_config)
+
+            # The earlier geometry only filters out the meteors which end too close to the radiant
+            else:
+                counted = np.degrees(angularSeparation(np.radians(radiant_azim), np.radians(radiant_elev), \
+                    np.radians(meteor.end_azim), np.radians(meteor.end_alt))) >= flux_config.rad_dist_min
+
+            if not counted:
                 continue
 
             num_meteors += 1

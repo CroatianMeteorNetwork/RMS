@@ -26,8 +26,8 @@ from RMS.Astrometry.Conversions import datetime2JD, jd2Date
 import RMS.ConfigReader as cr
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
-from Utils.Flux import calculatePopulationIndex, calculateMassIndex, computeFlux, detectClouds, fluxParser, \
-    calculateFixedBins, calculateZHR, massVerniani, loadShower, poissonCountBounds
+from Utils.Flux import BLOCK_GEOMETRY, calculatePopulationIndex, calculateMassIndex, computeFlux, \
+    detectClouds, fluxParser, calculateFixedBins, calculateZHR, massVerniani, loadShower, poissonCountBounds
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, roundToSignificantDigits, SegmentedScale, mkdirP, \
     setMultiprocessingStartMethod
@@ -2113,7 +2113,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("# Max bin duration = {:.2f} h\n".format(fbr.max_bin_duration))
             fout.write("# Diurnal correction = False\n")
             if hasattr(fbr, 'comb_reference_mag'):
-                fout.write("# Geometry = block-v1\n")
+                fout.write("# Geometry = {:s}\n".format(BLOCK_GEOMETRY))
             fout.write("# Diurnal bandwidth   = {:.2f} cycles/deg\n".format(fbr.diurnal_bandwidth))
             fout.write(
                 "# Sol bin start (deg), Mean Sol (deg), TAP-weighted Sol (deg), "

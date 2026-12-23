@@ -77,7 +77,7 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
     assert all(args["block_geometry"] == use_blocks and args["cache_path"] == cache for _, args in calls)
 
     # Check the published names and ensure trial results have a separate default destination.
-    target = tmp_path/"block-v1" if use_blocks else tmp_path
+    target = tmp_path/FluxAuto.BLOCK_GEOMETRY if use_blocks else tmp_path
     assert len(products) == 4
     for path, name in products:
         assert path == str(target)

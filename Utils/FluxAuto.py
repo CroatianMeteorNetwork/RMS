@@ -18,7 +18,7 @@ from RMS.Formats.Showers import FluxShowers
 from RMS.Math import isAngleBetween
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert
 from RMS.Misc import mkdirP, walkDirsToDepth
-from Utils.Flux import calculateMassIndex
+from Utils.Flux import BLOCK_GEOMETRY, calculateMassIndex
 from Utils.FluxBatch import fluxBatch, plotBatchFlux, FluxBatchBinningParams, saveBatchFluxCSV, \
     reportCameraTally
 from RMS.Misc import mkdirP, walkDirsToDepth, RmsDateTime
@@ -476,7 +476,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         output_dir: [str] Destination for plots and tallies. Defaults to data_path for the original
-            geometry and its block-v1 subdirectory for per-block geometry.
+            geometry and a subdirectory named after its version for per-block geometry.
         csv_dir: [str] Directory where the CSV files will be save. If None, output_dir will be used.
         index_dir: [str] Directory where index.html will be placed. If None, output_dir will be used.
         generate_website: [bool] Generate HTML code for the website. It will be saved in the output dir.
@@ -498,7 +498,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
 
     # Keep trial products separate when no explicit destination was requested.
     if output_dir is None:
-        output_dir = os.path.join(data_path, "block-v1") if block_geometry else data_path
+        output_dir = os.path.join(data_path, BLOCK_GEOMETRY) if block_geometry else data_path
 
     if not os.path.exists(output_dir):
         mkdirP(output_dir)
@@ -984,7 +984,8 @@ if __name__ == "__main__":
         help="Path to a directory with flux metadata (ECSV files). If not given, the data directory will be used.")
 
     arg_parser.add_argument('-o', '--outdir', metavar='OUTPUT_DIRECTORY', type=str,
-        help="Plot directory. Defaults to the data directory or its block-v1 subdirectory with --block-geometry.")
+        help="Plot directory. Defaults to the data directory, or to its {:s} subdirectory with "
+            "--block-geometry.".format(BLOCK_GEOMETRY))
 
     arg_parser.add_argument('-c', '--csvdir', metavar='CSV_DIRECTORY', type=str,
         help="Path to a directory where the CSV files will be saved. If not given, the output directory will be used.")

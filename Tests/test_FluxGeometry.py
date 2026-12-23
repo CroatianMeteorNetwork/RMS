@@ -21,14 +21,57 @@ def test_block_response():
     for s in (1.5, 1.75, 2.):
         r = Flux.calculatePopulationIndex(s)
         assert r == pytest.approx(10**((s - 1)/2.5))
-        expected = np.array([10., 30.])*(np.array([1./1.6, 0.8/4])*0.5**cfg.gamma)**(s - 1)
+        # The trailing loss has a reduced share, and the zenith exponent acts on the counts themselves.
+        response = np.array([1./1.6**cfg.trail_loss_share, 0.8/4])
+        expected = 0.5**cfg.gamma*np.array([10., 30.])*response**(s - 1)
         for distance, speed in [(1e5, 0.4), (3e5, 0.1)]:
-            centre = (1e5/distance)**2/max(1., scale*np.degrees(speed))
+            centre = (1e5/distance)**2/max(1., scale*np.degrees(speed))**cfg.trail_loss_share
             result = Flux._effectiveArea(blocks, np.ones(1), 0., 30., 4e4, speed, s, cfg,
                 centre_range=distance, trail_scale=scale)
             assert result[0]*centre**(s - 1) == pytest.approx(expected.sum())
-            mag = 2.5*np.log10(np.array([1./1.6, 0.8/4])*0.5**cfg.gamma)
+            mag = 2.5*np.log10(response)
             assert result[-1] == pytest.approx(np.average(mag, weights=expected))
+
+
+def test_radiant_elevation():
+    """ The per-block rate follows sin(elevation)**gamma for any mass index, unlike the earlier geometry. """
+
+    # A single block at the zenith, far away from the radiant and with a trail shorter than the star width
+    blocks = (np.array([100]), np.array([0]), np.ones(1), np.zeros(1), np.full(1, np.pi/2), np.ones(1),
+        np.array([1e5]))
+    cfg = Flux.FluxConfig()
+    for s in (1.5, 2.):
+        block = [Flux._effectiveArea(blocks, np.ones(1), 0., elev, 6e4, 0.3, s, cfg, centre_range=1e5,
+            trail_scale=1e-3)[0] for elev in (30., 60.)]
+        assert block[0]/block[1] == pytest.approx((0.5/np.sin(np.pi/3))**cfg.gamma)
+
+        # The published convention raises the same factor to the power of s - 1, and divides by the speed ratio
+        legacy = [Flux._effectiveArea(blocks, np.ones(1), 0., elev, 6e4, 0.3, s, cfg)[0] for elev in (30., 60.)]
+        speed = np.cos(np.radians(30))/np.cos(np.radians(60))
+        assert legacy[0]/legacy[1] == pytest.approx(((0.5/np.sin(np.pi/3))**cfg.gamma*speed)**(s - 1))
+
+
+@pytest.mark.parametrize("beg, end, counted", [
+    ((90., 40.), (90., 35.), True),
+    # The meteor begins above the elevation limit of the area, but its middle is below it
+    ((90., 21.), (90., 17.), False),
+    ((90., 23.), (90., 18.), True),
+    # The end is more than 15 degrees away from the radiant, but the middle isn't
+    ((0., 55.), (0., 40.), False),
+    ((0., 45.), (0., 30.), True),
+    # The mean azimuth across the north is north, and not south
+    ((350., 45.), (10., 30.), True)])
+def test_inside_area_limits(beg, end, counted):
+    """ Meteors are selected by their middle, with the same limits as the blocks of the area. """
+
+    # The radiant is at the azimuth of 0 deg and the elevation of 60 deg
+    meteor = SimpleNamespace(beg_azim=beg[0], beg_alt=beg[1], end_azim=end[0], end_alt=end[1])
+    platepar = SimpleNamespace(lat=43., lon=-81., elev=300.)
+    args = (platepar, Flux.FluxConfig())
+    assert Flux._insideAreaLimits(meteor, 0., 60., 6e4, 1e5, *args) is counted
+
+    # The slowest meteors move by less than 4 deg/s everywhere, so none of them are counted
+    assert not Flux._insideAreaLimits(meteor, 0., 60., 5e3, 1e5, *args)
 
 
 def test_no_block_area():
@@ -135,7 +178,7 @@ def test_reference_round_trip(tmp_path):
     start = datetime.datetime(2021, 8, 13)
     table = Flux.FluxMeasurements()
     table.initMetadata('PER', 1.75, 2., 1.5, 60., 102.4, 2., 0.9, 140., 1., 0.95)
-    table.table.meta.update(geometry='block-v1', sol_range=[140., 140.1],
+    table.table.meta.update(geometry=Flux.BLOCK_GEOMETRY, sol_range=[140., 140.1],
         time_range=[start, start + datetime.timedelta(minutes=5)], fixed_bins=True)
     table.addEntry(140., start, 0, 60., 80., 30., 60., 0.8, 0.12345678, 0.05, 0.08123456789,
         5., 3.12345678, 0., 0., 0., 10., 2.012345678)
