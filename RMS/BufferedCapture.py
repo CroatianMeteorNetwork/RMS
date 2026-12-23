@@ -119,6 +119,20 @@ class RtspProbeResult:
     UNKNOWN_ERROR = "UNKNOWN_ERROR"        # Other connection errors
 
 
+def isCustomPipeline(device):
+    """ Check if the device is a complete GStreamer pipeline given by the user, and not the address of a camera.
+
+    Arguments:
+        device: [str or int] The device option of the config file.
+
+    Return:
+        [bool] True if the device names the sink from which RMS takes the frames (appsink name=appsink).
+    """
+
+    return re.search(r"\bname\s*=\s*\"?appsink\b", str(device)) is not None
+
+
+
 def validVideoCrop(crop_str):
     """ Validate a video_crop string of the form 'top=N bottom=N left=N right=N'
         (any subset of sides; values must be non-negative integers).
@@ -1240,6 +1254,21 @@ class BufferedCapture(Process):
                 which can be used for further processing of the captured video frames.
         """
 
+        # Use a complete pipeline given by the user as it is, RMS adds nothing to it
+        if isCustomPipeline(self.config.deviceID):
+
+            log.info("The device is a complete GStreamer pipeline, using it as given.")
+
+            # The space on the disk is reserved for the raw video only if raw_video_save is on
+            saves_video = "splitmuxsink0" in self.config.deviceID
+            if saves_video != (video_file_dir is not None):
+                log.warning("raw_video_save is {}, but the pipeline {} the video. Change one of them.".format(
+                    "off" if saves_video else "on", "saves" if saves_video else "does not save"))
+
+            return self.startGstPipeline(self.config.deviceID, max_retries=max_retries,
+                                         retry_interval=retry_interval)
+
+
         device_url = self.extractRtspUrl(self.config.deviceID)
 
         # Common timeout settings for both UDP and TCP
@@ -1312,6 +1341,27 @@ class BufferedCapture(Process):
          # Combine all parts of the pipeline
         pipeline_str = "{:s} {:s} {:s}".format(source_to_tee, processing_branch, storage_branch)
 
+        return self.startGstPipeline(pipeline_str, max_retries=max_retries, retry_interval=retry_interval)
+
+
+    def startGstPipeline(self, pipeline_str, max_retries=5, retry_interval=5):
+        """
+        Starts a GStreamer pipeline, either built by RMS or given by the user, and sets the time from which
+        the times of its frames are counted.
+
+        Arguments:
+            pipeline_str: [str] The GStreamer pipeline description. The sink from which RMS takes the frames
+                has to be named "appsink". The files of a splitmuxsink named "splitmuxsink0" are named after
+                their time and saved to the video directory.
+
+        Keyword arguments:
+            max_retries: [int] The maximum number of retry attempts
+            retry_interval: [float] The number of seconds to wait between retries
+
+        Returns:
+            Gst.Element: The appsink element of the pipeline, or False if it could not be started.
+        """
+
         # Obfuscate the password in the pipeline string before logging
         obfuscated_pipeline_str = obfuscatePassword(pipeline_str)
 
@@ -1336,11 +1386,9 @@ class BufferedCapture(Process):
                 self._bus_thread = threading.Thread(target=self._busPoller, daemon=True)
                 self._bus_thread.start()
                 
-                # If raw video saving is enabled, connect the "format-location-full" signal to the
-                # moveSegment function
-                if video_file_dir is not None:
-                    
-                    splitmuxsink = self.pipeline.get_by_name("splitmuxsink0")
+                # Name the raw video segments after their time, if the pipeline saves any
+                splitmuxsink = self.pipeline.get_by_name("splitmuxsink0")
+                if splitmuxsink is not None:
                     splitmuxsink.connect("format-location-full", self.moveSegment)
 
                 # Transition through states
@@ -1616,6 +1664,13 @@ class BufferedCapture(Process):
                     if not structure:
                         raise ValueError("Could not determine frame shape.")
                     
+                    # The frames of a pipeline given by the user have to be in the configured format, as the size of the
+                    #   frame in memory depends on it
+                    video_format = getStructureValue(structure, 'format')
+                    if isCustomPipeline(self.config.deviceID) and (video_format != self.config.gst_colorspace):
+                        raise ValueError("The pipeline gives {} frames, but gst_colorspace is {}. They have to be "
+                                         "the same.".format(video_format, self.config.gst_colorspace))
+
                     # Extract width, height, and format, and create frame
                     width = getStructureValue(structure, 'width')
                     height = getStructureValue(structure, 'height')
@@ -2062,8 +2117,7 @@ class BufferedCapture(Process):
                 # self.ft_test_time = time.time()
 
             # Initialize segment saving time for raw video saving
-            if self.config.raw_video_save:
-                self.last_segment_savetime = time.time()
+            self.last_segment_savetime = time.time()
 
             log.debug("Process-specific initialization complete")
 
