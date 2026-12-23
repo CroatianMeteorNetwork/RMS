@@ -135,7 +135,9 @@ noise of the maximum, for any number of motions.
 ### 1. Frames
 
 The frames are read with the dark and the flat applied and the mask, in blocks of `mf_block_frames` (256)
-frames. The frame times and the frame rate come from the data: UWO `.vid` files have a timestamp in every frame,
+frames. The background of a block is a median in time, so the blocks should be short enough that the stars of a fixed
+camera move by less than about 2 px in them, and long enough that the slowest objects move by more than their own
+image. The frame times and the frame rate come from the data: UWO `.vid` files have a timestamp in every frame,
 and directories of FITS frames the time of every frame in `DATE-OBS`; the frame rate is measured from them (the
 config `fps` is used only for inputs without frame times). It converts the range of motions (`mf_ang_vel_max`) to
 px per frame.
@@ -158,7 +160,9 @@ The saturated pixels of the raw frames (above `mf_saturation_level`, or 98% of t
   change of the template which fits the frame best is subtracted, so the stars don't leave residuals when the sky
   changes.
 - **PSF.** The PSF sigma is measured on bright isolated stars of the first block in which enough of them are seen
-  (or set with `mf_psf_sigma`).
+  (or set with `mf_psf_sigma`). The stars of a fixed camera move across the field, up to several px in a block, and
+  their trails would look like a wider PSF. So they are measured on means of fewer frames, in which they move by at
+  most half a pixel.
 
 ### 3. Masks
 
@@ -190,9 +194,10 @@ the motion of the best stack.
 - **Objects which move very little.** An object which stays on the same pixels for more than half a block is part
   of the median of the block (the background) and masked as a star. For these, the median of every block is compared
   with the medians of blocks a few blocks before and after it, shifted by the motion of the stars (e.g. the diurnal
-  motion of a fixed camera, measured by phase correlation of the medians): the stars cancel, and an object which moves
-  relative to them is found and linked from block to block. Its background is estimated again without it before it
-  is measured.
+  motion of a fixed camera): the stars cancel, and an object which moves relative to them is found and linked from
+  block to block. Its background is estimated again without it before it is measured. The motion of the stars is
+  measured by phase correlation of the medians, from which everything wider than a star is filtered out, so clouds
+  brighter than the stars (e.g. in the moonlight) don't take part. Neither do hot pixels, nor what the mask covers.
 
 ### 5. Linking, merging and shadows
 
@@ -272,6 +277,16 @@ Objects are at 0.87–1, cloud structures at 0.2–0.7. A detection below 0.6 is
 candidate tracks move with it (cloud structures move together). The frames on clouded sky are left out of the stack.
 Very significant detections (above 200) are not tested: a very bright object is spread by its own trails.
 
+**Width.** The light of the smallest cloud structures, 2–4 px wide, doesn't reach the ring, so they are as
+concentrated as a point source. Their width shows what they are: Gaussians of 1 to 10 PSF sigmas are fitted to the
+frames stacked along the track, and the one which fits best gives the width of the light. Objects are at 1–1.5 (a few
+bright ones at up to 2), cloud structures at 2.3–10. A detection of at least `mf_max_width` (2.5) PSF sigmas is
+rejected, and one below 200 sigma already at 0.7 times that if such a wide structure moves with it. The width is also
+measured in 5 equal parts of the track, and a detection which is that wide in more than half of them is rejected too.
+The parts in which it is so bright that its charge can spill (above 100 times the noise in a frame) are not tested, so
+a bright object is kept, but a condensation trail is recognized even if the aircraft is in a few of the frames. 0
+turns the test off, and without a measured PSF (see step 2) nothing is rejected by its width.
+
 **Linear structures.** A track along a thin line (a trail, or light left along the path of a bright source which
 crossed the field) is concentrated at the centre of the ring as a whole, as the line lights only a small part of it.
 The ring is therefore also taken along axes through the centre in 16 directions (its pixels within 1.5 px of each
@@ -306,13 +321,13 @@ own (e.g. between short brightenings), so the light curve has the full time reso
 background-subtracted pixels within 3 PSF sigmas of the segment the object moved along during the frame (a
 "stadium"; a circle would cut off the ends of a streak).
 
-- **On the scale of the stars.** The stars are measured with the same aperture on the mean of the frames, and the
-  median ratio of their CALSTARS intensities to these sums puts the intensities on the scale of the photometric
-  calibration (the factor is in the done file).
+- **On the scale of the stars.** The stars are measured with the same aperture on means of so few frames that they
+  hardly move in them (see PSF in step 2), and the median ratio of their CALSTARS intensities to these sums puts the
+  intensities on the scale of the photometric calibration (the factor is in the done file).
 - **Saturation.** Saturated pixels are left out of the position fits and counted. A very bright object spills its
   charge along its row and column before its pixels saturate: where the sum within 12 px is more than 1.3 times the
-  normal sum (for sums above 100 times their noise), the wider sum is the intensity and the frame counts as
-  saturated.
+  sum within 3 px (for sums above 100 times their noise), the light between 3 and 12 px is added to the intensity and
+  the frame counts as saturated.
 
 
 ## Clear sky
@@ -330,6 +345,8 @@ missing (see Clouded regions).
 - The stars of every chunk of 128 frames (the star extraction of the normal processing) are matched to the star
   catalog. The platepar is fitted once per input, on the chunk with the most stars (or the next two, if the fit
   fails), and the catalog is projected into every chunk at its time.
+- The camera can move a little within a file, e.g. in the wind: if more stars match with it, the catalog is shifted
+  by the median offset of the stars of the chunk from the catalog stars within 3 px.
 - A star is matched if exactly one catalog star is within 1 px (and no other within 3 px: blends have wrong
   intensities), and if it has no saturated pixels. Its *residual* is its instrumental magnitude minus the catalog
   magnitude, corrected for the vignetting and the extinction.
@@ -445,7 +462,7 @@ The detections are written as an FTPdetectinfo (the suffix `mf`) with a row for 
 | SNR | Intensity over its noise in this frame |
 | NSatPx | Number of saturated pixels in the frame; at least 1 for spilled charge (the magnitude is then a lower limit of the brightness) |
 
-`matched_filter_done.json` next to it lists every candidate track with its significance, the PSF sigma, the
+`matched_filter_done.json` next to it lists every candidate track with its significance and width, the PSF sigma, the
 aperture correction of the intensities, the number of candidate tracks which were not measured
 (`tracks_dropped`, see `mf_max_tracks`), the clear fraction of the sky (`clear_sky_fraction`), the rows of the
 detections (one per frame of a detection) and the detections removed on clouded sky (`cloud_frames_removed`,
@@ -584,10 +601,12 @@ All settings are in the `[MatchedFilter]` section, see the comments in `.config`
 | `mf_enable` | false | Run in the monitor after the normal detection |
 | `mf_replace_detection` | false | With mf_enable, the matched filter replaces the normal detection in the monitor |
 | `mf_ang_vel_min`, `mf_ang_vel_max` | 0.01, 2.0 | Range of the motion of the objects (degrees per second). The search cost grows with the square of the largest |
+| `mf_block_frames` | 256 | Frames processed together (background, masks and search), see step 1 |
 | `mf_run_frames`, `mf_slow_run_frames` | 8, 16; 32 | Frames of the runs searched for all motions, and of the runs for small motions |
 | `mf_threshold` | 5.0 | Threshold of the search (sigma of the maximum over the motions) |
 | `mf_track_significance` | 12.0 | Minimum significance of a detection |
 | `mf_line_concentration` | 0.5 | Minimum concentration against the brightest axis (linear structures), 0 off |
+| `mf_max_width` | 2.5 | Width of the light (PSF sigmas) from which a detection is an extended structure (small clouds), 0 off |
 | `mf_track_deviation_fwhm` | 0.6 | Sideways deviation from one smooth path allowed for the measurements (PSF FWHMs), 0 off |
 | `mf_track_deviation_length` | 0.005 | Sideways deviation allowed per pixel of track length (bending of long tracks) |
 | `mf_min_frames` | 20 | Minimum duration of a detection (frames) |

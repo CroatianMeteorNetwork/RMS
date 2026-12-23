@@ -80,7 +80,7 @@ from RMS.Routines import Image
 from RMS.Routines import MaskImage
 from RMS.Routines import RollingShutterCorrection
 from RMS.Routines.DynamicFTPCompressionCy import sampleMedianMAD
-from RMS.Routines.SkyQuality import CalibrationError, SkyQualityMap, SkyReference, chunkFirstFrames
+from RMS.Routines.SkyQuality import CalibrationError, SkyQualityMap, SkyReference, chunkFirstFrames, chunkStarts
 from RMS.Routines.MatchedFilterKernels import (DeviceFrames, VelocityStacker, fitMovingPSF, forcedTrackSignal,
                                                streakAperture, CUDA_AVAILABLE)
 from RMS.Detection import getPolarLine, removeDuplicateDetections, joinContinuousDetections, rollingShutterFPS
@@ -127,9 +127,13 @@ FAINT_END_MAX_SNR = 5.0
 
 # Very bright objects spill their charge along their row and column before the pixels reach the saturation
 #   level: in a frame where the sum within SPILL_RADIUS (px) of the object is more than SPILL_RATIO times the sum
-#   within the normal aperture, the measurement counts as saturated and the wider sum is its intensity. Only
-#   checked when the normal sum is above SPILL_MIN_SNR times its noise
+#   within SPILL_CORE_RADIUS (or the normal aperture, if it is larger), the measurement counts as saturated and the
+#   light beyond that radius is added to its intensity. Only checked when the normal sum is above SPILL_MIN_SNR times
+#   its noise. The sums are not compared with a smaller aperture, as the wings of a sharp PSF reach beyond it: all the
+#   light of a star is up to 1.35 times the light within 1.8 px, but 1.07-1.13 times the light within 3 px. For an
+#   object with spilled charge it is 1.4-6 times the light within 3 px
 SPILL_RADIUS = 12.0
+SPILL_CORE_RADIUS = 3.0
 SPILL_RATIO = 1.3
 SPILL_MIN_SNR = 100.0
 
@@ -199,6 +203,23 @@ LINE_MIN_SIGNIFICANCE = 5.0
 MIN_CONCENTRATION_ALONE = 0.6
 COMOVING_MIN = 1
 COMOVING_TOLERANCE = 0.15
+
+# The light of a small structure (e.g. a wisp of a thin cloud 2-4 px wide) doesn't reach the ring, so its
+#   concentration is that of a point source, but it is wider than the PSF. The width of a detection is measured with
+#   Gaussians of EXTENT_WIDTHS PSF sigmas (in steps of 15%, so 2.5 is reached at 2.66), up to EXTENT_MAX_SIGMA (px),
+#   see extentWidth. A detection at least mf_max_width PSF sigmas wide, if that width fits better than the PSF by at
+#   least WIDTH_MIN_SIGNIFICANCE (sigma), is an extended structure, as is one at least WIDTH_TOGETHER times that wide if
+#   such a structure moves with it (the structures of a cloud are not all of the same size). On recorded data, objects
+#   are at 1-2 and structures of thin drifting clouds at 2.3-10
+EXTENT_WIDTHS = 1.15**np.arange(17)
+EXTENT_MAX_SIGMA = 6.0
+WIDTH_MIN_SIGNIFICANCE = 5.0
+WIDTH_TOGETHER = 0.7
+
+# The width is also measured in EXTENT_PARTS equal parts of the track, and a detection whose light is that wide in more
+#   than half of them is an extended structure too. The parts in which it is so bright that its charge can spill (see
+#   SPILL_MIN_SNR) are left out, so a structure which a bright object crosses in a few frames is still recognized
+EXTENT_PARTS = 5
 
 # A track within SAME_PATH_FWHM PSF FWHMs (at least 3 px) of the path of another one is a piece of the same object
 #   (see onPath), not another structure moving with it
@@ -281,6 +302,32 @@ MIN_MASKED_FRACTION = 0.3
 
 # Smallest number of stars for the aperture correction of the intensities (see apertureCorrection)
 MIN_APERTURE_STARS = 20
+
+# The stars of a camera which doesn't follow the sky move at up to SIDEREAL_RATE (deg/s, at the celestial equator),
+#   so in the mean of a long block they are trails. Their PSF and their intensities are therefore measured on the
+#   means of so few frames that they move at most MAX_STAR_TRAIL px (which widens a PSF sigma of 0.6 px by 1-2%), and
+#   the PSF on up to PSF_STACKS such means of a block
+SIDEREAL_RATE = 15.041/3600
+MAX_STAR_TRAIL = 0.5
+PSF_STACKS = 4
+
+# The images of the stars which their motion is measured on (see starImage): the median of a block smoothed with
+#   Gaussians of these two sigmas (px), the sharper minus the wider one, above STAR_IMAGE_SIGMA times its scatter and
+#   at most STAR_IMAGE_MAX above that. Hot pixels don't move with the stars: a pixel more than HOT_PIXEL_RATIO times as
+#   bright as the brightest one next to it is cut to that (which leaves the stars as they are if their PSF sigma is
+#   0.6 px or more)
+STAR_IMAGE_SMOOTH = (0.7, 2.0)
+STAR_IMAGE_SIGMA = 5.0
+STAR_IMAGE_MAX = 4.0
+HOT_PIXEL_RATIO = 4.0
+
+# A motion more than STAR_SPEED_MARGIN times as fast as the sky turns (the scale of the config is only approximate, and
+#   a camera can move a little) is not the one of the stars, but of a few sources which are not the same in two blocks
+STAR_SPEED_MARGIN = 3.0
+
+# Smallest PSF sigma of a star (px). The light of a star is averaged over the pixels, so even a very sharp one is
+#   measured as at least 0.48 px. A hot pixel is sharper, also with a few percent of its charge in the neighbours
+MIN_STAR_SIGMA = 0.45
 
 # Pixels of the star template: stars above this level in the median of the frames, in the noise of one frame,
 #   and the smallest number of such pixels for the correction of the transparency
@@ -455,6 +502,7 @@ class MatchedFilterOptions(object):
         self.sigma_scale = config.mf_sigma_scale
         self.track_significance = config.mf_track_significance
         self.line_concentration = config.mf_line_concentration
+        self.max_width = config.mf_max_width
         self.track_deviation_fwhm = config.mf_track_deviation_fwhm
         self.track_deviation_length = config.mf_track_deviation_length
         self.edge_margin = max(config.detection_border, config.mf_edge_margin)
@@ -488,6 +536,11 @@ class MatchedFilterOptions(object):
         scale = det_bin*(config.fov_h/float(height) + config.fov_w/float(width))/2.0
         self.speed_min = config.mf_ang_vel_min/scale/fps
         self.speed_max = config.mf_ang_vel_max/scale/fps
+
+        # The speed of the fastest stars (px per frame), and the number of frames in which the stars move at most
+        #   MAX_STAR_TRAIL px, wherever the camera points
+        self.star_speed = SIDEREAL_RATE/scale/fps
+        self.star_frames = max(1, int(MAX_STAR_TRAIL/self.star_speed))
 
         # The block length, corrected to a whole number of runs and measurements (see matchedFilterBlockFrames)
         fixed = matchedFilterBlockFrames(config)
@@ -547,22 +600,22 @@ def velocityGrid(speed_max, run_frames, bin_factor, speed_min=0.0):
     return vel[np.argsort(np.hypot(vel[:, 0], vel[:, 1]), kind='stable')]
 
 
-def estimatePSFSigma(image, noise, n_stars=40, min_snr=20.0):
-    """ Estimate the PSF sigma from bright isolated stars: a circular Gaussian is fitted to every star, after
-        subtracting the sky of an annulus around it, and the median of their sigmas is taken. (A constant fitted
-        with the Gaussian would take up the wings of the PSF, and the sigma would be too small.)
+def starSigmas(image, noise, n_stars=40, min_snr=20.0):
+    """ The PSF sigmas of the bright isolated stars of an image: a circular Gaussian is fitted to every star, after
+        subtracting the sky of an annulus around it. (A constant fitted with the Gaussian would take up the wings
+        of the PSF, and the sigma would be too small.)
 
     Arguments:
-        image: [ndarray] Image of the stars with the sky subtracted (e.g. the mean of a block of frames minus
-            the sky level).
+        image: [ndarray] Image of the stars with the sky subtracted (e.g. the mean of a few frames minus the sky
+            level).
         noise: [ndarray] Noise of the image (same units), per pixel or a scalar.
 
     Keyword arguments:
-        n_stars: [int] Number of stars to use. 40 by default.
+        n_stars: [int] Largest number of stars to use. 40 by default.
         min_snr: [float] Smallest peak signal-to-noise ratio of a star. 20 by default.
 
     Return:
-        [float] PSF sigma (px), or None if fewer than 5 stars were measured.
+        [list] PSF sigmas of the stars (px), one per star.
     """
 
     # The stars are the local maxima of the smoothed signal-to-noise image (the largest value within r px)
@@ -615,13 +668,41 @@ def estimatePSFSigma(image, noise, n_stars=40, min_snr=20.0):
             fit = least_squares(residual, p0, args=(patch,), bounds=([0, -2, -2, 0.3], [np.inf, 2, 2, 5.0]))
         except Exception:
             continue
-        if fit.success:
+
+        # A hot pixel is sharper than any star (and at the same place in all images)
+        if fit.success and (abs(fit.x[3]) > MIN_STAR_SIGMA):
             sigmas.append(abs(fit.x[3]))
         if len(sigmas) >= n_stars:
             break
 
-    # The median of the sigmas of the stars, which is robust to the stars spoiled by a neighbour or a hot pixel
-    if len(sigmas) < 5:
+    return sigmas
+
+
+def estimatePSFSigma(images, noise, min_stars=5, min_different=3):
+    """ Estimate the PSF sigma from the bright isolated stars of one or more images: the median of the sigmas of all
+        their stars (see starSigmas), which is robust to the stars spoiled by a neighbour or by the edge of a cloud.
+
+    Arguments:
+        images: [list] Images of the stars with the sky subtracted (e.g. the means of a few frames each, in which
+            the stars don't move, see MatchedFilterDetector.measurePSF).
+        noise: [ndarray] Noise of the images (same units), per pixel or a scalar.
+
+    Keyword arguments:
+        min_stars: [int] Smallest number of measured stars, over all images. 5 by default.
+        min_different: [int] Smallest number of different stars, which one of the images must have. 3 by default.
+
+    Return:
+        [float] PSF sigma (px), or None if fewer than min_stars stars were measured.
+    """
+
+    # The stars of one image are different ones, while the same star is in all images. One or two sources which are not
+    #   usual stars (e.g. warm pixels or saturated stars between clouds) are not enough
+    sigmas = [starSigmas(image, noise) for image in images]
+    if max([len(image_sigmas) for image_sigmas in sigmas] + [0]) < min_different:
+        return None
+
+    sigmas = np.concatenate(sigmas)
+    if len(sigmas) < min_stars:
         return None
 
     return float(np.median(sigmas))
@@ -668,8 +749,8 @@ class BlockBackground(object):
         self.noise = noise
         self.n_samples = n_samples
 
-        # Mean of all frames of the block (for the photometry of the stars, see apertureCorrection)
-        self.mean = None
+        # The means of a few frames each on which the stars are measured, as (middle frame, mean), see starMeans
+        self.star_means = []
 
         # Median of the samples of this block alone (median is smoothed over the neighbouring blocks)
         self.raw_median = None
@@ -772,6 +853,7 @@ class MatchedFilterDetector(object):
 
         # The PSF sigma from the config, or None to measure it on the stars (see search)
         self.psf_sigma = self.opts.psf_sigma if self.opts.psf_sigma > 0 else None
+        self.psf_measured = self.psf_sigma is not None
 
         # Processing time of every step (s), for the summary
         self.timing = collections.defaultdict(float)
@@ -1008,6 +1090,44 @@ class MatchedFilterDetector(object):
         self.starTemplate(bg)
 
         return bg
+
+
+    @staticmethod
+    def starImage(median, mask=None):
+        """ The stars of a median image alone, for their motion (see starDrift): only structures of the size of a
+            star are kept, so moonlit clouds and hot pixels, which stay in place or move in another way, don't take
+            part. All stars count about the same, so the motion is not the one of a few bright sources.
+
+        Arguments:
+            median: [ndarray] Median image of a block (float32).
+
+        Keyword arguments:
+            mask: [MaskStruct] The user mask, binned like the frames. None by default.
+
+        Return:
+            [ndarray] The image of the stars, 0 between them.
+        """
+
+        # The light above the surroundings. A star also lights the pixels next to its brightest one, a hot pixel is
+        #   alone, so it is cut to a few times the brightest of them (which is close to zero)
+        narrow, wide = STAR_IMAGE_SMOOTH
+        light = median - cv2.GaussianBlur(median, (0, 0), wide)
+        around = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+        light = np.minimum(light, HOT_PIXEL_RATIO*np.clip(cv2.dilate(light, around), 0, None))
+
+        # The difference of the two Gaussians takes out what is wider than a star. Some light of bright clouds is left
+        #   in one such difference, but not after the one above and this one
+        stars = cv2.GaussianBlur(light, (0, 0), narrow) - cv2.GaussianBlur(light, (0, 0), wide)
+
+        # The stars stand out from its robust scatter, and their peaks are cut
+        scatter = max(1.4826*np.median(np.abs(stars - np.median(stars))), 1e-6)
+        stars = np.clip(stars/scatter - STAR_IMAGE_SIGMA, 0, STAR_IMAGE_MAX).astype(np.float32)
+
+        # What the user mask covers, e.g. trees and lamps, doesn't move with the stars
+        if mask is not None:
+            stars[mask.img == 0] = 0
+
+        return stars
 
 
     def starTemplate(self, bg):
@@ -1728,10 +1848,10 @@ class MatchedFilterDetector(object):
             frames = self.readFrames(first, last - first)
         self.timing['read'] += time() - t1
 
-        # Measure the PSF sigma on the stars of the mean of the block, against the noise of the sky in the mean
+        # Measure the PSF sigma on the stars of the block
         bg = self.backgrounds[k]
         if not self.psf_measured:
-            sigma = estimatePSFSigma(frames.mean(axis=0) - bg.sky, bg.sky_noise/math.sqrt(len(frames)))
+            sigma = self.measurePSF(frames, bg)
             if sigma is not None:
                 self.psf_sigma = sigma
                 self.psf_measured = True
@@ -1742,10 +1862,10 @@ class MatchedFilterDetector(object):
                 for _, tier_bin, st in stackers:
                     st.setSmoothing(self.searchSigma()/tier_bin)
 
-        # The mean of the block (for the photometry of the stars), the static mask, and the frames normalized to
+        # The means of a few frames for the photometry of the stars, the static mask, and the frames normalized to
         #   unit noise (in place, the raw frames are not needed any more)
         t1 = time()
-        bg.mean = frames.mean(axis=0)
+        bg.star_means = self.starMeans(frames, first)
         static = self.blockMask(k, bg)
         self.static_masks[k] = static
         self.line_masks[k] = self.lineMask(bg)
@@ -1761,6 +1881,71 @@ class MatchedFilterDetector(object):
         self.timing['search'] += time() - t1
 
         return hits
+
+
+    def measurePSF(self, frames, bg):
+        """ The PSF sigma from the stars of a block of frames. In the mean of the whole block the stars of a fixed
+            camera can be trails, several times longer than the PSF is wide (e.g. 6 px in 25 s with pixels of 1
+            arcmin). They are therefore measured on the means of a few frames in which they hardly move (see
+            MatchedFilterOptions), at up to PSF_STACKS times spread evenly over the block, which together have
+            enough stars also when most of the sky is clouded.
+
+        Arguments:
+            frames: [ndarray] The frames of the block (ADU).
+            bg: [BlockBackground] The background of the block, with the sky level and its noise.
+
+        Return:
+            [float] PSF sigma (px), or None if there are too few stars.
+        """
+
+        # The first frames of the means, which don't overlap (a single mean of a short block)
+        n = min(self.opts.star_frames, len(frames))
+        n_stacks = max(1, min(PSF_STACKS, len(frames)//n))
+        firsts = np.linspace(0, len(frames) - n, n_stacks).astype(int)
+
+        # The stars of the means above the sky, against the noise of the sky in a mean
+        images = [frames[i:i + n].mean(axis=0) - bg.sky for i in firsts]
+
+        return estimatePSFSigma(images, bg.sky_noise/math.sqrt(n))
+
+
+    def starChunkFrames(self):
+        """ The number of frames of the chunks on which the stars are extracted: chunk_frames of the input, or all
+            its frames if it is shorter than a chunk.
+
+        Return:
+            [int] Number of frames.
+        """
+
+        return min(getattr(self.img_handle, 'chunk_frames', None) or 128, self.img_handle.total_frames)
+
+
+    def starMeans(self, frames, first):
+        """ The means of a few frames, in which the stars hardly move (see MatchedFilterOptions), around the middle
+            of every chunk of stars in a block. The positions of the extracted stars are the ones in the middle of
+            their chunk, and in the mean of the whole block the stars can be trails which reach beyond the aperture
+            (see apertureCorrection).
+
+        Arguments:
+            frames: [ndarray] The frames of the block (ADU).
+            first: [int] The first frame of the block in the input.
+
+        Return:
+            [list] (middle frame, mean of the frames) of every chunk whose middle is in the block.
+        """
+
+        n = min(self.opts.star_frames, len(frames))
+        chunk_frames = self.starChunkFrames()
+
+        # The chunks whose middle is in the block, also those which begin before it
+        begins = chunkStarts(self.img_handle, first - chunk_frames, first + len(frames), chunk_frames=chunk_frames)
+        middles = [begin + chunk_frames/2.0 - first for begin in begins]
+        middles = [middle for middle in middles if 0 <= middle < len(frames)]
+
+        # The frames around the middles, moved into the block at its ends
+        starts = [int(np.clip(round(middle - n/2.0), 0, len(frames) - n)) for middle in middles]
+
+        return [(first + i + n/2.0, frames[i:i + n].mean(axis=0)) for i in starts]
 
 
     def finishSearch(self, hits):
@@ -1891,20 +2076,19 @@ class MatchedFilterDetector(object):
         # The Hanning window tapers the images to zero at their edges, so the edges don't correlate
         window = cv2.createHanningWindow((self.width, self.height), cv2.CV_32F)
 
-        # The shift between the stars (median minus sky, negative values clipped) of the blocks k and k + step, for
-        #   up to 8 pairs of blocks over the input, divided by the time between their middles. A weak peak of the
-        #   correlation (response) means no reliable shift, e.g. too few stars
+        # The shift between the stars (see starImage) of the blocks k and k + step, for up to 8 pairs of blocks over
+        #   the input, divided by the time between their middles. A weak peak of the correlation (response), or a motion
+        #   much faster than the sky turns, means no reliable shift, e.g. too few stars
         shifts = []
         for k in range(k0, n - step, max(1, (n - k0 - step)//8)):
-            a, b = self.backgrounds[k], self.backgrounds[k + step]
-            img_a = np.clip(a.raw_median - self.skyLevel(a.raw_median), 0, None).astype(np.float32)
-            img_b = np.clip(b.raw_median - self.skyLevel(b.raw_median), 0, None).astype(np.float32)
-            (dx, dy), response = cv2.phaseCorrelate(img_a, img_b, window)
+            stars_a = self.starImage(self.backgrounds[k].raw_median, mask=self.mask)
+            stars_b = self.starImage(self.backgrounds[k + step].raw_median, mask=self.mask)
+            (dx, dy), response = cv2.phaseCorrelate(stars_a, stars_b, window)
 
             # The medians are of the middles of the blocks (the last block can be longer or shorter)
             dt = ((self.block_starts[k + step] + self.block_ends[k + step]) - (self.block_starts[k]
                                                                              + self.block_ends[k]))/2.0
-            if response > 0.05:
+            if (response > 0.05) and (math.hypot(dx, dy)/dt <= STAR_SPEED_MARGIN*self.opts.star_speed):
                 shifts.append((dx/dt, dy/dt))
 
         if not shifts:
@@ -3236,13 +3420,39 @@ class MatchedFilterDetector(object):
         return nearAny(np.column_stack([cent[:, 0], cent[:, 1:3]*b + (b - 1)/2.0]), published, tolerance)
 
 
+    def missingFrames(self, first, last):
+        """ The number of frames which are missing in the recording between two frames, from their times (see
+            timeGaps).
+
+        Arguments:
+            first: [float] The first of the two frames.
+            last: [float] The last one.
+
+        Return:
+            [float] Number of missing frames, 0 for an input without the time of every frame.
+        """
+
+        handle = self.img_handle
+        if (not hasattr(handle, 'hasAccurateTime')) or (not handle.hasAccurateTime()):
+            return 0.0
+
+        # The frames within the input
+        first, last = [int(np.clip(round(frame), 0, handle.total_frames - 1)) for frame in (first, last)]
+        try:
+            begin, end = [handle.currentFrameTime(frame_no=frame, dt_obj=True) for frame in (first, last)]
+        except Exception:
+            return 0.0
+
+        return (end - begin).total_seconds()*handle.fps - (last - first)
+
+
     def apertureCorrection(self, star_list, first_frames=None):
         """ Factor which puts the intensities of the detections on the scale of the intensities of the stars
             (CALSTARS), from which the magnitudes are calibrated. The stars are measured with the aperture of
-            the detections (within 3 PSF sigmas) on the mean of the block of frames, minus the sky in an
-            annulus around them, and
-            the factor is the median ratio of their CALSTARS intensities to these sums. The two differ by up to
-            ~15%, depending on how far the wings of the PSF reach beyond the aperture.
+            the detections (within 3 PSF sigmas) on the mean of a few frames around the middle of their chunk (see
+            starMeans), minus the sky in an annulus around them, and the factor is the median ratio of their
+            CALSTARS intensities to these sums. The two differ by up to ~15%, depending on how far the wings of the
+            PSF reach beyond the aperture.
 
         Arguments:
             star_list: [list] Stars of the chunks, [ff_name, [(y, x, intensity, amplitude, fwhm, background, snr,
@@ -3271,15 +3481,18 @@ class MatchedFilterDetector(object):
         r = int(math.ceil(r_out))
         yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
         t_begin = self.img_handle.beginning_datetime
-        starts = np.array(self.block_starts)
         m = self.opts.edge_margin + r + 1
+
+        # The means of the stars of all blocks, and their middle frames
+        star_means = [entry for bg in self.backgrounds.values() for entry in bg.star_means]
+        middles = np.array([middle for middle, _ in star_means])
 
         ratios = []
         for i, entry in enumerate(star_list):
             ff_name, stars = entry[0], entry[1]
 
             # The first frame of the chunk of the stars (from its time from the beginning of the input if not
-            #   given), and the block of frames which contains it (only the frames which were searched)
+            #   given)
             if first_frames is not None:
                 frame = first_frames[i]
                 if frame < 0:
@@ -3290,16 +3503,24 @@ class MatchedFilterDetector(object):
                 except Exception:
                     continue
                 frame = dt*self.img_handle.fps
-            if not (self.frame_first <= frame < self.frame_end):
-                continue
-            k = int(np.clip(np.searchsorted(starts, frame, side='right') - 1, 0, len(starts) - 1))
-            bg = self.backgrounds.get(k)
-            if bg is None:
+
+            # The positions of the stars are the ones in the middle of the chunk, so it belongs to the part of the input
+            #   which has its middle. Its first frame can be before a gap in the recording, or just before the input
+            #   (the name of the chunk has its time in ms)
+            middle = frame + self.starChunkFrames()/2.0
+            if not (self.frame_first <= middle < self.frame_end):
                 continue
 
-            # The intensity of an object in a frame is on average the mean of its flux, and the stars of the
-            #   calibration are measured on the average of their frames, so the mean of the block is used
-            image = bg.mean if bg.mean is not None else bg.median
+            # In a chunk with a long gap in the recording the stars are at two places, so their intensities are too low.
+            #   They may move by twice MAX_STAR_TRAIL during the gap
+            if self.missingFrames(frame, frame + self.starChunkFrames() - 1) > 2*self.opts.star_frames:
+                continue
+
+            # The mean closest to the middle of the chunk, unless the stars have moved on from their positions
+            distance = np.abs(middles - middle)
+            if (len(distance) == 0) or (np.min(distance) > self.opts.star_frames):
+                continue
+            image = star_means[int(np.argmin(distance))][1]
 
             for star in stars:
 
@@ -3348,7 +3569,8 @@ class MatchedFilterDetector(object):
             'gpu': bool(self.opts.use_gpu),
             'timing_s': {k: round(v, 2) for k, v in self.timing.items()},
             'tracks': [{'first_frame': float(s[0]), 'last_frame': float(s[1]), 'significance': round(float(s[2]), 2),
-                        'detected': bool(s[2] >= self.opts.track_significance), 'linear_structure': bool(s[-1])}
+                        'detected': bool(s[2] >= self.opts.track_significance), 'width': round(float(s[-2]), 2),
+                        'linear_structure': bool(s[-1])}
                        for s in self.significances],
             'linear_structure_rejected': int(sum(bool(s[-1]) for s in self.significances)),
             'deviation_rejected': int(self.deviation_rejected),
@@ -3774,13 +3996,20 @@ class MatchedFilterDetector(object):
             #   with the streak search; the same streak at the positions of all three tests)
             motion = ((xs[-1] - xs[0])/span, (ys[-1] - ys[0])/span) if self.opts.streak_search else (0.0, 0.0)
 
+            # The part of the track which every frame belongs to (see EXTENT_PARTS)
+            part = np.arange(n)*EXTENT_PARTS//n
+
             # The sums of the three tests (sum(g*z), sum(g^2), see forcedTrackSignal), the photometry of every
-            #   frame (the intensity, saturated pixels and noise), and the stack of the frames along the track
+            #   frame (the intensity, saturated pixels and noise), and the stacks of the frames along every part of
+            #   the track: of the frames with the whole patch around the object in the image, and of those with a
+            #   piece of it (next to the edges, with the number of frames of every pixel)
+            stacks = (EXTENT_PARTS, 2*EXTENT_RADIUS + 1, 2*EXTENT_RADIUS + 1)
             checks.append({'on': (frames, xs, ys), 'off': (off_f, off_x, off_y), 'reord': reord, 'motion': motion,
                            'on_sum': [0.0, 0.0], 'off_sum': [0.0, 0.0], 'reord_sum': [0.0, 0.0],
                            'phot': np.zeros(n), 'phot_sat': np.zeros(n, dtype=np.int64),
-                           'phot_noise': np.zeros(n),
-                           'stack': np.zeros((2*EXTENT_RADIUS + 1, 2*EXTENT_RADIUS + 1)), 'stack_n': 0})
+                           'phot_noise': np.zeros(n), 'bright': np.zeros(n, dtype=bool), 'part': part,
+                           'stack': np.zeros(stacks), 'stack_n': np.zeros(EXTENT_PARTS),
+                           'edge': np.zeros(stacks), 'edge_n': np.zeros(stacks)})
 
         # The positions of every test in each block of frames
         starts = np.array(self.block_starts)
@@ -3855,16 +4084,37 @@ class MatchedFilterDetector(object):
                     speed = math.hypot(vx, vy)
                     c['phot_noise'][sel] = noise[yi, xi]*np.sqrt(math.pi*eff_radius**2 + 2.0*eff_radius*speed)
 
+                    # The frames in which the object is so bright that its charge can spill, against the noise of the
+                    #   normal aperture: the one of a frame with spilled charge is wider and several times noisier
+                    noise_phot = noise[yi, xi]*math.sqrt(math.pi*radius_phot**2 + 2.0*radius_phot*speed)
+                    c['bright'][sel] = (sums > SPILL_MIN_SNR*noise_phot) | (eff_radius > radius_phot)
+
                     # The frames stacked along the track, for the shape of the object (see extentConcentration).
                     #   Every EXTENT_STEP-th frame is enough; getRectSubPix shifts the patch by the subpixel
                     #   position with bilinear interpolation, so the object is at the centre of the stack
-                    for f, xf, yf in zip(fr[::EXTENT_STEP], x[::EXTENT_STEP], y[::EXTENT_STEP]):
-                        r = EXTENT_RADIUS
-                        if (r <= xf < z.shape[2] - r - 1) and (r <= yf < z.shape[1] - r - 1):
-                            if (clouded is not None) and clouded[int(round(yf)), int(round(xf))]:
-                                continue
-                            c['stack'] += cv2.getRectSubPix(z[f - first], (2*r + 1, 2*r + 1), (float(xf), float(yf)))
-                            c['stack_n'] += 1
+                    r = EXTENT_RADIUS
+                    offsets = np.arange(-r, r + 1)
+                    y_max, x_max = z.shape[1] - 1, z.shape[2] - 1
+                    for f, xf, yf, p in zip(fr[::EXTENT_STEP], x[::EXTENT_STEP], y[::EXTENT_STEP],
+                                            c['part'][sel][::EXTENT_STEP]):
+                        if not ((0 <= xf <= x_max) and (0 <= yf <= y_max)):
+                            continue
+                        if (clouded is not None) and clouded[int(round(yf)), int(round(xf))]:
+                            continue
+                        patch = cv2.getRectSubPix(z[f - first], (2*r + 1, 2*r + 1), (float(xf), float(yf)))
+
+                        # The whole patch is in the image
+                        if (r <= xf < x_max - r) and (r <= yf < y_max - r):
+                            c['stack'][p] += patch
+                            c['stack_n'][p] += 1
+
+                        # Next to an edge, only the pixels of the patch which are in the image (getRectSubPix
+                        #   repeats the pixels of the edge beyond it)
+                        else:
+                            inside = np.outer((yf + offsets >= 0) & (yf + offsets <= y_max),
+                                              (xf + offsets >= 0) & (xf + offsets <= x_max))
+                            c['edge'][p] += patch*inside
+                            c['edge_n'][p] += inside
 
             self.inThreads(verifyBlock, active)
 
@@ -3894,15 +4144,58 @@ class MatchedFilterDetector(object):
             fr, xs, ys = c['on']
             span = max(fr[-1] - fr[0], 1)
             velocity = np.array([(xs[-1] - xs[0])/span, (ys[-1] - ys[0])/span])
-            concentration = extentConcentration(c['stack']/max(c['stack_n'], 1), self.psf_sigma, motion=velocity)
-            line = extentLine(c['stack']/max(c['stack_n'], 1), self.psf_sigma, c['stack_n'], motion=velocity)
-            results.append((cent, c, min(tests), tests, concentration, velocity, line))
+            n_stack = int(np.sum(c['stack_n']))
+            stack = np.sum(c['stack'], axis=0)/max(n_stack, 1)
+            concentration = extentConcentration(stack, self.psf_sigma, motion=velocity)
+            line = extentLine(stack, self.psf_sigma, n_stack, motion=velocity)
+
+            # The parts of the track in which the object can be measured: where it is so bright in any frame that its
+            #   charge can spill (see framePhotometry), its light is spread by that
+            bright = np.bincount(c['part'], c['bright'], minlength=EXTENT_PARTS) > 0
+            usable = np.flatnonzero(~bright)
+
+            # The width of its light (see extentWidth) in all these parts together, and in every one of them. It can
+            #   also be measured next to the edges of the image
+            light, n_frames = c['stack'] + c['edge'], c['stack_n'][:, None, None] + c['edge_n']
+            widths = []
+            for parts in [usable] + [[p] for p in usable]:
+                n_sum = np.sum(n_frames[parts], axis=0)
+                widths.append(extentWidth(np.sum(light[parts], axis=0)/np.maximum(n_sum, 1), self.psf_sigma, n_sum,
+                                          motion=velocity))
+            results.append((cent, c, min(tests), tests, concentration, velocity, line, widths[0], widths[1:]))
+
+        # Whether the light is at least the given number of PSF sigmas wide, and clearly so (not known without a
+        #   measured PSF)
+        tested = (self.opts.max_width > 0) and self.psf_measured
+        def isWide(width, limit):
+            return tested and (width[0] >= limit) and (width[1] >= WIDTH_MIN_SIGNIFICANCE)
+
+        # Whether the light of a track is, in all its parts together (if none was left out) or in more than half of them
+        def isWideTrack(result, limit):
+            width, part_widths = result[7:9]
+            whole = (len(part_widths) == EXTENT_PARTS) and isWide(width, limit)
+            return whole or (sum(isWide(w, limit) for w in part_widths) > EXTENT_PARTS/2.0)
 
         kept = []
-        for i, (cent, c, significance, tests, concentration, velocity, line) in enumerate(results):
+        for i, result in enumerate(results):
+            cent, c, significance, tests, concentration, velocity, line, width, part_widths = result
 
             # Whether the track would have been a detection but lies on a thin linear structure
             linear = False
+
+            # Count the other tracks which overlap this one in time and have the same velocity (within
+            #   COMOVING_TOLERANCE of the speed, at least the slowest speed of the search). A track on the path of this
+            #   one is a piece of the same object (e.g. of a bright one, measured in pieces), not another structure
+            #   moving with it. The wide ones among them are counted as well
+            together, wide_together = 0, 0
+            for j, other in enumerate(results):
+                if (j == i) or (other[0][-1, 0] < cent[0, 0]) or (other[0][0, 0] > cent[-1, 0]):
+                    continue
+                if np.hypot(*(other[5] - velocity)) <= max(COMOVING_TOLERANCE*np.hypot(*velocity),
+                                                             self.opts.speed_min):
+                    if not onPath(other[1]['on'], c['on'], max(SAME_PATH_FWHM*fwhm, 3.0)):
+                        together += 1
+                        wide_together += int(isWideTrack(other, self.opts.max_width))
 
             # A point source: the light of the frames stacked along the track is concentrated at the centre.
             #   Structures of thin clouds drifting across the field are extended, and several of them move
@@ -3910,18 +4203,6 @@ class MatchedFilterDetector(object):
             #   it is not tested
             if significance < EXTENT_MAX_SIGNIFICANCE:
 
-                # Count the other tracks which overlap this one in time and have the same velocity (within
-                #   COMOVING_TOLERANCE of the speed, at least the slowest speed of the search). A track on the path
-                #   of this one is a piece of the same object (e.g. of a bright one, measured in pieces), not
-                #   another structure moving with it
-                together = 0
-                for j, other in enumerate(results):
-                    if (j == i) or (other[0][-1, 0] < cent[0, 0]) or (other[0][0, 0] > cent[-1, 0]):
-                        continue
-                    if np.hypot(*(other[5] - velocity)) <= max(COMOVING_TOLERANCE*np.hypot(*velocity),
-                                                                 self.opts.speed_min):
-                        if not onPath(other[1]['on'], c['on'], max(SAME_PATH_FWHM*fwhm, 3.0)):
-                            together += 1
                 # Rejected if the light is much less concentrated than for a point source, or somewhat less but
                 #   other tracks move with it
                 extended = (concentration < MIN_CONCENTRATION_ALONE) or \
@@ -3945,9 +4226,23 @@ class MatchedFilterDetector(object):
                     linear = significance >= self.opts.track_significance
                     significance = min(significance, 0.0)
 
+            # A small extended structure, whose light doesn't reach the ring: the light is much wider than the PSF
+            #   (also for very significant tracks, e.g. of a bright cloud followed for a long time), or somewhat wider
+            #   but such a structure moves with it. The latter is not used for very significant tracks, as the ghost
+            #   image of a bright object can be wide and move with it
+            somewhat_wide = (significance < EXTENT_MAX_SIGNIFICANCE) and (wide_together >= COMOVING_MIN) and \
+                isWideTrack(result, WIDTH_TOGETHER*self.opts.max_width)
+            if (significance > 0) and (isWideTrack(result, self.opts.max_width) or somewhat_wide):
+                log.info('Matched filter: track {:.0f}-{:.0f} (significance {:.1f}) is {:.1f} times wider than the '
+                         'PSF ({:.1f} sigma; its parts {:s} times; {:d} wide tracks moving with it), rejected'.format(
+                             cent[0, 0], cent[-1, 0], significance, width[0], width[1],
+                             ', '.join('{:.1f}'.format(w[0]) for w in part_widths), wide_together))
+                significance = 0.0
+
             # The significance of every candidate is kept for the done file, and the photometry of the kept ones
             #   for the conversion to detections (see run)
-            self.significances.append((cent[0, 0], cent[-1, 0], significance) + tuple(tests) + (concentration, linear))
+            self.significances.append((cent[0, 0], cent[-1, 0], significance) + tuple(tests)
+                                      + (concentration, width[0], linear))
             log.debug('Matched filter: track {:.0f}-{:.0f} significance {:.1f} (off time {:.1f}, reordered '
                       '{:.1f})'.format(cent[0, 0], cent[-1, 0], significance, *tests))
             if significance >= self.opts.track_significance:
@@ -4126,6 +4421,68 @@ def extentConcentration(stack, psf_sigma, motion=None):
     return float((core - ring)/core)
 
 
+def extentWidth(stack, psf_sigma, n_frames, motion=None):
+    """ The width of the light of an object: Gaussians of EXTENT_WIDTHS PSF sigmas (and a constant background) are
+        fitted to the mean of the frames along its track, and the one which fits best gives the width. About 1 for a
+        point source, larger for an extended structure, also a small one whose light doesn't reach the ring of
+        extentConcentration (e.g. a wisp of a thin cloud).
+
+    Arguments:
+        stack: [ndarray] Mean of the normalized frames along the track, centred on the object.
+        psf_sigma: [float] PSF sigma (px).
+        n_frames: [int or ndarray] Number of frames in the stack, or in every pixel of it (0 for the pixels without
+            data, e.g. outside the image).
+
+    Keyword arguments:
+        motion: [tuple] Motion of the object (px per frame), along which its image is smeared in every frame. None
+            by default (not smeared).
+
+    Return:
+        (width, significance): [tuple of floats] The width (PSF sigmas) and by how much it fits better than the PSF
+            itself (sigma). (1, 0) if the shape is not measurable.
+    """
+
+    # The distance of the pixels of the stack along and across the motion
+    r = (stack.shape[0] - 1)//2
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1].astype(np.float64)
+    speed = 0.0 if motion is None else math.hypot(*motion)
+    ux, uy = (motion[0]/speed, motion[1]/speed) if speed > 0 else (1.0, 0.0)
+    along, across = xx*ux + yy*uy, yy*ux - xx*uy
+
+    # The pixels within the radius of the stack which have data, weighted by their frames: the normalized frames have
+    #   unit noise, so the variance of a pixel of the mean is 1 over the number of its frames
+    weights = np.broadcast_to(np.asarray(n_frames, dtype=np.float64), stack.shape)
+    use = (np.hypot(xx, yy) <= r) & (weights > 0)
+    if not np.any(use):
+        return 1.0, 0.0
+    weights = weights[use]
+    light = stack[use] - np.average(stack[use], weights=weights)
+
+    # The fit of every width: how much of the chi2 of a constant background the Gaussian takes out
+    widths, gains = [], []
+    for width in EXTENT_WIDTHS:
+        if (len(widths) > 0) and (width*psf_sigma > EXTENT_MAX_SIGMA):
+            break
+
+        # The interpolation of the frames to the positions of the object widens its image by 1/6 px^2 (the variance
+        #   of the bilinear interpolation, averaged over the subpixel positions)
+        sigma = math.sqrt((width*psf_sigma)**2 + 1.0/6)
+
+        # The Gaussian averaged over the motion during a frame
+        steps = np.linspace(-0.5, 0.5, 2*int(math.ceil(speed/sigma)) + 1)
+        model = np.mean([np.exp(-0.5*((along - speed*step)**2 + across**2)/sigma**2) for step in steps], axis=0)[use]
+
+        # The amplitude by linear least squares (the light of an object is positive)
+        model -= np.average(model, weights=weights)
+        norm = np.sum(weights*model**2)
+        amplitude = max(np.sum(weights*model*light)/norm, 0.0) if norm > 0 else 0.0
+        widths.append(width)
+        gains.append(amplitude**2*norm)
+
+    best = int(np.argmax(gains))
+    return float(widths[best]), math.sqrt(gains[best] - gains[0])
+
+
 def extentLine(stack, psf_sigma, n_frames, motion=None):
     """ How much of the light of an object is at its centre compared with the brightest axis through it: the
         mean of the stack along its track within 1.5 PSF sigmas of the centre, minus the mean of the ring
@@ -4187,7 +4544,7 @@ def framePhotometry(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius,
     """ Photometry of a moving object in a few frames: the sum within radius of the segment it moved along in
         every frame, and its saturated pixels. A very bright object spills its charge along its row and column
         before its pixels saturate: in a frame where the sum within SPILL_RADIUS is more than SPILL_RATIO times
-        the normal sum, the wider sum is the intensity and the frame counts as saturated.
+        the sum within SPILL_CORE_RADIUS, the light between them is added and the frame counts as saturated.
 
     Arguments:
         frames: [ndarray] Normalized frames (n, height, width), e.g. a block.
@@ -4222,8 +4579,15 @@ def framePhotometry(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius,
     #   noise to faint ones)
     if (len(sums) > 0) and (np.max(sums) > SPILL_MIN_SNR*core_noise):
         wide, wide_sat = streakAperture(frames, saturated, frame_idx, noise, xs, ys, vx, vy, SPILL_RADIUS)
-        spill = (sums > SPILL_MIN_SNR*core_noise) & (wide > SPILL_RATIO*sums)
-        sums = np.where(spill, wide, sums)
+
+        # The light of the object itself, with the wings of the PSF which are beyond a small aperture
+        core = sums
+        if radius < SPILL_CORE_RADIUS:
+            core, _ = streakAperture(frames, saturated, frame_idx, noise, xs, ys, vx, vy, SPILL_CORE_RADIUS)
+
+        # The spilled charge is added to the normal sum, so the intensity stays on the scale of the normal aperture
+        spill = (sums > SPILL_MIN_SNR*core_noise) & (wide > SPILL_RATIO*core)
+        sums = np.where(spill, sums + wide - core, sums)
         n_sat = np.where(spill, np.maximum(wide_sat, 1), n_sat)
         eff_radius = np.where(spill, float(SPILL_RADIUS), eff_radius)
 
@@ -6755,7 +7119,7 @@ LIVE_MEASURE_MARGIN_BLOCKS = 2
 LIVE_RESUME_BLOCKS = 2
 
 # Version of the running state of the live runner (see runnerState): a state of another version is not used
-LIVE_STATE_VERSION = 1
+LIVE_STATE_VERSION = 2
 
 # After a resume with the running state, the motion of the stars of the state is kept until this many blocks are
 #   searched again (it is measured over many blocks, see starDrift)

@@ -369,6 +369,34 @@ def test_calibration_matching_few_stars_is_not_trusted(monkeypatch, offset, trus
             SkyQualityMap(star_list, platepar, config, BEGIN, FPS, CHUNK_FRAMES)
 
 
+def test_moving_camera_is_followed(monkeypatch):
+    """ The pointing changes by up to 2.5 px between the chunks of an input: the stars are matched in all of them, and
+        the sky is clear. In a chunk with false stars only (all at random positions) it is not.
+    """
+
+    # 300 stars, shifted in every chunk, and as many false stars in the last chunk
+    rng = np.random.default_rng(2)
+    x, y = rng.uniform(20, WIDTH - 20, 300), rng.uniform(20, HEIGHT - 20, 300)
+    _patchCalibration(monkeypatch, np.c_[x, y, np.full(300, 8.0)], 0.0)
+    shifts = [(0.0, 0.0), (0.6, -0.4), (1.6, -0.8), (2.4, 0.5), (-1.2, 1.1), (0.0, 0.0)]
+    positions = [(x + dx + rng.normal(0, 0.1, 300), y + dy + rng.normal(0, 0.1, 300)) for dx, dy in shifts]
+    positions.append((rng.uniform(20, WIDTH - 20, 300), rng.uniform(20, HEIGHT - 20, 300)))
+    star_list = [[_chunkName(i), [(yy, xx, 1000.0, 100.0, 2.0, 500.0, 20.0, 0) for xx, yy in zip(*xy)]]
+                 for i, xy in enumerate(positions)]
+
+    config = cr.Config()
+    config.ff_min_stars = 100
+    platepar = Platepar()
+    platepar.X_res, platepar.Y_res = WIDTH, HEIGHT
+    sky_map = SkyQualityMap(star_list, platepar, config, BEGIN, FPS, CHUNK_FRAMES)
+
+    # Nearly all isolated stars are matched wherever the camera points, and the false stars are not
+    assert np.all(sky_map.n_matched[:-1] > 0.95*sky_map.n_matched[0])
+    assert np.all(sky_map.clear[:-1].mean(axis=1) > 0.95)
+    assert sky_map.n_matched[-1] < 0.1*sky_map.n_matched[0]
+    assert not sky_map.clear[-1].any()
+
+
 def _residuals(keys, value):
     """ The same visit value for all stars. """
 

@@ -1251,6 +1251,164 @@ def test_extent_line_tells_points_from_lines():
     assert max(significances) < mfd.LINE_MIN_SIGNIFICANCE
 
 
+def test_extent_width_tells_points_from_small_structures():
+    """ The width of the light: about 1 PSF sigma for a point source, also one smeared by its motion, and the true
+        width for structures of 2-4 px, which are as concentrated as a point source for the test with the ring.
+    """
+
+    r = mfd.EXTENT_RADIUS
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1].astype(float)
+    rng = np.random.default_rng(4)
+    n = 100
+    noise = rng.normal(0, 1/np.sqrt(n), xx.shape)
+    psf_sigma = 0.7
+
+    # The images of the stack, with the widening by the interpolation of the frames (1/6 px^2)
+    def image(sigma, vx=0.0, vy=0.0):
+        steps = np.linspace(-0.5, 0.5, 21)
+        return np.mean([np.exp(-0.5*((xx - vx*d)**2 + (yy - vy*d)**2)/(sigma**2 + 1/6)) for d in steps], axis=0)
+
+    # Point sources, not smeared and smeared by up to 15 px per frame
+    for motion in (None, (0.3, 0.2), (3.0, -2.0), (12.0, 9.0)):
+        stack = 2.0*image(psf_sigma, *(motion or (0.0, 0.0))) + noise
+        width, _ = mfd.extentWidth(stack, psf_sigma, n, motion=motion)
+        assert width < 1.3
+
+    # Structures 3-5.5 times wider than the PSF: their width is measured, and they are clearly not points
+    for factor in (3.0, 4.0, 5.5):
+        stack = 0.6*image(factor*psf_sigma) + noise
+        width, significance = mfd.extentWidth(stack, psf_sigma, n, motion=(0.3, 0.2))
+        assert (abs(width/factor - 1) < 0.2) and (significance > mfd.WIDTH_MIN_SIGNIFICANCE)
+
+    # The narrower ones are dark in the ring, so the concentration takes them for point sources
+    assert mfd.extentConcentration(0.6*image(2.5*psf_sigma), psf_sigma) > mfd.MIN_CONCENTRATION
+
+    # A point source and a structure 3 px from the edge of the image, without data beyond it
+    n_frames = np.where(xx <= 3, n, 0)
+    beyond = np.where(xx <= 3, 0.0, 100.0)
+    assert mfd.extentWidth(2.0*image(psf_sigma) + noise + beyond, psf_sigma, n_frames)[0] < 1.3
+    width, significance = mfd.extentWidth(0.6*image(4*psf_sigma) + noise + beyond, psf_sigma, n_frames)
+    assert (abs(width/4 - 1) < 0.25) and (significance > mfd.WIDTH_MIN_SIGNIFICANCE)
+
+    # Noise alone has no significant width, and a stack without frames can't be measured
+    significances = [mfd.extentWidth(rng.normal(0, 1/np.sqrt(n), xx.shape), psf_sigma, n)[1] for _ in range(50)]
+    assert max(significances) < mfd.WIDTH_MIN_SIGNIFICANCE
+    assert mfd.extentWidth(np.zeros(xx.shape), psf_sigma, 0) == (1.0, 0.0)
+
+
+class _WispHandle(_SynthHandle):
+    """ Synthetic frames with small structures of light (Gaussians wider than the PSF) which drift across the field,
+        e.g. wisps of a thin cloud. """
+
+    def __init__(self, objects, wisps, **kwargs):
+
+        super(_WispHandle, self).__init__(objects, **kwargs)
+        self.wisps = wisps
+
+    def loadFrame(self, avepixel=False):
+
+        # Every wisp has its peak (in the noise of the sky), sigma (px), and position (at frame 0) and drift per frame
+        img = super(_WispHandle, self).loadFrame(avepixel).astype(np.float64)
+        for peak, sigma, x0, y0, vx, vy in self.wisps:
+            renderObject(img, x0 + vx*self.current_frame, y0 + vy*self.current_frame, peak*NOISE, sigma=sigma, n_sub=1)
+
+        return img.astype(np.float32)
+
+
+@pytest.mark.parametrize('max_width, bright', [(2.5, False), (2.5, True), (0.0, False)])
+def test_drifting_wisps_rejected(config, max_width, bright):
+    """ Small structures of light drifting across the field, also one along the edge of the image, make tracks which
+        are rejected by the width of their light, while a faint object which moves the same way is kept. A bright one
+        with a very significant track is rejected as well.
+    """
+
+    # Wisps of 2.8 and 2.2 PSF sigmas; the second one is only rejected because the first one moves with it
+    obj = linearObject(1.5, 95, 20, 0.02, 0.18, 40, 470)
+    wisps = [(1.0, 2.8, 40.0, 15.0, 0.02, 0.18), (1.0, 2.2, 6.0, 20.0, 0.0, 0.17)]
+    if bright:
+        wisps = [(8.0, 2.8, 40.0, 5.0, 0.02, 0.5)]
+    config.detection_border = config.mf_edge_margin = 3
+    config.mf_max_width = max_width
+    det, detections = runDetector(_WispHandle([obj], wisps, n_stars=6), config)
+
+    # The track of the bright wisp is too significant for the test of the concentration
+    if bright:
+        assert max(min(s[3], s[4]) for s in det.significances) > mfd.EXTENT_MAX_SIGNIFICANCE
+
+    # The object is detected in all cases; with the test only the object, without it the wisps too
+    real = [d for d in detections if np.median(truthError(d[2], obj)) < 1.0]
+    assert len(real) == 1
+    if max_width > 0:
+        assert len(detections) == 1
+    else:
+        assert any(np.median(d[2][:, 1]) < 9 for d in detections)
+        assert any(30 < np.median(d[2][:, 1]) < 55 for d in detections)
+
+
+def test_wisp_crossed_by_a_bright_object_rejected(config):
+    """ A bright object which crosses a drifting wisp of a cloud in a few frames doesn't keep the wisp from being
+        recognized by the width of its light: the width is also measured in parts of the track, and only the part with
+        the bright object is left out. The bright object itself is detected.
+    """
+
+    # The object crosses the wisp in the middle of the input, and is much brighter than the limit at which charge
+    #   spills (which is on the sum over the aperture)
+    obj = linearObject(150.0, 4.0, 60.0, 0.5, 0.0, 170, 420)
+    wisp = (1.5, 2.8, 40.0, 15.0, 0.02, 0.18)
+    config.detection_border = config.mf_edge_margin = 3
+    det, detections = runDetector(_WispHandle([obj], [wisp], n_stars=6), config)
+
+    # Only the object is detected, nothing along the path of the wisp
+    assert len(detections) == 1
+    assert np.median(truthError(detections[0][2], obj)) < 0.5
+
+    # The wisp was a track, which was rejected as a wide one
+    wide = [s for s in det.significances if s[-2] > config.mf_max_width]
+    assert len(wide) > 0 and all(s[2] == 0 for s in wide)
+
+
+def test_very_bright_object_with_spilled_charge_kept(config):
+    """ The spilled charge of a very bright object makes its light wide, but it is not rejected by its width: whether
+        its charge can spill is decided against the noise of the normal aperture, also in the frames in which the
+        spilled charge is measured in a wider and several times noisier one.
+    """
+
+    # Most of the light of the object is in a halo of 3 PSF sigmas. The sum within the normal aperture (3 PSF sigmas) is
+    #   about 1.5 times SPILL_MIN_SNR times its noise, the one within SPILL_RADIUS 0.9 times
+    x0, y0, vx, vy = 20.0, 30.0, 0.35, 0.1
+    halo = (32.0, 3.0, x0, y0, vx, vy)
+    obj = linearObject(14.5, x0, y0, vx, vy, 0, 512)
+    total = 2*np.pi*(14.5*PSF_SIGMA**2 + 32.0*3.0**2)
+    assert total < mfd.SPILL_MIN_SNR*math.sqrt(math.pi*mfd.SPILL_RADIUS**2)
+    config.mf_smooth_frames = 0
+    config.mf_saturation_level = 10**6
+    _, detections = runDetector(_WispHandle([obj], [halo], n_stars=4), config)
+
+    # The object is detected, with its frames marked as saturated
+    assert len(detections) == 1
+    cent = detections[0][2]
+    assert np.median(truthError(cent, obj)) < 0.5
+    assert len(cent) > 200
+    assert np.median(cent[:, 6]) >= 1
+
+
+def test_width_not_tested_without_a_measured_psf(config):
+    """ Without stars the PSF sigma is not known (1 px is used), so an object is not rejected for being wider than it,
+        e.g. of a camera which is out of focus.
+    """
+
+    config.mf_psf_sigma = 0
+    det, detections = runDetector(_WispHandle([], [(3.0, 2.8, 40.0, 15.0, 0.02, 0.18)], n_stars=0), config)
+    assert not det.psf_measured
+    assert len(detections) == 1
+
+    # The same with a known PSF
+    config.mf_psf_sigma = PSF_SIGMA
+    det, detections = runDetector(_WispHandle([], [(3.0, 2.8, 40.0, 15.0, 0.02, 0.18)], n_stars=0), config)
+    assert det.psf_measured
+    assert len(detections) == 0
+
+
 def test_extent_concentration_fast_streak():
     """ An object moving fast enough to be a long streak in every frame (up to 22 px/frame) lights the ring of the
         concentration along its motion: with the motion given, its streak is left out and it is a point source,
@@ -1383,8 +1541,10 @@ def test_linear_structure_flags_per_track(config):
         same first and last frame. """
 
     det = MatchedFilterDetector(_SynthHandle([], total_frames=64), config)
-    det.significances = [(0.0, 100.0, 20.0, 20.0, 21.0, 0.95, True), (0.0, 100.0, 20.0, 20.0, 21.0, 0.95, False)]
+    det.significances = [(0.0, 100.0, 20.0, 20.0, 21.0, 0.95, 1.15, True),
+                         (0.0, 100.0, 20.0, 20.0, 21.0, 0.95, 1.0, False)]
     summary = det.summary()
+    assert [t['width'] for t in summary['tracks']] == [1.15, 1.0]
     assert [t['linear_structure'] for t in summary['tracks']] == [True, False]
     assert summary['linear_structure_rejected'] == 1
 
@@ -1417,8 +1577,10 @@ def test_tracks_on_a_drifting_line_rejected(config, line_concentration):
         rejected by their concentration along the line, while a faint object elsewhere is kept.
     """
 
+    # The line is also wider than the PSF, so the test of the width is off
     obj = linearObject(1.5, 95, 20, 0.02, 0.18, 40, 470)
     config.mf_line_concentration = line_concentration
+    config.mf_max_width = 0.0
     det, detections = runDetector(_LineHandle([obj], n_stars=6), config)
 
     # The object is detected in both cases; with the test only the object, without it tracks along the line too
@@ -1698,6 +1860,101 @@ def test_drifting_faint_stars_make_no_tracks(config):
     # The motion of the stars is measured, and nothing is detected
     assert np.allclose(det.drift(), (0.008, 0.003), atol=0.001)
     assert len(detections) == 0
+
+
+@pytest.mark.parametrize('cloud_drift', [(0.0, 0.0), (-0.03, 0.02)])
+def test_star_drift_under_bright_clouds(config, cloud_drift):
+    """ The motion measured on the medians of the blocks is the one of the stars, also when the sky has clouds (e.g.
+        in the moonlight) which are much brighter than the stars, and stay in place or move in another way. """
+
+    # Five blocks of stars which drift, and of clouds (wide structures of all sizes) brighter than most stars
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1280), config)
+    det.block_starts = [0, 256, 512, 768, 1024]
+    det.block_ends = [256, 512, 768, 1024, 1280]
+    rng = np.random.default_rng(12)
+    stars, clouds = np.zeros((SIZE, SIZE), dtype=np.float32), np.zeros((SIZE, SIZE), dtype=np.float32)
+    for _ in range(40):
+        renderObject(stars, rng.uniform(5, SIZE - 5), rng.uniform(5, SIZE - 5), rng.uniform(1, 10)*NOISE)
+    for sigma, contrast in ((4, 3), (8, 20), (16, 80)):
+        structure = cv2.GaussianBlur(rng.normal(0, 1, (SIZE, SIZE)).astype(np.float32), (0, 0), sigma)
+        clouds += contrast*NOISE*structure/np.std(structure)
+
+    # The median of every block has them where they are at its middle
+    drift = (0.01, -0.004)
+    for k, (first, last) in enumerate(zip(det.block_starts, det.block_ends)):
+        mid = (first + last - 1)/2.0
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE)).astype(np.float32)
+        for layer, (vx, vy) in ((stars, drift), (clouds, cloud_drift)):
+            M = np.float32([[1, 0, vx*mid], [0, 1, vy*mid]])
+            img += cv2.warpAffine(layer, M, (SIZE, SIZE), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+        bg = mfd.BlockBackground(np.zeros_like(img), np.ones_like(img), 1)
+        bg.raw_median = img.astype(np.float32)
+        det.backgrounds[k] = bg
+
+    assert np.allclose(det.starDrift(), drift, rtol=0, atol=0.0006)
+
+
+def test_star_drift_above_masked_lights(config):
+    """ The motion of the stars is measured without the fixed lights which the user mask covers. """
+
+    mask = np.full((SIZE, SIZE), 255, dtype=np.uint8)
+    mask[SIZE//2:] = 0
+    vx, vy = 0.01, -0.004
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1024), config, mask=MaskStructure(mask))
+    det.block_starts, det.block_ends = [0, 256, 512, 768], [256, 512, 768, 1024]
+    rng = np.random.default_rng(5)
+    stars = np.column_stack([rng.uniform(8, SIZE - 8, 12), rng.uniform(8, SIZE//2 - 8, 12)])
+    lights = np.column_stack([rng.uniform(8, SIZE - 8, 12), rng.uniform(SIZE//2 + 8, SIZE - 8, 12)])
+    for k in range(4):
+        t = 256*k + 127.5
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE))
+        for x, y in lights:
+            renderObject(img, x, y, 20*NOISE)
+        for x, y in stars:
+            renderObject(img, x + vx*t, y + vy*t, 5*NOISE)
+        det.backgrounds[k] = mfd.BlockBackground(np.zeros((SIZE, SIZE)), np.ones((SIZE, SIZE)), 1)
+        det.backgrounds[k].raw_median = img.astype(np.float32)
+
+    assert np.allclose(det.starDrift(step=1), (vx, vy), rtol=0, atol=0.001)
+
+
+def test_star_drift_among_hot_pixels(config):
+    """ The motion of a few stars is measured among twice as many hot pixels, which don't move. """
+
+    vx, vy = 0.01, -0.004
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1024), config)
+    det.block_starts, det.block_ends = [0, 256, 512, 768], [256, 512, 768, 1024]
+    rng = np.random.default_rng(5)
+    stars, hot = rng.uniform(8, SIZE - 8, (12, 2)), rng.integers(8, SIZE - 8, (25, 2))
+    hot_level = rng.uniform(1, 40, 25)*NOISE
+    for k in range(4):
+        t = 256*k + 127.5
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE))
+        img[hot[:, 1], hot[:, 0]] += hot_level
+        for x, y in stars:
+            renderObject(img, x + vx*t, y + vy*t, 5*NOISE)
+        det.backgrounds[k] = mfd.BlockBackground(np.zeros((SIZE, SIZE)), np.ones((SIZE, SIZE)), 1)
+        det.backgrounds[k].raw_median = img.astype(np.float32)
+
+    assert np.allclose(det.starDrift(step=1), (vx, vy), rtol=0, atol=0.001)
+
+
+@pytest.mark.parametrize('n_sources', [0, 4])
+def test_no_star_drift_without_stars(config, n_sources):
+    """ No motion is reported if there are no stars, or if the few sources in the medians of the blocks are not the
+        same ones: their best shift is a random one, much faster than the sky turns. """
+
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1024), config)
+    det.block_starts, det.block_ends = [0, 256, 512, 768], [256, 512, 768, 1024]
+    rng = np.random.default_rng(3)
+    for k in range(4):
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE))
+        for _ in range(n_sources):
+            renderObject(img, rng.uniform(5, SIZE - 5), rng.uniform(5, SIZE - 5), 5*NOISE)
+        det.backgrounds[k] = mfd.BlockBackground(np.zeros((SIZE, SIZE)), np.ones((SIZE, SIZE)), 1)
+        det.backgrounds[k].raw_median = img.astype(np.float32)
+
+    assert det.starDrift() == (0.0, 0.0)
 
 
 def test_star_drift_from_the_middles_of_the_blocks(config):
@@ -2205,6 +2462,43 @@ def test_spilled_charge_flagged_and_counted(config):
     assert np.all(detections[0][2][:, 6] == 0)
 
 
+@pytest.mark.parametrize('spill', [0.0, 1.0])
+def test_wings_of_a_sharp_psf_are_not_spilled_charge(spill):
+    """ The aperture of a sharp PSF is smaller than 2 px, and a part of the light of a bright object is in the wings
+        around it, which are not spilled charge. Charge spilled along the row and the column is still found.
+    """
+
+    # A PSF with a core of 0.6 px and wings: 72% of its light is within the aperture, and 89% within 3 px
+    size, n, flux, radius = 64, 20, 60000.0, 1.8
+    xs, ys = 30 + 0.1*np.arange(n), np.full(n, 32.3)
+    yy, xx = np.mgrid[0:size, 0:size]
+    frames = np.zeros((n, size, size))
+    for i in range(n):
+        r2 = (xx - xs[i])**2 + (yy - ys[i])**2
+        for sigma, part in ((0.6, 0.55), (1.8, 0.45)):
+            frames[i] += part*flux*np.exp(-0.5*r2/sigma**2)/(2*np.pi*sigma**2)
+
+        # The spilled charge is spread over 4 - 10 px on both sides along the row and the column (28 pixels)
+        xi, yi = int(round(xs[i])), int(round(ys[i]))
+        for d in list(range(-10, -3)) + list(range(4, 11)):
+            frames[i, yi, xi + d] += spill*flux/28
+            frames[i, yi + d, xi] += spill*flux/28
+
+    # The frames are in units of the noise
+    noise = np.full((size, size), NOISE, dtype=np.float32)
+    sums, n_sat, eff_radius = mfd.framePhotometry((frames/NOISE).astype(np.float32), np.zeros(frames.shape, np.uint8),
+        np.arange(n), noise, xs, ys, 0.1, 0.0, radius, return_radius=True)
+
+    # Without spilled charge the intensity is the light within the normal aperture. With it, the frames are flagged
+    #   and the light beyond 3 px is added (the spilled charge, and the 11% of the light of the object there)
+    if spill > 0:
+        assert np.all(n_sat >= 1) and np.all(eff_radius == mfd.SPILL_RADIUS)
+        assert np.allclose(sums, (0.72 + 0.11 + spill)*flux, rtol=0.05)
+    else:
+        assert np.all(n_sat == 0) and np.all(eff_radius == radius)
+        assert np.allclose(sums, 0.72*flux, rtol=0.05)
+
+
 def test_intensities_on_the_scale_of_the_stars(config):
     """ The intensities are scaled to the intensities of the stars of the calibration: here the stars are
         listed 10% brighter than their flux, so the intensity of the object is 10% above its flux.
@@ -2230,6 +2524,61 @@ def test_intensities_on_the_scale_of_the_stars(config):
     assert abs(detector.aperture_correction/1.1 - 1) < 0.05
     assert abs(ratio/detector.aperture_correction - 1) < 0.01
     assert detector.summary()['aperture_correction'] == detector.aperture_correction
+
+    # The time in the name of a chunk is in ms, so the one of the first chunk can be just before the beginning of the
+    #   input. Its stars are used as well
+    _, n_stars = detector.apertureCorrection(star_list)
+    handle.beginning_datetime = handle.beginning_datetime + datetime.timedelta(microseconds=400)
+    assert detector.apertureCorrection(star_list) == (pytest.approx(detector.aperture_correction, abs=1e-3), n_stars)
+
+
+@pytest.mark.parametrize("missing, factor", [(30, 1.1), (300, 1.0)])
+def test_intensities_on_the_scale_of_the_stars_with_a_gap(config, missing, factor):
+    """ The stars of a chunk with a gap in the recording in it are used for the part of the input after the gap if the
+        middle of the chunk is there, but not if the stars moved on by more than a pixel during the gap: the chunk then
+        has them at two places, with too low intensities.
+    """
+
+    # One chunk of stars, with a gap after frame 100. The stars move by 1 px in 239 frames. The object is at the same
+    #   positions with both gaps
+    obj = linearObject(8.0, 20 - 0.3*missing, 40 - 0.1*missing, 0.3, 0.1, 150, 400)
+    handle = _GapHandle([obj], 100, missing, total_frames=512, n_stars=40)
+    handle.chunk_frames = 512
+    stars = [(y, x, 1.1*flux, 0, 2.0, SKY, 50.0, 0) for x, y, flux in handle.star_list]
+    star_list = [['FF_XX0001_20261008_030000_000_0000000.fits', stars]]
+    config.mf_smooth_frames = 0
+
+    # The object after the gap has 1.1 times its flux, as the stars, or its flux without them
+    detections = mfd.detectMatchedFilter(handle, config, star_list=star_list)
+    plain = mfd.detectMatchedFilter(handle, config)
+    assert len(detections) == len(plain) == 1
+    assert abs(np.median(detections[0][2][:, 3])/np.median(plain[0][2][:, 3])/factor - 1) < 0.05
+
+
+def test_intensities_on_the_scale_of_moving_stars(config):
+    """ The intensities are put on the scale of the stars also when the stars move by several px within a block: the
+        stars are measured where they are in the middle of their chunk, and not on their trails.
+    """
+
+    # The stars of two chunks of 320 frames, at their positions in the middle of the chunk and with 1.1 times their
+    #   flux
+    config = movingStarsConfig(config)
+    config.mf_smooth_frames = 0
+    obj = linearObject(8.0, 20, 40, 0.4, 0.1, 100, 300)
+    handle = _DriftHandle([obj], total_frames=640, n_stars=40, drift=STAR_MOTION)
+    handle.chunk_frames = 320
+    star_list = []
+    for first, name in [(0, 'FF_XX0001_20261008_030000_000_0000000.fits'),
+                        (320, 'FF_XX0001_20261008_030012_800_0000320.fits')]:
+        dx, dy = STAR_MOTION[0]*(first + 160), STAR_MOTION[1]*(first + 160)
+        star_list.append([name, [(y + dy, x + dx, 1.1*flux, 0, 2.0, SKY, 50.0, 0) for x, y, flux in handle.star_list]])
+
+    # The intensity of the object is 1.1 times its flux
+    detections, detector = mfd.detectMatchedFilter(handle, config, star_list=star_list, return_detector=True)
+    assert abs(detector.aperture_correction/1.1 - 1) < 0.05
+    assert len(detections) == 1
+    flux = 8.0*NOISE*2*np.pi*PSF_SIGMA**2
+    assert abs(np.median(detections[0][2][:, 3])/(1.1*flux) - 1) < 0.1
 
 
 ### Robustness ###
@@ -2505,6 +2854,114 @@ def test_psf_measured_on_a_later_block(config, monkeypatch, measurable_from_bloc
 
     # The object is detected either way
     assert len(detections) == 1
+
+
+def movingStarsConfig(config):
+    """ The config of a fixed camera with pixels of 0.018 deg at 25 frames per second, whose stars move by up to
+        0.0093 px per frame (6 px within a block of 640 frames). The objects move by 0.02 - 2 px per frame. """
+
+    config.fov_w = config.fov_h = 0.018*SIZE
+    config.mf_block_frames = 640
+    config.mf_ang_vel_min, config.mf_ang_vel_max = 0.009, 0.9
+
+    return config
+
+
+# The motion of the stars of movingStarsConfig (px per frame, x and y)
+STAR_MOTION = (0.0082, 0.0044)
+
+
+def test_psf_of_moving_stars(config):
+    """ The stars of a fixed camera are trails in the mean of a long block. The PSF sigma is that of the stars and
+        not of their trails.
+    """
+
+    # The PSF is measured, on a block in which the stars move by 6 px
+    config = movingStarsConfig(config)
+    config.mf_psf_sigma = 0
+    obj = linearObject(8.0, 25, 30, 0.3, 0.12, 40, 340)
+    det, detections = runDetector(_DriftHandle([obj], total_frames=640, drift=STAR_MOTION), config)
+
+    # The stars move by at most half a pixel in the frames which are averaged
+    assert 50 <= det.opts.star_frames <= 54
+    assert det.psf_measured
+    assert abs(det.psf_sigma/PSF_SIGMA - 1) < 0.05
+
+    # The object is detected and measured with it
+    assert len(detections) == 1
+    assert np.median(truthError(detections[0][2], obj)) < 0.2
+
+
+def test_psf_from_few_stars_among_hot_pixels(config):
+    """ With only three stars in the field (e.g. in a gap between clouds) the PSF sigma is measured on their images
+        at several times of the block, and the hot pixels, which are sharper than stars, are left out.
+    """
+
+    config.mf_psf_sigma = 0
+    det = MatchedFilterDetector(_SynthHandle([], n_stars=0), config)
+
+    # Three stars
+    rng = np.random.default_rng(3)
+    stars = np.zeros((SIZE, SIZE))
+    for x, y in [(100.3, 30.1), (95.7, 65.4), (104.2, 100.6)]:
+        renderObject(stars, x, y, 30*NOISE)
+
+    # Twelve hot pixels which are brighter than the stars, with 5% of their charge in each of the neighbouring pixels
+    hot = np.zeros((SIZE, SIZE))
+    for x in (20, 40, 60):
+        for y in (20, 40, 60, 80):
+            hot[y, x] = 200*NOISE
+            for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                hot[y + dy, x + dx] = 10*NOISE
+
+    # The frames of a block, and its sky
+    frames = (SKY + stars + hot + rng.normal(0, NOISE, (512, SIZE, SIZE))).astype(np.float32)
+    bg = mfd.BlockBackground(np.full((SIZE, SIZE), SKY), np.full((SIZE, SIZE), NOISE), 64)
+    bg.sky, bg.sky_noise = SKY, NOISE
+    assert abs(det.measurePSF(frames, bg)/PSF_SIGMA - 1) < 0.05
+
+    # Two of the stars are not enough, although they are measured several times
+    frames[:, 90:112] -= stars[90:112].astype(np.float32)
+    assert len(mfd.starSigmas(frames.mean(axis=0) - SKY, NOISE/math.sqrt(512))) == 2
+    assert det.measurePSF(frames, bg) is None
+
+    # The hot pixels alone give no PSF
+    frames[:, :90] -= stars[:90].astype(np.float32)
+    assert det.measurePSF(frames, bg) is None
+
+
+def test_star_means_at_the_middles_of_the_chunks(config):
+    """ The stars are measured on the means of a few frames around the middle of every chunk whose middle is in the
+        block, also when the chunk begins before the block, and the frames of the mean are always in the block.
+    """
+
+    handle = _SynthHandle([], total_frames=750, n_stars=0)
+    handle.chunk_frames = 375
+    det = MatchedFilterDetector(handle, config)
+    det.opts.star_frames = 54
+
+    # Frames whose value is their number: the mean of the frames is their middle (minus half a frame)
+    frames = np.arange(750, dtype=np.float32)[:, np.newaxis, np.newaxis]*np.ones((1, 2, 2), dtype=np.float32)
+    middles = lambda first, end: [middle for middle, _ in det.starMeans(frames[first:end], first)]
+    for middle, image in det.starMeans(frames, 0):
+        assert np.allclose(image, middle - 0.5)
+
+    # The whole input is one block, or blocks of 160 frames (two of them with the middle of a chunk)
+    assert np.allclose(middles(0, 750), [187.5, 562.5], atol=0.5)
+    assert middles(0, 160) == [] and middles(320, 480) == []
+    assert np.allclose(middles(160, 320) + middles(480, 640), [187.5, 562.5], atol=0.5)
+
+    # A chunk whose middle is close to the end of the block: the last frames of the block
+    assert middles(100, 200) == [200 - 27]
+
+    # An input which gives where its chunks begin (see RMS.Formats.FrameChain)
+    handle.chunk_first_frames = [0, 100, 475]
+    assert np.allclose(middles(0, 750), [187.5, 287.5, 662.5], atol=0.5)
+
+    # An input shorter than a chunk
+    del handle.chunk_first_frames
+    handle.total_frames = 200
+    assert middles(0, 200) == [100]
 
 
 def test_search_tiers(config):
