@@ -197,7 +197,7 @@ the motion of the best stack.
   motion of a fixed camera): the stars cancel, and an object which moves relative to them is found and linked from
   block to block. Its background is estimated again without it before it is measured. The motion of the stars is
   measured by phase correlation of the medians, from which everything wider than a star is filtered out, so clouds
-  brighter than the stars (e.g. in the moonlight) don't take part.
+  brighter than the stars (e.g. in the moonlight) don't take part. Neither do hot pixels, nor what the mask covers.
 
 ### 5. Linking, merging and shadows
 

@@ -313,12 +313,16 @@ PSF_STACKS = 4
 
 # The images of the stars which their motion is measured on (see starImage): the median of a block smoothed with
 #   Gaussians of these two sigmas (px), the sharper minus the wider one, above STAR_IMAGE_SIGMA times its scatter and
-#   at most STAR_IMAGE_MAX above that. A motion more than STAR_SPEED_MARGIN times as fast as the sky turns (the scale of
-#   the config is only approximate, and a camera can move a little) is not the one of the stars, but of a few sources
-#   which are not the same in the two images
+#   at most STAR_IMAGE_MAX above that. Hot pixels don't move with the stars: a pixel more than HOT_PIXEL_RATIO times as
+#   bright as the brightest one next to it is cut to that (which leaves the stars as they are if their PSF sigma is
+#   0.6 px or more)
 STAR_IMAGE_SMOOTH = (0.7, 2.0)
 STAR_IMAGE_SIGMA = 5.0
 STAR_IMAGE_MAX = 4.0
+HOT_PIXEL_RATIO = 4.0
+
+# A motion more than STAR_SPEED_MARGIN times as fast as the sky turns (the scale of the config is only approximate, and
+#   a camera can move a little) is not the one of the stars, but of a few sources which are not the same in two blocks
 STAR_SPEED_MARGIN = 3.0
 
 # Smallest PSF sigma of a star (px). A hot pixel is sharper: its fit ends at the smallest sigma allowed
@@ -1080,29 +1084,41 @@ class MatchedFilterDetector(object):
 
 
     @staticmethod
-    def starImage(median):
+    def starImage(median, mask=None):
         """ The stars of a median image alone, for their motion (see starDrift): only structures of the size of a
-            star are kept (with the difference of two Gaussians), so moonlit clouds, which stay in place or move in
-            another way, don't take part. All stars count about the same, so the motion is not the one of a few
-            bright sources.
+            star are kept, so moonlit clouds and hot pixels, which stay in place or move in another way, don't take
+            part. All stars count about the same, so the motion is not the one of a few bright sources.
 
         Arguments:
             median: [ndarray] Median image of a block (float32).
+
+        Keyword arguments:
+            mask: [MaskStruct] The user mask, binned like the frames. None by default.
 
         Return:
             [ndarray] The image of the stars, 0 between them.
         """
 
-        # The difference of the two Gaussians takes out what is wider than a star. Bright clouds leave some light
-        #   between their scales, so the wider Gaussian is subtracted from the result once more
+        # The light above the surroundings. A star also lights the pixels next to its brightest one, a hot pixel is
+        #   alone, so it is cut to a few times the brightest of them (which is close to zero)
         narrow, wide = STAR_IMAGE_SMOOTH
-        stars = cv2.GaussianBlur(median, (0, 0), narrow) - cv2.GaussianBlur(median, (0, 0), wide)
-        stars -= cv2.GaussianBlur(stars, (0, 0), wide)
+        light = median - cv2.GaussianBlur(median, (0, 0), wide)
+        around = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+        light = np.minimum(light, HOT_PIXEL_RATIO*np.clip(cv2.dilate(light, around), 0, None))
+
+        # The difference of the two Gaussians takes out what is wider than a star. Some light of bright clouds is left
+        #   in one such difference, but not after the one above and this one
+        stars = cv2.GaussianBlur(light, (0, 0), narrow) - cv2.GaussianBlur(light, (0, 0), wide)
 
         # The stars stand out from its robust scatter, and their peaks are cut
         scatter = max(1.4826*np.median(np.abs(stars - np.median(stars))), 1e-6)
+        stars = np.clip(stars/scatter - STAR_IMAGE_SIGMA, 0, STAR_IMAGE_MAX).astype(np.float32)
 
-        return np.clip(stars/scatter - STAR_IMAGE_SIGMA, 0, STAR_IMAGE_MAX).astype(np.float32)
+        # What the user mask covers, e.g. trees and lamps, doesn't move with the stars
+        if mask is not None:
+            stars[mask.img == 0] = 0
+
+        return stars
 
 
     def starTemplate(self, bg):
@@ -2056,8 +2072,8 @@ class MatchedFilterDetector(object):
         #   much faster than the sky turns, means no reliable shift, e.g. too few stars
         shifts = []
         for k in range(k0, n - step, max(1, (n - k0 - step)//8)):
-            stars_a = self.starImage(self.backgrounds[k].raw_median)
-            stars_b = self.starImage(self.backgrounds[k + step].raw_median)
+            stars_a = self.starImage(self.backgrounds[k].raw_median, mask=self.mask)
+            stars_b = self.starImage(self.backgrounds[k + step].raw_median, mask=self.mask)
             (dx, dy), response = cv2.phaseCorrelate(stars_a, stars_b, window)
 
             # The medians are of the middles of the blocks (the last block can be longer or shorter)

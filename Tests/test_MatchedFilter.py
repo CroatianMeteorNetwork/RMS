@@ -1852,6 +1852,51 @@ def test_star_drift_under_bright_clouds(config, cloud_drift):
     assert np.allclose(det.starDrift(), drift, rtol=0, atol=0.0006)
 
 
+def test_star_drift_above_masked_lights(config):
+    """ The motion of the stars is measured without the fixed lights which the user mask covers. """
+
+    mask = np.full((SIZE, SIZE), 255, dtype=np.uint8)
+    mask[SIZE//2:] = 0
+    vx, vy = 0.01, -0.004
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1024), config, mask=MaskStructure(mask))
+    det.block_starts, det.block_ends = [0, 256, 512, 768], [256, 512, 768, 1024]
+    rng = np.random.default_rng(5)
+    stars = np.column_stack([rng.uniform(8, SIZE - 8, 12), rng.uniform(8, SIZE//2 - 8, 12)])
+    lights = np.column_stack([rng.uniform(8, SIZE - 8, 12), rng.uniform(SIZE//2 + 8, SIZE - 8, 12)])
+    for k in range(4):
+        t = 256*k + 127.5
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE))
+        for x, y in lights:
+            renderObject(img, x, y, 20*NOISE)
+        for x, y in stars:
+            renderObject(img, x + vx*t, y + vy*t, 5*NOISE)
+        det.backgrounds[k] = mfd.BlockBackground(np.zeros((SIZE, SIZE)), np.ones((SIZE, SIZE)), 1)
+        det.backgrounds[k].raw_median = img.astype(np.float32)
+
+    assert np.allclose(det.starDrift(step=1), (vx, vy), rtol=0, atol=0.001)
+
+
+def test_star_drift_among_hot_pixels(config):
+    """ The motion of a few stars is measured among twice as many hot pixels, which don't move. """
+
+    vx, vy = 0.01, -0.004
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1024), config)
+    det.block_starts, det.block_ends = [0, 256, 512, 768], [256, 512, 768, 1024]
+    rng = np.random.default_rng(5)
+    stars, hot = rng.uniform(8, SIZE - 8, (12, 2)), rng.integers(8, SIZE - 8, (25, 2))
+    hot_level = rng.uniform(1, 40, 25)*NOISE
+    for k in range(4):
+        t = 256*k + 127.5
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE))
+        img[hot[:, 1], hot[:, 0]] += hot_level
+        for x, y in stars:
+            renderObject(img, x + vx*t, y + vy*t, 5*NOISE)
+        det.backgrounds[k] = mfd.BlockBackground(np.zeros((SIZE, SIZE)), np.ones((SIZE, SIZE)), 1)
+        det.backgrounds[k].raw_median = img.astype(np.float32)
+
+    assert np.allclose(det.starDrift(step=1), (vx, vy), rtol=0, atol=0.001)
+
+
 @pytest.mark.parametrize('n_sources', [0, 4])
 def test_no_star_drift_without_stars(config, n_sources):
     """ No motion is reported if there are no stars, or if the few sources in the medians of the blocks are not the
