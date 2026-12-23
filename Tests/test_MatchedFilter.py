@@ -2525,6 +2525,12 @@ def test_intensities_on_the_scale_of_the_stars(config):
     assert abs(ratio/detector.aperture_correction - 1) < 0.01
     assert detector.summary()['aperture_correction'] == detector.aperture_correction
 
+    # The time in the name of a chunk is in ms, so the one of the first chunk can be just before the beginning of the
+    #   input. Its stars are used as well
+    _, n_stars = detector.apertureCorrection(star_list)
+    handle.beginning_datetime = handle.beginning_datetime + datetime.timedelta(microseconds=400)
+    assert detector.apertureCorrection(star_list) == (pytest.approx(detector.aperture_correction, abs=1e-3), n_stars)
+
 
 def test_intensities_on_the_scale_of_the_stars_with_a_gap(config):
     """ The stars of a chunk with a gap in the recording in it are used for the part of the input after the gap if the

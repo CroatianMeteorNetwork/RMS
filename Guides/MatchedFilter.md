@@ -285,7 +285,7 @@ rejected, and one below 200 sigma already at 0.7 times that if such a wide struc
 measured in 5 equal parts of the track, and a detection which is that wide in more than half of them is rejected too.
 The parts in which it is so bright that its charge can spill (above 100 times the noise in a frame) are not tested, so
 a bright object is kept, but a condensation trail is recognized even if the aircraft is in a few of the frames. 0
-turns the test off.
+turns the test off, and without a measured PSF (see step 2) nothing is rejected by its width.
 
 **Linear structures.** A track along a thin line (a trail, or light left along the path of a bright source which
 crossed the field) is concentrated at the centre of the ring as a whole, as the line lights only a small part of it.

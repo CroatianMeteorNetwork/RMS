@@ -3482,8 +3482,9 @@ class MatchedFilterDetector(object):
                     continue
                 frame = dt*self.img_handle.fps
 
-            # The positions of the stars are the ones in the middle of the chunk (which can be in the part of the input
-            #   after a gap in the recording while its first frame is before the gap)
+            # The positions of the stars are the ones in the middle of the chunk, so it belongs to the part of the input
+            #   which has its middle. Its first frame can be before a gap in the recording, or just before the input
+            #   (the name of the chunk has its time in ms)
             middle = frame + self.starChunkFrames()/2.0
             if not (self.frame_first <= middle < self.frame_end):
                 continue
