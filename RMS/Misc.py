@@ -1875,16 +1875,16 @@ def obfuscatePassword(url):
     try:
 
         # The password can be in front of the address (rtsp://user:password@address), a parameter of the address
-        #   (user=admin&password=...), or a property of the video source (user-pw=... or user-pw="...")
+        #   (user=admin&password=...), or a property of the video source (user-pw=..., also in quotes)
         patterns = [
-            r'(rtsp[a-z]*://[^\s/:@]*:)([^\s/]*)(?=@)',
-            r'(user=[^\s&]*&password=)([^\s&"\']*)',
-            r'(\buser-pw\s*=\s*)("[^"]*"|[^\s"]+)'
+            r'([a-z]+://[^\s/:@]*:)([^\s/]*)(?=@)',
+            r'(password=)([^\s&"]*)',
+            r'(\buser-pw\s*=\s*)("[^"]*"|\'[^\']*\'|\S+)'
         ]
 
         def hidePassword(match):
 
-            password = match.group(2).strip('"')
+            password = match.group(2).strip('"\'')
 
             # Leave an empty and the default password as they are
             if password in ('', 'password'):
@@ -1893,7 +1893,7 @@ def obfuscatePassword(url):
             return match.group(1) + match.group(2).replace(password, '****')
 
         for pattern in patterns:
-            url = re.sub(pattern, hidePassword, url)
+            url = re.sub(pattern, hidePassword, url, flags=re.IGNORECASE)
 
         return url
 

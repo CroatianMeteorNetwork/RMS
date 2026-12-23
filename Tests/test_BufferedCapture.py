@@ -634,6 +634,26 @@ def testCustomPipelineIsTriedAgain(monkeypatch):
 
 
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="The open files can only be counted on Linux")
+def testFailedPipelineLeavesNoFilesOpen(monkeypatch):
+    """ A pipeline with a missing plugin is started again and again, so a failed attempt must not leave files open. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "videotestsrc ! nonexistentelement ! appsink name=appsink"
+
+    # The first attempt also opens the files which GStreamer needs all the time
+    assert not bc.initVideoDevice()
+    n_files = len(os.listdir("/proc/self/fd"))
+
+    for _ in range(3):
+        assert not bc.initVideoDevice()
+
+    assert len(os.listdir("/proc/self/fd")) == n_files
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
 @pytest.mark.parametrize("location", ['"rtsp://192.0.2.1:554"', "rtspt://192.0.2.1/live", "rtsps://192.0.2.1/live"])
 def testCustomPipelineIsNotProbed(monkeypatch, location):
     """ The address can be written in many ways in a pipeline, so it is not looked for, and the pipeline is started. """
@@ -705,8 +725,15 @@ def testCustomPipelineVideoSetting(monkeypatch, caplog):
     ('rtspsrc location="rtsp://192.0.2.1:554/user=admin&password=SECRET" ! appsink name=appsink',
      'rtspsrc location="rtsp://192.0.2.1:554/user=admin&password=****" ! appsink name=appsink'),
 
+    ("rtsp://192.0.2.1:554/user=admin&channel=1&password=SECRET",
+     "rtsp://192.0.2.1:554/user=admin&channel=1&password=****"),
+    ("rtsp://192.0.2.1:554/username=admin&password=SEC'RET&channel=1",
+     "rtsp://192.0.2.1:554/username=admin&password=****&channel=1"),
+
     # The password in front of the address
     ("rtsp://admin:SECRET@192.0.2.1:554/live", "rtsp://admin:****@192.0.2.1:554/live"),
+    ("RTSP://admin:SECRET@192.0.2.1:554/live", "RTSP://admin:****@192.0.2.1:554/live"),
+    ("http://admin:SECRET@192.0.2.1/video", "http://admin:****@192.0.2.1/video"),
     ("rtspsrc location=rtspt://admin:SEC@RET@192.0.2.1/live ! appsink name=appsink",
      "rtspsrc location=rtspt://admin:****@192.0.2.1/live ! appsink name=appsink"),
 
@@ -715,6 +742,8 @@ def testCustomPipelineVideoSetting(monkeypatch, caplog):
      'rtspsrc location=rtsp://192.0.2.1/live user-id=admin user-pw=**** ! appsink name=appsink'),
     ('rtspsrc user-pw = "SECRET WORD" location=rtsp://192.0.2.1/live ! appsink name=appsink',
      'rtspsrc user-pw = "****" location=rtsp://192.0.2.1/live ! appsink name=appsink'),
+    ("rtspsrc user-pw='SECRET WORD' location=rtsp://192.0.2.1/live ! appsink name=appsink",
+     "rtspsrc user-pw='****' location=rtsp://192.0.2.1/live ! appsink name=appsink"),
 
     # Nothing to hide: no password, an empty one and the default one
     ("rtsp://192.0.2.1:554/live", "rtsp://192.0.2.1:554/live"),

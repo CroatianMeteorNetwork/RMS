@@ -763,8 +763,9 @@ class BufferedCapture(Process):
 
         # If no match is found, return None or handle as appropriate
         else:
-            log.error("No RTSP URL found in the input string: {}".format(input_string))
-            raise ValueError("No RTSP URL found in the input string: {}".format(input_string))
+            message = "No RTSP URL found in the input string: {}".format(obfuscatePassword(str(input_string)))
+            log.error(message)
+            raise ValueError(message)
     
 
     def probeRtspService(self, max_attempts=720, probe_interval=10, timeout=1):
@@ -1379,7 +1380,14 @@ class BufferedCapture(Process):
 
                 # Parse and create the pipeline
                 self._bus_should_exit = False
-                self.pipeline = Gst.parse_launch(pipeline_str)
+
+                # A pipeline given by the user may be impossible to build (e.g. a missing plugin), and it is tried again
+                #   and again. With this flag GStreamer frees the part which was built after every attempt
+                if isCustomPipeline(self.config.deviceID):
+                    self.pipeline = Gst.parse_launch_full(pipeline_str, None, Gst.ParseFlags.FATAL_ERRORS)
+                else:
+                    self.pipeline = Gst.parse_launch(pipeline_str)
+
                 if not self.pipeline:
                     raise ValueError("Could not create pipeline")
                 
@@ -1670,6 +1678,10 @@ class BufferedCapture(Process):
                     #   frame in memory depends on it
                     video_format = getStructureValue(structure, 'format')
                     if isCustomPipeline(self.config.deviceID) and (video_format != self.config.gst_colorspace):
+
+                        # Release the frame, as the pipeline is started again and every attempt would keep one
+                        buffer.unmap(map_info)
+
                         raise ValueError("The pipeline gives {} frames, but gst_colorspace is {}. They have to be "
                                          "the same.".format(video_format, self.config.gst_colorspace))
 
@@ -2250,6 +2262,11 @@ class BufferedCapture(Process):
             if wait_for_reconnect:
 
                 print('Reconnecting...')
+
+                # A pipeline given by the user starts at once. Wait first, otherwise a camera which stops after a few
+                #   frames would be started many times per minute
+                if isCustomPipeline(self.config.deviceID):
+                    time.sleep(5)
 
                 while not self.exit.is_set() and not self.initVideoDevice():
 
