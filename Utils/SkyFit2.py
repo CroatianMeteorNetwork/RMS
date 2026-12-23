@@ -4553,13 +4553,22 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.sigUseFlatToggled.connect(self.toggleMaskFlatBackground)
         self.tab.mask.sigUnsavedChanged.connect(self.updateFileManagerButton)
         self.tab.mask.sigInvertMask.connect(self.invertMaskPolygons)
+        self.tab.mask.sigAutoMask.connect(self.autoMaskFromFlat)
         self.tab.mask.sigBrushModeToggled.connect(self.toggleMaskBrushMode)
         self.tab.mask.sigClearBrushStrokes.connect(self.clearBrushStrokes)
         self.tab.mask.sigBrushSizeChanged.connect(self.setBrushSize)
         self.tab.mask.sigUndoBrushStroke.connect(self.undoBrushStroke)
 
+        
         # Check for flat.bmp and setup mask tab
         self.checkAndSetupFlatForMask()
+
+        # ML Mask needs a TFLite runtime (RMS normally installs one): grey the button out, with a tooltip that says why
+        from RMS.Routines import AutoMask
+        if not AutoMask.tfliteInstalled():
+            self.tab.mask.auto_mask_button.setEnabled(False)
+            self.tab.mask.auto_mask_button.setToolTip("ML Mask needs a TensorFlow Lite runtime, which is not installed.\n"
+                "Run: pip install -r requirements.txt")
 
         # Handle tab changes (for restoring image when leaving mask tab)
         self.tab.sigTabChanged.connect(self.onTabChanged)
@@ -8870,6 +8879,50 @@ class PlateTool(QtWidgets.QMainWindow):
         self._updateMaskStatus()
 
     ###################################################################################################
+
+    def autoMaskFromFlat(self):
+        """ Make the mask from flat.bmp with the trained model and load it as the editable mask. """
+
+        from RMS.Routines import AutoMask
+
+        if self.flat_image_data is None:
+            QtWidgets.QMessageBox.information(self, "ML Mask", "No flat.bmp was found in the data folder.")
+            return
+
+        try:
+            # First use: the model is not on this computer yet, so ask before downloading it
+            if (AutoMask.modelPath() is None) and AutoMask.modelUrl():
+                answer = QtWidgets.QMessageBox.question(self, "ML Mask",
+                    "The ML Mask model (about {} MB) is not on this computer yet.\n\nDownload it once now from:\n{}\n\n"
+                    "It will be saved in:\n{}".format(AutoMask.MODEL_SIZE_MB, AutoMask.modelUrl(), AutoMask.MODEL_DIR))
+                if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return
+
+            # Show the waiting cursor while the model downloads (first use only) and runs
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+            QtWidgets.QApplication.processEvents()
+            try:
+                mask_img = AutoMask.predictMask(self.flat_image_data)
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+
+        except AutoMask.AutoMaskError as e:
+            QtWidgets.QMessageBox.warning(self, "ML Mask", str(e))
+            return
+
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "ML Mask", "The ML mask could not be made:\n{}".format(e))
+            return
+
+        # The image data is indexed as (x, y), the mask image as (y, x)
+        img_width, img_height = self.img.data.shape[:2]
+        if mask_img.shape[:2] != (img_height, img_width):
+            QtWidgets.QMessageBox.warning(self, "ML Mask", "The flat has a different size than the image.")
+            return
+
+        self.loadMaskImage(mask_img)
+        self.tab.mask.setUnsaved(True)
+        self._updateMaskStatus()
 
 
     def updatePicks(self):
