@@ -194,9 +194,10 @@ the motion of the best stack.
 - **Objects which move very little.** An object which stays on the same pixels for more than half a block is part
   of the median of the block (the background) and masked as a star. For these, the median of every block is compared
   with the medians of blocks a few blocks before and after it, shifted by the motion of the stars (e.g. the diurnal
-  motion of a fixed camera, measured by phase correlation of the medians): the stars cancel, and an object which moves
-  relative to them is found and linked from block to block. Its background is estimated again without it before it
-  is measured.
+  motion of a fixed camera): the stars cancel, and an object which moves relative to them is found and linked from
+  block to block. Its background is estimated again without it before it is measured. The motion of the stars is
+  measured by phase correlation of the medians, from which everything wider than a star is filtered out, so clouds
+  brighter than the stars (e.g. in the moonlight) don't take part.
 
 ### 5. Linking, merging and shadows
 
@@ -280,8 +281,11 @@ Very significant detections (above 200) are not tested: a very bright object is 
 concentrated as a point source. Their width shows what they are: Gaussians of 1 to 10 PSF sigmas are fitted to the
 frames stacked along the track, and the one which fits best gives the width of the light. Objects are at 1–1.5 (a few
 bright ones at up to 2), cloud structures at 2.3–10. A detection of at least `mf_max_width` (2.5) PSF sigmas is
-rejected, and one below 200 sigma already at 0.7 times that if such a wide structure moves with it. An object which is
-so bright that its charge can spill (above 100 times the noise in a frame) is not tested. 0 turns the test off.
+rejected, and one below 200 sigma already at 0.7 times that if such a wide structure moves with it. The width is also
+measured in 5 equal parts of the track, and a detection which is that wide in more than half of them is rejected too.
+The parts in which it is so bright that its charge can spill (above 100 times the noise in a frame) are not tested, so
+a bright object is kept, but a condensation trail is recognized even if the aircraft is in a few of the frames. 0
+turns the test off.
 
 **Linear structures.** A track along a thin line (a trail, or light left along the path of a bright source which
 crossed the field) is concentrated at the centre of the ring as a whole, as the line lights only a small part of it.

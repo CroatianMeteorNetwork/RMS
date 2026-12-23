@@ -1345,6 +1345,28 @@ def test_drifting_wisps_rejected(config, max_width, bright):
         assert any(30 < np.median(d[2][:, 1]) < 55 for d in detections)
 
 
+def test_wisp_crossed_by_a_bright_object_rejected(config):
+    """ A bright object which crosses a drifting wisp of a cloud in a few frames doesn't keep the wisp from being
+        recognized by the width of its light: the width is also measured in parts of the track, and only the part with
+        the bright object is left out. The bright object itself is detected.
+    """
+
+    # The object crosses the wisp in the middle of the input, and is much brighter than the limit at which charge
+    #   spills (which is on the sum over the aperture)
+    obj = linearObject(150.0, 4.0, 60.0, 0.5, 0.0, 170, 420)
+    wisp = (1.5, 2.8, 40.0, 15.0, 0.02, 0.18)
+    config.detection_border = config.mf_edge_margin = 3
+    det, detections = runDetector(_WispHandle([obj], [wisp], n_stars=6), config)
+
+    # Only the object is detected, nothing along the path of the wisp
+    assert len(detections) == 1
+    assert np.median(truthError(detections[0][2], obj)) < 0.5
+
+    # The wisp was a track, which was rejected as a wide one
+    wide = [s for s in det.significances if s[-2] > config.mf_max_width]
+    assert len(wide) > 0 and all(s[2] == 0 for s in wide)
+
+
 def test_extent_concentration_fast_streak():
     """ An object moving fast enough to be a long streak in every frame (up to 22 px/frame) lights the ring of the
         concentration along its motion: with the motion given, its streak is left out and it is a point source,
@@ -1796,6 +1818,56 @@ def test_drifting_faint_stars_make_no_tracks(config):
     # The motion of the stars is measured, and nothing is detected
     assert np.allclose(det.drift(), (0.008, 0.003), atol=0.001)
     assert len(detections) == 0
+
+
+@pytest.mark.parametrize('cloud_drift', [(0.0, 0.0), (-0.03, 0.02)])
+def test_star_drift_under_bright_clouds(config, cloud_drift):
+    """ The motion measured on the medians of the blocks is the one of the stars, also when the sky has clouds (e.g.
+        in the moonlight) which are much brighter than the stars, and stay in place or move in another way. """
+
+    # Five blocks of stars which drift, and of clouds (wide structures of all sizes) brighter than most stars
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1280), config)
+    det.block_starts = [0, 256, 512, 768, 1024]
+    det.block_ends = [256, 512, 768, 1024, 1280]
+    rng = np.random.default_rng(12)
+    stars, clouds = np.zeros((SIZE, SIZE), dtype=np.float32), np.zeros((SIZE, SIZE), dtype=np.float32)
+    for _ in range(40):
+        renderObject(stars, rng.uniform(5, SIZE - 5), rng.uniform(5, SIZE - 5), rng.uniform(1, 10)*NOISE)
+    for sigma, contrast in ((4, 3), (8, 20), (16, 80)):
+        structure = cv2.GaussianBlur(rng.normal(0, 1, (SIZE, SIZE)).astype(np.float32), (0, 0), sigma)
+        clouds += contrast*NOISE*structure/np.std(structure)
+
+    # The median of every block has them where they are at its middle
+    drift = (0.01, -0.004)
+    for k, (first, last) in enumerate(zip(det.block_starts, det.block_ends)):
+        mid = (first + last - 1)/2.0
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE)).astype(np.float32)
+        for layer, (vx, vy) in ((stars, drift), (clouds, cloud_drift)):
+            M = np.float32([[1, 0, vx*mid], [0, 1, vy*mid]])
+            img += cv2.warpAffine(layer, M, (SIZE, SIZE), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+        bg = mfd.BlockBackground(np.zeros_like(img), np.ones_like(img), 1)
+        bg.raw_median = img.astype(np.float32)
+        det.backgrounds[k] = bg
+
+    assert np.allclose(det.starDrift(), drift, rtol=0, atol=0.0006)
+
+
+@pytest.mark.parametrize('n_sources', [0, 4])
+def test_no_star_drift_without_stars(config, n_sources):
+    """ No motion is reported if there are no stars, or if the few sources in the medians of the blocks are not the
+        same ones: their best shift is a random one, much faster than the sky turns. """
+
+    det = MatchedFilterDetector(_SynthHandle([], total_frames=1024), config)
+    det.block_starts, det.block_ends = [0, 256, 512, 768], [256, 512, 768, 1024]
+    rng = np.random.default_rng(3)
+    for k in range(4):
+        img = SKY + rng.normal(0, 0.08*NOISE, (SIZE, SIZE))
+        for _ in range(n_sources):
+            renderObject(img, rng.uniform(5, SIZE - 5), rng.uniform(5, SIZE - 5), 5*NOISE)
+        det.backgrounds[k] = mfd.BlockBackground(np.zeros((SIZE, SIZE)), np.ones((SIZE, SIZE)), 1)
+        det.backgrounds[k].raw_median = img.astype(np.float32)
+
+    assert det.starDrift() == (0.0, 0.0)
 
 
 def test_star_drift_from_the_middles_of_the_blocks(config):
