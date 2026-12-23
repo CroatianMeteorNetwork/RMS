@@ -1007,7 +1007,7 @@ def _readForcedBinFluxData(dir_path, file_name):
 
 
 
-def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap_threshold=15, clearing_threshold=90):
+def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap_threshold=15, clearing_threshold=60):
     """ Calculate sets of time intervals using the detected to predicted star ratios.
 
     Arguments:
@@ -1018,7 +1018,8 @@ def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap
             can be because there are clouds in between. And to not risk this affecting flux values
             this is cut out.
         clearing_threshold: [float] Minimum time (in minutes) required for the ratio to be above the
-            threshold before it will be considered.
+            threshold before it will be considered. It's the same for all intervals of the night, also for
+            the last one, which is ended by dawn and not by clouds.
 
     Return:
         intervals: [list of tuple of datetime] Structured like [(start_datetime, end_datetime), ...]
@@ -1040,10 +1041,10 @@ def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap
         if start_interval is None and ratio >= ratio_threshold:
             start_interval = date
 
-        # Make an interval if FF has a >10 min gap (suggests clouds in between) or if the ratio is too low.
-        # However the interval must be at least an hour to be kept.
+        # Make an interval if there is a long gap between the FF files (suggests clouds in between) or if the
+        #   ratio is too low. However the interval must be longer than the clearing threshold to be kept.
         if (date - prev_date).total_seconds()/60 > time_gap_threshold or ratio < ratio_threshold:
-            if start_interval is not None and (prev_date - start_interval).total_seconds()/60 > 60:
+            if start_interval is not None and (prev_date - start_interval).total_seconds()/60 > clearing_threshold:
                 intervals.append((start_interval, prev_date))
 
             # If ratio is less than threshold, you want to discard so it shouldn't be the start of an interval

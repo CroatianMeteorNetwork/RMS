@@ -69,6 +69,22 @@ def test_cached_grid_same_as_fresh(tmp_path, monkeypatch):
     np.testing.assert_allclose(first, cached, rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("last, count", [(145, 2), (135, 1)])
+def test_clear_interval_duration(last, count):
+    """ The clear period which is ended by dawn needs the same duration as the one ended by clouds. """
+
+    # The first period lasts 70 min until a cloud, and the second one 65 or 55 min until the last image
+    start = datetime.datetime(2026, 7, 24, 7, 40)
+    ratios = {}
+    for minute in range(0, last + 1, 5):
+        time = start + datetime.timedelta(minutes=minute)
+        ratios["FF_XX0001_{:s}_000_0000000.fits".format(time.strftime("%Y%m%d_%H%M%S"))] = 0.1 if minute == 75 else 0.9
+
+    intervals = Flux.computeClearSkyTimeIntervals(ratios)
+    expected = [(0, 70), (80, 145)][:count]
+    assert intervals == [tuple(start + datetime.timedelta(minutes=m) for m in pair) for pair in expected]
+
+
 def test_last_atomic_bin_counts():
     """ A single bin meeting every threshold is a complete measurement. """
 
