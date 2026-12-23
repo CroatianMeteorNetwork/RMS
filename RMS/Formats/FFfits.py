@@ -65,6 +65,30 @@ def filenameToDatetimeStr(file_name, iso8601=False):
 
 
 
+def _readImage(hdulist, index):
+    """ Get a copy of one image of an open FF FITS file, which remains valid after the file is closed.
+
+    Arguments:
+        hdulist: [HDUList] The open file.
+        index: [int] Index of the image in the file.
+
+    Return:
+        [ndarray] The image. An IOError is raised if the file is damaged.
+    """
+
+    try:
+        return hdulist[index].data.copy()
+
+    # The functions which read the file handle these errors
+    except (IOError, TypeError, ValueError):
+        raise
+
+    # All other errors come from a damaged file: the image or a part of its header is missing, or it can't be
+    #   decompressed (this error is not derived from a standard one, and its name depends on the astropy version)
+    except Exception as e:
+        raise IOError("The image {:d} of the FF file can't be read: {:s} {}".format(index, type(e).__name__, e))
+
+
 def _readHDUs(ff, file_path, filename, memmap):
     """ Read the header and the images of a FF FITS file into the given FF structure.
 
@@ -100,10 +124,10 @@ def _readHDUs(ff, file_path, filename, memmap):
 
         # Read in the image data, copying it so it remains valid (and detached from the
         # memmap) after the file is closed
-        ff.maxpixel = hdulist[1].data.copy()
-        ff.maxframe = hdulist[2].data.copy()
-        ff.avepixel = hdulist[3].data.copy()
-        ff.stdpixel = hdulist[4].data.copy()
+        ff.maxpixel = _readImage(hdulist, 1)
+        ff.maxframe = _readImage(hdulist, 2)
+        ff.avepixel = _readImage(hdulist, 3)
+        ff.stdpixel = _readImage(hdulist, 4)
 
 
 

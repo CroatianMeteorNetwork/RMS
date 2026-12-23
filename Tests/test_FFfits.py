@@ -135,3 +135,43 @@ def testConvertBothWays(tmp_path):
 
     with pytest.raises(ValueError):
         convertDirectoryFits(plain, plain, compress=True)
+
+
+def testDamagedCompressedFileIsCorrupted(tmp_path):
+    """ A compressed file with a damaged block can't be decompressed. It is reported as a corrupted file (None), which
+        the programs skip, and does not stop them. """
+
+    ff = makeFF(np.uint8, 8)
+    ff.nrows, ff.ncols = 64, 64
+    rng = np.random.RandomState(1)
+    for name in ("maxpixel", "maxframe", "avepixel", "stdpixel"):
+        setattr(ff, name, rng.randint(0, 256, (64, 64)).astype(np.uint8))
+    FFfits.write(ff, str(tmp_path), FF_NAME, compress=True)
+
+    # Overwrite a part of the third image, behind the table with the positions of its rows
+    file_path = str(tmp_path/FF_NAME)
+    with fits.open(file_path) as hdulist:
+        start = hdulist.fileinfo(3)['datLoc'] + 64*8
+    with open(file_path, 'r+b') as f:
+        f.seek(start + 1000)
+        f.write(1000*b'\0')
+
+    assert FFfile.read(str(tmp_path), FF_NAME, verbose=False) is None
+
+    with pytest.raises(IOError):
+        FFfits.read(str(tmp_path), FF_NAME)
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def testFileWithMissingImageIsCorrupted(tmp_path, compress):
+    """ A file which was cut between two images is reported as a corrupted file (None). """
+
+    FFfits.write(makeFF(np.uint8, 8), str(tmp_path), FF_NAME, compress=compress)
+
+    file_path = str(tmp_path/FF_NAME)
+    with fits.open(file_path) as hdulist:
+        end = hdulist.fileinfo(4)['hdrLoc']
+    with open(file_path, 'r+b') as f:
+        f.truncate(end)
+
+    assert FFfile.read(str(tmp_path), FF_NAME, verbose=False) is None
