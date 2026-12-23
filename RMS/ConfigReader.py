@@ -494,6 +494,10 @@ class Config:
         self.event_monitor_keep_days = 0
 
 
+        ##### Compression
+
+        # Lossless compression of the images in the FF files (fits format only)
+        self.hdu_compress = False
 
 
         ##### Weave compilation arguments
@@ -1566,7 +1570,12 @@ def parseBuildArgs(config, parser):
 
 def parseCompression(config, parser):
     section = "Compression"
-    pass
+    if not parser.has_section(section):
+        return
+
+    # Lossless compression of the images in the FF files
+    if parser.has_option(section, "hdu_compress"):
+        config.hdu_compress = parser.getboolean(section, "hdu_compress")
 
 
 
