@@ -21,6 +21,11 @@ import numpy as np
 import pytest
 
 import RMS.ConfigReader as cr
+
+# The fit imports this module when it is needed. The first import sets the level of the log, so it is done here and not
+#   during the test which checks that the fit keeps the level
+import RMS.Astrometry.AutoCalibration as ac
+
 from RMS.Astrometry import JointDistortionFit
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP, xyToRaDecPP
 from RMS.Astrometry.AutoPlatepar import loadCatalogStars
@@ -1068,8 +1073,6 @@ def test_held_out_baseline_of_the_starting_distortion(nights):
 def test_quality_control_selects_clear_chunks_with_the_mask(nights, fit_held_chunks, monkeypatch):
     """ The judgement of the quality control selects the clear held-out chunks with the mask of the camera. """
 
-    import RMS.Astrometry.AutoCalibration as ac
-
     config, truth, start, dirs, pointings = nights
     fitted, report = fit_held_chunks
 
@@ -1087,8 +1090,6 @@ def test_quality_control_judges_only_the_astrometry(nights, fit_held_chunks, mon
     """ The judgement of the quality control is of the astrometry only: the fit keeps the photometry of its
         start, so held-out chunks on which the photometry fails (e.g. haze) don't fail a fit whose astrometry
         is good. """
-
-    import RMS.Astrometry.AutoCalibration as ac
 
     config, truth, start, dirs, pointings = nights
     fitted, report = fit_held_chunks
