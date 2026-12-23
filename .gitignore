@@ -121,7 +121,3 @@ Catalogs/GMN_StarCatalog_LM12.0.bin
 # Agents
 .agents/
 skills-lock.json
-
-# ML Mask model: downloaded on first use, not stored in git (see Guides/AutoMask.md)
-share/automask/*.tflite
-share/automask/*.part

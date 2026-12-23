@@ -684,6 +684,7 @@ from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo, timesToFrames, written
 from RMS.Formats import StarCatalog
 from RMS.Pickling import loadPickle, savePickle
 from RMS.Math import angularSeparation, angularSeparationDeg, RMSD, vectNorm
+from RMS.MLFilter import TFLITE_AVAILABLE
 from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
@@ -697,7 +698,7 @@ from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySky
     snrTotal, magnitudeError, snrMagnitudeError, footprintSkyNoise, ffFootprintSkyNoise, \
     regionBackgroundSNR, robustStd, FLUX_FLOOR_FF, FLUX_FLOOR_FRAME
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
-from RMS.Routines import RollingShutterCorrection
+from RMS.Routines import AutoMask, RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
 from Utils.KalmanFilter import KalmanFilter
 
@@ -4559,16 +4560,13 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.sigBrushSizeChanged.connect(self.setBrushSize)
         self.tab.mask.sigUndoBrushStroke.connect(self.undoBrushStroke)
 
-        
         # Check for flat.bmp and setup mask tab
         self.checkAndSetupFlatForMask()
 
-        # ML Mask needs a TFLite runtime (RMS normally installs one): grey the button out, with a tooltip that says why
-        from RMS.Routines import AutoMask
-        if not AutoMask.tfliteInstalled():
+        # The ML mask can't be made without the TFLite runtime, which is not available on all systems
+        if not TFLITE_AVAILABLE:
             self.tab.mask.auto_mask_button.setEnabled(False)
-            self.tab.mask.auto_mask_button.setToolTip("ML Mask needs a TensorFlow Lite runtime, which is not installed.\n"
-                "Run: pip install -r requirements.txt")
+            self.tab.mask.auto_mask_button.setToolTip("Not available, as no TensorFlow Lite runtime is installed")
 
         # Handle tab changes (for restoring image when leaving mask tab)
         self.tab.sigTabChanged.connect(self.onTabChanged)
@@ -8881,49 +8879,35 @@ class PlateTool(QtWidgets.QMainWindow):
     ###################################################################################################
 
     def autoMaskFromFlat(self):
-        """ Make the mask from flat.bmp with the trained model and load it as the editable mask. """
-
-        from RMS.Routines import AutoMask
+        """ Make a draft of the mask from flat.bmp with a trained network, and load it as the edited mask. """
 
         if self.flat_image_data is None:
-            QtWidgets.QMessageBox.information(self, "ML Mask", "No flat.bmp was found in the data folder.")
+            qmessagebox(title="ML Mask", message="There is no flat.bmp in the data folder.", message_type="info")
             return
 
+        # The draft replaces the current mask and this can't be undone, so ask before any changes are lost
+        if self.tab.mask.unsaved:
+            reply = QtWidgets.QMessageBox.question(self, "ML Mask",
+                "The changes of the current mask are not saved and will be lost.\nReplace it with the ML mask?")
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+
+        # Keep the current mask if the network can't be used, e.g. if the installed TFLite runtime is too old for it
         try:
-            # First use: the model is not on this computer yet, so ask before downloading it
-            if (AutoMask.modelPath() is None) and AutoMask.modelUrl():
-                answer = QtWidgets.QMessageBox.question(self, "ML Mask",
-                    "The ML Mask model (about {} MB) is not on this computer yet.\n\nDownload it once now from:\n{}\n\n"
-                    "It will be saved in:\n{}".format(AutoMask.MODEL_SIZE_MB, AutoMask.modelUrl(), AutoMask.MODEL_DIR))
-                if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-                    return
-
-            # Show the waiting cursor while the model downloads (first use only) and runs
-            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-            QtWidgets.QApplication.processEvents()
-            try:
-                mask_img = AutoMask.predictMask(self.flat_image_data)
-            finally:
-                QtWidgets.QApplication.restoreOverrideCursor()
-
-        except AutoMask.AutoMaskError as e:
-            QtWidgets.QMessageBox.warning(self, "ML Mask", str(e))
-            return
-
+            mask_img = AutoMask.predictMask(self.flat_image_data)
         except Exception as e:
-            QtWidgets.QMessageBox.warning(self, "ML Mask", "The ML mask could not be made:\n{}".format(e))
+            qmessagebox(title="ML Mask", message="The ML mask could not be made:\n{}".format(e))
             return
 
-        # The image data is indexed as (x, y), the mask image as (y, x)
-        img_width, img_height = self.img.data.shape[:2]
-        if mask_img.shape[:2] != (img_height, img_width):
-            QtWidgets.QMessageBox.warning(self, "ML Mask", "The flat has a different size than the image.")
-            return
-
+        # Load the draft. It exists only in the editor until the user saves it
         self.loadMaskImage(mask_img)
         self.tab.mask.setUnsaved(True)
         self._updateMaskStatus()
 
+        # Hide the catalog stars behind the new mask
+        self.updateStars(only_update_catalog=True)
+
+    ###################################################################################################
 
     def updatePicks(self):
         """ Draw pick markers for manualreduction """

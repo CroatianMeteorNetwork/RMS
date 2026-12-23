@@ -4101,7 +4101,8 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         layout.addWidget(self.invert_button)
 
         self.auto_mask_button = QtWidgets.QPushButton('ML Mask')
-        self.auto_mask_button.setToolTip('Make the mask from flat.bmp with the trained model (replaces the current mask)')
+        self.auto_mask_button.setToolTip('Make a draft of the mask from flat.bmp, to be checked and corrected.\n'
+            'It replaces the current mask.')
         self.auto_mask_button.clicked.connect(self.sigAutoMask.emit)
         layout.addWidget(self.auto_mask_button)
 
