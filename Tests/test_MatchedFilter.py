@@ -2303,6 +2303,43 @@ def test_spilled_charge_flagged_and_counted(config):
     assert np.all(detections[0][2][:, 6] == 0)
 
 
+@pytest.mark.parametrize('spill', [0.0, 1.0])
+def test_wings_of_a_sharp_psf_are_not_spilled_charge(spill):
+    """ The aperture of a sharp PSF is smaller than 2 px, and a part of the light of a bright object is in the wings
+        around it, which are not spilled charge. Charge spilled along the row and the column is still found.
+    """
+
+    # A PSF with a core of 0.6 px and wings: 72% of its light is within the aperture, and 89% within 3 px
+    size, n, flux, radius = 64, 20, 60000.0, 1.8
+    xs, ys = 30 + 0.1*np.arange(n), np.full(n, 32.3)
+    yy, xx = np.mgrid[0:size, 0:size]
+    frames = np.zeros((n, size, size))
+    for i in range(n):
+        r2 = (xx - xs[i])**2 + (yy - ys[i])**2
+        for sigma, part in ((0.6, 0.55), (1.8, 0.45)):
+            frames[i] += part*flux*np.exp(-0.5*r2/sigma**2)/(2*np.pi*sigma**2)
+
+        # The spilled charge is spread over 4 - 10 px on both sides along the row and the column (28 pixels)
+        xi, yi = int(round(xs[i])), int(round(ys[i]))
+        for d in list(range(-10, -3)) + list(range(4, 11)):
+            frames[i, yi, xi + d] += spill*flux/28
+            frames[i, yi + d, xi] += spill*flux/28
+
+    # The frames are in units of the noise
+    noise = np.full((size, size), NOISE, dtype=np.float32)
+    sums, n_sat, eff_radius = mfd.framePhotometry((frames/NOISE).astype(np.float32), np.zeros(frames.shape, np.uint8),
+        np.arange(n), noise, xs, ys, 0.1, 0.0, radius, return_radius=True)
+
+    # Without spilled charge the intensity is the light within the normal aperture. With it, the frames are flagged
+    #   and the light beyond 3 px is added (the spilled charge, and the 11% of the light of the object there)
+    if spill > 0:
+        assert np.all(n_sat >= 1) and np.all(eff_radius == mfd.SPILL_RADIUS)
+        assert np.allclose(sums, (0.72 + 0.11 + spill)*flux, rtol=0.05)
+    else:
+        assert np.all(n_sat == 0) and np.all(eff_radius == radius)
+        assert np.allclose(sums, 0.72*flux, rtol=0.05)
+
+
 def test_intensities_on_the_scale_of_the_stars(config):
     """ The intensities are scaled to the intensities of the stars of the calibration: here the stars are
         listed 10% brighter than their flux, so the intensity of the object is 10% above its flux.

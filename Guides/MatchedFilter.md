@@ -322,8 +322,8 @@ background-subtracted pixels within 3 PSF sigmas of the segment the object moved
   intensities on the scale of the photometric calibration (the factor is in the done file).
 - **Saturation.** Saturated pixels are left out of the position fits and counted. A very bright object spills its
   charge along its row and column before its pixels saturate: where the sum within 12 px is more than 1.3 times the
-  normal sum (for sums above 100 times their noise), the wider sum is the intensity and the frame counts as
-  saturated.
+  sum within 3 px (for sums above 100 times their noise), the light between 3 and 12 px is added to the intensity and
+  the frame counts as saturated.
 
 
 ## Clear sky
@@ -341,6 +341,8 @@ missing (see Clouded regions).
 - The stars of every chunk of 128 frames (the star extraction of the normal processing) are matched to the star
   catalog. The platepar is fitted once per input, on the chunk with the most stars (or the next two, if the fit
   fails), and the catalog is projected into every chunk at its time.
+- The camera can move a little within a file, e.g. in the wind: if more stars match with it, the catalog is shifted
+  by the median offset of the stars of the chunk from the catalog stars within 3 px.
 - A star is matched if exactly one catalog star is within 1 px (and no other within 3 px: blends have wrong
   intensities), and if it has no saturated pixels. Its *residual* is its instrumental magnitude minus the catalog
   magnitude, corrected for the vignetting and the extinction.

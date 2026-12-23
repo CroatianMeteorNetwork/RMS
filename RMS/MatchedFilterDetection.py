@@ -127,9 +127,13 @@ FAINT_END_MAX_SNR = 5.0
 
 # Very bright objects spill their charge along their row and column before the pixels reach the saturation
 #   level: in a frame where the sum within SPILL_RADIUS (px) of the object is more than SPILL_RATIO times the sum
-#   within the normal aperture, the measurement counts as saturated and the wider sum is its intensity. Only
-#   checked when the normal sum is above SPILL_MIN_SNR times its noise
+#   within SPILL_CORE_RADIUS (or the normal aperture, if it is larger), the measurement counts as saturated and the
+#   light beyond that radius is added to its intensity. Only checked when the normal sum is above SPILL_MIN_SNR times
+#   its noise. The sums are not compared with a smaller aperture, as the wings of a sharp PSF reach beyond it: all the
+#   light of a star is up to 1.35 times the light within 1.8 px, but 1.07-1.13 times the light within 3 px. For an
+#   object with spilled charge it is 1.4-6 times the light within 3 px
 SPILL_RADIUS = 12.0
+SPILL_CORE_RADIUS = 3.0
 SPILL_RATIO = 1.3
 SPILL_MIN_SNR = 100.0
 
@@ -4411,7 +4415,7 @@ def framePhotometry(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius,
     """ Photometry of a moving object in a few frames: the sum within radius of the segment it moved along in
         every frame, and its saturated pixels. A very bright object spills its charge along its row and column
         before its pixels saturate: in a frame where the sum within SPILL_RADIUS is more than SPILL_RATIO times
-        the normal sum, the wider sum is the intensity and the frame counts as saturated.
+        the sum within SPILL_CORE_RADIUS, the light between them is added and the frame counts as saturated.
 
     Arguments:
         frames: [ndarray] Normalized frames (n, height, width), e.g. a block.
@@ -4446,8 +4450,15 @@ def framePhotometry(frames, saturated, frame_idx, noise, xs, ys, vx, vy, radius,
     #   noise to faint ones)
     if (len(sums) > 0) and (np.max(sums) > SPILL_MIN_SNR*core_noise):
         wide, wide_sat = streakAperture(frames, saturated, frame_idx, noise, xs, ys, vx, vy, SPILL_RADIUS)
-        spill = (sums > SPILL_MIN_SNR*core_noise) & (wide > SPILL_RATIO*sums)
-        sums = np.where(spill, wide, sums)
+
+        # The light of the object itself, with the wings of the PSF which are beyond a small aperture
+        core = sums
+        if radius < SPILL_CORE_RADIUS:
+            core, _ = streakAperture(frames, saturated, frame_idx, noise, xs, ys, vx, vy, SPILL_CORE_RADIUS)
+
+        # The spilled charge is added to the normal sum, so the intensity stays on the scale of the normal aperture
+        spill = (sums > SPILL_MIN_SNR*core_noise) & (wide > SPILL_RATIO*core)
+        sums = np.where(spill, sums + wide - core, sums)
         n_sat = np.where(spill, np.maximum(wide_sat, 1), n_sat)
         eff_radius = np.where(spill, float(SPILL_RADIUS), eff_radius)
 

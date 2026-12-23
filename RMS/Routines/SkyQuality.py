@@ -76,6 +76,12 @@ MIN_SEEN_FRACTION = 0.5
 #   matched stars)
 MIN_RELIABLE = 100
 
+# The pointing of a camera can change a little within an input, e.g. in the wind (by up to 1.5 px in 30 s for a camera
+#   with pixels of 1 arcmin). The shift of the stars of a chunk is measured on the stars within this many match radii
+#   of a single catalog star, if there are at least MIN_SHIFT_STARS of them
+MAX_SHIFT = 3
+MIN_SHIFT_STARS = 5
+
 
 
 def minStarObs(n_chunks):
@@ -612,8 +618,9 @@ class SkyQualityMap(object):
         """ Match the stars of every chunk to the catalog and compute their photometric residuals.
 
         The platepar is recalibrated once, on the chunk with the most stars, and the catalog is projected into
-        every chunk at its time. A star is matched if its nearest catalog star is within match_radius and there is
-        no other catalog star within 3 match radii (blended stars have wrong intensities).
+        every chunk at its time, and shifted to the stars of the chunk if the camera moved (see pointingShift). A
+        star is matched if its nearest catalog star is within match_radius and there is no other catalog star within
+        3 match radii (blended stars have wrong intensities).
 
         Arguments:
             star_list: [list] Stars of the chunks, sorted by time.
@@ -652,8 +659,8 @@ class SkyQualityMap(object):
                 raise CalibrationError('the star catalog could not be loaded')
             catalog = catalog[0]
 
-            # Recalibrate the platepar on the chunk with the most stars (or the next ones, if it fails). The
-            #   pointing of a fixed camera doesn't change within a file, so this one fit is used for all chunks
+            # Recalibrate the platepar on the chunk with the most stars (or the next ones, if it fails). This one
+            #   fit is used for all chunks, as the pointing of a fixed camera only changes a little within a file
             calstars = {entry[0]: entry[1] for entry in star_list}
             # The chunk times of the recalibration are computed with the frame rate of the config, which is set
             #   to the one of the input
@@ -693,6 +700,10 @@ class SkyQualityMap(object):
             # The catalog at the time of the chunk (the middle of it)
             jd = datetime2JD(filenameToDatetime(ff_name)) + self.chunk_frames/(2*self.fps)/86400.0
             cat_x, cat_y = raDecToXYPP(catalog[:, 0], catalog[:, 1], jd, pp)
+
+            # Move the catalog stars to the stars of the chunk, if the camera has moved
+            shift_x, shift_y = self.pointingShift(stars, cat_x, cat_y)
+            cat_x, cat_y = cat_x + shift_x, cat_y + shift_y
 
             # The catalog stars in the image (away from the edge, where the star extraction doesn't look), and
             #   whether they are seen
@@ -734,6 +745,38 @@ class SkyQualityMap(object):
                 self.calibration['platepar'] = pp
 
         return matched
+
+
+    def pointingShift(self, stars, cat_x, cat_y):
+        """ The shift of the stars of a chunk from the projected catalog stars: the median offset of the stars from the
+            catalog stars near them. Without it, a camera which moved by more than the match radius would have no
+            matched stars, and the whole image would be clouded.
+
+        Arguments:
+            stars: [ndarray] Stars of the chunk, columns (y, x, ...).
+            cat_x, cat_y: [ndarray] Projected positions of the catalog stars (px).
+
+        Return:
+            (dx, dy): [tuple of floats] The shift (px), zero if there are too few stars, or if no more stars match
+                with it.
+        """
+
+        # The offsets of the stars which have exactly one catalog star around them
+        xy, cat_xy = stars[:, [1, 0]], np.c_[cat_x, cat_y]
+        tree = cKDTree(cat_xy)
+        dist, idx = tree.query(xy, k=2)
+        ok = (dist[:, 0] <= MAX_SHIFT*self.match_radius) & (dist[:, 1] > MAX_SHIFT*self.match_radius)
+        if ok.sum() < MIN_SHIFT_STARS:
+            return 0.0, 0.0
+        shift = np.median(xy[ok] - cat_xy[idx[ok, 0]], axis=0)
+
+        # The median offset of false stars (e.g. pieces of clouds) is random, so the shift has to match more stars
+        n_before = np.sum(dist[:, 0] <= self.match_radius)
+        n_after = np.sum(tree.query(xy - shift)[0] <= self.match_radius)
+        if n_after <= n_before:
+            return 0.0, 0.0
+
+        return float(shift[0]), float(shift[1])
 
 
     def computeClear(self):
