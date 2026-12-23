@@ -10,10 +10,11 @@ neural network which was trained on the flats of GMN cameras and is included in 
 
 1. Open the folder of a **clear night** in SkyFit2. It has to contain `flat.bmp`, which RMS makes at the end of the
    night.
-2. Open the *Mask* tab and click **ML Mask**. After a few seconds the draft is shown on the flat. It replaces the current
-   mask in the editor, and SkyFit2 asks first if that has changes which are not saved.
+2. Open the *Mask* tab and click **ML Mask**. After a few seconds the draft is shown on the flat. It replaces the
+   current mask in the editor, and SkyFit2 asks first if that has changes which are not saved.
 3. **Check the draft and correct it** with the polygons and the brush.
-4. Click *Save* and copy the mask to the directory with the config file of the station.
+4. Click *Save Mask* and copy the file to the directory with the config file of the station. A saved SkyFit2 state does
+   not keep a mask which was not saved.
 
 This is needed once, and again when the camera was moved or the trees have grown.
 
@@ -30,4 +31,4 @@ This is needed once, and again when the camera was moved or the trees have grown
   meteor filter. The button is disabled if no runtime is installed.
 - The code is in `RMS/Routines/AutoMask.py`. A pixel is masked if the network gives it a probability of at least 10% of
   being an object.
-- The training code, the data and the measured accuracy are in https://github.com/aman-cs-dev/gmn-sky-mask.
+- The training code and the measured accuracy are in https://github.com/aman-cs-dev/gmn-sky-mask.
