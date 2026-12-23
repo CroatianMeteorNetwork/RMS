@@ -64,11 +64,13 @@ import RMS.ConfigReader as cr
 import json
 
 from RMS.Formats.CALSTARS import readCALSTARS
-from RMS.Astrometry.Conversions import datetime2JD, geo2Cartesian, altAz2RADec, vectNorm, raDec2Vector, raDec2AltAz
+from RMS.Astrometry.Conversions import datetime2JD, geo2Cartesian, altAz2RADec, vectNorm, raDec2Vector, \
+    trueRaDec2ApparentAltAz
 from RMS.Astrometry.Conversions import latLonAlt2ECEF, AER2LatLonAlt, AEH2Range, ECEF2AltAz, ecef2LatLonAlt, jd2Date
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
 from RMS.Math import angularSeparationVect, angularSeparationDeg
+from RMS.DeleteOldObservations import EVENT_ARCHIVE_DIR, availableSpace, nextNightSpaceNeeded
 from RMS.Formats.FFfile import convertFRNameToFF
 from RMS.Formats.Platepar import Platepar
 from RMS.UploadManager import uploadSFTP
@@ -1066,6 +1068,34 @@ class EventContainer(object):
         start_pt, end_pt = np.array([x1, y1, z1]), np.array([x2, y2, z2])
         end_start_az, end_start_el = ECEF2AltAz(end_pt, start_pt)
         return revAz(end_start_az), end_start_el
+
+def keepEventArchive(archive_path, syscon):
+    """ Move the archive of an uploaded event into the directory of the kept event archives, from which the clean-up
+        of the old data deletes it later. It is not kept if the disk space could be needed for the next night. A
+        failure is only logged, the event is uploaded already.
+
+    Arguments:
+        archive_path: [str] Path of the uploaded archive.
+        syscon: [Config] Configuration of the station.
+    """
+
+    try:
+        # The clean-up only runs before a night starts, so the space of a whole night (12 h) has to stay free
+        if availableSpace(syscon.data_dir) <= nextNightSpaceNeeded(syscon, 12*3600):
+            log.warning("The event archive {:s} is not kept, the disk space could be needed for the next night".format(
+                os.path.basename(archive_path)))
+            return
+
+        # Both directories are in the data directory, so the archive is only renamed and takes no more space
+        keep_dir = os.path.join(syscon.data_dir, EVENT_ARCHIVE_DIR)
+        mkdirP(keep_dir)
+        kept_path = os.path.join(keep_dir, os.path.basename(archive_path))
+        os.replace(archive_path, kept_path)
+        log.info("The event archive is kept for {:d} days: {:s}".format(syscon.event_monitor_keep_days, kept_path))
+
+    except Exception:
+        log.warning("The event archive {:s} could not be kept".format(archive_path), exc_info=True)
+
 
 class EventMonitor(multiprocessing.Process):
 
@@ -2437,6 +2467,11 @@ class EventMonitor(multiprocessing.Process):
         else:
             upload_status = False
 
+        # Keep a copy of the uploaded archive on the station if the config asks for it
+        if upload_status and (not keep_files) and (getattr(self.syscon, 'event_monitor_keep_days', 0) > 0):
+            keepEventArchive(os.path.join(event_monitor_directory, "{}.tar.bz2".format(upload_filename)),
+                self.syscon)
+
         # Remove the directory - even if the upload was not successful
         if not keep_files:
             shutil.rmtree(event_monitor_directory)
@@ -3324,7 +3359,15 @@ class SupervisedEventMonitor(object):
         alive = monitor.is_alive()
         heartbeat_age = self.heartbeatAge()
         if alive and (heartbeat_age < self.stale_after):
-            self._descendants = descendantProcesses(monitor.pid)
+            descendants = descendantProcesses(monitor.pid)
+
+            # A monitor which died while its processes were read no longer has them as children, so some or all of
+            #   them can be missing. Those noted at the last check are kept, so they are ended at the next one
+            if not monitor.is_alive():
+                self._descendants.update(descendants)
+                return
+
+            self._descendants = descendants
             return
 
         if alive:
@@ -4239,7 +4282,7 @@ def calstarRaDecToDict(data_dir_path, config, pp, pp_recal_json, r_target, d_tar
                                                                 intens_sum_list, ra, dec, bg_lvl_list,
                                                                  amp_list, FWHM_list, mag_arr, x_list,
                                                                  y_list, snr_list, NSatPx_list):
-            az, el = raDec2AltAz(r, d, j, pp.lat, pp.lon)
+            az, el = trueRaDec2ApparentAltAz(r, d, j, pp.lat, pp.lon, refraction=False)
             radius = np.hypot(y - pp.Y_res/2, x - pp.X_res/2)
             actual_deviation_degrees = angularSeparationDeg(r_target, d_target, r, d)
             vignetting, offset = pp.vignetting_coeff, pp.mag_lev

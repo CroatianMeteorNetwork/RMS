@@ -20,6 +20,7 @@ from paramiko.sftp import CMD_EXTENDED, CMD_STATUS
 from RMS.Logger import LoggingManager, getLogger, getLoggingQueue, initChildProcess
 from RMS.Misc import mkdirP, UTCFromTimestamp, runWithTimeout, AtomicFlag, BoundedLock, \
     setParentDeathSignal, exitIfParentGone, startParentWatch
+from RMS.UploadWindow import UploadWindow
 
 # Suppress Paramiko internal errors before they appear in logs
 getLogger("paramiko.transport").setLevel(logging.CRITICAL)
@@ -1051,6 +1052,23 @@ class UploadManager(multiprocessing.Process):
         self.urgent_backoff_s = multiprocessing.Value('d', 0.0, lock=False)
         self.urgent_cooldown_lock = BoundedLock('upload urgent_cooldown')
 
+        # Time window of the regular uploads. Without the regular uploads there are only urgent files, which do not
+        #   wait for it
+        if getattr(self.config, 'upload_enabled', True):
+            self.upload_window = UploadWindow(getattr(self.config, 'upload_window', ''),
+                getattr(self.config, 'upload_window_timezone', 'local'))
+        else:
+            self.upload_window = UploadWindow()
+
+        # Urgent files which failed to upload and are now in the regular queue, they still do not wait for the window.
+        #   Used only in the upload process, and kept in a file so that they are known after a restart too
+        self.urgent_fallback_files = set()
+        self.no_window_file_path = base_queue_path + '.no_window'
+
+        # State of the window at the last check (None before the first one), and the files left when it closed last
+        self.window_was_open = None
+        self.files_left_at_close = set()
+
         # Grab the logging queue on the parent side so the child can re-attach logging
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
@@ -1178,6 +1196,63 @@ class UploadManager(multiprocessing.Process):
                     self.last_runtime.value = 0.0
 
 
+    def _enqueueUrgentFallback(self, file_list):
+        """ Move urgent files which could not be uploaded to the regular queue, without an immediate retry. They do not
+            wait for the upload window there.
+
+        Arguments:
+            file_list: [list] Paths of the files.
+        """
+
+        # Saved before the files are in the regular queue, so they are never there without their urgent status
+        self.urgent_fallback_files.update(file_list)
+        self._saveUrgentFallbackFiles()
+
+        self._enqueueNormal(file_list, wake=False)
+
+
+    def _saveUrgentFallbackFiles(self):
+        """ Save the names of the urgent files in the regular queue to disk. The file is removed if there are none, and it
+            is not written if the uploads have no time window, as it is not needed then.
+        """
+
+        try:
+            if self.urgent_fallback_files and self.upload_window.isSet():
+
+                mkdirP(self.config.data_dir)
+
+                # Replace the file in one step, so it is complete also if the power is lost
+                tmp_path = '{:s}.{:d}.tmp'.format(self.no_window_file_path, os.getpid())
+                with open(tmp_path, 'w') as f:
+                    for file_name in sorted(self.urgent_fallback_files):
+                        f.write(file_name + '\n')
+                os.replace(tmp_path, self.no_window_file_path)
+
+            elif os.path.exists(self.no_window_file_path):
+                os.remove(self.no_window_file_path)
+
+        # Without the file they only wait for the window after a restart
+        except OSError as e:
+            log.warning("Could not save the list of the urgent files in the upload queue: {}".format(e))
+
+
+    def _loadUrgentFallbackFiles(self):
+        """ Load the names of the urgent files in the regular queue, saved before a restart. """
+
+        if not os.path.exists(self.no_window_file_path):
+            return
+
+        try:
+            with open(self.no_window_file_path) as f:
+                saved_files = set(line.rstrip('\r\n') for line in f)
+        except OSError as e:
+            log.warning("Could not read the list of the urgent files in the upload queue: {}".format(e))
+            return
+
+        # Files which were uploaded in the meantime are left out
+        self.urgent_fallback_files.update(saved_files & set(self.getFileList()))
+
+
     def addFiles(self, file_list):
         """ Adds a list of files to be uploaded to the queue. """
 
@@ -1267,7 +1342,7 @@ class UploadManager(multiprocessing.Process):
             return
 
         if filenames:
-            self._enqueueNormal(filenames, wake=False)
+            self._enqueueUrgentFallback(filenames)
 
         try:
             os.remove(fallback_path)
@@ -1451,7 +1526,7 @@ class UploadManager(multiprocessing.Process):
             if remaining > 0:
                 log.info("Urgent uploads cooling off ({:.1f} min left); moving {:d} file(s) to normal queue".format(
                     remaining/60.0, len(existing_files)))
-                self._enqueueNormal(existing_files, wake=False)
+                self._enqueueUrgentFallback(existing_files)
                 with self.urgent_queue_lock:
                     self.urgent_in_flight[:] = []
                     self._writeUrgentQueueFileLocked()
@@ -1465,7 +1540,7 @@ class UploadManager(multiprocessing.Process):
                     time.sleep(min(0.5, max(0.0, end_wait - time.time())))
 
                 if self.exit.is_set():
-                    self._enqueueNormal(existing_files, wake=False)
+                    self._enqueueUrgentFallback(existing_files)
                     with self.urgent_queue_lock:
                         self.urgent_in_flight[:] = []
                         self._writeUrgentQueueFileLocked()
@@ -1511,7 +1586,7 @@ class UploadManager(multiprocessing.Process):
                     # Move this failed batch and any remaining batches to the normal queue (no second connect)
                     failed_files = [fn for dp in batch_order[idx:] for fn, _ in batches[dp]]
                     log.warning("Urgent upload failed; moving {:d} file(s) to normal queue".format(len(failed_files)))
-                    self._enqueueNormal(failed_files, wake=False)
+                    self._enqueueUrgentFallback(failed_files)
                     with self.urgent_queue_lock:
                         self.urgent_in_flight[:] = []
                         self._writeUrgentQueueFileLocked()
@@ -1597,6 +1672,9 @@ class UploadManager(multiprocessing.Process):
                 for fn in to_enqueue:
                     self.file_queue.put(fn)
 
+        # The urgent files among them do not wait for the upload window
+        self._loadUrgentFallbackFiles()
+
         # Recover any pending frame-request fallback files if upload_enabled was turned back on
         self._migrateUrgentFallbackQueue()
 
@@ -1656,6 +1734,88 @@ class UploadManager(multiprocessing.Process):
 
 
 
+    def _checkWindow(self):
+        """ Check if the upload window is open, and log when this changes. When it closes, the files which are left are
+            counted, to warn if the window is too short.
+
+        Return:
+            [bool] True if the regular files can be uploaded now.
+        """
+
+        is_open = self.upload_window.isOpen()
+        if (is_open == self.window_was_open) or (not self.upload_window.isSet()):
+            return is_open
+
+        # The window at the start, or its change
+        if self.window_was_open is None:
+            log.info(self.upload_window.describe())
+        else:
+            log.info("The upload window is {:s} now".format("open" if is_open else "closed"))
+        closed_now = (self.window_was_open is True) and (not is_open)
+        self.window_was_open = is_open
+
+        if not is_open:
+
+            files_left = set(self.getFileList())
+            if files_left:
+                log.info("{:d} files wait for the upload window".format(len(files_left)))
+
+            # Files which were left at the last closing too had a whole window
+            if closed_now:
+                n_stuck = len(files_left & self.files_left_at_close)
+                if n_stuck:
+                    log.warning("{:d} files were not uploaded during a whole upload window. If the uploads do not "
+                        "fail, the window is too short, please make it longer!".format(n_stuck))
+                self.files_left_at_close = files_left
+
+        return is_open
+
+
+    def _takeNextFile(self):
+        """ Take the next file which can be uploaded now from the queue. Outside of the upload window these are only the
+            urgent files, the others stay in the queue.
+
+        Return:
+            [str] Path of the file, None if there is none.
+        """
+
+        if self.upload_window.isOpen():
+            with self.file_queue_lock:
+                try:
+                    return self.file_queue.get(timeout=1)
+                except QueueEmpty:
+                    return None
+
+        if not self.urgent_fallback_files:
+            return None
+
+        # Take the first urgent file out, and put the others back in the same order
+        next_file = None
+        with self.file_queue_lock:
+
+            waiting = []
+            while True:
+                try:
+                    file_name = self.file_queue.get_nowait()
+                except QueueEmpty:
+                    break
+
+                if (next_file is None) and (file_name in self.urgent_fallback_files):
+                    next_file = file_name
+                else:
+                    waiting.append(file_name)
+
+            for file_name in waiting:
+                self.file_queue.put(file_name)
+
+        # Forget the urgent files which are not in the queue any more
+        if next_file is None:
+            self.urgent_fallback_files.clear()
+            self._saveUrgentFallbackFiles()
+
+        return next_file
+
+
     def uploadData(self, retries=5):
         """ Pulls the upload list from a file, tries to upload the file, and if it fails it saves the list of 
             failed files to disk. 
@@ -1686,12 +1846,11 @@ class UploadManager(multiprocessing.Process):
             # Go through every file and upload it to server
             while True:
 
-                # Get a file from the queue
-                with self.file_queue_lock:
-                    try:
-                        file_name = self.file_queue.get(timeout=1)
-                    except QueueEmpty:
-                        break  # nothing left to do
+                # Get a file from the queue. A file which is being uploaded when the upload window closes is finished,
+                #   but no other one is started
+                file_name = self._takeNextFile()
+                if file_name is None:
+                    break  # nothing left to do
 
                 if not os.path.isfile(file_name):
                     log.warning("Local file not found: {:s}".format(file_name))
@@ -1770,6 +1929,15 @@ class UploadManager(multiprocessing.Process):
     def delayNextUpload(self, delay=0):
         """ Delay the upload by the given number of seconds from now. Zero by default. """
 
+        # A delay which ends after the upload window would move the files to the next one, where the delay set after
+        #   the next night could do the same, so they would never be uploaded
+        if delay > 0:
+            closing = self.upload_window.nextClosing()
+            if (closing is not None) and (time.time() + delay >= closing):
+                log.warning("The upload delay of {:.1f} min is ignored, it is longer than the rest of the upload "
+                    "window".format(delay/60))
+                delay = 0
+
         # Set the next run time using a delay
         with self.next_runtime_lock:
             self.next_runtime.value = time.time() + delay
@@ -1831,6 +1999,12 @@ class UploadManager(multiprocessing.Process):
                 wait = (self.next_runtime.value > 0) and (time.time() < self.next_runtime.value)
 
             if wait:
+                time.sleep(1)
+                continue
+
+            # Outside of the upload window the files stay in the queue, except the urgent ones. The upload does not
+            #   count as in progress meanwhile, so a reboot after the processing does not wait for the window
+            if (not self._checkWindow()) and (not self.urgent_fallback_files):
                 time.sleep(1)
                 continue
 

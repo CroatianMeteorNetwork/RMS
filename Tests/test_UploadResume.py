@@ -605,6 +605,7 @@ def runUploadData(tmp_path, monkeypatch, attempts, retries):
         saveQueue=lambda overwrite=False: None,
         file_queue=file_queue,
         file_queue_lock=threading.Lock(),
+        _takeNextFile=lambda: None if file_queue.empty() else file_queue.get(),
         config=SimpleNamespace(hostname="localhost", stationID="XX0001", remote_dir=DIR_REMOTE,
                                rsa_private_key=None, host_port=22),
     )

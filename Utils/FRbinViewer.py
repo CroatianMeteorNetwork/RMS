@@ -739,7 +739,7 @@ if __name__ == "__main__":
     
 
     # Get the list of FR bin files (fireball detections) in the given directory
-    fr_list = [fr for fr in os.listdir(dir_path) if fr[0:2]=="FR" and fr.endswith('bin')]
+    fr_list = [fr for fr in os.listdir(dir_path) if FRbin.validFRName(fr)]
     fr_list = sorted(fr_list)
 
     if not fr_list:
@@ -772,17 +772,16 @@ if __name__ == "__main__":
 
         ff_match = None
 
-        # Strip extensions
-        fr_name = ".".join(fr.split('.')[:-1]).replace('FR', '').strip("_")
+        # Strip the extension and the FR prefix. Only the prefix, as the station code may also contain FR
+        fr_name = os.path.splitext(fr)[0][2:].strip("_")
 
         # Find the matching FF bin to the given FR bin
         for ff in ff_list:
 
-            # Strip extensions
-            ff_name = ".".join(ff.split('.')[:-1]).replace('FF', "").strip("_")
+            # Strip the extension and the FF prefix
+            ff_name = os.path.splitext(ff)[0][2:].strip("_")
 
-
-            if ff_name[2:] == fr_name[2:]:
+            if ff_name == fr_name:
                 ff_match = ff
                 break
         

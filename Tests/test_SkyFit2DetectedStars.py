@@ -28,12 +28,20 @@ OVERRIDE_STARS = [[101.0, 201.0, 5100.0, 310.0, 2.6, 39.0, 26.0, 0.0]]
 def makePlateTool(name, override_enabled, override_data, calstars):
     """ A stand-in with only the attributes which getDetectedStars reads. """
 
-    return SimpleNamespace(
+    skyfit2 = pytest.importorskip("Utils.SkyFit2")
+    pt = SimpleNamespace(
         img_handle=SimpleNamespace(name=lambda: name),
         star_detection_override_enabled=override_enabled,
         star_detection_override_data=override_data,
-        calstars=calstars
+        calstars=calstars,
+        star_detection_marked={},
+        star_detection_removed={},
+        star_detection_marked_data={}
     )
+    pt.markedStars = lambda *args: skyfit2.PlateTool.markedStars(pt, *args)
+    pt.correctDetectedStars = lambda *args: skyfit2.PlateTool.correctDetectedStars(pt, *args)
+
+    return pt
 
 
 @pytest.fixture(scope="module")
@@ -103,6 +111,7 @@ def _settingsTool(override_enabled, override_data):
     pt.override_gamma = 0.8
     pt.getDetectedStars = lambda: skyfit2.PlateTool.getDetectedStars(pt)
     pt.activeStarFitSettings = lambda: skyfit2.PlateTool.activeStarFitSettings(pt)
+    pt.redetectedStarFitSettings = lambda ff_name: skyfit2.PlateTool.redetectedStarFitSettings(pt, ff_name)
     pt.calstarsStarFitSettings = lambda: skyfit2.PlateTool.calstarsStarFitSettings(pt)
     pt.limitingMagnitudeRawImage = lambda img: (None, None, None)
     pt.limitingMagnitudeMaskKey = lambda img: skyfit2.PlateTool.limitingMagnitudeMaskKey(pt, img)

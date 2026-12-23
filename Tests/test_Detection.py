@@ -17,6 +17,7 @@ import RMS.Detection as Detection
 from RMS.Formats import FFfile
 from RMS.Formats.FFStruct import FFStruct
 from RMS.Formats.FrameInterface import detectInputType
+from RMS.Routines.Image import FlatStruct
 
 
 # Size of the synthetic FF files
@@ -24,7 +25,7 @@ FF_HEIGHT = 240
 FF_WIDTH = 320
 
 
-def writeMeteorFF(dir_path, seed=1):
+def writeMeteorFF(dir_path, seed=1, peak=150.0):
     """ Write an 8-bit FF file with one meteor moving across the image between frames 100 and 140.
 
     Arguments:
@@ -32,6 +33,9 @@ def writeMeteorFF(dir_path, seed=1):
 
     Keyword arguments:
         seed: [int] Seed of the random numbers. 1 by default.
+        peak: [float] Brightness of the meteor above the background at its head, in ADU. 150.0 by
+            default, which keeps the meteor below the saturation level of an 8-bit FF file; a larger
+            value saturates the pixels the meteor passes over.
 
     Return:
         [str] Name of the FF file.
@@ -53,7 +57,7 @@ def writeMeteorFF(dir_path, seed=1):
         t = (frame - frame_beg)/(frame_end - frame_beg)
         x_cent = x_beg + t*(x_end - x_beg)
         y_cent = y_beg + t*(y_end - y_beg)
-        level = avepixel + 150.0*np.exp(-((xx - x_cent)**2 + (yy - y_cent)**2)/(2*1.2**2))
+        level = avepixel + peak*np.exp(-((xx - x_cent)**2 + (yy - y_cent)**2)/(2*1.2**2))
 
         brighter = level > maxpixel
         maxpixel[brighter] = level[brighter]
@@ -133,3 +137,63 @@ def test_detected_meteor_does_not_depend_on_config_bit_depth(tmp_path):
     assert len(centroids_8) > 20
     assert centroids_12.shape == centroids_8.shape
     assert np.allclose(centroids_12, centroids_8)
+
+
+def test_saturated_count_uses_maxpixel_as_recorded(tmp_path):
+    """ The saturated pixel count of a centroid is taken from the maxpixel of the FF file as recorded,
+        before the dark and the flat are applied to it, and not from the thresholded image which only
+        holds 0 and 1. A meteor that saturates pixels is reported with a count above 0 and one that does
+        not with 0, and a dark that brings the recorded maximum below the saturation level does not
+        zero the count of the meteor that did saturate. """
+
+    def saturatedCounts(name, peak, dark=None, flat_struct=None):
+        """ Detect a meteor in a synthetic FF file and return the saturated pixel counts of its
+            centroids.
+
+        Arguments:
+            name: [str] Name of the subdirectory of tmp_path to write the FF file into.
+            peak: [float] Brightness of the meteor above the background, passed to writeMeteorFF.
+
+        Keyword arguments:
+            dark: [ndarray] Dark frame given to the detection. None by default.
+            flat_struct: [FlatStruct] Flat field given to the detection. None by default.
+
+        Return:
+            [ndarray] The saturated pixel count of every centroid of the detected meteor.
+        """
+
+        # Write the FF file into its own directory
+        dir_path = str(tmp_path / name)
+        os.makedirs(dir_path)
+        ff_name = writeMeteorFF(dir_path, peak=peak)
+
+        # The default config for the size of the FF file
+        config = cr.Config()
+        config.width, config.height = FF_WIDTH, FF_HEIGHT
+
+        # Load the FF file, detect the meteor and take the saturated pixel column (the last one) of the
+        #   centroids
+        img_handle = detectInputType(os.path.join(dir_path, ff_name), config, skip_ff_dir=True,
+                                     detection=True)
+        detections = Detection.detectMeteors(img_handle, config, flat_struct=flat_struct, dark=dark)
+
+        assert len(detections) == 1
+        counts = np.array(detections[0][2])[:, 6]
+        assert len(counts) > 0
+
+        return counts
+
+    # A meteor that saturates pixels of the 8-bit FF file is reported with a saturated count above 0
+    assert np.all(saturatedCounts('saturating', 230.0) > 0)
+
+    # A meteor that does not saturate is reported with a saturated count of 0
+    assert np.all(saturatedCounts('not_saturating', 150.0) == 0)
+
+    # A dark that subtracts 10 ADU from every pixel brings the recorded maximum of 255 to 245, below
+    #   the saturation level of 250, but the count of the saturating meteor stays above 0
+    dark = np.full((FF_HEIGHT, FF_WIDTH), 10, np.uint8)
+    assert np.all(saturatedCounts('dark', 230.0, dark=dark) > 0)
+
+    # A flat field does not change the count of the saturating meteor
+    flat_struct = FlatStruct(np.full((FF_HEIGHT, FF_WIDTH), 200.0))
+    assert np.all(saturatedCounts('flat', 230.0, flat_struct=flat_struct) > 0)

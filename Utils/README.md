@@ -34,6 +34,7 @@ Tools for sky fitting, making flat fields, calibrating night data, and astrometr
 
 Utilities for transforming data formats (like `.bin` files and FF files) into readable textures, CSVs, or formats used by other software.
 
+- **`ConvertCompressedFits.py`**: Converts the FF files of a folder between the normal and the compressed FITS format (see `hdu_compress` in the config file).
 - **`FFtoFrames.py`**: Converts FF (Fits-like Format) files into individual reconstructed video frames (PNG).
 - **`BatchFFtoImage.py`**: Batch converts FF files to standard image files (e.g., JPG, PNG).
 - **`FieldSumToTxt.py`**: Converts FS (Field Sum) binary files into CSV files.

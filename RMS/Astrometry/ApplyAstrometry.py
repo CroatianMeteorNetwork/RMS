@@ -1394,7 +1394,7 @@ def applyPlateparToRaDecCentroids(ff_name, fps, meteor_meas, platepar, add_calst
 
 
 def xyHt2Geo(platepar, x, y, h):
-    """ Given pixel coordinates on the image and a height of the target above sea level,
+    """ Given pixel coordinates on the image and a height of the target above the WGS84 ellipsoid,
         compute geo coordinates of the point. The assumption is that the target is close enough for the
         refraction not to be needed to be applied: the point is placed along the arrival direction of the
         light at the pixel.
@@ -1464,14 +1464,14 @@ def xyHt2Geo(platepar, x, y, h):
 
     # Project every line of sight onto the given height, solved on the WGS84 ellipsoid
     lat_arr, lon_arr = AEGeoidH2LatLonAlt(np.degrees(azim_arr), np.degrees(elev_arr), h, \
-        platepar.lat, platepar.lon, platepar.elev)
+        platepar.lat, platepar.lon, platepar.height_wgs84)
 
     return lat_arr, lon_arr
 
 
 
 def geoHt2RaDec(platepar, jd, lat, lon, h):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute equatorial coordinates of the target.
 
         The direction is built in Earth-fixed geometry rotated by the apparent sidereal time, which is the
@@ -1490,9 +1490,10 @@ def geoHt2RaDec(platepar, jd, lat, lon, h):
 
     """
 
-    # Compute the ECI coordinates of the target and the station
+    # Compute the ECI coordinates of the target and the station, both with heights above the ellipsoid (the
+    #   elevation in the platepar is above sea level)
     vector_target = np.array(geo2Cartesian(lat, lon, h, jd))
-    vector_station = np.array(geo2Cartesian(platepar.lat, platepar.lon, platepar.elev, jd))
+    vector_station = np.array(geo2Cartesian(platepar.lat, platepar.lon, platepar.height_wgs84, jd))
 
     # Compute the pointing vector from the station to the target
     pointing_vector = vector_target - vector_station
@@ -1608,7 +1609,7 @@ def targetRaDecToPlateRaDec(ra_data, dec_data, jd, platepar, refraction_fraction
 
 
 def geoHt2XY(platepar, lat, lon, h):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute pixel coordinates on the image.
 
     Arguments:
@@ -1715,7 +1716,7 @@ def fovEdgePolygon(platepar, jd, side_sample=10, trim_px=2, aberration=None):
 
 
 def geoHt2XYInsideFOV(platepar, lat_arr, lon_arr, h_att, side_sample=10):
-    """ Given geo coordinates of the target and a height of the target above sea level,
+    """ Given geo coordinates of the target and a height of the target above the WGS84 ellipsoid,
         compute pixel coordinates on the image. The function will return the pixel coordinates only if
         the coordinates are inside the camera field of view.
 
@@ -1846,6 +1847,48 @@ def plateRefractionScale(platepar):
 
     # Any other plate maps the arrival direction
     return 0.0
+
+
+def refractionMeta(platepar, measurement_platepar=None):
+    """ ECSV header entries saying how the calibration refracted the stars and which refraction was taken out of
+        the measured directions (xyToRaDecPP with measurement=True). Nothing else in the file says it, and RMS
+        has changed it (#991): the two are the same model only if the platepar was fitted with the astrometric
+        model of the code which converts the measurements.
+        - calib_refraction: whether the stars were refracted in the fit of the platepar (Platepar.refraction).
+        - calib_astrometry_model: the astrometric model its distortion was fitted with (Platepar.astrometryModel,
+            see ASTROMETRY_MODEL: 1 refracts without a scale for the station height, 2 with it).
+        - astrometry_model: the astrometric model of the code which converts the measurements (ASTROMETRY_MODEL).
+        - refraction_corrected: whether the refraction was taken out of the measurements, by the plate fitted
+            with refraction or by the correction of the measurements (measurement_apparent_to_true_refraction).
+            If not, the directions are those the plate maps to: a plate fitted to the stars without refraction
+            has absorbed theirs.
+        - refraction_target: whose refraction, 'star': that of an infinitely distant source. A meteor is bent
+            only by the air below it, by refractionTargetFraction() of that.
+        - refraction_model: the formula, 'bennett' (see bennettRefraction).
+        - refraction_scale: its scale for the station height (refractionScale), relative to sea level.
+
+    Arguments:
+        platepar: [Platepar structure] The platepar as fitted.
+
+    Keyword arguments:
+        measurement_platepar: [Platepar structure] The platepar the measurements are converted with, if it is
+            not the same (e.g. switched to ground picks). None by default.
+
+    Return:
+        [dict] The header entries, the last three only if the refraction was taken out of the measurements.
+    """
+
+    meas = platepar if (measurement_platepar is None) else measurement_platepar
+    meta = {'calib_refraction': bool(platepar.refraction), 'calib_astrometry_model': platepar.astrometryModel(), \
+        'astrometry_model': RMS.Formats.Platepar.ASTROMETRY_MODEL, \
+        'refraction_corrected': bool(meas.refraction \
+            or getattr(meas, 'measurement_apparent_to_true_refraction', False))}
+
+    if meta['refraction_corrected']:
+        meta.update(refraction_target='star', refraction_model='bennett', \
+            refraction_scale=float(refractionScale(meas.elev)))
+
+    return meta
 
 
 def xyToPlateAltAz(X_data, Y_data, platepar):

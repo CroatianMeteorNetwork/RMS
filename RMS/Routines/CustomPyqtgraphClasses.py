@@ -13,6 +13,7 @@ except ImportError:
     
 from RMS.Astrometry.Conversions import AER2LatLonAlt
 from RMS.Formats.FFfile import reconstructFrame as reconstructFrameFF
+from RMS.Formats.FRbin import validFRName
 from RMS.Routines import Image
 from RMS.Routines.DebruijnSequence import findAllInDeBruijnSequence, generateDeBruijnSequence
 from RMS.Routines.SkyFitHelp import HELP_STYLE, buildHelpHome, buildHelpTopic, shortcutsTopicId
@@ -609,7 +610,7 @@ class ImageItem(pg.ImageItem):
         maxpixel = self.img_handle.loadChunk().maxpixel
 
         # adding background to FR files
-        if self.img_handle.name()[:2] == 'FR':
+        if validFRName(self.img_handle.name()):
             original_index = self.img_handle.current_ff_index
             original_time = self.img_handle.currentTime()
             for index in range(len(self.img_handle.ff_list)):
@@ -637,7 +638,7 @@ class ImageItem(pg.ImageItem):
         avepixel = self.img_handle.loadChunk().avepixel
 
         # adding background to FR files
-        if self.img_handle.name()[:2] == 'FR':
+        if validFRName(self.img_handle.name()):
             original_index = self.img_handle.current_ff_index
             original_time = self.img_handle.currentTime()
             for index in range(len(self.img_handle.ff_list)):
@@ -720,7 +721,13 @@ class ImageItem(pg.ImageItem):
         self.img_handle = img_handle
         self.reloadImage()
 
-    def loadFrame(self):
+    def frameImage(self):
+        """ The current frame as it is shown: on the background of the FF file for an FR file, with the dark and
+            the flat applied. The image which is shown does not change.
+
+        Return:
+            [ndarray] The frame (first index is x), or None if the input has no frames (DFN images).
+        """
 
         # Load the frame
         frame = self.img_handle.loadFrame(avepixel=True)
@@ -728,7 +735,7 @@ class ImageItem(pg.ImageItem):
         if frame is not None:
 
             # Adding background to FR files
-            if self.img_handle.name()[:2] == 'FR':
+            if validFRName(self.img_handle.name()):
 
                 # Save the original frame number
                 current_frame = self.img_handle.current_frame
@@ -769,6 +776,14 @@ class ImageItem(pg.ImageItem):
             if self.flat_struct is not None:
                 frame = Image.applyFlat(frame, self.flat_struct)
 
+        return frame
+
+    def loadFrame(self):
+        """ Show the current frame. The shown image stays if the input has no frames (DFN images). """
+
+        frame = self.frameImage()
+
+        if frame is not None:
             self.setImage(frame)
             self.img_showing = 'frame'
 
@@ -3628,6 +3643,8 @@ class StarDetectionWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigSaveToConfig = QtCore.pyqtSignal()
     sigCatalogLMChanged = QtCore.pyqtSignal(float)
     sigUseOverrideToggled = QtCore.pyqtSignal()
+    sigMarkStarsToggled = QtCore.pyqtSignal(bool)
+    sigClearMarks = QtCore.pyqtSignal()
     sigIntensityThresholdChanged = QtCore.pyqtSignal(int)
     sigNeighborhoodSizeChanged = QtCore.pyqtSignal(int)
     sigMaxStarsChanged = QtCore.pyqtSignal(int)
@@ -3781,6 +3798,20 @@ class StarDetectionWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.use_override_checkbox = QtWidgets.QCheckBox('Use Override Detections')
         self.use_override_checkbox.released.connect(self.sigUseOverrideToggled.emit)
         layout.addWidget(self.use_override_checkbox)
+
+        # Mark the stars missed by the detection and remove false detections by hand
+        mark_layout = QtWidgets.QHBoxLayout()
+        self.mark_stars_checkbox = QtWidgets.QCheckBox('Mark Stars')
+        self.mark_stars_checkbox.setToolTip('Left click a star the detection missed to add it, right click a '
+            'detection to remove it. Used by the fit and Auto Fit, with or without the override.')
+        self.mark_stars_checkbox.toggled.connect(self.sigMarkStarsToggled.emit)
+        mark_layout.addWidget(self.mark_stars_checkbox)
+        self.clear_marks_button = QtWidgets.QPushButton('Clear Marks')
+        self.clear_marks_button.setToolTip('Undo the stars marked and the detections removed on the current '
+            'image')
+        self.clear_marks_button.clicked.connect(self.sigClearMarks.emit)
+        mark_layout.addWidget(self.clear_marks_button)
+        layout.addLayout(mark_layout)
 
         layout.addSpacing(self.scaledSpacing(0.3))
 
@@ -4313,6 +4344,11 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigLoadTLEPressed = QtCore.pyqtSignal()
     sigClearTLEPressed = QtCore.pyqtSignal()
     sigRedrawSatTracksPressed = QtCore.pyqtSignal()
+    sigWMPLSolutionsToggled = QtCore.pyqtSignal()
+    sigWMPLLegendToggled = QtCore.pyqtSignal()
+    sigWMPLSolutionToggled = QtCore.pyqtSignal(int)  # Emits the index of the solution
+    sigLoadWMPLPressed = QtCore.pyqtSignal()
+    sigRemoveWMPLPressed = QtCore.pyqtSignal(int)  # Emits the index of the selected solution
     sigCatalogChanged = QtCore.pyqtSignal(str)  # Emits the selected catalog filename
 
     def __init__(self, gui):
@@ -4482,6 +4518,33 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         vbox.addWidget(QHSeparationLine())
 
+        self.wmpl_solutions_chk = QtWidgets.QCheckBox('Show WMPL Solutions')
+        self.wmpl_solutions_chk.released.connect(self.sigWMPLSolutionsToggled.emit)
+        vbox.addWidget(self.wmpl_solutions_chk)
+
+        self.wmpl_legend_chk = QtWidgets.QCheckBox('Show Legend')
+        self.wmpl_legend_chk.released.connect(self.sigWMPLLegendToggled.emit)
+        self.updateShowWMPLSolutions()  # Initialize after both checkboxes are created
+        vbox.addWidget(self.wmpl_legend_chk)
+
+        # Loaded solutions, the checked ones are shown
+        self.wmpl_list = QtWidgets.QListWidget()
+        self.wmpl_list.itemChanged.connect(
+            lambda item: self.sigWMPLSolutionToggled.emit(self.wmpl_list.row(item)))
+        vbox.addWidget(self.wmpl_list)
+        self.updateWMPLSolutionList()  # Sync only after the list is in the layout, as it sets its visibility
+
+        self.load_wmpl_btn = QtWidgets.QPushButton("Load WMPL Report")
+        self.load_wmpl_btn.released.connect(self.sigLoadWMPLPressed.emit)
+        vbox.addWidget(self.load_wmpl_btn)
+
+        self.remove_wmpl_btn = QtWidgets.QPushButton("Remove Selected Solution")
+        self.remove_wmpl_btn.released.connect(
+            lambda: self.sigRemoveWMPLPressed.emit(self.wmpl_list.currentRow()))
+        vbox.addWidget(self.remove_wmpl_btn)
+
+        vbox.addWidget(QHSeparationLine())
+
 
         vbox.addWidget(QtWidgets.QLabel('Grid:'))
         hbox = QtWidgets.QHBoxLayout()
@@ -4619,6 +4682,32 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
     def updateTLELabel(self, text):
         self.tle_label.setText("TLE: " + text)
+
+    def updateShowWMPLSolutions(self):
+        self.wmpl_solutions_chk.setChecked(self.gui.show_wmpl_solutions)
+        self.wmpl_legend_chk.setChecked(self.gui.show_wmpl_legend)
+        # The legend can only be shown together with the solutions
+        self.wmpl_legend_chk.setEnabled(self.gui.show_wmpl_solutions)
+
+    def updateWMPLSolutionList(self):
+        # Rebuild the list without emitting the signals of the checkboxes
+        self.wmpl_list.blockSignals(True)
+        self.wmpl_list.clear()
+
+        for solution in self.gui.wmpl_solutions:
+            item = QtWidgets.QListWidgetItem(solution['symbol'][1] + ' ' + solution['name'])
+            item.setToolTip(solution['path'])
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.CheckState.Checked if solution['visible'] \
+                else QtCore.Qt.CheckState.Unchecked)
+            self.wmpl_list.addItem(item)
+
+        self.wmpl_list.blockSignals(False)
+
+        # The list is only as tall as its items, so it takes no space when no solutions are loaded
+        self.wmpl_list.setFixedHeight(self.wmpl_list.sizeHintForRow(0)*self.wmpl_list.count() \
+            + 2*self.wmpl_list.frameWidth())
+        self.wmpl_list.setVisible(self.wmpl_list.count() > 0)
 
     def updateImageGamma(self):
         self.img_gamma.setValue(self.gui.img.gamma)

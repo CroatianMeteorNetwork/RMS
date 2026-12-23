@@ -22,6 +22,7 @@ from RMS.ConfigReader import loadConfigFromDirectory
 from RMS.FrameRequests import keepFramesFrom
 from RMS.Logger import LoggingManager, getLogger
 from RMS.Misc import FRAME_DIR_FORMAT, RmsDateTime, UTCFromTimestamp
+from RMS.UploadManager import queuedFiles
 from Utils.GenerateTimelapse import IMAGE_PATTERN
 
 # Get the logger from the main module
@@ -31,6 +32,13 @@ log = getLogger("rmslogger")
 # The raw frames of the last RAW_FRAME_DAYS_MIN days are never deleted by their age, whatever frame_days_to_keep is,
 #   as the frames of the last night may still wait for the timelapse
 RAW_FRAME_DAYS_MIN = 2
+
+# Directory in the data directory with the uploaded event archives which are kept (see event_monitor_keep_days)
+EVENT_ARCHIVE_DIR = "EventMonitorArchive"
+
+# An archive which waits for the upload window is not deleted by the number of files to keep or the quotas during
+#   this many days. After that the window is too short, and the archives must not pile up without a limit
+UPLOAD_WAIT_DAYS = 7
 
 
 # Python 2 doesn't have the timestamp function, so make one
@@ -492,6 +500,89 @@ def isKept(path, keep):
     """
 
     return bool(keep) and (os.path.realpath(path) in keep)
+
+
+def filesWaitingForWindow(config):
+    """ Find the files which wait for the upload window and must not be deleted meanwhile.
+
+    Arguments:
+        config: [Config] Station configuration.
+
+    Return:
+        [list] Paths of the files in the upload queue which are not older than UPLOAD_WAIT_DAYS. Empty without an
+            upload window.
+    """
+
+    if not (config.upload_enabled and config.upload_window):
+        return []
+
+    try:
+        oldest_time = time.time() - 86400*UPLOAD_WAIT_DAYS
+        return [path for path in queuedFiles(config)
+            if os.path.isfile(path) and (os.path.getmtime(path) >= oldest_time)]
+
+    except (OSError, ValueError) as e:
+        log.warning("The files waiting for the upload could not be read: {}".format(e))
+        return []
+
+
+def getEventArchives(data_dir, station_id):
+    """ Find the uploaded event archives which were kept on the station (see event_monitor_keep_days).
+
+    Arguments:
+        data_dir: [str] Path to the RMS data directory.
+        station_id: [str] Station code, only the archives of this station are returned.
+
+    Return:
+        [list] Pairs (modification time, path) of the archives, sorted from the oldest to the newest.
+    """
+
+    archives = []
+    pattern = os.path.join(glob.escape(data_dir), EVENT_ARCHIVE_DIR, "{:s}_*.tar.bz2".format(station_id))
+    for path in glob.glob(pattern):
+
+        # Skip an archive which was deleted meanwhile
+        try:
+            archives.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+
+    return sorted(archives)
+
+
+def deleteEventArchives(data_dir, config, space_needed=None):
+    """ Delete the kept event archives which are too old, or the oldest ones until there is enough free space.
+
+    Arguments:
+        data_dir: [str] Path to the RMS data directory.
+        config: [Config] Station configuration.
+
+    Keyword arguments:
+        space_needed: [float] Free space needed (bytes): the oldest archives are deleted until it is free. None
+            by default, the archives older than event_monitor_keep_days are deleted. When this option is 0, the
+            archives kept before it was changed stay until the space is needed.
+    """
+
+    oldest_time = time.time() - 86400*config.event_monitor_keep_days
+
+    n_deleted = 0
+    for modified, path in getEventArchives(data_dir, config.stationID):
+
+        # Stop at the first archive which can stay, the rest is newer
+        if space_needed is not None:
+            if availableSpace(data_dir) > space_needed:
+                break
+        elif (config.event_monitor_keep_days <= 0) or (modified >= oldest_time):
+            break
+
+        try:
+            os.remove(path)
+            n_deleted += 1
+        except OSError as e:
+            log.warning("The event archive {:s} could not be deleted: {}".format(path, e))
+
+    if n_deleted:
+        log.info("Deleted {:d} kept event archives".format(n_deleted))
 
 
 def getNightDirs(dir_path, stationID):
@@ -1104,7 +1195,10 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
 
     # next purge out any old ArchivedFiles folders, compressed files, and video clips
     log.info('clearing down old data')
-    deleteOldDirs(data_dir, config, keep=keep)
+    # The files waiting for the upload window are kept here and by the quotas, but not when the space for the next
+    #   night has to be freed below
+    keep_waiting = keep | keptPathSet(filesWaitingForWindow(config))
+    deleteOldDirs(data_dir, config, keep=keep_waiting)
 
 
     if config.quota_management_enabled:
@@ -1126,7 +1220,7 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
                 log.warning("No quota allocation remains for captured directories, please increase rms_data_quota")
                 capt_dir_quota = 0
 
-            deleteByQuota(archived_dir, capt_dir_quota, captured_dir, config, keep=keep)
+            deleteByQuota(archived_dir, capt_dir_quota, captured_dir, config, keep=keep_waiting)
 
     # Calculate the approximate needed disk space for the next night
 
@@ -1171,6 +1265,10 @@ def deleteOldObservations(data_dir, captured_dir, archived_dir, config, duration
 
     log.info("Need {:.2f} GB for next night".format(next_night_bytes/1024/1024/1024))
 
+
+    # The kept event archives are copies of uploaded files, so they go before any other data
+    if availableSpace(data_dir) <= next_night_bytes:
+        deleteEventArchives(data_dir, config, space_needed=next_night_bytes)
 
     # If there's enough free space, don't do anything
     if availableSpace(data_dir) > next_night_bytes:
@@ -1400,6 +1498,10 @@ def deleteOldDirs(data_dir, config, keep=None):
                 break
         final_count = len(captdir_list)
     log.info('Purged {} older folders from CapturedFiles'.format(orig_count - final_count))
+
+
+    # Deleting old kept event archives
+    deleteEventArchives(data_dir, config)
 
 
     # Deleting old frame dir files
