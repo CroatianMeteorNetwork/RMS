@@ -1367,6 +1367,48 @@ def test_wisp_crossed_by_a_bright_object_rejected(config):
     assert len(wide) > 0 and all(s[2] == 0 for s in wide)
 
 
+def test_very_bright_object_with_spilled_charge_kept(config):
+    """ The spilled charge of a very bright object makes its light wide, but it is not rejected by its width: whether
+        its charge can spill is decided against the noise of the normal aperture, also in the frames in which the
+        spilled charge is measured in a wider and several times noisier one.
+    """
+
+    # Most of the light of the object is in a halo of 3 PSF sigmas. The sum within the normal aperture (3 PSF sigmas) is
+    #   about 1.5 times SPILL_MIN_SNR times its noise, the one within SPILL_RADIUS 0.9 times
+    x0, y0, vx, vy = 20.0, 30.0, 0.35, 0.1
+    halo = (32.0, 3.0, x0, y0, vx, vy)
+    obj = linearObject(14.5, x0, y0, vx, vy, 0, 512)
+    total = 2*np.pi*(14.5*PSF_SIGMA**2 + 32.0*3.0**2)
+    assert total < mfd.SPILL_MIN_SNR*math.sqrt(math.pi*mfd.SPILL_RADIUS**2)
+    config.mf_smooth_frames = 0
+    config.mf_saturation_level = 10**6
+    _, detections = runDetector(_WispHandle([obj], [halo], n_stars=4), config)
+
+    # The object is detected, with its frames marked as saturated
+    assert len(detections) == 1
+    cent = detections[0][2]
+    assert np.median(truthError(cent, obj)) < 0.5
+    assert len(cent) > 200
+    assert np.median(cent[:, 6]) >= 1
+
+
+def test_width_not_tested_without_a_measured_psf(config):
+    """ Without stars the PSF sigma is not known (1 px is used), so an object is not rejected for being wider than it,
+        e.g. of a camera which is out of focus.
+    """
+
+    config.mf_psf_sigma = 0
+    det, detections = runDetector(_WispHandle([], [(3.0, 2.8, 40.0, 15.0, 0.02, 0.18)], n_stars=0), config)
+    assert not det.psf_measured
+    assert len(detections) == 1
+
+    # The same with a known PSF
+    config.mf_psf_sigma = PSF_SIGMA
+    det, detections = runDetector(_WispHandle([], [(3.0, 2.8, 40.0, 15.0, 0.02, 0.18)], n_stars=0), config)
+    assert det.psf_measured
+    assert len(detections) == 0
+
+
 def test_extent_concentration_fast_streak():
     """ An object moving fast enough to be a long streak in every frame (up to 22 px/frame) lights the ring of the
         concentration along its motion: with the motion given, its streak is left out and it is a point source,
@@ -2484,6 +2526,26 @@ def test_intensities_on_the_scale_of_the_stars(config):
     assert detector.summary()['aperture_correction'] == detector.aperture_correction
 
 
+def test_intensities_on_the_scale_of_the_stars_with_a_gap(config):
+    """ The stars of a chunk with a gap in the recording in it are used for the part of the input after the gap if the
+        middle of the chunk is there.
+    """
+
+    # One chunk of stars, with a gap after frame 100
+    obj = linearObject(8.0, 20, 40, 0.3, 0.1, 150, 400)
+    handle = _GapHandle([obj], 100, 30, total_frames=512, n_stars=40)
+    handle.chunk_frames = 512
+    stars = [(y, x, 1.1*flux, 0, 2.0, SKY, 50.0, 0) for x, y, flux in handle.star_list]
+    star_list = [['FF_XX0001_20261008_030000_000_0000000.fits', stars]]
+    config.mf_smooth_frames = 0
+
+    # The object after the gap has 1.1 times its flux, as the stars
+    detections = mfd.detectMatchedFilter(handle, config, star_list=star_list)
+    plain = mfd.detectMatchedFilter(handle, config)
+    assert len(detections) == len(plain) == 1
+    assert abs(np.median(detections[0][2][:, 3])/np.median(plain[0][2][:, 3])/1.1 - 1) < 0.05
+
+
 def test_intensities_on_the_scale_of_moving_stars(config):
     """ The intensities are put on the scale of the stars also when the stars move by several px within a block: the
         stars are measured where they are in the middle of their chunk, and not on their trails.
@@ -2844,8 +2906,13 @@ def test_psf_from_few_stars_among_hot_pixels(config):
     bg.sky, bg.sky_noise = SKY, NOISE
     assert abs(det.measurePSF(frames, bg)/PSF_SIGMA - 1) < 0.05
 
+    # Two of the stars are not enough, although they are measured several times
+    frames[:, 90:112] -= image[90:112].astype(np.float32)
+    assert len(mfd.starSigmas(frames.mean(axis=0) - SKY, NOISE/math.sqrt(512))) == 2
+    assert det.measurePSF(frames, bg) is None
+
     # The hot pixels alone give no PSF
-    frames -= (image*(image < 100*NOISE)).astype(np.float32)
+    frames[:, :90] -= (image*(image < 100*NOISE))[:90].astype(np.float32)
     assert det.measurePSF(frames, bg) is None
 
 
