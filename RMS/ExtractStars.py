@@ -631,22 +631,6 @@ def extractStarsImgHandle(img_handle,
         else:
             extra_info['snr_noise'] = None
 
-    # Replace the CCD-equation S/N with background-limited S/N when extra_info was requested and noise
-    #   could be measured on the sampled chunks
-    if extra_info is not None:
-        if factors and hasSkySNR(star_list, snr_sky_list):
-            snr_noise = {
-                'noise_factor': float(np.median(factors)),
-                'flux_floor': float(np.median(floors)),
-                'n_ff': len(factors)
-            }
-            log.info("Noise factor {:.3f}, flux floor {:.3f} ({:d} chunks)".format(
-                snr_noise['noise_factor'], snr_noise['flux_floor'], snr_noise['n_ff']))
-            star_list = applyNightSkyNoise(star_list, snr_sky_list, snr_noise['noise_factor'])
-            extra_info['snr_noise'] = snr_noise
-        else:
-            extra_info['snr_noise'] = None
-
     return star_list
 
 
