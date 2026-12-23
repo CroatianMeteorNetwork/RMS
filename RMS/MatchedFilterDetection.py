@@ -325,11 +325,9 @@ HOT_PIXEL_RATIO = 4.0
 #   a camera can move a little) is not the one of the stars, but of a few sources which are not the same in two blocks
 STAR_SPEED_MARGIN = 3.0
 
-# Smallest PSF sigma of a star (px). A hot pixel is sharper: its fit ends at the smallest sigma allowed
-MIN_STAR_SIGMA = 0.35
-
-# Half the size of the patch around a star to which its PSF is fitted (px). Isolated stars are at least twice that apart
-STAR_PATCH_RADIUS = 6
+# Smallest PSF sigma of a star (px). The light of a star is averaged over the pixels, so even a very sharp one is
+#   measured as at least 0.48 px. A hot pixel is sharper, also with a few percent of its charge in the neighbours
+MIN_STAR_SIGMA = 0.45
 
 # Pixels of the star template: stars above this level in the median of the frames, in the noise of one frame,
 #   and the smallest number of such pixels for the correction of the transparency
@@ -617,14 +615,14 @@ def starSigmas(image, noise, n_stars=40, min_snr=20.0):
         min_snr: [float] Smallest peak signal-to-noise ratio of a star. 20 by default.
 
     Return:
-        [list] (PSF sigma, x, y) of the stars (px).
+        [list] PSF sigmas of the stars (px), one per star.
     """
 
     # The stars are the local maxima of the smoothed signal-to-noise image (the largest value within r px)
     #   above min_snr, away from the image border
     snr = image/noise
     smooth = cv2.GaussianBlur(snr.astype(np.float32), (0, 0), 1.0)
-    r = STAR_PATCH_RADIUS
+    r = 6
     r_sky = 9
     local_max = (smooth == cv2.dilate(smooth, np.ones((2*r + 1, 2*r + 1), np.uint8))) & (smooth > min_snr)
     local_max[:2*r] = local_max[-2*r:] = False
@@ -647,7 +645,7 @@ def starSigmas(image, noise, n_stars=40, min_snr=20.0):
         amp, cx, cy, sigma = p
         return (amp*np.exp(-0.5*((xx - cx)**2 + (yy - cy)**2)/sigma**2) - patch).ravel()
 
-    stars = []
+    sigmas = []
     for i in order:
         y, x = ys[i], xs[i]
 
@@ -673,11 +671,11 @@ def starSigmas(image, noise, n_stars=40, min_snr=20.0):
 
         # A hot pixel is sharper than any star (and at the same place in all images)
         if fit.success and (abs(fit.x[3]) > MIN_STAR_SIGMA):
-            stars.append((abs(fit.x[3]), x, y))
-        if len(stars) >= n_stars:
+            sigmas.append(abs(fit.x[3]))
+        if len(sigmas) >= n_stars:
             break
 
-    return stars
+    return sigmas
 
 
 def estimatePSFSigma(images, noise, min_stars=5, min_different=3):
@@ -691,25 +689,23 @@ def estimatePSFSigma(images, noise, min_stars=5, min_different=3):
 
     Keyword arguments:
         min_stars: [int] Smallest number of measured stars, over all images. 5 by default.
-        min_different: [int] Smallest number of different stars among them. 3 by default.
+        min_different: [int] Smallest number of different stars, which one of the images must have. 3 by default.
 
     Return:
         [float] PSF sigma (px), or None if fewer than min_stars stars were measured.
     """
 
-    stars = [star for image in images for star in starSigmas(image, noise)]
-
-    # The same star is in all images, a few px further at most, while isolated stars are further apart from each other.
-    #   One or two sources which are not usual stars (e.g. warm pixels or saturated stars between clouds) are not enough
-    different = []
-    for _, x, y in stars:
-        if all(math.hypot(x - x_other, y - y_other) > STAR_PATCH_RADIUS for x_other, y_other in different):
-            different.append((x, y))
-
-    if (len(stars) < min_stars) or (len(different) < min_different):
+    # The stars of one image are different ones, while the same star is in all images. One or two sources which are not
+    #   usual stars (e.g. warm pixels or saturated stars between clouds) are not enough
+    sigmas = [starSigmas(image, noise) for image in images]
+    if max([len(image_sigmas) for image_sigmas in sigmas] + [0]) < min_different:
         return None
 
-    return float(np.median([sigma for sigma, _, _ in stars]))
+    sigmas = np.concatenate(sigmas)
+    if len(sigmas) < min_stars:
+        return None
+
+    return float(np.median(sigmas))
 
 
 def binFrames(frames, bin_factor):
@@ -3424,6 +3420,32 @@ class MatchedFilterDetector(object):
         return nearAny(np.column_stack([cent[:, 0], cent[:, 1:3]*b + (b - 1)/2.0]), published, tolerance)
 
 
+    def missingFrames(self, first, last):
+        """ The number of frames which are missing in the recording between two frames, from their times (see
+            timeGaps).
+
+        Arguments:
+            first: [float] The first of the two frames.
+            last: [float] The last one.
+
+        Return:
+            [float] Number of missing frames, 0 for an input without the time of every frame.
+        """
+
+        handle = self.img_handle
+        if (not hasattr(handle, 'hasAccurateTime')) or (not handle.hasAccurateTime()):
+            return 0.0
+
+        # The frames within the input
+        first, last = [int(np.clip(round(frame), 0, handle.total_frames - 1)) for frame in (first, last)]
+        try:
+            begin, end = [handle.currentFrameTime(frame_no=frame, dt_obj=True) for frame in (first, last)]
+        except Exception:
+            return 0.0
+
+        return (end - begin).total_seconds()*handle.fps - (last - first)
+
+
     def apertureCorrection(self, star_list, first_frames=None):
         """ Factor which puts the intensities of the detections on the scale of the intensities of the stars
             (CALSTARS), from which the magnitudes are calibrated. The stars are measured with the aperture of
@@ -3487,6 +3509,11 @@ class MatchedFilterDetector(object):
             #   (the name of the chunk has its time in ms)
             middle = frame + self.starChunkFrames()/2.0
             if not (self.frame_first <= middle < self.frame_end):
+                continue
+
+            # In a chunk with a long gap in the recording the stars are at two places, so their intensities are too low.
+            #   They may move by twice MAX_STAR_TRAIL during the gap
+            if self.missingFrames(frame, frame + self.starChunkFrames() - 1) > 2*self.opts.star_frames:
                 continue
 
             # The mean closest to the middle of the chunk, unless the stars have moved on from their positions

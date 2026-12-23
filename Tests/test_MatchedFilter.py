@@ -2532,24 +2532,27 @@ def test_intensities_on_the_scale_of_the_stars(config):
     assert detector.apertureCorrection(star_list) == (pytest.approx(detector.aperture_correction, abs=1e-3), n_stars)
 
 
-def test_intensities_on_the_scale_of_the_stars_with_a_gap(config):
+@pytest.mark.parametrize("missing, factor", [(30, 1.1), (300, 1.0)])
+def test_intensities_on_the_scale_of_the_stars_with_a_gap(config, missing, factor):
     """ The stars of a chunk with a gap in the recording in it are used for the part of the input after the gap if the
-        middle of the chunk is there.
+        middle of the chunk is there, but not if the stars moved on by more than a pixel during the gap: the chunk then
+        has them at two places, with too low intensities.
     """
 
-    # One chunk of stars, with a gap after frame 100
-    obj = linearObject(8.0, 20, 40, 0.3, 0.1, 150, 400)
-    handle = _GapHandle([obj], 100, 30, total_frames=512, n_stars=40)
+    # One chunk of stars, with a gap after frame 100. The stars move by 1 px in 239 frames. The object is at the same
+    #   positions with both gaps
+    obj = linearObject(8.0, 20 - 0.3*missing, 40 - 0.1*missing, 0.3, 0.1, 150, 400)
+    handle = _GapHandle([obj], 100, missing, total_frames=512, n_stars=40)
     handle.chunk_frames = 512
     stars = [(y, x, 1.1*flux, 0, 2.0, SKY, 50.0, 0) for x, y, flux in handle.star_list]
     star_list = [['FF_XX0001_20261008_030000_000_0000000.fits', stars]]
     config.mf_smooth_frames = 0
 
-    # The object after the gap has 1.1 times its flux, as the stars
+    # The object after the gap has 1.1 times its flux, as the stars, or its flux without them
     detections = mfd.detectMatchedFilter(handle, config, star_list=star_list)
     plain = mfd.detectMatchedFilter(handle, config)
     assert len(detections) == len(plain) == 1
-    assert abs(np.median(detections[0][2][:, 3])/np.median(plain[0][2][:, 3])/1.1 - 1) < 0.05
+    assert abs(np.median(detections[0][2][:, 3])/np.median(plain[0][2][:, 3])/factor - 1) < 0.05
 
 
 def test_intensities_on_the_scale_of_moving_stars(config):
@@ -2897,28 +2900,33 @@ def test_psf_from_few_stars_among_hot_pixels(config):
     config.mf_psf_sigma = 0
     det = MatchedFilterDetector(_SynthHandle([], n_stars=0), config)
 
-    # Three stars, and twelve hot pixels which are brighter than the stars
+    # Three stars
     rng = np.random.default_rng(3)
-    image = np.zeros((SIZE, SIZE))
+    stars = np.zeros((SIZE, SIZE))
     for x, y in [(100.3, 30.1), (95.7, 65.4), (104.2, 100.6)]:
-        renderObject(image, x, y, 30*NOISE)
+        renderObject(stars, x, y, 30*NOISE)
+
+    # Twelve hot pixels which are brighter than the stars, with 5% of their charge in each of the neighbouring pixels
+    hot = np.zeros((SIZE, SIZE))
     for x in (20, 40, 60):
         for y in (20, 40, 60, 80):
-            image[y, x] += 200*NOISE
+            hot[y, x] = 200*NOISE
+            for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                hot[y + dy, x + dx] = 10*NOISE
 
     # The frames of a block, and its sky
-    frames = (SKY + image + rng.normal(0, NOISE, (512, SIZE, SIZE))).astype(np.float32)
+    frames = (SKY + stars + hot + rng.normal(0, NOISE, (512, SIZE, SIZE))).astype(np.float32)
     bg = mfd.BlockBackground(np.full((SIZE, SIZE), SKY), np.full((SIZE, SIZE), NOISE), 64)
     bg.sky, bg.sky_noise = SKY, NOISE
     assert abs(det.measurePSF(frames, bg)/PSF_SIGMA - 1) < 0.05
 
     # Two of the stars are not enough, although they are measured several times
-    frames[:, 90:112] -= image[90:112].astype(np.float32)
+    frames[:, 90:112] -= stars[90:112].astype(np.float32)
     assert len(mfd.starSigmas(frames.mean(axis=0) - SKY, NOISE/math.sqrt(512))) == 2
     assert det.measurePSF(frames, bg) is None
 
     # The hot pixels alone give no PSF
-    frames[:, :90] -= (image*(image < 100*NOISE))[:90].astype(np.float32)
+    frames[:, :90] -= stars[:90].astype(np.float32)
     assert det.measurePSF(frames, bg) is None
 
 
