@@ -61,6 +61,20 @@ log = getLogger("rmslogger")
 # stuck teardown be abandoned so capture keeps its heartbeat and is never force-killed.
 GST_TEARDOWN_TIMEOUT = 10
 
+# Longest wait for a frame from GStreamer (ms), after which the camera is taken as disconnected and the pipeline is
+#   built again, which costs about 15 s of video. When the stream has ended, the read returns at once.
+# TCP: bridges a short stall of the network or the computer, in which no frame is lost. It has to stay at 1 s, as after
+#   a longer stall the jitter buffer starts its clock anew and the frame times are late by the length of the stall
+GST_READ_TIMEOUT_TCP = 1000
+
+# UDP: the jitter buffer holds the stream for up to 2 s (the default latency of rtspsrc) to wait for a lost packet
+GST_READ_TIMEOUT_UDP = 3000
+
+# If packets were held up instead of lost, the jitter buffer starts its clock anew with UDP too. This shows as a wait
+#   (s) for a frame whose PTS is far (ns) after the last one, and is taken as a disconnection
+GST_STALL_WAIT = 0.5
+GST_STALL_PTS_JUMP = 1e9
+
 if sys.version_info[0] < 3:
     # py2
     from urlparse import urlparse
@@ -271,6 +285,9 @@ class BufferedCapture(Process):
         # Timestamp correction between smoothed PTS and pipeline running time
         self.last_pts_correction_ns = 0
         self.last_running_time_ns = None
+
+        # PTS of the last frame read from the running pipeline
+        self.last_raw_pts = None
 
         # handle for the Gst bus-poller thread
         self._bus_should_exit = False
@@ -627,8 +644,11 @@ class BufferedCapture(Process):
             # GStreamer
             if GST_IMPORTED and (self.config.media_backend == 'gst') and (not self.media_backend_override):
 
-                # Pull a frame from the GStreamer pipeline with a .5 sec timeout
-                sample = self.device.emit("try-pull-sample", 500 * Gst.MSECOND)
+                # Pull a frame from the GStreamer pipeline, waiting out the stalls which don't lose the stream
+                read_timeout = GST_READ_TIMEOUT_UDP if self.config.protocol == 'udp' else GST_READ_TIMEOUT_TCP
+                read_start = time.monotonic()
+                sample = self.device.emit("try-pull-sample", read_timeout*Gst.MSECOND)
+                read_wait = time.monotonic() - read_start
                 if not sample:
                     log.info("GStreamer pipeline did not emit a sample.")
                     return False, None, None
@@ -645,6 +665,16 @@ class BufferedCapture(Process):
                 max_expected_ns = 24*60*60*1e9  # 24 hours in nanoseconds
                 if not (0 < gst_timestamp_ns <= max_expected_ns):
                     log.info("Unexpected PTS value: {}.".format(gst_timestamp_ns))
+                    return False, None, None
+
+                # After a long stall the clock of the stream was started anew, and all frame times would be late by the
+                #   length of the stall. A jump without a wait is not a stall: this process was slow to read the frames
+                last_raw_pts, self.last_raw_pts = self.last_raw_pts, gst_timestamp_ns
+                if (last_raw_pts is not None) and (read_wait > GST_STALL_WAIT) \
+                    and (gst_timestamp_ns - last_raw_pts > GST_STALL_PTS_JUMP):
+
+                    log.info("The video stalled for {:.1f} s, the frame times are not reliable any more.".format(
+                        (gst_timestamp_ns - last_raw_pts)/1e9))
                     return False, None, None
 
                 ret, map_info = buffer.map(Gst.MapFlags.READ)
@@ -859,7 +889,7 @@ class BufferedCapture(Process):
         """
         Quickly check if a frame is grayscale by sampling pixels along the diagonal.
         If all three channels match on those diagonal samples, return True.
-        If an IndexError is raised (i.e., frame is single-channel), also return True.
+        A single-channel frame is always reported as grayscale.
         This trades completeness for speed, as only the diagonal is checked.
 
         Args:
@@ -874,9 +904,9 @@ class BufferedCapture(Process):
         if frame is None:
             raise ValueError("isGrayscale() called with frame=None")
 
-        # We don't explicitly check frame.shape first; instead we rely on an IndexError
-        # if 'frame' is single-channel (which is inherently grayscale).
-        # This is faster than an extra dimension check for most BGR GMN stations
+        # A single-channel frame is grayscale. The indexing below would compare its columns instead of its channels
+        if frame.ndim == 2:
+            return True
 
         try:
             # If diagonal samples are not identical, frame is color
@@ -890,7 +920,7 @@ class BufferedCapture(Process):
                 return None
 
         except IndexError:
-             # If IndexError, frame is grayscale
+            # Fewer than 3 channels
             is_gray = True
 
         return is_gray
@@ -1073,6 +1103,32 @@ class BufferedCapture(Process):
             import traceback
             log.debug(traceback.format_exc())
             return False, None
+
+
+    def pipelineStartTime(self):
+        """ Get the wall-clock time from which the frame times (PTS) of the running pipeline are counted.
+
+        Return:
+            [float] Unix time of the pipeline base time, or None if the pipeline has no clock yet.
+        """
+
+        clock = self.pipeline.get_clock()
+        base_time = self.pipeline.get_base_time()
+
+        if (clock is None) or (base_time == Gst.CLOCK_TIME_NONE):
+            return None
+
+        # Read the pipeline clock between two readings of the wall clock and keep the tightest set, as the process can
+        #   be interrupted between the readings
+        readings = []
+        for _ in range(10):
+            t_before = time.time()
+            clock_time = clock.get_time()
+            t_after = time.time()
+
+            readings.append((t_after - t_before, (t_before + t_after)/2 - (clock_time - base_time)/1e9))
+
+        return min(readings)[1]
 
 
     def shouldSaveFrame(self, ts):
@@ -1305,6 +1361,14 @@ class BufferedCapture(Process):
                 if not success:
                     raise ValueError("Failed to transition pipeline to PLAYING state")
 
+                # The frame times are counted from the base time, which was set at the change to PLAYING, a few ms after
+                #   start_time (tens of ms on a busy computer). Leave this delay out of the frame times
+                pipeline_start_time = self.pipelineStartTime()
+                if (start_time is not None) and (pipeline_start_time is not None):
+                    self.start_timestamp += pipeline_start_time - start_time
+                    log.info("The pipeline clock started {:.1f} ms after the pipeline".format(
+                        1000*(pipeline_start_time - start_time)))
+
                 # Log start time
                 start_time_str = (UTCFromTimestamp.utcfromtimestamp(self.start_timestamp)
                                     .strftime('%Y-%m-%d %H:%M:%S.%f'))
@@ -1503,6 +1567,7 @@ class BufferedCapture(Process):
                 self.last_m_err_n = 0
                 self.last_pts_correction_ns = 0
                 self.last_running_time_ns = None
+                self.last_raw_pts = None
 
 
                 try:
@@ -1925,18 +1990,19 @@ class BufferedCapture(Process):
             # GStreamer debug setup
             if GST_IMPORTED:
                 try:
+                    # Initialize GStreamer first: with the gst-python package installed, the debug functions raise an
+                    #   error before that. It also reads the debug levels from GST_DEBUG (set in Logger.py if it is
+                    #   not given), either one level or a list such as "2,rtspsrc:5"
+                    if not Gst.is_initialized():
+                        Gst.init(None)
+
                     # Activate debug system
                     Gst.debug_set_active(True)
-
-                    # Set debug level from environment or default given value
-                    # The Gst debug level is set in Logger.py
-                    debug_env = os.environ.get("GST_DEBUG", "2")
-                    Gst.debug_set_default_threshold(int(debug_env))
 
                     # Comment out if higher than logging level 3 is needed
                     Gst.debug_add_log_function(gstDebugLogger, None)
 
-                    log.info("GStreamer logging initialized at level: {}".format(debug_env))
+                    log.info("GStreamer logging initialized at level: {}".format(os.environ.get("GST_DEBUG")))
 
                 except Exception as e:
                     log.error("Failed to initialize GStreamer logging: {}".format(e))
@@ -1952,6 +2018,7 @@ class BufferedCapture(Process):
             self.convert_to_gray = not (self.daytime_mode.value if self.daytime_mode is not None else False)
             self.last_pts_correction_ns = 0
             self.last_running_time_ns = None
+            self.last_raw_pts = None
 
             # Initialize smoothing variables
             self.startup_flag = True
