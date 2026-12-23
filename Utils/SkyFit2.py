@@ -20721,8 +20721,9 @@ class PlateTool(QtWidgets.QMainWindow):
             points_radec = np.c_[points.ra_data, points.dec_data, np.ones_like(points.ra_data)]
 
             # Compute image coordinates. Unlike the geo points, the trajectory points are true positions of
-            #   the meteor, so the refraction is applied in the same way as for the stars
-            x, y, _ = getCatalogStarsImagePositions(points_radec, jd, self.platepar)
+            #   the meteor, so the refraction is applied in the same way as for the stars. The annual aberration is
+            #   not, as the directions of a meteor are measured in the frame of the Earth
+            x, y = raDecToXYPP(points.ra_data, points.dec_data, jd, self.platepar, measurement=True)
 
             # Only draw the points inside the FOV and the image
             filtered_indices, _ = self.filterCatalogStarsInsideFOV(points_radec, remove_under_horizon=False, \

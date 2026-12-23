@@ -45,8 +45,9 @@ def writeReport(pt, path, height_unit):
 
     jd = date2JD(*pt.img_handle.currentTime())
     x, y = np.array(PIXELS).T
+    # The directions as they are measured for a meteor and given to WMPL
     _, ra, dec, _ = xyToRaDecPP([jd2Date(jd)]*len(x), x, y, np.ones(len(x)), pt.platepar, extinction_correction=False,
-        precompute_pointing_corr=True)
+        measurement=True, precompute_pointing_corr=True)
 
     lines = ["Points", "------", "No, Station ID, Height ({:s}), Latitude (deg), Longitude (deg)".format(height_unit)]
     for i, station_id in enumerate(STATIONS):
@@ -76,11 +77,17 @@ def tool(openTool, stationDir, monkeypatch):
     return pt, load, stationDir
 
 
-@pytest.mark.parametrize("height_unit", ["m", "km"])
-def testPointsAreDrawnWhereTheyAreSeen(tool, height_unit):
-    """ The points are drawn at their pixels, for both units of the height. """
+@pytest.mark.parametrize("fov_h, height_unit", [(88.0, "m"), (88.0, "km"), (5.0, "m")])
+def testPointsAreDrawnWhereTheyAreSeen(tool, fov_h, height_unit):
+    """ The points are drawn at their pixels, for both units of the height, on a wide and on a narrow field. The annual
+        aberration of the stars (up to 20 arcsec) must not be applied to them, which is up to 0.7 px on the narrow one.
+    """
 
     pt, load, dir_path = tool
+    pt.platepar.fov_h, pt.platepar.fov_v = fov_h, fov_h*pt.platepar.Y_res/pt.platepar.X_res
+    pt.platepar.F_scale = pt.platepar.X_res/fov_h
+    assert pt.platepar.aberration
+
     load(writeReport(pt, os.path.join(dir_path, "a_report.txt"), height_unit))
 
     assert len(pt.wmpl_solutions) == 1
