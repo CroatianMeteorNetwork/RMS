@@ -20,7 +20,7 @@ import pytest
 import RMS.BufferedCapture as BufferedCaptureModule
 import RMS.ConfigReader as ConfigReader
 from RMS.BufferedCapture import BufferedCapture, validVideoCrop
-from RMS.Misc import AtomicFlag, frameBufferShape
+from RMS.Misc import AtomicFlag, frameBufferShape, obfuscatePassword
 
 
 @pytest.mark.parametrize('crop_str', ['', '   ', None])
@@ -577,25 +577,104 @@ def testCustomPipelineIsUsedAsGiven(pixel_format, shape):
     assert abs(np.median(errors) + 0.09) < 0.1, errors
 
 
+def _failIfOpenCVIsUsed(monkeypatch):
+    """ Fail the test if the device is given to OpenCV. """
+
+    monkeypatch.setattr(BufferedCaptureModule.cv2, 'VideoCapture', lambda *args: pytest.fail("OpenCV was used"))
+
+
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
 def testCustomPipelineWithWrongFormat(monkeypatch, caplog):
     """ Frames in another format than the configured one would be read wrongly, so the pipeline is not used. """
 
+    _failIfOpenCVIsUsed(monkeypatch)
     bc = _makeCustomPipelineCapture("GRAY8", "BGR")
     bc.releaseRawArrays = lambda: None
 
-    # Do not open the pipeline with OpenCV instead
-    opened = []
-    monkeypatch.setattr(BufferedCaptureModule.cv2, 'VideoCapture', lambda device: opened.append(device) \
-        or types.SimpleNamespace(isOpened=lambda: False, read=lambda: (False, None), release=lambda: None,
-                                 get=lambda prop: 0, set=lambda prop, value: False))
-
     with caplog.at_level("INFO"):
-        bc.initVideoDevice()
+        assert not bc.initVideoDevice()
 
     assert "gst_colorspace is BGR" in caplog.text
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testCustomPipelineIsTriedAgain(monkeypatch):
+    """ A camera which is missing at the start or was disconnected is used as soon as it is back. OpenCV can't open a
+        pipeline, so the capture must not change to it. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    working_device = bc.config.deviceID
+
+    # The source can't be opened
+    bc.config.deviceID = "filesrc location=/nonexistent/camera ! appsink name=appsink"
+    for _ in range(2):
+        t_start = time.time()
+        assert not bc.initVideoDevice()
+        assert bc.device is None
+        assert not bc.media_backend_override
+
+        # The smoothing of the frame times is switched off after many resets, which a missing camera must not cause
+        assert bc.reset_count == 0
+
+        # The callers repeat the attempts and update the heartbeat between them, so one attempt has to be short
+        assert time.time() - t_start < 5
+
+    # The source is back
+    bc.config.deviceID = working_device
+    try:
+        assert bc.initVideoDevice()
+        assert bc.video_device_type == "gst"
+        assert bc.read()[0]
+
+    finally:
+        bc._bus_should_exit = True
+        bc.pipeline.set_state(BufferedCaptureModule.Gst.State.NULL)
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize("location", ['"rtsp://192.0.2.1:554"', "rtspt://192.0.2.1/live", "rtsps://192.0.2.1/live"])
+def testCustomPipelineIsNotProbed(monkeypatch, location):
+    """ The address can be written in many ways in a pipeline, so it is not looked for, and the pipeline is started. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "rtspsrc location={:s} ! decodebin ! videoconvert ! appsink name=appsink".format(location)
+    bc.probeRtspService = lambda *args, **kwargs: pytest.fail("The address was probed")
+
+    started = []
+    bc.startGstPipeline = lambda pipeline_str, **kwargs: started.append(pipeline_str)
+
+    assert not bc.initVideoDevice()
+    assert started == [bc.config.deviceID]
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testCameraAddressIsOpenedAsBefore(monkeypatch):
+    """ Guard: a camera address is probed first, and is given to OpenCV if GStreamer can't open it. """
+
+    opened = []
+    monkeypatch.setattr(BufferedCaptureModule.cv2, 'VideoCapture', lambda device: opened.append(device))
+
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "rtsp://192.0.2.1:554/user=admin&password=&channel=1&stream=0.sdp"
+    bc.config.initialize_camera = bc.config.continuous_capture = False
+    bc.config.rms_root_dir, bc.config.stationID = "", "XX0001"
+    bc.createGstreamDevice = lambda *args, **kwargs: False
+
+    # The camera does not answer
+    bc.probeRtspService = lambda: (False, BufferedCaptureModule.RtspProbeResult.TIMEOUT)
+    assert not bc.initVideoDevice()
+    assert not opened
+
+    # The camera answers, but the pipeline does not start
+    bc.probeRtspService = lambda: (True, BufferedCaptureModule.RtspProbeResult.SUCCESS)
+    assert bc.initVideoDevice()
+    assert opened == [bc.config.deviceID]
     assert bc.media_backend_override
-    assert len(opened) == 1
 
 
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
@@ -616,3 +695,53 @@ def testCustomPipelineVideoSetting(monkeypatch, caplog):
         bc.config.deviceID = device + " videotestsrc ! x264enc ! splitmuxsink name=splitmuxsink0"
         bc.createGstreamDevice('BGR')
         assert "raw_video_save is off, but the pipeline saves" in caplog.text
+
+
+@pytest.mark.parametrize("text, expected", [
+
+    # The address of a camera, with the password as a parameter
+    ("rtsp://192.0.2.1:554/user=admin&password=SECRET&channel=1&stream=0.sdp",
+     "rtsp://192.0.2.1:554/user=admin&password=****&channel=1&stream=0.sdp"),
+    ('rtspsrc location="rtsp://192.0.2.1:554/user=admin&password=SECRET" ! appsink name=appsink',
+     'rtspsrc location="rtsp://192.0.2.1:554/user=admin&password=****" ! appsink name=appsink'),
+
+    # The password in front of the address
+    ("rtsp://admin:SECRET@192.0.2.1:554/live", "rtsp://admin:****@192.0.2.1:554/live"),
+    ("rtspsrc location=rtspt://admin:SEC@RET@192.0.2.1/live ! appsink name=appsink",
+     "rtspsrc location=rtspt://admin:****@192.0.2.1/live ! appsink name=appsink"),
+
+    # The password as a property of the source
+    ('rtspsrc location=rtsp://192.0.2.1/live user-id=admin user-pw=SECRET ! appsink name=appsink',
+     'rtspsrc location=rtsp://192.0.2.1/live user-id=admin user-pw=**** ! appsink name=appsink'),
+    ('rtspsrc user-pw = "SECRET WORD" location=rtsp://192.0.2.1/live ! appsink name=appsink',
+     'rtspsrc user-pw = "****" location=rtsp://192.0.2.1/live ! appsink name=appsink'),
+
+    # Nothing to hide: no password, an empty one and the default one
+    ("rtsp://192.0.2.1:554/live", "rtsp://192.0.2.1:554/live"),
+    ("rtsp://192.0.2.1:554/user=admin&password=&channel=1&stream=0.sdp",
+     "rtsp://192.0.2.1:554/user=admin&password=&channel=1&stream=0.sdp"),
+    ("rtsp://192.0.2.1:554/user=admin&password=password&channel=1",
+     "rtsp://192.0.2.1:554/user=admin&password=password&channel=1"),
+    ("v4l2src device=/dev/video0 ! appsink name=appsink", "v4l2src device=/dev/video0 ! appsink name=appsink"),
+    ("0", "0"),
+])
+def testPasswordIsHidden(text, expected):
+    """ The password of the camera is hidden in the log, in all ways in which it can be given. """
+
+    assert obfuscatePassword(text) == expected
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testPasswordIsNotLogged(monkeypatch, caplog):
+    """ The password is in no message of the log when a device is opened. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "filesrc location=/nonexistent/rtsp://admin:SECRET@192.0.2.1 ! appsink name=appsink"
+
+    with caplog.at_level("DEBUG"):
+        assert not bc.initVideoDevice()
+
+    assert "admin:****@192.0.2.1" in caplog.text
+    assert "SECRET" not in caplog.text

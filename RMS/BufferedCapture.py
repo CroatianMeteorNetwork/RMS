@@ -1265,8 +1265,9 @@ class BufferedCapture(Process):
                 log.warning("raw_video_save is {}, but the pipeline {} the video. Change one of them.".format(
                     "off" if saves_video else "on", "saves" if saves_video else "does not save"))
 
-            return self.startGstPipeline(self.config.deviceID, max_retries=max_retries,
-                                         retry_interval=retry_interval)
+            # Only one attempt, as the functions which open the device repeat it until it works. They also update
+            #   the heartbeat between the attempts
+            return self.startGstPipeline(self.config.deviceID, max_retries=1)
 
 
         device_url = self.extractRtspUrl(self.config.deviceID)
@@ -1506,8 +1507,9 @@ class BufferedCapture(Process):
 
             reprobe = False
 
-            # If an analog camera is used, skip the probe
-            if "rtsp" in str(self.config.deviceID):
+            # If an analog camera is used, skip the probe. A pipeline given by the user is not probed either, as the
+            #   address can be written in it in many ways. It is simply started again until it works
+            if ("rtsp" in str(self.config.deviceID)) and not isCustomPipeline(self.config.deviceID):
                 success, probe_result = self.probeRtspService()
                 if not success:
                     error_messages = {
@@ -1589,7 +1591,7 @@ class BufferedCapture(Process):
 
             # Init the video device
             log.info("Initializing the video device...")
-            log.info("Device: " + str(self.config.deviceID))
+            log.info("Device: " + obfuscatePassword(str(self.config.deviceID)))
 
             # If media backend is set to gst, but GStreamer is not available, switch to openCV
             if (self.config.media_backend == 'gst') and (not GST_IMPORTED):
@@ -1717,6 +1719,23 @@ class BufferedCapture(Process):
                     return True
 
                 except Exception as e:
+
+                    # OpenCV can't open a pipeline given by the user, so it is started again later (e.g. when the
+                    #   camera is connected again)
+                    if isCustomPipeline(self.config.deviceID):
+                        log.error("The pipeline given as the device does not work and will be started again. "
+                                  "Error: {}".format(e))
+                        self.releaseResources()
+
+                        # The reconnection reads from any device which is not None
+                        self.device = None
+
+                        # Nothing was read, so do not count it as a reset of the frame time smoothing, which is
+                        #   switched off after many resets
+                        self.reset_count -= 1
+
+                        return False
+
                     log.info("Error initializing GStreamer, switching to alternative. Error: {}".format(e))
                     self.media_backend_override = True
                     self.releaseResources()
