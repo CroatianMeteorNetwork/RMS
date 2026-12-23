@@ -1066,6 +1066,11 @@ class Config:
         #   crossed the field), is rejected. 0 turns the test off
         self.mf_line_concentration = 0.5
 
+        # A detection whose light is at least this wide (in PSF sigmas) is not a point source but an extended
+        #   structure (e.g. a wisp of a thin cloud drifting across the field), and is rejected. On recorded data,
+        #   objects are at 1-2. 0 turns the test off
+        self.mf_max_width = 2.5
+
         # Largest RMS distance of a detection across its direction of motion from one smooth path over its whole
         #   length (a quadratic in time, which follows the curvature of a real track): mf_track_deviation_fwhm PSF
         #   FWHMs (the scatter of the measurements) plus mf_track_deviation_length times the length of the track
@@ -2779,8 +2784,8 @@ def parseMatchedFilter(config, parser):
     for name in ("mf_threshold", "mf_ang_vel_min", "mf_ang_vel_max", "mf_psf_sigma", "mf_max_pos_error",
                  "mf_min_sample_snr", "mf_star_threshold", "mf_persistence", "mf_clip", "mf_trail_level", "mf_min_displacement",
                  "mf_sigma_scale", "mf_track_significance", "mf_tier_speed", "mf_cloud_max_offset",
-                 "mf_buffer_memory", "mf_cache_memory", "mf_line_concentration", "mf_track_deviation_fwhm",
-                 "mf_track_deviation_length", "mf_faint_threshold"):
+                 "mf_buffer_memory", "mf_cache_memory", "mf_line_concentration", "mf_max_width",
+                 "mf_track_deviation_fwhm", "mf_track_deviation_length", "mf_faint_threshold"):
         if parser.has_option(section, name):
             setattr(config, name, parser.getfloat(section, name))
 

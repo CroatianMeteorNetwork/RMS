@@ -1124,6 +1124,32 @@ def filterClouded(detections, sky_map, min_rows):
 
 
 
+def chunkStarts(img_handle, first, end, chunk_frames=None):
+    """ The first frames of the chunks of an input which begin in a range of its frames: the multiples of
+        chunk_frames, unless the input gives where its chunks begin (see RMS.Formats.FrameChain).
+
+    Arguments:
+        img_handle: [FrameInterface] The input.
+        first: [int] First frame of the range.
+        end: [int] The frame after the last frame of the range.
+
+    Keyword arguments:
+        chunk_frames: [int] Number of frames of a chunk. None by default (chunk_frames of the input).
+
+    Return:
+        [ndarray] First frames of the chunks.
+    """
+
+    first = max(first, 0)
+    if hasattr(img_handle, 'chunk_first_frames'):
+        return np.array([f for f in img_handle.chunk_first_frames if first <= f < end], dtype=int)
+
+    if chunk_frames is None:
+        chunk_frames = img_handle.chunk_frames
+
+    return np.arange(-(-first//chunk_frames)*chunk_frames, end, chunk_frames)
+
+
 def chunkFirstFrames(star_list, img_handle, frame_range=None):
     """ The first frame of every chunk of the stars: the frame of the input at the time of the chunk (the time in
         its name), among the first frames of the chunks of the input. With timestamped frames, the frames after a
@@ -1142,16 +1168,11 @@ def chunkFirstFrames(star_list, img_handle, frame_range=None):
     """
 
     # The times are relative to the beginning of the input
-    chunk_frames = img_handle.chunk_frames
     begin = img_handle.beginning_datetime.replace(tzinfo=None)
 
-    # The times of the first frames of all chunks of the input, or of its part (s from the beginning). The chunks
-    #   begin at the multiples of chunk_frames, unless the input gives where they begin
+    # The times of the first frames of all chunks of the input, or of its part (s from the beginning)
     first, end = frame_range if (frame_range is not None) else (0, img_handle.total_frames)
-    if hasattr(img_handle, 'chunk_first_frames'):
-        firsts = np.array([f for f in img_handle.chunk_first_frames if first <= f < end], dtype=int)
-    else:
-        firsts = np.arange(-(-first//chunk_frames)*chunk_frames, end, chunk_frames)
+    firsts = chunkStarts(img_handle, first, end)
     times = np.array([(img_handle.currentFrameTime(frame_no=int(f), dt_obj=True).replace(tzinfo=None)
                        - begin).total_seconds() for f in firsts])
 
