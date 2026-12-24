@@ -36,11 +36,15 @@ from RMS.QueuedPool import QueuedPool
 
 
 # Errors of the flux which last for hours and are common to the cameras observing at the time, e.g. because of thin
-#   clouds or the elevation of the radiant: standard deviation relative to the flux, and how long they last as a
-#   standard deviation in degrees of solar longitude. They were measured from the differences between years at the same
-#   solar longitude, when other parts of the world observe (5 to 12% for five showers, related for 2 to 3 hours).
+#   clouds: standard deviation relative to the flux, and how long they last as a standard deviation in degrees of solar
+#   longitude. They were measured from the differences between years at the same solar longitude, when other parts of
+#   the world observe (5 to 12% for five showers, related for 2 to 3 hours).
 COMMON_ERROR = 0.08
 COMMON_ERROR_DURATION = 0.1
+
+# Error of the zenith exponent. Simultaneous cameras with different elevations of the radiant gave 1.42 for the
+#   Geminids, 1.27 for the Perseids and 1.23 for the Quadrantids, but 1.5 is used for all showers.
+ZENITH_EXPONENT_ERROR = 0.2
 
 # Map FileNotFoundError to IOError in Python 2 as it does not exist
 if sys.version_info[0] < 3:
@@ -1420,7 +1424,24 @@ def _smoothingWeights(sol_out, sol, exposure, width):
     return weight*(second - first*distance)/np.where(norm > 0, norm, np.inf)
 
 
-def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), neighborhood=0.6, max_gap=(0.15, 0.5)):
+def calculateCommonError(elevation):
+    """ Error of the flux which is common to all cameras observing at the same time. It's larger when the radiant is
+        low, because the zenith exponent isn't the same for all showers.
+
+    Arguments:
+        elevation: [ndarray] Elevations of the radiant in degrees.
+
+    Return:
+        [ndarray] Standard deviations relative to the flux.
+    """
+
+    zenith_error = ZENITH_EXPONENT_ERROR*np.log(np.sin(np.radians(np.clip(elevation, 10, 90))))
+
+    return np.hypot(COMMON_ERROR, np.where(np.isfinite(zenith_error), zenith_error, 0))
+
+
+def smoothActivity(sol, rate, exposure, elevation=None, widths=np.geomspace(0.02, 3.0, 23), neighborhood=0.5,
+        max_gap=(0.15, 0.5)):
     """ Smooth curve through the rates. The width of the smoothing is taken from the data, by predicting every
         point from the other points. It changes along the activity, because an outburst needs a narrower smoothing
         than the quiet parts.
@@ -1431,6 +1452,8 @@ def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), neig
         exposure: [ndarray] Time-area products, the weights of the points.
 
     Keyword arguments:
+        elevation: [ndarray] Elevations of the radiant in degrees. The rates are less certain when it's low. If None,
+            the radiant is taken to be in the zenith.
         widths: [ndarray] Widths of the smoothing to be tried, standard deviations in degrees. Those above a quarter of
             the observed period are left out.
         neighborhood: [float] How far away the points are which decide on the width, standard deviation in degrees.
@@ -1442,9 +1465,10 @@ def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), neig
             None if there are fewer than 8 points.
     """
 
-    sol, rate, exposure = [np.asarray(values, dtype=float) for values in (sol, rate, exposure)]
+    elevation = np.full(len(sol), 90.0) if elevation is None else elevation
+    sol, rate, exposure, elevation = [np.asarray(values, dtype=float) for values in (sol, rate, exposure, elevation)]
     good = np.isfinite(sol) & np.isfinite(rate) & (exposure > 0)
-    sol, rate, exposure = sol[good], rate[good], exposure[good]
+    sol, rate, exposure, elevation = sol[good], rate[good], exposure[good], elevation[good]
 
     if len(sol) < 8:
         return None
@@ -1453,7 +1477,9 @@ def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), neig
     exposure = np.minimum(exposure, 5*np.median(exposure))
 
     # Points close in time share a part of their errors
-    shared_error = COMMON_ERROR**2*np.exp(-0.5*(np.subtract.outer(sol, sol)/COMMON_ERROR_DURATION)**2)
+    common_error = calculateCommonError(elevation)
+    shared_error = np.outer(common_error, common_error)
+    shared_error *= np.exp(-0.5*(np.subtract.outer(sol, sol)/COMMON_ERROR_DURATION)**2)
 
     # Predict each point from all others, for every width of the smoothing
     widths = widths[widths <= max(np.ptp(sol)/4, widths[0])]
@@ -1493,7 +1519,9 @@ def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), neig
 
     # Connect the ends of the curve across the gaps between the points, where the fitted lines would be extrapolated
     nearest = np.abs(np.subtract.outer(grid, sol)).min(axis=1)
-    in_gap = nearest > width
+    edges = np.r_[-np.inf, np.sort(sol), np.inf]
+    following = np.searchsorted(edges, grid)
+    in_gap = (edges[following] - edges[following - 1] > 2*width) & (nearest > 0.01)
     smooth[in_gap], error[in_gap] = [np.interp(grid[in_gap], grid[~in_gap], values[~in_gap])
         for values in (smooth, error)]
 
@@ -1742,7 +1770,7 @@ def fluxBatch(
         comb_flux_lower, comb_flux_upper = 1e9*count_scatter*count_bounds.reshape(-1, 2).T/exposure
 
         # Add the errors which are common to the cameras observing at the same time
-        common_error = scipy.stats.norm.ppf(0.5 + ci/2)*COMMON_ERROR*comb_flux
+        common_error = scipy.stats.norm.ppf(0.5 + ci/2)*calculateCommonError(comb_rad_elev)*comb_flux
         comb_flux_lower = np.maximum(comb_flux - np.hypot(comb_flux - comb_flux_lower, common_error), 0)
         comb_flux_upper = comb_flux + np.hypot(comb_flux_upper - comb_flux, common_error)
         print("Variance of the numbers of meteors relative to independent counts = {:.1f}".format(count_scatter))
@@ -2244,7 +2272,7 @@ def _addZHRAxis(ax, population_index):
     zhr_ax.set_ylabel("ZHR at +6.5$^{\\mathrm{M}}$")
 
 
-def _plotRatePanel(ax, sol, rate, rate_limits, index_limits, label, ylabel, exposure=None):
+def _plotRatePanel(ax, sol, rate, rate_limits, index_limits, label, ylabel, exposure=None, elevation=None):
     """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index.
 
     Arguments:
@@ -2258,12 +2286,13 @@ def _plotRatePanel(ax, sol, rate, rate_limits, index_limits, label, ylabel, expo
 
     Keyword arguments:
         exposure: [ndarray] Time-area products. If given, a smooth curve is drawn through the points.
+        elevation: [ndarray] Elevations of the radiant in degrees, for the errors of the curve.
     """
 
     # The uncertainty of the index is common to all points, so it's shown separately from the error bars
     ax.vlines(sol%360, *index_limits, color='tab:blue', alpha=0.25, linewidth=5, zorder=2,
         label="Uncertainty of the population index")
-    curve = smoothActivity(sol, rate, exposure) if exposure is not None else None
+    curve = smoothActivity(sol, rate, exposure, elevation) if exposure is not None else None
 
     # Keep the single points in the background if there's a curve
     ax.errorbar(sol%360, rate, yerr=[rate - rate_limits[0], rate_limits[1] - rate], c='0.45' if curve else 'k',
@@ -2301,7 +2330,7 @@ def _plotMeasuredFluxPanel(ax, fbr):
         (fbr.comb_flux_lm_m_index_lower, fbr.comb_flux_lm_m_index_upper),
         "Flux at the mean LM of the cameras, {:+.2f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$ " \
             + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim_lm_m_mean, 0)),
-        "Flux (meteoroids / 1000 $\\cdot$ km$^2$ $\\cdot$ h)", exposure=fbr.comb_ta_prod)
+        "Flux (meteoroids / 1000 $\\cdot$ km$^2$ $\\cdot$ h)", exposure=fbr.comb_ta_prod, elevation=fbr.comb_rad_elev)
 
 
 def _plotExtrapolatedFluxPanel(ax, fbr):
@@ -2316,7 +2345,7 @@ def _plotExtrapolatedFluxPanel(ax, fbr):
         (fbr.comb_flux_index_lower, fbr.comb_flux_index_upper),
         "Flux extrapolated to +6.5$^{\\mathrm{M}}$ " \
             + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim, 0)), "Flux at +6.5$^{\\mathrm{M}}$",
-        exposure=fbr.comb_ta_prod)
+        exposure=fbr.comb_ta_prod, elevation=fbr.comb_rad_elev)
 
 
 def _plotZHRPanel(ax, fbr):
@@ -2331,7 +2360,7 @@ def _plotZHRPanel(ax, fbr):
     _plotRatePanel(ax, fbr.comb_sol_tap_weighted, fbr.comb_zhr, (fbr.comb_zhr_lower, fbr.comb_zhr_upper),
         (fbr.comb_zhr_index_lower, fbr.comb_zhr_index_upper),
         "ZHR, visual magnitudes {:.1f} mag fainter than in the cameras".format(VISUAL_MAG_OFFSET), "ZHR",
-        exposure=fbr.comb_ta_prod)
+        exposure=fbr.comb_ta_prod, elevation=fbr.comb_rad_elev)
 
 
 def _plotIndexPanel(ax, fbr):
@@ -2772,7 +2801,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
 
                 # Peaks of the smooth curves, because the highest single point is always too high
                 for name, rate in [("flux@{:+.2f}M".format(fbr.lm_m_mean), fbr.comb_flux_lm_m), ("ZHR", fbr.comb_zhr)]:
-                    curve = smoothActivity(fbr.comb_sol_tap_weighted, rate, fbr.comb_ta_prod)
+                    curve = smoothActivity(fbr.comb_sol_tap_weighted, rate, fbr.comb_ta_prod, fbr.comb_rad_elev)
                     if curve is not None:
                         peak = np.nanargmax(curve[1])
                         fout.write("# Smooth peak {:s} = {:.3f} +/- {:.3f} at {:.2f} deg, "

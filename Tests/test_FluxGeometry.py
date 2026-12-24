@@ -382,6 +382,56 @@ def test_smooth_activity_shared_errors(monkeypatch):
     assert np.std(corrected) < 0.5*np.std(uncorrected)
 
 
+def test_common_error():
+    """ The flux is less certain when the radiant is low. """
+
+    error = FluxBatch.calculateCommonError(np.array([90., 60., 30., 15., np.nan]))
+    np.testing.assert_allclose(error[[0, 4]], FluxBatch.COMMON_ERROR)
+    assert (np.diff(error[:4]) > 0).all()
+
+    # At 30 degrees the exponent counts with ln(2)
+    np.testing.assert_allclose(error[2], np.hypot(FluxBatch.COMMON_ERROR, 0.693*FluxBatch.ZENITH_EXPONENT_ERROR),
+        rtol=1e-3)
+
+
+def test_smooth_activity_low_radiant():
+    """ A flux which is too high whenever the radiant is low doesn't make additional maxima. """
+
+    # The radiant rises every night, and the zenith exponent is off by 0.3
+    generator = np.random.default_rng(4)
+    time = np.arange(0, 0.4, 0.03)
+    sol = (np.arange(200, 208)[:, np.newaxis] + time).ravel()
+    elevation = np.tile(np.linspace(20, 75, len(time)), 8)
+    truth = np.exp(-0.5*((sol - 204)/2)**2)
+    rate = truth*np.sin(np.radians(elevation))**-0.3*generator.normal(1, 0.05, len(sol))
+
+    def countMaxima(smooth):
+        smooth = smooth[np.isfinite(smooth)]
+        return np.sum(np.diff(np.sign(np.diff(smooth))) < 0)
+
+    exposure = np.sin(np.radians(elevation))
+    known, unknown = [FluxBatch.smoothActivity(sol, rate, exposure, elevation=values, max_gap=(1., 1.))
+        for values in (elevation, None)]
+    assert countMaxima(known[1]) == 1 < countMaxima(unknown[1])
+
+
+def test_smooth_activity_gaps():
+    """ The curve doesn't follow the trends of the last points into a gap without data. """
+
+    # The rates fall during both nights, but they are the same in the following night
+    night = np.arange(0, 0.35, 0.02)
+    sol = np.r_[205 + night, 206 + night]
+    rate = np.r_[1.5 - 2*night, 1.5 - 2*night]
+    grid, smooth, _, width = FluxBatch.smoothActivity(sol, rate, np.ones(len(sol)), max_gap=(1., 1.))
+
+    # The width of the smoothing is so small that the fitted lines go on beyond the ends of the nights
+    assert width.max() < 0.3
+    beg, end = np.interp([sol[len(night) - 1], sol[len(night)]], grid, smooth)
+    gap = (grid > sol[len(night) - 1]) & (grid < sol[len(night)])
+    assert end - beg > 0.4
+    assert smooth[gap].min() > beg - 0.02 and smooth[gap].max() < end + 0.02
+
+
 def test_smoothing_weights():
     """ The weights add up to one, and a slope hardly changes the values at the ends of the observations. """
 
