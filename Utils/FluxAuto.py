@@ -25,12 +25,6 @@ from RMS.Misc import mkdirP, walkDirsToDepth, RmsDateTime
 from Utils.FluxFitActivityCurve import computeCurrentPeakZHR, loadFluxActivity, plotYearlyZHR
 
 
-# Exposures at +6.5 of the per-block geometry relative to the usual calculation for the same observations and population
-#   index. It was between 0.25 (Perseids) and 0.56 (Orionids) on 40 station nights of four showers, 0.35 on average. It
-#   converts the smallest exposures of the bins in the shower table, so the bins stay about as long as before.
-BLOCK_GEOMETRY_TAP_SCALE = 1/3
-
-
 def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
     """ Load the ZHR dial SVG and set the ZHR to the given number. 
     
@@ -836,12 +830,12 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 
 
 
-            # The smallest exposures in the shower table are meant for the usual calculation. The per-block geometry
-            #   gives smaller exposures for the same observations and population index. Those given by the user are kept.
-            min_tap = fb_bin_params.min_tap
+            # The bins of the shower table are long, so that they average the noise, but they flatten narrow maxima.
+            #   With the per-block geometry the smooth curve averages the noise. Use the short bins of FluxBatch for it,
+            #   unless the user gives the bins.
             time_range = 'all_years' if time_extent_flag == "ALL" else 'yearly'
             if block_geometry and (time_range not in (custom_binning_dict or {})):
-                min_tap *= BLOCK_GEOMETRY_TAP_SCALE
+                fb_bin_params = FluxBatchBinningParams()
 
 
             # Construct the dir input list
@@ -856,7 +850,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             # Compute the batch flux
             fbr = fluxBatch(config, shower_code, mass_index, dir_params, ref_ht=ref_height, 
                 min_meteors=fb_bin_params.min_meteors, 
-                min_tap=min_tap, 
+                min_tap=fb_bin_params.min_tap, 
                 min_bin_duration=fb_bin_params.min_bin_duration, 
                 max_bin_duration=fb_bin_params.max_bin_duration, 
                 compute_single=False,

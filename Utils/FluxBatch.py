@@ -2326,6 +2326,29 @@ def _addZHRAxis(ax, population_index):
     zhr_ax.set_ylabel("ZHR at +6.5$^{\\mathrm{M}}$")
 
 
+def _observedPeriodLimits(sol_beg, sol_end, margin=0.03):
+    """ Limits of the longitude axis which show the whole observed period.
+
+    Arguments:
+        sol_beg: [float] Beginning of the period in degrees.
+        sol_end: [float] End of the period in degrees, larger than the beginning also across 360 degrees.
+
+    Keyword arguments:
+        margin: [float] Space on both sides, relative to the duration of the period.
+
+    Return:
+        [tuple] The two limits. None for both if the period contains 360 degrees, because such a period is drawn at
+            both ends of the axis.
+    """
+
+    if sol_beg//360 != sol_end//360:
+        return None, None
+
+    margin *= sol_end - sol_beg
+
+    return sol_beg%360 - margin, sol_end%360 + margin
+
+
 def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel):
     """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index.
 
@@ -2763,15 +2786,10 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
     if xlim_shower_limits:
         ax['flux'].set_xlim(fbr.shower.lasun_beg, fbr.shower.lasun_end)
 
-    # Otherwise only show the time with observations. The curve of the Moon is longer than that.
-    elif block_geometry and len(fbr.comb_sol):
-        sol_beg, sol_end = fbr.comb_sol_bins[0], fbr.comb_sol_bin_ends[-1]
-        margin = 0.03*(sol_end - sol_beg)
-
-        # Single stations can have points outside of the combined bins. Showers around 360 degrees are drawn on both
-        #   ends of the axis
-        if (sol_beg//360 == sol_end//360) and not compute_single:
-            ax['flux'].set_xlim(sol_beg%360 - margin, sol_end%360 + margin)
+    # Otherwise only show the time with observations. The curve of the Moon is longer than that. Single stations can
+    #   have points outside of the combined bins, so then the limits are left as they are.
+    elif block_geometry and len(fbr.comb_sol) and not compute_single:
+        ax['flux'].set_xlim(*_observedPeriodLimits(fbr.comb_sol_bins[0], fbr.comb_sol_bin_ends[-1]))
 
 
     # Add the UTC date on top of the flux plot. Skip it for multi-year data because the time of a given

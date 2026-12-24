@@ -47,7 +47,7 @@ from RMS.Formats.CALSTARS import readCALSTARS
 import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile, readFTPdetectinfo
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
-from RMS.Math import angularSeparation, pointInsideConvexPolygonSphere
+from RMS.Math import angularSeparation, angularSeparationDeg, pointInsideConvexPolygonSphere
 from RMS.Routines.FOVArea import fovArea, xyHt2Geo
 from RMS.Routines.MaskImage import MaskStructure, getMaskFile
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert, unwrapSol
@@ -2052,6 +2052,42 @@ def sensorCharacterization(config, flux_config, dir_path, meteor_data, default_f
 
 
 
+def collectingAreasAgree(stored, computed, tolerance=0.02):
+    """ Check if stored collecting areas of the image blocks agree with newly computed ones.
+
+    Arguments:
+        stored: [dict] Stored blocks at one height, see collectingArea.
+        computed: [dict] Blocks at the same height, computed with the mask and the platepar of the night.
+
+    Keyword arguments:
+        tolerance: [float] Largest relative difference of the areas and of the sensitivities. 2% by default.
+
+    Return:
+        [bool] True if the stored areas can be used.
+    """
+
+    # Put the blocks into the same order. Those which are missing in one of the two have no area there
+    blocks = sorted(set(stored) | set(computed))
+    old, new = [np.array([areas.get(block, np.zeros(5)) for block in blocks], dtype=float).reshape(-1, 5) \
+        for areas in (stored, computed)]
+
+    # Compare the areas block by block, as a part of the image can be missing
+    if np.sum(np.abs(old[:, 0] - new[:, 0])) > tolerance*np.sum(new[:, 0]):
+        return False
+
+    # If there is no area at all (everything is masked), there is nothing else to compare
+    used = (old[:, 0] > 0) & (new[:, 0] > 0)
+    if not np.any(used):
+        return True
+
+    # Compare the sensitivity and the direction of the blocks, on average over the area
+    old, new = old[used], new[used]
+    sensitivity = np.average(np.abs(old[:, 3]/new[:, 3] - 1), weights=new[:, 0])
+    direction = np.average(angularSeparationDeg(old[:, 1], old[:, 2], new[:, 1], new[:, 2]), weights=new[:, 0])
+
+    return bool((sensitivity < tolerance) and (direction < 0.5))
+
+
 def getCollectingArea(dir_path, config, flux_config, platepar, mask, overwrite=False):
     """ Generate collection areas and save to file, or load from file if available. 
     
@@ -2074,19 +2110,21 @@ def getCollectingArea(dir_path, config, flux_config, platepar, mask, overwrite=F
         flux_config.ht_min, flux_config.ht_max, flux_config.dht, flux_config.elev_limit,
     )
 
-    # Existing area files can predate support for non-black mask values other than 255.
     cached = not overwrite and os.path.isfile(os.path.join(dir_path, col_areas_file_name))
     rebuild = not cached
     if cached:
         col_areas_ht = loadRawCollectionAreas(dir_path, col_areas_file_name)
         log.info("Loaded collection areas from: {}".format(col_areas_file_name))
 
-        # Verify all layers before treating the cache as suspect. Recompute from the same
-        #   mask and pointing, leaving both the archive and genuine zero coverage intact.
-        if not any(row[0] > 0 for layer in col_areas_ht.values() for row in layer.values()):
-            if mask is not None and mask.img is not None and np.any(mask.img > 0):
-                log.warning("Recomputing all-zero collecting areas in memory for {}".format(dir_path))
-                rebuild = True
+        # The stored areas can be wrong. Before June 2022 they covered only a part of the image if there was no
+        #   mask, and the mask or the platepar may have changed since. Compare them at one height with the
+        #   current files, and if they don't agree, compute them again but leave the stored file as it is
+        check = collectingArea(platepar, mask=mask, side_points=flux_config.side_points, ht_min=100, \
+            ht_max=100, dht=flux_config.dht, elev_limit=flux_config.elev_limit)
+        if not collectingAreasAgree(col_areas_ht[100000.0], check[100000.0]):
+            log.warning("The stored collecting areas don't agree with the mask and the platepar, computing " \
+                "them again: {}".format(dir_path))
+            rebuild = True
 
     if rebuild:
         # Compute the collecting areas segments per height

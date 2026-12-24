@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from RMS.Formats.Platepar import Platepar
 from Utils import Flux, FluxBatch
 from Utils.FluxFitActivityCurve import loadFluxCSV
 
@@ -196,6 +197,28 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     zhr = Flux.calculateVisualZHR(raw.comb_flux, 2.)
     np.testing.assert_allclose(np.array(table['ZHR'][:4], float), zhr, atol=1e-3)
     np.testing.assert_allclose(np.array(table['Population index'][:4], float), 2.)
+
+
+@pytest.mark.parametrize("elevation", [90., 30.])
+def test_batch_errors(monkeypatch, tmp_path, elevation):
+    """ The error bars contain the errors which don't become smaller with more meteors. """
+
+    # So many meteors that the counting errors don't matter
+    grid = np.arange(11)*0.01
+    values = np.ones(10)
+    rows = [('XX0001', (grid, [datetime.datetime(2021, 8, 12)], 1e5*values, 1e9*values, values, 4*values,
+        elevation*values, 90*values, 20*values, 6e4*values, 3*values))]
+    monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
+    monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
+    monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]))
+    fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=0,
+        min_bin_duration=0., block_geometry=True, measure_index=False, metadata_dir=str(tmp_path))
+
+    # Common errors of the cameras, and the error of the zenith exponent if the radiant is low
+    error = 1.96*np.hypot(FluxBatch.COMMON_ERROR, FluxBatch.calculateZenithError(elevation))
+    np.testing.assert_allclose(fbr.comb_flux_upper/fbr.comb_flux, 1 + error, rtol=0.01)
+    np.testing.assert_allclose(fbr.comb_flux_lower/fbr.comb_flux, 1 - error, rtol=0.01)
 
 
 def test_batch_with_changing_index(monkeypatch, tmp_path):
@@ -516,6 +539,58 @@ def test_smooth_activity_low_radiant():
     assert countMaxima(known[1]) == 1 < countMaxima(unknown[1])
 
 
+def test_smooth_activity_zenith_error_of_the_season():
+    """ The error of the zenith exponent doesn't become smaller with more nights, because it's always the same. """
+
+    sol = (np.arange(200, 208)[:, np.newaxis] + np.arange(0, 0.4, 0.03)).ravel()
+    ones = np.ones(len(sol))
+    _, smooth, error, width = FluxBatch.smoothActivity(sol, ones, ones, 1e4*ones, elevation=30*ones)
+
+    # Several nights are averaged, but the error is still the one of a single point
+    assert width.min() > 1
+    assert np.nanmin(error/smooth) > FluxBatch.calculateZenithError(30.)
+
+
+def test_smooth_activity_sparse_points():
+    """ A wide smoothing is compared over a longer period, as there are only a few points nearby. """
+
+    # The rate is constant, so everything the curve shows is noise
+    sol = np.arange(200., 230.)
+    scatter = []
+    for seed in range(10):
+        meteors = np.random.default_rng(seed).poisson(100, len(sol))
+        smooth = FluxBatch.smoothActivity(sol, meteors/100, 100*np.ones(len(sol)), meteors, max_gap=(2., 2.))[1]
+        scatter.append(np.nanstd(smooth))
+    assert np.mean(scatter) < 0.037
+
+
+def test_smooth_curve_of_results():
+    """ The curve through the results of a batch knows the elevation of the radiant and the scatter of the counts. """
+
+    generator = np.random.default_rng(6)
+    sol = np.arange(200., 206., 0.05)
+    meteors = generator.poisson(40, len(sol))
+    fbr = SimpleNamespace(comb_sol_tap_weighted=sol, comb_ta_prod=40*np.ones(len(sol)), comb_num_meteors=meteors,
+        count_scatter=4., comb_rad_elev=np.linspace(20, 70, len(sol)))
+    rate = meteors/fbr.comb_ta_prod
+    curve = FluxBatch.FluxBatchResults.smoothCurve(fbr, rate)
+    data = sol, rate, fbr.comb_ta_prod, meteors
+    np.testing.assert_array_equal(curve,
+        FluxBatch.smoothActivity(*data, count_scatter=4., elevation=fbr.comb_rad_elev))
+
+    # Without either of the two, the error of the curve would be different
+    for options in ({'count_scatter': 4.}, {'elevation': fbr.comb_rad_elev}):
+        assert np.nanmax(np.abs(FluxBatch.smoothActivity(*data, **options)[2] - curve[2])) > 0.01
+
+
+def test_observed_period():
+    """ The graph shows the whole observed period, also if it contains 360 degrees. """
+
+    np.testing.assert_allclose(FluxBatch._observedPeriodLimits(100., 110.), (99.7, 110.3))
+    np.testing.assert_allclose(FluxBatch._observedPeriodLimits(370., 380.), (9.7, 20.3))
+    assert FluxBatch._observedPeriodLimits(355., 365.) == (None, None)
+
+
 def test_smooth_peak():
     """ The highest point only counts as the maximum if the curve falls by more than its error on both sides. """
 
@@ -672,9 +747,9 @@ def test_geometry_cache_key():
         assert key != Flux._blockDirectory(1.75, 102.4, 5., 2., grid, other)
 
 
-@pytest.mark.parametrize("cached, unmasked, expected", [(0., 248, 27.), (0., 0, 0.), (8., 248, 8.)])
-def test_zero_area_archive(tmp_path, monkeypatch, cached, unmasked, expected):
-    """ Older mask handling sometimes left every block at zero despite non-black pixels. """
+@pytest.mark.parametrize("cached, unmasked, expected", [(0., 248, 27.), (16., 248, 27.), (0., 0, 0.), (27., 248, 27.)])
+def test_stored_areas(tmp_path, monkeypatch, cached, unmasked, expected):
+    """ Stored collecting areas are only used if they agree with the mask. The stored file is never changed. """
 
     cfg = Flux.FluxConfig()
     config = SimpleNamespace(stationID='XX0001')
@@ -684,12 +759,71 @@ def test_zero_area_archive(tmp_path, monkeypatch, cached, unmasked, expected):
     path = tmp_path/name
     path.write_text(json.dumps({'100000': {'0, 0': [cached, 10., 40., 0.8, 150000.]}}))
     archive = path.read_bytes()
-    monkeypatch.setattr(Flux, 'collectingArea',
-        lambda *args, **kwargs: {100000.: {(0, 0): [27., 10., 40., 0.8, 150000.]}})
+    heights = []
+
+    def fakeCollectingArea(platepar, mask=None, ht_min=60, ht_max=130, **kwargs):
+        heights.append((ht_min, ht_max))
+        return {100000.: {(0, 0): [27.*np.any(mask.img > 0), 10., 40., 0.8, 150000.]}}
+
+    monkeypatch.setattr(Flux, 'collectingArea', fakeCollectingArea)
     areas, total = Flux.getCollectingArea(str(tmp_path), config, cfg, None, mask)
     assert total == expected
     assert areas[100000.][0, 0][0] == expected
     assert path.read_bytes() == archive
+
+    # One height is enough for the comparison. All heights are only computed if the areas don't agree
+    assert heights == [(100, 100)] + [(cfg.ht_min, cfg.ht_max)]*(cached != expected)
+
+
+def test_stored_areas_of_half_the_image(tmp_path):
+    """ Before June 2022 only the first 720 columns were counted if there was no mask. """
+
+    cfg = Flux.FluxConfig()
+    cfg.ht_min, cfg.ht_max, cfg.dht = 90, 110, 10
+    config = SimpleNamespace(stationID='XX0001')
+    platepar = Platepar()
+    platepar.lat, platepar.lon, platepar.elev = 45., 15., 100.
+    platepar.X_res, platepar.Y_res, platepar.F_scale = 1280, 720, 15.
+    platepar.RA_d, platepar.dec_d = 100., 60.
+    platepar.updateRefAltAz()
+    name = Flux.generateColAreaJSONFileName(config.stationID, cfg.side_points, cfg.ht_min, cfg.ht_max,
+        cfg.dht, cfg.elev_limit)
+
+    # Store the areas with the old mistake
+    mask = Flux.MaskStructure(None)
+    mask.resetEmpty(platepar.Y_res, platepar.X_res)
+    half = Flux.collectingArea(platepar, mask=mask, side_points=cfg.side_points, ht_min=cfg.ht_min,
+        ht_max=cfg.ht_max, dht=cfg.dht, elev_limit=cfg.elev_limit)
+    Flux.saveRawCollectionAreas(str(tmp_path), name, half)
+
+    # The areas of the whole image are used instead, and areas which are right are read from the file
+    areas, total = Flux.getCollectingArea(str(tmp_path), config, cfg, platepar, None)
+    stored = sum(block[0] for block in half[100000.].values())
+    assert stored < 0.9*total
+    assert set(half[100000.]) < set(areas[100000.])
+    Flux.saveRawCollectionAreas(str(tmp_path), name, areas)
+    assert Flux.collectingAreasAgree(Flux.loadRawCollectionAreas(str(tmp_path), name)[100000.], areas[100000.])
+
+
+def test_agreement_of_areas():
+    """ The sensitivity and the direction of the blocks are compared as well. """
+
+    blocks = {(x, 100.): [50., 90. + x/20, 45., 0.8, 150000.] for x in range(0, 200, 20)}
+
+    def changeColumn(column, change):
+        return {key: [value + change*(i == column) for i, value in enumerate(row)] for key, row in blocks.items()}
+
+    assert Flux.collectingAreasAgree(changeColumn(1, 0.1), blocks)
+    assert not Flux.collectingAreasAgree(changeColumn(1, 2.), blocks)
+    assert not Flux.collectingAreasAgree(changeColumn(2, 2.), blocks)
+    assert not Flux.collectingAreasAgree(changeColumn(3, 0.1), blocks)
+    assert not Flux.collectingAreasAgree({}, blocks)
+    assert not Flux.collectingAreasAgree(blocks, {})
+
+    # The same total area, but in another part of the image
+    moved = {(x + 200, y): row for (x, y), row in blocks.items()}
+    assert not Flux.collectingAreasAgree(moved, blocks)
+    assert Flux.collectingAreasAgree({}, {})
 
 
 def test_verbose_masked_bin(monkeypatch):

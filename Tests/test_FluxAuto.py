@@ -75,10 +75,11 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
     yearly, all_years = [("GEM", 17), ("HYD", 50)], [("GEM", 100), ("HYD", 100)]
     expected = all_years + yearly if use_blocks else yearly + all_years
 
-    # The per-block geometry gives smaller exposures, and the limits of the shower table are converted to them
-    scale = FluxAuto.BLOCK_GEOMETRY_TAP_SCALE if use_blocks else 1
+    # The per-block geometry uses the short bins of FluxBatch instead of those in the shower table
     assert [code for code, _ in calls] == [code for code, _ in expected]
-    assert [args["min_tap"] for _, args in calls] == pytest.approx([scale*limit for _, limit in expected])
+    assert [args["min_tap"] for _, args in calls] == [2 if use_blocks else limit for _, limit in expected]
+    durations = [args["min_bin_duration"] for _, args in calls]
+    assert durations == (4*[0.5] if use_blocks else [0.5, 1.0, 1.0, 1.0])
     assert all(args["block_geometry"] == use_blocks and args["cache_path"] == cache for _, args in calls)
 
     # The yearly data of every shower use its population index from all years
@@ -95,9 +96,9 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
 
 @pytest.mark.parametrize("binning, expected", [
     ({"all_years": {"min_tap": 40}, "yearly": {"min_tap": 30}}, [40, 30]),
-    ({"yearly": {"min_tap": 30}}, [100*FluxAuto.BLOCK_GEOMETRY_TAP_SCALE, 30])])
+    ({"yearly": {"min_tap": 30}}, [2, 30])])
 def test_custom_binning(tmp_path, monkeypatch, binning, expected):
-    """ Check that limits given by the user are not converted, but the defaults are. """
+    """ Check that limits given by the user are used with the per-block geometry, but not those of the shower table. """
 
     config = makeNight(tmp_path)
     catalog = SimpleNamespace(activeShowers=lambda *args, **kwargs: [makeShower("GEM", {"yearly": {"min_tap": 17}})])
@@ -107,8 +108,7 @@ def test_custom_binning(tmp_path, monkeypatch, binning, expected):
 
     FluxAuto.fluxAutoRun(config, str(tmp_path), datetime.datetime(2025, 12, 14), block_geometry=True,
         custom_binning_dict=binning)
-    assert limits == pytest.approx(expected)
-
+    assert limits == expected
 
 
 @pytest.mark.parametrize("result", [None, SimpleNamespace(comb_flux=[])])
