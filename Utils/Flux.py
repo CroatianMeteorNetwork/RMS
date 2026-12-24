@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import argparse
 import collections
 import datetime
+import functools
 import json
 import os
 import sys
@@ -74,12 +75,14 @@ FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 #   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
 BLOCK_GEOMETRY = 'block-v3'
 
-# How much fainter visual observers see meteors than the cameras (mag), which is needed to convert the flux of the
-#   per-block geometry to the ZHR. The eye doesn't see the near infrared light of meteors and it averages their
-#   brightness in time. Published side by side comparisons of the same meteors: 0.69 mag from 213 estimates of
-#   Perseids (Molau 1995, WGN 23, 225), 0.5 mag for Perseids and sporadics, 1.0 mag for Geminids and 1.2 mag in an
-#   earlier session (Shigeno & Toda 2008, WGN 36, 79). The uncertainty is about 0.3 mag, i.e. 25% in the ZHR.
-VISUAL_MAG_OFFSET = 0.7
+# How much fainter visual observers see the meteors than the cameras (mag), for meteors with the reference speed (km/s).
+#   It's only needed to convert the flux of the per-block geometry to the ZHR. The ZHR is defined by what visual
+#   observers see, so this number is calibrated with published visual ZHRs of 8 showers between 2020 and 2025, seen
+#   without strong moonlight. Its uncertainty is 0.1 mag, i.e. 7% in the ZHR. The ZHRs of the single showers agree with
+#   the visual ones within 20%. The fluxes don't depend on it. The data and the fit are described in
+#   Guides/FluxGeometry.md.
+VISUAL_MAG_OFFSET = 1.9
+VISUAL_REFERENCE_SPEED = 50.0
 
 # Population indices for which the ZHR can be computed from a flux
 VISUAL_INDEX_RANGE = (1.2, 6.0)
@@ -622,7 +625,38 @@ def visualObserverArea(mag):
     return perception.dot(loss_area)
 
 
-def calculateVisualZHR(flux_lm_6_5, population_index, visual_offset=VISUAL_MAG_OFFSET, curvature=INDEX_CURVATURE):
+def visualMagOffset(v_init):
+    """ Compute how much fainter visual observers see the meteors of a shower than the cameras.
+
+    The visual ZHRs show that the difference is larger for fast showers. It's described well if the brightness seen by
+    the eye, relative to the cameras, is inversely proportional to the speed. The reason isn't known. The air emits
+    more near infrared light in fast meteors, and the eye may spread the light over a longer trail.
+
+    Arguments:
+        v_init: [float] Apparent speed of the shower in metres per second.
+
+    Return:
+        [float] Difference between the visual and the camera magnitudes.
+    """
+
+    return VISUAL_MAG_OFFSET + 2.5*np.log10(v_init/1000/VISUAL_REFERENCE_SPEED)
+
+
+def describeVisualZHR(visual_offset):
+    """ Describe on graphs how the ZHR was computed, because its scale is not measured by the cameras.
+
+    Arguments:
+        visual_offset: [float] How much fainter the visual observers see the meteors than the cameras (mag).
+
+    Return:
+        [str]
+    """
+
+    return "meteors {:.1f} mag fainter for the eye\nthan for the cameras, calibrated with visual ZHRs".format(
+        visual_offset)
+
+
+def calculateVisualZHR(flux_lm_6_5, population_index, visual_offset, curvature=INDEX_CURVATURE):
     """ Compute the ZHR from a flux measured in the magnitudes of the cameras.
 
     The ZHR is defined by what a visual observer sees, so the difference between visual and camera magnitudes is taken
@@ -632,9 +666,10 @@ def calculateVisualZHR(flux_lm_6_5, population_index, visual_offset=VISUAL_MAG_O
     Arguments:
         flux_lm_6_5: [float or ndarray] Flux at +6.5M in meteors / 1000 km^2 h.
         population_index: [float or ndarray] Population index, either one for all fluxes or one per flux.
+        visual_offset: [float] How much fainter the visual observers see the meteors than the cameras (mag), given by
+            visualMagOffset.
 
     Keyword arguments:
-        visual_offset: [float] How much fainter the visual observers see the meteors than the cameras (mag).
         curvature: [float] Increase of the logarithm of the index per magnitude toward bright meteors.
 
     Return:
@@ -4074,7 +4109,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             zhr_ax = ax_flux.twinx()
 
             # The per-block geometry measures the flux on the magnitude scale of the cameras
-            fluxToZHR = calculateVisualZHR if block_geometry else calculateZHR
+            fluxToZHR = calculateZHR
+            if block_geometry:
+                visual_offset = visualMagOffset(v_init)
+                fluxToZHR = functools.partial(calculateVisualZHR, visual_offset=visual_offset)
+                ax_flux.text(0.02, 0.97, "ZHR: {:s}".format(describeVisualZHR(visual_offset)), fontsize=6,
+                    verticalalignment='top', transform=ax_flux.transAxes)
 
             # Set the same range on the Y axis
             zhr_ax.set_ylim(*fluxToZHR(np.array(ax_flux.get_ylim()), population_index))

@@ -4,6 +4,7 @@ import os
 import json
 import datetime
 import calendar
+import functools
 from collections import OrderedDict
 
 from astropy.io import ascii
@@ -18,7 +19,7 @@ from RMS.Formats.Showers import FluxShowers
 from RMS.Misc import formatScientific, RmsDateTime
 from RMS.Math import lineFunc
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
-from Utils.Flux import calculateVisualZHR, calculateZHR, massVerniani
+from Utils.Flux import calculateVisualZHR, calculateZHR, describeVisualZHR, massVerniani
 
 def showerActivity(sol, sol_peak, background_flux, peak_flux, bp, bm):
     """ Shower activity model described with a double exponential. 
@@ -1987,11 +1988,14 @@ if __name__ == "__main__":
             # Calculate ZHR
             flux_to_zhr = calculateZHR
             zhr_data = calculateZHR(flux_data, population_index)
+            zhr_label = "ZHR"
 
             # The tables of the per-block geometry give the index and the ZHR of every bin. The model gets the
-            #   index at the peak.
+            #   index at the peak and the same scale of the ZHR.
             if str(data.meta.get('Geometry', '')).startswith('block'):
-                flux_to_zhr = calculateVisualZHR
+                visual_offset = data.meta['Visual mag offset']
+                flux_to_zhr = functools.partial(calculateVisualZHR, visual_offset=visual_offset)
+                zhr_label += " ({:s})".format(describeVisualZHR(visual_offset))
                 zhr_data = np.array(data['ZHR'])
                 population_index = float(data['Population index'][np.argmax(flux_data)])
 
@@ -2036,7 +2040,7 @@ if __name__ == "__main__":
                 plot_individual_models=True, flux_log_scale=True, plot_data=False, show_plots=False)
 
             # Plot the ZHR
-            shower_model.plotZHRAndModel(sol_data, zhr_data, plot_dir, shower_code, year_str, "ZHR",
+            shower_model.plotZHRAndModel(sol_data, zhr_data, plot_dir, shower_code, year_str, zhr_label,
                 plot_individual_models=True, plot_data=True, show_plots=False)
 
 

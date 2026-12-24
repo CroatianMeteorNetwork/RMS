@@ -202,7 +202,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     # The activity fit reads the index and the ZHR of every bin from the same table
     table = loadFluxCSV(str(tmp_path/'test.csv'))
     assert table.meta['Geometry'] == Flux.BLOCK_GEOMETRY
-    zhr = Flux.calculateVisualZHR(raw.comb_flux, 2.)
+    zhr = Flux.calculateVisualZHR(raw.comb_flux, 2., raw.visual_offset)
     np.testing.assert_allclose(np.array(table['ZHR'][:4], float), zhr, atol=1e-3)
     np.testing.assert_allclose(np.array(table['Population index'][:4], float), 2.)
 
@@ -265,7 +265,8 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     assert fbr.population_index.measured
     np.testing.assert_allclose(fbr.comb_index, 1.7, rtol=0.08)
     np.testing.assert_allclose(np.average(fbr.comb_flux, weights=fbr.comb_ta_prod), flux_6_5, rtol=0.3)
-    np.testing.assert_allclose(fbr.comb_zhr, Flux.calculateVisualZHR(fbr.comb_flux, fbr.comb_index))
+    zhr = Flux.calculateVisualZHR(fbr.comb_flux, fbr.comb_index, Flux.visualMagOffset(fbr.v_init))
+    np.testing.assert_allclose(fbr.comb_zhr, zhr)
 
     # Single stations have to agree with the common flux. They depend on the index in the same way.
     assert fbr.single_station_flux[0][2] == pytest.approx(flux_6_5, rel=0.4)
@@ -399,6 +400,19 @@ def test_activity_maximum_in_the_index_graph(peak, covered):
     assert len(lines) == covered
     if covered:
         assert lines[0].get_xdata()[0] == pytest.approx(peak, abs=0.05)
+    FluxBatch.plt.close(fig)
+
+
+def test_correction_in_the_zhr_graph():
+    """ The graph of the ZHR says how much fainter the meteors are for the eye. """
+
+    fig, ax = FluxBatch.plt.subplots()
+    rate = np.full(3, 50.)
+    fbr = SimpleNamespace(comb_sol_tap_weighted=np.arange(3.), visual_offset=1.54, comb_zhr=rate,
+        comb_zhr_lower=rate, comb_zhr_upper=rate, comb_zhr_index_lower=rate, comb_zhr_index_upper=rate,
+        smoothCurve=lambda values: None)
+    FluxBatch._plotZHRPanel(ax, fbr)
+    assert any('1.5 mag fainter for the eye' in text.get_text() for text in ax.get_legend().get_texts())
     FluxBatch.plt.close(fig)
 
 
@@ -933,8 +947,12 @@ def test_zhr_visual_offset():
     """ Visual observers see fewer meteors brighter than +6.5 by the population index per magnitude. """
 
     index = np.array([2., 2.5])
-    rates = [Flux.calculateVisualZHR(1., index, visual_offset=offset, curvature=0.) for offset in (0., 1.)]
+    rates = [Flux.calculateVisualZHR(1., index, offset, curvature=0.) for offset in (0., 1.)]
     np.testing.assert_allclose(rates[1]/rates[0], 1/index, rtol=1e-3)
+
+    # The eye sees meteors which are twice as fast half as bright. The speed is in m/s.
+    assert Flux.visualMagOffset(1000*Flux.VISUAL_REFERENCE_SPEED) == pytest.approx(Flux.VISUAL_MAG_OFFSET)
+    assert Flux.visualMagOffset(70000.) - Flux.visualMagOffset(35000.) == pytest.approx(2.5*np.log10(2))
 
 
 def test_magnitude_distribution():
@@ -948,7 +966,7 @@ def test_magnitude_distribution():
     assert local == pytest.approx(np.log(2) + 0.2*1.5)
 
     # A visual observer mostly sees meteors brighter than the limit of the cameras, so the rate is lower
-    power_law, curved = [Flux.calculateVisualZHR(1., 2., curvature=curvature) for curvature in (0., 0.2)]
+    power_law, curved = [Flux.calculateVisualZHR(1., 2., 1., curvature=curvature) for curvature in (0., 0.2)]
     assert 0.6 < curved/power_law < 0.85
 
 
@@ -956,14 +974,14 @@ def test_visual_zhr_agrees_with_fit():
     """ The direct conversion agrees with the published fit in its range and stays finite below it. """
 
     index = np.array([1.8, 2., 2.5, 3., 3.5])
-    direct = Flux.calculateVisualZHR(1., index, visual_offset=0., curvature=0.)
+    direct = Flux.calculateVisualZHR(1., index, 0., curvature=0.)
     np.testing.assert_allclose(direct, Flux.calculateZHR(1., index), rtol=0.06)
 
     # The fit has a singularity at 1.3, so it overestimates the rate already at 1.5
-    ratio = Flux.calculateZHR(1., 1.5)/Flux.calculateVisualZHR(1., 1.5, visual_offset=0., curvature=0.)
+    ratio = Flux.calculateZHR(1., 1.5)/Flux.calculateVisualZHR(1., 1.5, 0., curvature=0.)
     assert 1.4 < ratio < 1.8
-    assert np.isfinite(Flux.calculateVisualZHR(1., 1.3))
-    assert np.isnan(Flux.calculateVisualZHR(1., 1.1))
+    assert np.isfinite(Flux.calculateVisualZHR(1., 1.3, 0.))
+    assert np.isnan(Flux.calculateVisualZHR(1., 1.1, 0.))
 
 
 def test_zhr_domain():

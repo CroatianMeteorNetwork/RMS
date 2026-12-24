@@ -3,6 +3,7 @@
 from __future__ import print_function, division, absolute_import
 
 import datetime
+import functools
 import os
 import sys
 import shlex
@@ -26,9 +27,10 @@ from RMS.Astrometry.Conversions import datetime2JD, jd2Date
 import RMS.ConfigReader as cr
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
-from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_INDEX_RANGE, VISUAL_MAG_OFFSET, \
+from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_INDEX_RANGE, \
     calculatePopulationIndex, calculateMassIndex, computeFlux, cumulativeFluxRatio, detectClouds, fluxParser, \
-    calculateFixedBins, calculateZHR, calculateVisualZHR, massVerniani, loadShower, poissonCountBounds
+    calculateFixedBins, calculateZHR, calculateVisualZHR, describeVisualZHR, massVerniani, loadShower, \
+    poissonCountBounds, visualMagOffset
 from Utils.FluxIndex import CAMERA_SCATTER, CameraCounts, PopulationIndex
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
@@ -2012,7 +2014,11 @@ def fluxBatch(
 
 
     # Compute the ZHR. The per-block geometry gives the flux in the magnitudes of the cameras, not in visual ones.
-    flux_to_zhr = calculateVisualZHR if block_geometry else calculateZHR
+    flux_to_zhr = calculateZHR
+    if block_geometry:
+        visual_offset = visualMagOffset(summary_v_init)
+        flux_to_zhr = functools.partial(calculateVisualZHR, visual_offset=visual_offset)
+
     zhr_index = comb_index if population_index.measured else population_index_mean
     comb_zhr = flux_to_zhr(comb_flux, zhr_index)
     comb_zhr_lower = flux_to_zhr(comb_flux_lower, zhr_index)
@@ -2067,6 +2073,9 @@ def fluxBatch(
         flux_batch_results.comb_min_tap *= np.divide(used, compared, out=np.ones(len(used)), where=compared > 0)
 
     if block_geometry:
+
+        # Difference between the visual and the camera magnitudes, used for the ZHR
+        flux_batch_results.visual_offset = visual_offset
 
         # Magnitude for which the flux of a bin hardly depends on the population index
         flux_batch_results.comb_reference_mag = reference[0]
@@ -2568,10 +2577,10 @@ def _plotZHRPanel(ax, fbr):
         fbr: [FluxBatchResults]
     """
 
-    # The ZHR depends strongly on the difference between the visual and the camera magnitudes, so state it
+    # The scale of the ZHR is not measured by the cameras, so state where it comes from
     _plotRatePanel(ax, fbr, fbr.comb_zhr, (fbr.comb_zhr_lower, fbr.comb_zhr_upper),
         (fbr.comb_zhr_index_lower, fbr.comb_zhr_index_upper),
-        "ZHR, visual magnitudes {:.1f} mag fainter than in the cameras".format(VISUAL_MAG_OFFSET), "ZHR")
+        "ZHR from the flux, {:s}".format(describeVisualZHR(fbr.visual_offset)), "ZHR")
 
 
 def _plotIndexPanel(ax, fbr):
@@ -3018,7 +3027,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     fout.write("# r shower table = {:.2f}\n".format(fbr.population_index.table_index))
                 fout.write("# Count variance = {:.2f} times that of independent counts (repeated detections)\n".format(
                     fbr.count_scatter))
-                fout.write("# Visual mag offset = {:.2f}\n".format(VISUAL_MAG_OFFSET))
+                fout.write("# Visual mag offset = {:.2f}\n".format(fbr.visual_offset))
                 fout.write("# r curvature    = {:.2f} per mag, brighter than {:+.1f}M\n".format(INDEX_CURVATURE,
                     INDEX_REFERENCE_MAG))
 

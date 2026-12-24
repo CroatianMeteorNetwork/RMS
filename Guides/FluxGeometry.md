@@ -11,7 +11,9 @@ With the option `--block-geometry`, RMS computes the flux of a meteor shower in 
 - The main result is the flux at the limiting magnitude of the cameras, about +1.5. It hardly depends on the population
   index. The flux at +6.5 and the ZHR are derived from it, and their uncertainty due to the index is shown.
 
-Nothing in this calculation is adjusted to visual, video or radar rates.
+The fluxes aren't adjusted to visual, video or radar rates. Only the scale of the ZHR is, because the ZHR is defined by
+what visual observers see: one number for all showers was [calibrated with published visual
+ZHRs](#calibration-of-the-zhr).
 
 The option is off by default. The usual calculation gives the same numbers as before, with two exceptions. A clear
 period of 60 to 90 minutes at the end of the night is now used like every other one (issue #940). It was left out
@@ -20,9 +22,10 @@ with a threshold in the middle for grey masks.
 
 **Contents:** [Running it](#running-it) · [Exposure of a camera](#exposure-of-a-camera) · [Limiting magnitude for
 meteors](#limiting-magnitude-for-meteors) · [Population index](#population-index) · [Magnitude
-distribution](#magnitude-distribution) · [Fluxes and ZHR](#fluxes-and-zhr) · [Overview graph and
-table](#overview-graph-and-table) · [Results](#results) · [Checks](#checks) · [What remains open](#what-remains-open) ·
-[Changes to the earlier formula](#changes-to-the-earlier-formula)
+distribution](#magnitude-distribution) · [Fluxes and ZHR](#fluxes-and-zhr) · [Calibration of the
+ZHR](#calibration-of-the-zhr) · [Overview graph and table](#overview-graph-and-table) · [Results](#results) ·
+[Checks](#checks) · [What remains open](#what-remains-open) · [Changes to the earlier
+formula](#changes-to-the-earlier-formula)
 
 ## Running it
 
@@ -235,8 +238,8 @@ which is `cumulativeFluxRatio` in the code. It's used in three places:
   out too high, for example by 8% and by a factor of 1.5 for the Perseids. The flux at the limit of the cameras changes
   by a few percent only.
 - In the flux at the limit of the cameras.
-- In the ZHR, because visual observers mostly see meteors which are bright for the cameras. The ZHR is about 20% lower
-  than with a power law.
+- In the ZHR, because visual observers mostly see meteors which are bright for the cameras. At the same flux at +6.5 the
+  ZHR is 20 to 50% lower than with a power law.
 
 For meteors fainter than +1.5 a power law is assumed. This can't be tested well with these cameras, see [What remains
 open](#what-remains-open).
@@ -250,12 +253,98 @@ open](#what-remains-open).
    is computed from the perception probabilities of Koschack & Rendtel (1990) for each magnitude, multiplied by the flux
    and added up (`calculateVisualZHR`). The usual conversion assumes a power law.
 
-The ZHR needs one more number, which the cameras can't give: how much fainter visual observers see the same meteors.
-Published comparisons are 0.7 mag (Molau 1995, WGN 23, 225, Perseids) and 0.5 mag for Perseids, 1.0 mag for Geminids and
-1.2 mag in an earlier session (Shigeno & Toda 2008, WGN 36, 79). They were made with image intensifiers. The red colour
-of meteors alone makes them 0.3 to 0.8 mag brighter for a camera without a filter than for the eye (glowing gas of 4000
-to 5500 K, compared with stars), and the oxygen lines in the near infrared add to it. `VISUAL_MAG_OFFSET` is 0.7 mag.
-**0.3 mag more make the ZHR 20% lower.** The flux doesn't depend on it.
+The ZHR needs one more number, which the cameras can't measure: how much fainter visual observers see the same meteors.
+This number is
+
+$$
+m_{eye} - m_{camera} = 1.9 + 2.5 \log_{10} \frac{v}{50~\mathrm{km/s}} ,
+$$
+
+where $v$ is the apparent speed of the shower (`visualMagOffset`). It's 1.5 mag for the Geminids, 2.1 mag for the
+Perseids and 2.2 mag for the Orionids. **0.3 mag more make the ZHR 20 to 25% lower.** The fluxes don't depend on it.
+Every graph with a ZHR and the header of the table give the number which was used.
+
+## Calibration of the ZHR
+
+The difference between the eye and the cameras was adjusted so that the ZHRs agree with those of visual observers. It's
+the only number of the calculation which comes from other observations, and it's the same formula for all showers and
+years.
+
+**Visual data.** 303 ZHRs in 23 published profiles and maxima of eight showers between 2020 and 2025. Most are from the
+visual meteor database of the International Meteor Organization (source: IMO, www.imo.net), the others from the analyses
+by K. Miskotte. They are listed below. Values given only as graphs were read from the graphs. Moonlight makes visual
+ZHRs too low, so the six profiles which were observed while the Moon was more than two thirds illuminated were left out
+of the fit. They are only a check.
+
+**Fit.** The smooth ZHR curves of this calculation were computed for differences between 0 and 3.5 mag and compared with
+the visual values at the same times. Values below 30% of the maximum were left out, because the backgrounds of other
+meteors differ there. The errors are the statistics of the visual ZHRs, their scatter, the error of the curves, and 20%
+for the choices made in a visual analysis.
+
+![ZHR of twelve seasons and visual ZHRs](media/zhr_calibration.png)
+
+*Smooth ZHR curves with the calibration for all showers (black, with their errors) and the visual ZHRs observed without
+strong moonlight.*
+
+| Shower | Speed (km/s) | Visual data | Difference which fits best (mag) | Formula | ZHR / visual ZHR |
+|---|---|---|---|---|---|
+| Ursids | 35 | 2025 (Miskotte) | 0.8 ± 0.4 | 1.5 | 0.62 ± 0.17 |
+| Geminids | 36 | 2020, 2025 (IMO, Miskotte) | 1.5 ± 0.2 | 1.5 | 0.99 ± 0.14 |
+| Southern delta Aquariids | 42 | 2025 (Miskotte) | 2.0 ± 0.3 | 1.7 | 1.25 ± 0.32 |
+| Quadrantids | 42 | 2020, 2022, 2025 (IMO, Miskotte) | 1.7 ± 0.2 | 1.7 | 1.02 ± 0.14 |
+| Lyrids | 48 | 2022, 2025 (IMO) | 1.8 ± 0.2 | 1.9 | 0.96 ± 0.19 |
+| Perseids | 60 | 2020, 2021 (IMO, Miskotte) | 2.2 ± 0.2 | 2.1 | 1.06 ± 0.17 |
+| Orionids | 67 | 2020 (IMO) | 2.2 ± 0.3 | 2.2 | 0.97 ± 0.23 |
+| eta Aquariids | 67 | 2021, 2025 (IMO) | 2.2 ± 0.2 | 2.2 | 0.99 ± 0.21 |
+
+- The constant is 1.89 ± 0.08 mag. It stays between 1.87 and 1.93 mag if any single shower is left out, and it's 1.87
+  mag with the profiles observed in moonlight.
+- **The difference grows with the speed.** If the factor in front of the logarithm is free, it's 2.8 ± 0.8. The value
+  2.5 was chosen, because it means that the brightness for the eye relative to the camera is inversely proportional to
+  the speed. A constant difference is clearly worse (the AICc is higher by 10.5): the Orionids, eta Aquariids and
+  Perseids would be 25 to 40% too high and the Geminids 20% too low. If the speeds are exchanged at random between the
+  showers, 0.2% of the permutations give such a strong trend.
+- The ZHRs of the eight showers agree with the visual ones within 19% (RMS), and within 9% without the Ursids, which
+  were compared during a short outburst only.
+- Showers slower than 35 km/s weren't available, so the ZHRs of the Northern Taurids, kappa Cygnids and Andromedids are
+  extrapolated.
+
+![Difference between the eye and the cameras](media/zhr_offset.png)
+
+*Difference between the eye and the cameras which every visual profile needs, against the speed of the shower. The grey
+band is ±0.2 mag around the formula. The squares are single sessions in which the same meteors were seen by eye and
+recorded with image intensifiers (Molau 1995, Shigeno & Toda 2008).*
+
+**What the number contains.** It's an empirical calibration of the ZHR and not only a difference of colours. These
+causes are known or possible, but only the first three have a known size:
+
+- Meteors are red. The colour of the glowing gas (4000 to 5500 K, compared with stars) makes them 0.3 to 0.8 mag
+  brighter for a camera without a filter than for the eye.
+- The same meteors were 0.5 to 1.2 mag fainter for visual observers than for video cameras with image intensifiers
+  (Molau 1995; Shigeno & Toda 2008).
+- Visual ZHRs are computed with a zenith exponent of 1.0 and ours with 1.5. This is worth 0.17 mag.
+- The perception probabilities of visual observers, and any error of the scale of our fluxes (15% correspond to 0.2
+  mag), end up in the same number.
+- The speed: the emission of the air grows with it. Part of this light is in the near infrared, which the cameras see
+  and the eye doesn't, for example the oxygen line at 777 nm. In fireballs this line has only 0.4% of the light at 35
+  km/s and 3% at 67 km/s (relation of Vojáček et al. 2022), so it makes them brighter by less than 0.03 mag. The formula
+  needs 0.7 mag. For this the near infrared light of fast meteors would have to be about three times as strong as that
+  of the glowing gas. The line alone isn't enough, but all lines and bands of oxygen and nitrogen in the red and near
+  infrared together may be, because some small fast meteors show only lines of the air (Vojáček et al. 2015). This
+  hasn't been measured for meteors of magnitude +1.5.
+- The speed again: the eye may see fast meteors fainter, because it spreads their light over a longer trail. The few
+  direct comparisons don't show this, with 0.5 and 0.7 mag for Perseids and 1.0 mag for Geminids.
+
+**What it means.** The level of these ZHRs isn't independent of the visual observations any more, so it can't be used to
+check them. The shape of the profiles, their times and the ratios between years are independent, and so are all fluxes.
+
+**Sources of the visual ZHRs.** J. Rendtel in Meteoros 3/2020 and 3/2021 (Quadrantids), 10/2020 (Perseids), 2/2021
+(Geminids), 6/2021 and 6/2022 (Lyrids), 11-12/2021 (Orionids), 3/2022 and 3/2025 (Quadrantids), 5/2025 (Lyrids), 7/2025
+(eta Aquariids) and 10/2025 (Perseids); Rendtel 2022, WGN 50:26 (Orionids 2020); IMO Meteor Shower Calendar 2027 (eta
+Aquariids 2020 and 2021); Vida et al. 2022, MNRAS 515:2322 (Perseids and Geminids 2021); Abe et al. 2026,
+arXiv:2611.30331 (Geminids 2025); Miskotte in eMetN (Geminids 2020, Perseids 2021, Quadrantids, Southern delta Aquariids
+and Ursids 2025). Comparisons and spectra: Molau 1995, WGN 23:225; Shigeno & Toda 2008, WGN 36:79; Vojáček et al. 2015,
+A&A 580, A67; Vojáček et al. 2022, A&A 668, A102.
 
 ## Overview graph and table
 
@@ -264,7 +353,7 @@ to 5500 K, compared with stars), and the oxygen lines in the near infrared add t
 From top to bottom:
 
 1. Flux at the mean limiting magnitude of the cameras.
-2. ZHR.
+2. ZHR. The legend gives the difference between the eye and the cameras which was used.
 3. Population index: the points measured in the plotted years, and the curve which is used, with its uncertainty. The
    maximum of the activity is marked, so that it can be compared with a dip of the index.
 4. Flux extrapolated to +6.5.
@@ -318,40 +407,41 @@ other seasons of 2025 come from 523 cameras, which were chosen at random in ever
 
 Fluxes are in meteoroids per 1000 km² per hour. The errors are those of the smooth curves. The scale is uncertain by
 about 15% for the flux at the limiting magnitude. The flux at +6.5 is uncertain by a factor of 1.6 to 1.9 for most
-showers, about 2 for the Ursids, Andromedids and Leonids and 3 for the sigma Hydrids, because of the index.
+showers, about 2 for the Ursids, Andromedids and Leonids and 3 for the sigma Hydrids, because of the index. The scale of
+the ZHRs is calibrated with visual ZHRs, which single showers meet within about 20%.
 
 | Shower | Year | Solar longitude | Flux at the LM | LM | Flux at +1.5 | Flux at +6.5 | ZHR |
 |---|---|---|---|---|---|---|---|
-| QUA | 2020 | 282.86° | 1.81 ± 0.35 | +1.61 | 1.70 | 31 | 148 |
-| QUA | 2021 | 283.04° | 3.10 ± 0.49 | +1.31 | 3.46 | 63 | 301 |
-| QUA | 2022 | 283.27° | 0.84 ± 0.15 | +1.28 | 0.97 | 19 | 84 |
-| QUA | 2025 | 283.01° | 1.23 ± 0.17 | +1.30 | 1.38 | 24 | 120 |
-| LYR | 2021 | 32.26° | 0.26 ± 0.04 | +1.16 | 0.33 | 7.4 | 28 |
-| LYR | 2022 | 32.48° | 0.24 ± 0.03 | +1.05 | 0.33 | 7.6 | 27 |
-| LYR | 2025 | 32.14° | 0.26 ± 0.03 | +1.05 | 0.35 | 7.6 | 31 |
-| ETA | 2020 \* | 45.90° | 0.98 ± 0.24 | +1.03 | 1.36 | 36 | 118 |
-| ETA | 2021 | 46.45° | 1.09 ± 0.23 | +0.81 | 1.80 | 56 | 157 |
-| ETA | 2025 | 46.74° | 0.88 ± 0.13 | +0.76 | 1.54 | 48 | 134 |
-| SDA | 2020 | 126.27° | 0.48 ± 0.08 | +1.39 | 0.52 | 24 | 47 |
-| SDA | 2021 | 126.82° | 0.40 ± 0.05 | +1.26 | 0.48 | 22 | 43 |
-| SDA | 2025 | 125.95° | 0.43 ± 0.04 | +1.38 | 0.48 | 22 | 43 |
-| PER | 2019 | 140.16° | 1.39 ± 0.17 | +1.00 | 1.79 | 21 | 161 |
-| PER | 2020 | 140.47° | 1.30 ± 0.14 | +0.90 | 1.76 | 19 | 159 |
-| PER | 2021 | 141.47° | 2.85 ± 0.45 | +0.77 | 4.13 | 30 | 374 |
-| PER | 2025 | 140.10° | 1.22 ± 0.12 | +0.81 | 1.77 | 20 | 158 |
-| KCG | 2021 \* | 142.62° | 0.080 ± 0.006 | +1.57 | 0.076 | 5.5 | 7 |
-| ORI | 2020 | 209.21° | 0.49 ± 0.04 | +0.92 | 0.74 | 22 | 65 |
-| ORI | 2021 | 209.83° | 0.32 ± 0.02 | +0.72 | 0.57 | 17 | 49 |
-| ORI | 2025 | 208.69° | 0.26 ± 0.02 | +0.89 | 0.40 | 12 | 35 |
-| NTA | 2020 \* | 228.55° | 0.070 ± 0.006 | +1.75 | 0.056 | 5.2 | 5 |
-| NTA | 2021 \* | 229.63° | 0.067 ± 0.006 | +1.67 | 0.058 | 5.3 | 5 |
-| LEO | 2025 | 235.68° | 0.15 ± 0.02 | +0.81 | 0.21 | 1.8 | 20 |
-| AND | 2021 | 245.94° | 0.026 ± 0.004 | +1.87 | 0.016 | 7.9 | 3 |
-| HYD | 2025 | mean of 257.07–257.59° | 0.060 ± 0.007 | +1.04 | 0.085 | 3.2 | 8 |
-| GEM | 2020 | 262.04° | 2.46 ± 0.20 | +1.53 | 2.41 | 71 | 210 |
-| GEM | 2021 | 262.02° | 2.13 ± 0.16 | +1.44 | 2.21 | 65 | 192 |
-| GEM | 2025 | 261.85° | 2.30 ± 0.17 | +1.41 | 2.44 | 67 | 212 |
-| URS | 2025 | 270.39° | 0.46 ± 0.08 | +1.29 | 0.51 | 7.5 | 45 |
+| QUA | 2020 | 282.86° | 1.81 ± 0.35 | +1.61 | 1.70 | 31 | 70 ± 14 |
+| QUA | 2021 | 283.04° | 3.10 ± 0.49 | +1.31 | 3.46 | 63 | 143 ± 23 |
+| QUA | 2022 | 283.27° | 0.84 ± 0.15 | +1.28 | 0.97 | 19 | 39 ± 7 |
+| QUA | 2025 | 283.01° | 1.23 ± 0.17 | +1.30 | 1.38 | 24 | 57 ± 8 |
+| LYR | 2021 | 32.26° | 0.26 ± 0.04 | +1.16 | 0.33 | 7.4 | 12 ± 2 |
+| LYR | 2022 | 32.48° | 0.24 ± 0.03 | +1.05 | 0.33 | 7.6 | 12 ± 1 |
+| LYR | 2025 | 32.14° | 0.26 ± 0.03 | +1.05 | 0.35 | 7.6 | 13 ± 2 |
+| ETA | 2020 \* | 45.90° | 0.98 ± 0.24 | +1.03 | 1.36 | 36 | 35 ± 9 |
+| ETA | 2021 | 46.45° | 1.09 ± 0.23 | +0.81 | 1.80 | 56 | 45 ± 9 |
+| ETA | 2025 | 46.74° | 0.88 ± 0.13 | +0.76 | 1.54 | 48 | 39 ± 6 |
+| SDA | 2020 | 126.27° | 0.48 ± 0.08 | +1.39 | 0.52 | 24 | 19 ± 3 |
+| SDA | 2021 | 126.82° | 0.40 ± 0.05 | +1.26 | 0.48 | 22 | 18 ± 2 |
+| SDA | 2025 | 125.95° | 0.43 ± 0.04 | +1.38 | 0.48 | 22 | 18 ± 2 |
+| PER | 2019 | 140.16° | 1.39 ± 0.17 | +1.00 | 1.79 | 21 | 62 ± 8 |
+| PER | 2020 | 140.47° | 1.30 ± 0.14 | +0.90 | 1.76 | 19 | 62 ± 7 |
+| PER | 2021 | 141.47° | 2.85 ± 0.45 | +0.77 | 4.13 | 30 | 155 ± 24 |
+| PER | 2025 | 140.10° | 1.22 ± 0.12 | +0.81 | 1.77 | 20 | 61 ± 6 |
+| KCG | 2021 \* | 142.62° | 0.080 ± 0.006 | +1.57 | 0.076 | 5.5 | 4.5 ± 0.3 |
+| ORI | 2020 | 209.21° | 0.49 ± 0.04 | +0.92 | 0.74 | 22 | 19 ± 2 |
+| ORI | 2021 | 209.83° | 0.32 ± 0.02 | +0.72 | 0.57 | 17 | 14 ± 1 |
+| ORI | 2025 | 208.69° | 0.26 ± 0.02 | +0.89 | 0.40 | 12 | 10 ± 1 |
+| NTA | 2020 \* | 228.55° | 0.070 ± 0.006 | +1.75 | 0.056 | 5.2 | 2.7 ± 0.2 |
+| NTA | 2021 \* | 229.63° | 0.067 ± 0.006 | +1.67 | 0.058 | 5.3 | 3.0 ± 0.3 |
+| LEO | 2025 | 235.68° | 0.15 ± 0.02 | +0.81 | 0.21 | 1.8 | 7.9 ± 0.7 |
+| AND | 2021 | 245.94° | 0.026 ± 0.004 | +1.87 | 0.016 | 7.9 | 2.0 ± 0.3 |
+| HYD | 2025 | mean of 257.07–257.59° | 0.060 ± 0.007 | +1.04 | 0.085 | 3.2 | 2.3 ± 0.3 |
+| GEM | 2020 | 262.04° | 2.46 ± 0.20 | +1.53 | 2.41 | 71 | 113 ± 9 |
+| GEM | 2021 | 262.02° | 2.13 ± 0.16 | +1.44 | 2.21 | 65 | 103 ± 8 |
+| GEM | 2025 | 261.85° | 2.30 ± 0.17 | +1.41 | 2.44 | 67 | 113 ± 9 |
+| URS | 2025 | 270.39° | 0.46 ± 0.08 | +1.29 | 0.51 | 7.5 | 25 ± 5 |
 
 - **Quadrantids.** They were really stronger in 2021. Fourteen cameras observed the same part of the maximum in 2021 and
   2025, and recorded 2.2 ± 0.2 times more meteors per exposure in 2021.
@@ -412,7 +502,7 @@ these bins.
 **Meteors of other sources.** Meteors are assigned to a shower by their direction and angular speed at a single site.
 According to the GMN trajectories of 7,000 station nights, at least 96% of the members are recognized (89% for the
 Northern Taurids and 95% for the kappa Cygnids). Around the maximum, 1 to 5% of the meteors assigned to a major shower
-just happen to be aligned with its radiant. For the Northern just happen to be aligned with its radiant. For the
+just happen to be aligned with its radiant. For the
 Northern Taurids, kappa Cygnids and sigma Hydrids it's 11 to 20%. They aren't subtracted. They are equally frequent at
 all elevations of the radiant. Their share is larger in the wings, up to a third for the Quadrantids. Sporadic meteors
 have a higher index (2.6), so the measured index is somewhat too high there.
@@ -429,8 +519,10 @@ times.
 
 ## What remains open
 
-1. **Visual magnitudes.** The ZHR depends on the difference between the eye and today's cameras, which hasn't been
-   measured directly. Cameras with a V filter or meteors estimated by visual observers would give it.
+1. **Visual magnitudes.** The difference between the eye and the cameras is taken from visual ZHRs. It should be
+   measured directly, above all its change with the speed: with cameras with and without a V filter side by side, with
+   spectra of meteors around magnitude +1.5 which reach the near infrared, or with meteors estimated by visual observers
+   in the field of a camera.
 2. **Faint meteors.** The flux at +6.5 assumes that the index stays the same between +1.5 and +6.5. If it kept falling
    by 0.1 per magnitude in $\ln r$, the flux at +6.5 would be 3.5 times lower. The cameras with limits between +1.5 and
    +2.7 don't settle it: they give a change of +0.02 ± 0.03 per magnitude, but −0.10 ± 0.04 if the sensitivity of short
