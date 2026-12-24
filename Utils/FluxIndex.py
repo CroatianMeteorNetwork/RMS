@@ -11,6 +11,9 @@
     were recorded by all cameras in one time bin, the number of each camera follows a multinomial distribution with
     the probabilities p = E*exp(x*M)/sum(E*exp(x*M)), x = ln(r/r0). The most likely x is found from all time bins.
 
+    There are fewer bright meteors than a power law predicts. The exposures E already take this into account, so the
+    index doesn't depend on the limiting magnitudes of the cameras. It's valid at +1.5 and for fainter meteors.
+
     The method and its tests are described in Guides/FluxGeometry.md.
 """
 
@@ -24,7 +27,8 @@ import scipy.special
 
 
 # Uncertainty of the population index in the shower table, as a standard deviation of ln(r). It covers indices from
-#   about 1.6 to 3.0 for a table value of 2.2. The table value only matters for showers with few meteors.
+#   about 1.6 to 3.0 for a table value of 2.2. The table value matters for showers with few meteors, or if only one
+#   year is used, where it has a weight of about 10%.
 TABLE_INDEX_ERROR = 0.3
 
 # Scatter of ln(r) between the years of the same shower which the statistical errors don't explain (0.10 +- 0.02 from 23
@@ -32,9 +36,14 @@ TABLE_INDEX_ERROR = 0.3
 #   cameras and not from the meteoroids. More meteors don't reduce it, but more years do.
 YEAR_SCATTER = 0.10
 
-# Uncertainty of ln(r) common to all years, from the uncertainty of the relation between the limiting magnitudes and the
-#   photometric zero points of the cameras (6%)
-SYSTEMATIC_ERROR = 0.04
+# Uncertainty of ln(r) common to all years. It comes from the relations between the limiting magnitudes and the
+#   photometric zero points (0.04) and the lenses (0.05), and from the number of missing bright meteors (0.02).
+SYSTEMATIC_ERROR = 0.07
+
+# Every camera records more or fewer meteors than expected by about this factor (as ln), always in the same direction.
+#   It's the median of 30 returns of 13 showers. The scatter can only be measured with many cameras, so it's never
+#   assumed to be smaller.
+CAMERA_SCATTER = 0.27
 
 # The index is measured in intervals which hold the same amount of information. The information is the inverse
 #   variance of ln(r), so an interval at the lower limit gives the index to about 10%. The number is limited per year.
@@ -150,7 +159,7 @@ def measureIndexIntervals(counts, edges):
     # Every camera records a few tens of percent more or fewer meteors than expected, always by the same factor. Find
     #   the size of this scatter from the residuals which are larger than the counting noise.
     scatter = (np.sum(residual**2) - information.sum())/max(np.sum(leverage.sum(axis=1)**2), 1e-9)
-    scatter = max(scatter, 0)
+    scatter = max(scatter, CAMERA_SCATTER**2)
 
     # The same cameras contribute to several intervals, so this scatter makes the errors of the intervals correlated
     covariance = np.diag(1/information) + scatter*leverage.T.dot(leverage)/np.outer(information, information)
@@ -177,7 +186,8 @@ class PopulationIndex(object):
         Keyword arguments:
             counts: [CameraCounts] Meteors of all cameras. If None, the table value is used.
             reference: [PopulationIndex] Index of the same shower measured from all years, for the same table value.
-            table_error: [float] Standard deviation of ln(r) of the table value.
+            table_error: [float] Standard deviation of ln(r) of the table value. If it's zero, the index is fixed and
+                has no uncertainty.
             year_scatter: [float] Standard deviation of the deviations of the years in ln(r).
             systematic: [float] Standard deviation of ln(r) common to all years.
         """
@@ -225,6 +235,13 @@ class PopulationIndex(object):
 
 
     @property
+    def fixed(self):
+        """ [bool] True if the index was given by the user and has no uncertainty. """
+
+        return (not self.measured) and (self.table_error == 0)
+
+
+    @property
     def changes(self):
         """ [bool] True if the index changes along the activity. """
 
@@ -241,8 +258,10 @@ class PopulationIndex(object):
             edges = informationEdges(year)
             values, covariance, information = measureIndexIntervals(year, edges)
 
-            # Without cameras of different depth there is no information about the index
-            if information.sum() < 1:
+            # Without cameras of different depth there is no information about the index. This is also the case in
+            #   intervals which are shorter than the time bins.
+            used = information > 1
+            if not used.any():
                 continue
 
             # Place the measurement at the mean time of the meteors
@@ -251,9 +270,9 @@ class PopulationIndex(object):
             meteors = np.bincount(interval, year.meteors, size)
             sol = np.bincount(interval, year.meteors*year.sol, size)/np.maximum(meteors, 1)
 
-            columns.append((sol, edges[:-1], edges[1:], np.full(size, season), values,
-                np.sqrt(np.diag(covariance))))
-            covariances.append(covariance)
+            columns.append([column[used] for column in (sol, edges[:-1], edges[1:], np.full(size, season), values,
+                np.sqrt(np.diag(covariance)))])
+            covariances.append(covariance[np.ix_(used, used)])
 
         if not columns:
             return None
@@ -365,7 +384,8 @@ class PopulationIndex(object):
         """ Summary of the measurement in one line. """
 
         if not self.measured:
-            return "Population index = {:.2f} (shower table, not measured)".format(self.table_index)
+            return "Population index = {:.2f} ({:s})".format(self.table_index,
+                "fixed" if self.fixed else "shower table, not measured")
 
         index, lower, upper = [self.table_index*np.exp(self.level + k*self.level_error) for k in (0, -1, 1)]
         status = "Population index = {:.2f} ({:.2f} - {:.2f}), shower table {:.2f}, {:s}".format(index, lower, upper,

@@ -13,6 +13,7 @@ import datetime
 import json
 import os
 import sys
+import zlib
 
 if sys.version_info[0] >= 3:
     import astropy.table
@@ -80,6 +81,9 @@ BLOCK_GEOMETRY = 'block-v3'
 #   earlier session (Shigeno & Toda 2008, WGN 36, 79). The uncertainty is about 0.3 mag, i.e. 25% in the ZHR.
 VISUAL_MAG_OFFSET = 0.7
 
+# Population indices for which the ZHR can be computed from a flux
+VISUAL_INDEX_RANGE = (1.2, 6.0)
+
 # Field of view of a visual observer, used to convert a flux to the ZHR: radius and elevation of its center (deg),
 #   height of the meteors (km) and extinction (mag per air mass). They reproduce the area given by Koschack & Rendtel
 #   (1990, WGN 18, 44) within 2% for population indices between 1.8 and 3.5.
@@ -93,9 +97,9 @@ VISUAL_EXTINCTION = 0.2
 #   limit and the meteor plus 0.5, starting with the linear term.
 VISUAL_PERCEPTION = (0.0037, 0.0019, 0.00271, 0.0009)
 
-# The magnitudes of shower meteors don't follow a single power law. The population index is measured at the limiting
-#   magnitude of the cameras, which is about +1.5. ln(r) increases by this much per magnitude toward brighter meteors.
-#   Fainter meteors are assumed to follow a power law with the measured index. See Guides/FluxGeometry.md.
+# The magnitudes of shower meteors don't follow a single power law. The population index is given for +1.5, where most
+#   cameras have their limit, and ln(r) increases by this much per magnitude toward brighter meteors. Fainter meteors
+#   are assumed to follow a power law with the same index as at +1.5. See Guides/FluxGeometry.md.
 INDEX_REFERENCE_MAG = 1.5
 INDEX_CURVATURE = 0.16
 
@@ -144,8 +148,10 @@ class FluxConfig(object):
 
         # Loss (mag) per unit of min_patch_intensity_multiplier, which rejects faint meteors by their peak
         #   brightness. It's taken from the rates of cameras which observed at the same time with different
-        #   settings. The triangulated meteors fix the limit of the cameras with a multiplier of 2.5.
+        #   settings. The triangulated meteors fix the limit of the cameras with a multiplier of 2.5. The
+        #   multiplier itself is read from the configuration of the station.
         self.brightness_cut_loss = 0.124
+        self.min_patch_intensity_multiplier = 0.0
 
         # Loss (mag) per factor of 10 in the plate scale, relative to a 4 mm lens (px/deg). There are no
         #   measurements for longer lenses than scale_max, so they get the same loss.
@@ -184,15 +190,16 @@ class FluxConfig(object):
 
 
     def meteorLimitSettings(self):
-        """ Settings of the limiting magnitude of the meteor detector, to be stored with the results.
+        """ Settings of the limiting magnitude of the meteor detector, to be stored with the results. Results computed
+            with different settings are kept apart.
 
         Return:
             [dict] Names and values of the settings.
         """
 
-        names = ('meteor_limit_offset', 'brightness_cut_loss', 'scale_loss', 'scale_reference', 'scale_max',
-            'distance_loss', 'trail_loss_start', 'trail_loss_share')
-        return {name: getattr(self, name) for name in names}
+        names = ('meteor_limit_offset', 'brightness_cut_loss', 'min_patch_intensity_multiplier', 'scale_loss',
+            'scale_reference', 'scale_max', 'distance_loss', 'trail_loss_start', 'trail_loss_share')
+        return {name: float(getattr(self, name)) for name in names}
 
 
 class FluxMeasurements(object):
@@ -631,13 +638,13 @@ def calculateVisualZHR(flux_lm_6_5, population_index, visual_offset=VISUAL_MAG_O
         curvature: [float] Increase of the logarithm of the index per magnitude toward bright meteors.
 
     Return:
-        zhr: [float or ndarray] NaN if the index is not between 1.2 and 6.
+        zhr: [float or ndarray] NaN if the index is outside of VISUAL_INDEX_RANGE.
     """
 
     # Tabulate the rate as a function of the index
     if (visual_offset, curvature) not in _visual_rate_tables:
 
-        log_index = np.linspace(np.log(1.2), np.log(6.0), 100)
+        log_index = np.linspace(*np.log(VISUAL_INDEX_RANGE), 100)
         edges = np.arange(-40, 8.01, 0.05)
         area = visualObserverArea((edges[:-1] + edges[1:])/2 + visual_offset)
         rate = [np.diff(cumulativeFluxRatio(edges, np.exp(x), curvature)).dot(area) for x in log_index]
@@ -2196,7 +2203,7 @@ def stellarLMModel(p0):
     return lm_s
 
 
-def meteorLMModel(p0, scale, config, flux_config):
+def meteorLMModel(p0, scale, flux_config):
     """ Limiting magnitude of the meteor detector for a meteor at 100 km which leaves no trail during a frame.
 
     The stellar limiting magnitude is judged on averages of 256 frames, which have much less noise than the few
@@ -2206,7 +2213,6 @@ def meteorLMModel(p0, scale, config, flux_config):
     Arguments:
         p0: [float] Photometric zeropoint.
         scale: [float] Plate scale in px/deg.
-        config: [Config] Configuration used for the detection.
         flux_config: [FluxConfig]
 
     Return:
@@ -2216,7 +2222,7 @@ def meteorLMModel(p0, scale, config, flux_config):
     lm = p0 + flux_config.meteor_limit_offset
 
     # Some detector settings reject the faintest meteors by their peak brightness
-    lm -= flux_config.brightness_cut_loss*config.min_patch_intensity_multiplier
+    lm -= flux_config.brightness_cut_loss*flux_config.min_patch_intensity_multiplier
 
     # Longer lenses gain less than their zero point promises
     lm -= flux_config.scale_loss*np.log10(min(scale, flux_config.scale_max)/flux_config.scale_reference)
@@ -2396,7 +2402,8 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
     Return:
         [tuple] Area in square metres, mean sensitivity, range, elevation and angular speed
             corrections, and median total correction. In block mode the final, additional value
-            is the reference magnitude relative to the stellar limiting magnitude.
+            is the reference magnitude relative to the limiting magnitude of the meteor detector for a
+            meteor at 100 km without a trail.
     """
 
     # Only layers inside the height distribution enter the diagnostic averages.
@@ -2776,7 +2783,7 @@ def computeFluxCorrectionsOnBins(
             # The per-block geometry uses the measured limit of the meteor detector instead of the one for stars
             lm_detector = lm_s
             if flux_config.block_geometry:
-                lm_detector = meteorLMModel(mag_lev_bin, platepar.F_scale, config, flux_config)
+                lm_detector = meteorLMModel(mag_lev_bin, platepar.F_scale, flux_config)
 
 
 
@@ -2989,7 +2996,7 @@ def _durationBinIndices(meteor_date, start, step, sub_bins):
     return range(max(0, latest - sub_bins + 1), latest + 1)
 
 
-def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced_bins):
+def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced_bins, flux_config):
     """ Separate block products even when the legacy filename rounds different indices together.
 
     Arguments:
@@ -2998,9 +3005,10 @@ def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced
         ht_std_percent: [float] Height dispersion as a percentage of the reference height.
         default_fwhm: [float] Fallback star width in pixels.
         forced_bins: [tuple] UTC and solar longitude edges, or None.
+        flux_config: [FluxConfig] Settings of the limiting magnitude of the meteor detector.
 
     Return:
-        [str] Subdirectory for this geometry and bin grid.
+        [str] Subdirectory for this geometry, bin grid and detector.
     """
 
     # The batch grid is anchored at zero solar longitude. Record its phase and spacing for
@@ -3012,8 +3020,13 @@ def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced
         if spacing <= 0:
             raise ValueError("Expected increasing solar longitude edges")
         phase = round(float(edges[0]/spacing)%1, 5)%1
-    return "{:s}_s={}_h={}_sd={}_w={}_step={}_phase={}".format(
-        BLOCK_GEOMETRY, float(mass_index), ref_height, ht_std_percent, default_fwhm, spacing, phase)
+
+    # A change of the settings of the detector limit has to give new tables. The settings are written in the tables.
+    settings = json.dumps(flux_config.meteorLimitSettings(), sort_keys=True)
+    limit = zlib.crc32(settings.encode('utf-8')) & 0xffffffff
+
+    return "{:s}_s={}_h={}_sd={}_w={}_step={}_phase={}_limit={:08x}".format(
+        BLOCK_GEOMETRY, float(mass_index), ref_height, ht_std_percent, default_fwhm, spacing, phase, limit)
 
 
 def _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, platepar, flux_config):
@@ -3136,6 +3149,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
     # Init the flux configuration
     flux_config = FluxConfig()
     flux_config.block_geometry = block_geometry
+    flux_config.min_patch_intensity_multiplier = config.min_patch_intensity_multiplier
 
     # If the default FWHM is not given, use the value from the config file
     if default_fwhm is None:
@@ -3172,7 +3186,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
     # Keep existing ECSV and SQLite products isolated from the opt-in response.
     if block_geometry:
         metadata_dir = os.path.join(metadata_dir, _blockDirectory(mass_index, ref_height,
-            ht_std_percent, default_fwhm, forced_bins))
+            ht_std_percent, default_fwhm, forced_bins, flux_config))
         mkdirP(metadata_dir)
 
     ### Generate 5 minute bins ###

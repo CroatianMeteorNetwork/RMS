@@ -5,7 +5,7 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 import pytest
 
-from Utils.FluxIndex import CameraCounts, PopulationIndex, TABLE_INDEX_ERROR
+from Utils.FluxIndex import CAMERA_SCATTER, CameraCounts, PopulationIndex, TABLE_INDEX_ERROR
 
 
 TABLE_INDEX = 2.0
@@ -73,7 +73,7 @@ def test_constant_index_is_recovered(true_index):
     assert index.measured
     assert not index.changes
     assert abs(np.log(index.evaluate([102.])[0][0]/true_index)) < 4*index.level_error
-    assert index.level_error < 0.03
+    assert index.level_error < 0.07
 
 
 def test_errors_include_the_scatter_of_cameras():
@@ -87,6 +87,40 @@ def test_errors_include_the_scatter_of_cameras():
 
     # The deviations have to be about as large as the errors
     assert 0.5 < np.sqrt(np.mean(np.square(deviations))) < 1.7
+
+
+@pytest.mark.parametrize('n_cameras', [2, 3, 5])
+def test_errors_with_few_cameras(n_cameras):
+    """ The scatter can't be measured with a few cameras, so the error has to assume the usual one. """
+
+    deviations = []
+    for seed in range(40):
+        counts = simulateCounts(2.2, n_cameras=n_cameras, scatter=CAMERA_SCATTER, seed=seed)
+        index = PopulationIndex(TABLE_INDEX, counts, table_error=100, year_scatter=0, systematic=0)
+        if index.measured:
+            deviations.append((index.level - np.log(2.2/TABLE_INDEX))/index.level_error)
+
+    assert len(deviations) > 30
+    assert np.sqrt(np.mean(np.square(deviations))) < 1.5
+
+
+def test_short_intervals():
+    """ Many meteors in a short time don't give intervals without any data. """
+
+    counts = simulateCounts(2.2, meteors=4000, n_bins=6)
+    index = PopulationIndex(TABLE_INDEX, counts)
+    assert index.measured
+    assert np.all((index.sol >= index.beg) & (index.sol <= index.end))
+    assert np.all(index.errors < 1)
+
+
+def test_fixed_index():
+    """ An index given by the user has no uncertainty. """
+
+    index = PopulationIndex(TABLE_INDEX, table_error=0.0, systematic=0.0)
+    np.testing.assert_array_equal(index.evaluate([100., 101.], sigma=2.), np.full((3, 2), TABLE_INDEX))
+    assert index.fixed and "fixed" in str(index)
+    assert not PopulationIndex(TABLE_INDEX).fixed
 
 
 def test_change_needs_evidence():
@@ -151,8 +185,8 @@ def test_years_with_different_levels():
 def test_more_years_give_a_better_level():
     """ The deviations of single years average out, but the uncertainty common to all years remains. """
 
-    one, four = [PopulationIndex(TABLE_INDEX, simulateCounts(2.2, meteors=400, seasons=seasons), table_error=10,
-        year_scatter=0.1, systematic=0.04).level_error for seasons in ((0,), (0, 1, 2, 3))]
+    one, four = [PopulationIndex(TABLE_INDEX, simulateCounts(2.2, meteors=400, n_cameras=300, seasons=seasons),
+        table_error=10, year_scatter=0.1, systematic=0.04).level_error for seasons in ((0,), (0, 1, 2, 3))]
     assert one == pytest.approx(np.hypot(0.1, 0.04), rel=0.1)
     assert four == pytest.approx(np.hypot(0.05, 0.04), rel=0.1)
 

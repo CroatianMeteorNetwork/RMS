@@ -26,13 +26,21 @@ from RMS.Astrometry.Conversions import datetime2JD, jd2Date
 import RMS.ConfigReader as cr
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
-from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_MAG_OFFSET, \
-    calculatePopulationIndex, calculateMassIndex, computeFlux, detectClouds, fluxParser, calculateFixedBins, \
-    calculateZHR, calculateVisualZHR, massVerniani, loadShower, poissonCountBounds
+from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_INDEX_RANGE, VISUAL_MAG_OFFSET, \
+    calculatePopulationIndex, calculateMassIndex, computeFlux, cumulativeFluxRatio, detectClouds, fluxParser, \
+    calculateFixedBins, calculateZHR, calculateVisualZHR, massVerniani, loadShower, poissonCountBounds
 from Utils.FluxIndex import CameraCounts, PopulationIndex
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
 from RMS.QueuedPool import QueuedPool
+
+
+# Errors of the flux which last for hours and are common to the cameras observing at the time, e.g. because of thin
+#   clouds or the elevation of the radiant: standard deviation relative to the flux, and how long they last as a
+#   standard deviation in degrees of solar longitude. They were measured from the differences between years at the same
+#   solar longitude, when other parts of the world observe (5 to 12% for five showers, related for 2 to 3 hours).
+COMMON_ERROR = 0.08
+COMMON_ERROR_DURATION = 0.1
 
 # Map FileNotFoundError to IOError in Python 2 as it does not exist
 if sys.version_info[0] < 3:
@@ -413,6 +421,30 @@ def collectCameraCounts(stations, sol_bins):
     return CameraCounts(*[column[used] for column in counts])
 
 
+def applyIndexCurvature(stations):
+    """ Take into account in the station exposures that there are fewer bright meteors than a power law predicts.
+
+    The stations compute the exposures at +6.5 magnitude for a power law. A camera which only records bright meteors
+    has a smaller exposure than that.
+
+    Arguments:
+        stations: [list] Pairs of a station code and its table with the reference magnitude as the last column.
+
+    Return:
+        [list] Pairs of the station code and the table with changed areas.
+    """
+
+    result = []
+    for station, (edges, times, meteors, area, *others) in stations:
+
+        # Only the difference to the power law remains for an index of 1. It doesn't depend on the index.
+        reference_mag = np.asarray(others[-1], dtype=float)
+        factor = cumulativeFluxRatio(np.where(np.isfinite(reference_mag), reference_mag, 6.5), 1.0)
+        result.append((station, (edges, times, meteors, np.asarray(area, dtype=float)*factor, *others)))
+
+    return result
+
+
 def applyPopulationIndex(stations, sol_bins, population_index):
     """ Refer the station exposures at +6.5 magnitude to the measured population index.
 
@@ -519,7 +551,7 @@ def combineFixedBinsAndComputeFlux(
     sol_bins, meteors, time_area_prod, lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data,
     ci=0.95,
     min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, diagnostic_weights=None,
-    reference_mag=None):
+    reference_mag=None, limit_tap=None):
     """
     Computes flux values and their corresponding solar longitude based on bins containing
     number of meteors, and time-area product. Bins will be combined so that each bin has the
@@ -544,6 +576,8 @@ def combineFixedBinsAndComputeFlux(
         min_tap: [float] Minimum time area product in 1000 km^2*h.
         min_bin_duration: [float] Minimum bin duration in hours.
         max_bin_duration: [float] Maximum bin duration in hours.
+        limit_tap: [ndarray] Time area product per fixed bin which is compared with min_tap. The one used for the flux
+            if not given.
 
     Return:
         [tuple] sol, flux, flux_lower, flux_upper, meteors, ta_prod
@@ -578,8 +612,9 @@ def combineFixedBinsAndComputeFlux(
     v_init_list = []
     reference_list = []
 
-    combined_bins = findCombinedBins(sol_bins, meteors, time_area_prod, min_meteors=min_meteors, min_tap=min_tap,
-        min_bin_duration=min_bin_duration, max_bin_duration=max_bin_duration)
+    combined_bins = findCombinedBins(sol_bins, meteors, time_area_prod if limit_tap is None else limit_tap,
+        min_meteors=min_meteors, min_tap=min_tap, min_bin_duration=min_bin_duration,
+        max_bin_duration=max_bin_duration)
 
     for start_idx, end_idx in combined_bins:
 
@@ -1100,6 +1135,31 @@ def computeTimeIntervalsParallel(dir_params, cpu_cores=1):
 
 
 
+def _referenceMagnitudes(sol, table):
+    """ Find the reference magnitudes of a station at the given solar longitudes.
+
+    Arguments:
+        sol: [list] Solar longitudes in degrees.
+        table: [tuple] Fixed bins of the station with the reference magnitude as the last column.
+
+    Return:
+        [ndarray] Magnitudes, or NaN if there are none.
+    """
+
+    edges = np.degrees(np.asarray(table[0], dtype=float))
+    middle = (edges[1:] + edges[:-1])/2
+    reference_mag = np.asarray(table[-1], dtype=float)
+    valid = np.isfinite(reference_mag)
+    if not valid.any():
+        return np.full(len(sol), np.nan)
+
+    # The bins can continue after 360 degrees
+    sol = np.asarray(sol, dtype=float)
+    sol = sol + 360*np.rint((np.mean(middle) - sol)/360)
+
+    return np.interp(sol, middle[valid], reference_mag[valid])
+
+
 def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref_ht, bin_datetime_yearly, \
     sol_bins, ci, compute_single, cache_path=None, block_geometry=False, compact=False):
     """ Compute the flux for individual stations.
@@ -1192,12 +1252,19 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
 
 
         # Add computed single-station flux to the output list
-        single_station_flux += [
+        interval_flux = [
             [config_station.stationID, sol, flux, lower, upper, population_index]
             for (sol, flux, lower, upper) in zip(
                 sol_data, flux_lm_6_5_data, flux_lm_6_5_ci_lower_data, flux_lm_6_5_ci_upper_data
             )
         ]
+
+        # The reference magnitude is needed to change the population index later
+        if block_geometry:
+            for entry, mag in zip(interval_flux, _referenceMagnitudes(sol_data, bin_information)):
+                entry.append(mag)
+
+        single_station_flux += interval_flux
 
     return all_fixed_bin_information, single_fixed_bin_information, single_station_flux, \
         summary_population_index
@@ -1325,28 +1392,38 @@ def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_dat
         total_summary_population_index
 
 
-def _smoothingKernel(sol_out, sol, exposure, width):
-    """ Weights of the points in the smooth activity curve.
+def _smoothingWeights(sol_out, sol, exposure, width):
+    """ Weights of the points in the smooth activity curve. A straight line is fitted to the points around every
+        output, where closer points count more. A mean would be biased at the ends of the observations.
 
     Arguments:
         sol_out: [ndarray] Solar longitudes at which the curve is evaluated, in degrees.
         sol: [ndarray] Solar longitudes of the points in degrees.
-        exposure: [ndarray] Time-area products of the points.
-        width: [float] Standard deviation of the smoothing in degrees.
+        exposure: [ndarray] Weights of the points, their time-area products.
+        width: [float or ndarray] Standard deviation of the smoothing in degrees, either one for all outputs or one
+            per output.
 
     Return:
-        [ndarray] Weights, not normalized. One row per output, one column per point.
+        [ndarray] One row per output, one column per point. The sum of every row is 1, or 0 if there are no points
+            within reach.
     """
 
-    # A few very long bins shouldn't dominate, so limit their weight
-    weight = np.minimum(exposure, 5*np.median(exposure))
+    distance = np.subtract.outer(sol_out, sol)/np.reshape(width, (-1, 1))
+    weight = np.exp(-0.5*distance**2)*exposure
 
-    return np.exp(-0.5*(np.subtract.outer(sol_out, sol)/width)**2)*weight
+    # Moments of the fit. The last term makes the line flat if there aren't enough points to measure its slope
+    total = weight.sum(axis=1, keepdims=True)
+    first = (weight*distance).sum(axis=1, keepdims=True)
+    second = (weight*distance**2).sum(axis=1, keepdims=True) + 0.2*total
+    norm = total*second - first**2
+
+    return weight*(second - first*distance)/np.where(norm > 0, norm, np.inf)
 
 
-def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), max_gap=0.15):
+def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), neighborhood=0.6, max_gap=(0.15, 0.5)):
     """ Smooth curve through the rates. The width of the smoothing is taken from the data, by predicting every
-        point from the other points.
+        point from the other points. It changes along the activity, because an outburst needs a narrower smoothing
+        than the quiet parts.
 
     Arguments:
         sol: [ndarray] Solar longitudes of the points in degrees.
@@ -1354,12 +1431,15 @@ def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), max_
         exposure: [ndarray] Time-area products, the weights of the points.
 
     Keyword arguments:
-        widths: [ndarray] Widths of the smoothing to be tried, standard deviations in degrees.
-        max_gap: [float] No curve is given further than this from the nearest point, in degrees.
+        widths: [ndarray] Widths of the smoothing to be tried, standard deviations in degrees. Those above a quarter of
+            the observed period are left out.
+        neighborhood: [float] How far away the points are which decide on the width, standard deviation in degrees.
+        max_gap: [tuple] No curve is given further than 1.5 times the width of the smoothing from the nearest point.
+            These are the smallest and the largest value of this limit in degrees.
 
     Return:
-        [tuple] Solar longitudes, smooth rate, its standard error and the chosen width. None if there are fewer
-            than 8 points.
+        [tuple] Arrays with the solar longitudes, the smooth rate, its standard error and the width of the smoothing.
+            None if there are fewer than 8 points.
     """
 
     sol, rate, exposure = [np.asarray(values, dtype=float) for values in (sol, rate, exposure)]
@@ -1369,63 +1449,86 @@ def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), max_
     if len(sol) < 8:
         return None
 
+    # A few very long bins shouldn't dominate, so limit their weight
+    exposure = np.minimum(exposure, 5*np.median(exposure))
+
+    # Points close in time share a part of their errors
+    shared_error = COMMON_ERROR**2*np.exp(-0.5*(np.subtract.outer(sol, sol)/COMMON_ERROR_DURATION)**2)
+
     # Predict each point from all others, for every width of the smoothing
+    widths = widths[widths <= max(np.ptp(sol)/4, widths[0])]
     scores = []
     for width in widths:
-        kernel = _smoothingKernel(sol, sol, exposure, width)
-        weight = np.diag(kernel).copy()
-        np.fill_diagonal(kernel, 0)
+        weights = _smoothingWeights(sol, sol, exposure, width)
+        own_weight = np.diag(weights).copy()
+        np.fill_diagonal(weights, 0)
 
         # A point without any neighbours within the width is predicted badly, so such a width isn't chosen
-        total = kernel.sum(axis=1)
-        predicted = np.where(total > 1e-3*np.median(weight), kernel@rate/np.maximum(total, 1e-30), 0)
-        scores.append(weight*(rate - predicted)**2)
+        weights /= np.where(own_weight < 0.999, 1 - own_weight, np.inf)[:, np.newaxis]
+        predicted = weights@rate
 
-    # Take the width with the best prediction, which also keeps narrow features such as outbursts
-    width = widths[np.argmin(np.mean(scores, axis=1))]
+        # A narrow smoothing also follows the errors which last for hours, and seems to predict the points better than
+        #   it does. The second term corrects for it
+        scores.append(exposure*((rate - predicted)**2 + 2*predicted**2*(weights*shared_error).sum(axis=1)))
 
-    # Evaluate the curve, and estimate its error from the scatter of the points around it
+    # For every point take the width with the best prediction of the points around it
+    nearby = np.exp(-0.5*(np.subtract.outer(sol, sol)/neighborhood)**2)
+    log_width = np.log(widths)[np.argmin(np.dot(scores, nearby), axis=0)]
+
+    # Let the width change smoothly along the curve
     grid = np.arange(sol.min(), sol.max() + 0.01, 0.01)
-    kernel = _smoothingKernel(grid, sol, exposure, width)
-    kernel /= np.maximum(kernel.sum(axis=1), 1e-30)[:, np.newaxis]
-    smooth = kernel@rate
-    error = np.sqrt((kernel**2)@(rate - np.interp(sol, grid, smooth))**2)
+    nearby = np.exp(-0.5*(np.subtract.outer(grid, sol)/(neighborhood/2))**2)
+    width = np.exp(nearby@log_width/np.maximum(nearby.sum(axis=1), 1e-300))
 
-    # Leave out the parts without any observations
+    # Evaluate the curve
+    weights = _smoothingWeights(grid, sol, exposure, width)
+    smooth = np.maximum(weights@rate, 0)
+
+    # Scatter of the points. Every point pulls the curve toward itself, which makes the differences smaller
+    own_weight = np.diag(_smoothingWeights(sol, sol, exposure, np.interp(sol, grid, width)))
+    scatter = (rate - np.interp(sol, grid, smooth))/(1 - np.minimum(own_weight, 0.9))
+
+    # The error of the curve follows from this scatter and from the shared errors
+    error = np.sqrt((weights**2)@scatter**2 + smooth**2*((weights@shared_error)*weights).sum(axis=1))
+
+    # Connect the ends of the curve across the gaps between the points, where the fitted lines would be extrapolated
     nearest = np.abs(np.subtract.outer(grid, sol)).min(axis=1)
-    smooth[nearest > max_gap], error[nearest > max_gap] = np.nan, np.nan
+    in_gap = nearest > width
+    smooth[in_gap], error[in_gap] = [np.interp(grid[in_gap], grid[~in_gap], values[~in_gap])
+        for values in (smooth, error)]
+
+    # Don't draw the curve through long gaps
+    no_data = nearest > np.clip(1.5*width, *max_gap)
+    smooth[no_data], error[no_data] = np.nan, np.nan
 
     return grid, smooth, error, width
 
 
-def measureCountScatter(sol, rate, exposure, meteors):
+def measureCountScatter(meteors, exposure):
     """ Measure how much more the numbers of meteors scatter than independent counts. One meteor is often recorded
         by several cameras with overlapping fields, and each of them counts it.
 
     Arguments:
-        sol: [ndarray] Solar longitudes of the points in degrees.
-        rate: [ndarray] Flux of the points.
-        exposure: [ndarray] Time-area products of the points.
-        meteors: [ndarray] Numbers of meteors.
+        meteors: [ndarray] Numbers of meteors of all cameras in successive short intervals.
+        exposure: [ndarray] Time-area products of these intervals.
 
     Return:
         [float] Variance of the numbers of meteors relative to independent counts, at least 1.
     """
 
-    curve = smoothActivity(sol, rate, exposure)
-    if curve is None:
+    meteors, exposure = np.asarray(meteors, dtype=float), np.nan_to_num(np.asarray(exposure, dtype=float))
+
+    # The activity doesn't change between two successive intervals, so they share their meteors like their exposures
+    total = meteors[:-1] + meteors[1:]
+    share = exposure[:-1]/np.maximum(exposure[:-1] + exposure[1:], 1e-30)
+    similar = (share > 0.2) & (share < 0.8)
+
+    # Compare the differences with those of independent counts
+    expected = np.sum((total*share*(1 - share))[similar])
+    if expected < 10:
         return 1.0
 
-    # Numbers of meteors expected from the smooth activity
-    good = np.isfinite(rate) & (rate > 0) & (exposure > 0)
-    sol, rate, exposure, meteors = sol[good], rate[good], exposure[good], meteors[good]
-    kernel = _smoothingKernel(sol, sol, exposure, curve[3])
-    expected = kernel@rate/kernel.sum(axis=1)*meteors/rate
-
-    # Each point pulls the curve toward itself, which makes the differences smaller
-    own_share = np.diag(kernel)/kernel.sum(axis=1)
-
-    return max(1.0, np.mean((meteors - expected)**2/expected/(1 - np.minimum(own_share, 0.9))))
+    return max(1.0, np.sum((meteors[:-1] - share*total)[similar]**2)/expected)
 
 
 
@@ -1464,7 +1567,8 @@ def fluxBatch(
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         cpu_cores: [int] Number of CPU cores to use. If -1, all available cores will be used. 1 by default.
-        block_geometry: [bool] Apply per-block range and trailing losses and report reference flux.
+        block_geometry: [bool] Compute the exposures from the limiting magnitude of the meteor detector in every part of
+            the field, and measure the population index. False by default.
         measure_index: [bool] Measure the population index from the data and use it for the fluxes and the ZHR.
             It requires the per-block geometry. If False, the index of the given mass index is used. True by
             default.
@@ -1540,17 +1644,37 @@ def fluxBatch(
         cpu_cores=cpu_cores, cache_path=cache_path, block_geometry=block_geometry, compact=True
         )
 
-    # The station exposures were computed using this population index
-    table_index = np.mean(summary_population_index)
+    # The station exposures were computed using this population index. There are no stations if all of them were
+    #   rejected.
+    table_index = calculatePopulationIndex(shower.mass_index)
+    if len(summary_population_index):
+        table_index = np.mean(summary_population_index)
     population_index = PopulationIndex(table_index)
 
-    # Measure the index by comparing cameras which observed at the same time and refer the exposures to it
-    if block_geometry and measure_index:
-        population_index = PopulationIndex(table_index, collectCameraCounts(single_fixed_bin_information, sol_bins),
-            reference=index_reference)
-        single_fixed_bin_information = applyPopulationIndex(single_fixed_bin_information, sol_bins,
-            population_index)
+    limit_tap = None
+    if block_geometry:
+
+        # The bins shouldn't depend on the measured index, so keep the exposures for the index in the shower table
+        limit_tap = _aggregateFixedBins((row for _, row in single_fixed_bin_information), max(0, len(sol_bins) - 1),
+            grid=sol_bins, block_geometry=True)[1]
+        single_fixed_bin_information = applyIndexCurvature(single_fixed_bin_information)
+
+        # Measure the index by comparing cameras which observed at the same time and refer the exposures to it
+        if measure_index:
+            population_index = PopulationIndex(table_index,
+                collectCameraCounts(single_fixed_bin_information, sol_bins), reference=index_reference)
+            single_fixed_bin_information = applyPopulationIndex(single_fixed_bin_information, sol_bins,
+                population_index)
+        else:
+            population_index = PopulationIndex(table_index, table_error=0.0, systematic=0.0)
         print(population_index)
+
+        # The fluxes of single stations were computed for a power law with the index in the shower table
+        for entry in single_station_flux:
+            _, sol, flux, flux_lower, flux_upper, _, mag = entry
+            index = population_index.evaluate([sol])[0][0]
+            ratio = cumulativeFluxRatio(mag, table_index, curvature=0)/cumulativeFluxRatio(mag, index)
+            entry[2:6] = flux*ratio, flux_lower*ratio, flux_upper*ratio, index
 
     # Combine station measurements on the common grid before applying the adaptive bin rules.
     num_meteors, time_area_product, means, diagnostic_weights = _aggregateFixedBins(
@@ -1589,27 +1713,38 @@ def fluxBatch(
         min_meteors=min_meteors,
         min_bin_duration=min_bin_duration,
         max_bin_duration=max_bin_duration,
+        limit_tap=limit_tap,
     )
     comb_sol = np.degrees(comb_sol)
     comb_sol_tap_weighted = np.degrees(comb_sol_tap_weighted)
     comb_sol_bins = np.degrees(comb_sol_bins)
 
     # Fixed bins without enough data are left out, so a combined bin doesn't always end where the next one starts
-    combined_bins = findCombinedBins(sol_bins, num_meteors, time_area_product, min_meteors=min_meteors,
-        min_tap=min_tap, min_bin_duration=min_bin_duration, max_bin_duration=max_bin_duration)
+    combined_bins = findCombinedBins(sol_bins, num_meteors, time_area_product if limit_tap is None else limit_tap,
+        min_meteors=min_meteors, min_tap=min_tap, min_bin_duration=min_bin_duration,
+        max_bin_duration=max_bin_duration)
 
     # Evaluate the population index in every bin, with the same confidence interval as for the numbers of meteors
     comb_index, comb_index_lower, comb_index_upper = population_index.evaluate(comb_sol_tap_weighted,
         sigma=scipy.stats.norm.ppf(0.5 + ci/2))
 
+    # An index at which the ZHR isn't defined isn't realistic
+    comb_index_lower = np.maximum(comb_index_lower, np.minimum(comb_index, VISUAL_INDEX_RANGE[0]))
+    comb_index_upper = np.minimum(comb_index_upper, np.maximum(comb_index, VISUAL_INDEX_RANGE[1]))
+
 
     # Widen the limits, because the same meteor is often counted by several cameras
     count_scatter = 1.0
     if block_geometry:
-        count_scatter = measureCountScatter(comb_sol_tap_weighted, comb_flux, comb_ta_prod, comb_num_meteors)
+        count_scatter = measureCountScatter(num_meteors, time_area_product)
         count_bounds = np.array([poissonCountBounds(count/count_scatter, ci) for count in comb_num_meteors])
         exposure = np.where(comb_ta_prod > 0, comb_ta_prod, np.nan)
         comb_flux_lower, comb_flux_upper = 1e9*count_scatter*count_bounds.reshape(-1, 2).T/exposure
+
+        # Add the errors which are common to the cameras observing at the same time
+        common_error = scipy.stats.norm.ppf(0.5 + ci/2)*COMMON_ERROR*comb_flux
+        comb_flux_lower = np.maximum(comb_flux - np.hypot(comb_flux - comb_flux_lower, common_error), 0)
+        comb_flux_upper = comb_flux + np.hypot(comb_flux_upper - comb_flux, common_error)
         print("Variance of the numbers of meteors relative to independent counts = {:.1f}".format(count_scatter))
 
 
@@ -1648,9 +1783,14 @@ def fluxBatch(
 
     # Compute the flux conversion factor
     lm_m_to_6_5_factor = population_index_mean**(6.5 - lm_m_mean)
+    lm_m_factor = comb_index**(6.5 - lm_m_mean) if population_index.measured else lm_m_to_6_5_factor
+
+    # There are fewer bright meteors than a power law predicts
+    if block_geometry:
+        lm_m_to_6_5_factor = lm_m_to_6_5_factor/cumulativeFluxRatio(lm_m_mean, 1.0)
+        lm_m_factor = lm_m_factor/cumulativeFluxRatio(lm_m_mean, 1.0)
 
     # Compute the flux to the mean meteor limiting magnitude
-    lm_m_factor = comb_index**(6.5 - lm_m_mean) if population_index.measured else lm_m_to_6_5_factor
     comb_flux_lm_m = comb_flux/lm_m_factor
     comb_flux_lm_m_lower = comb_flux_lower/lm_m_factor
     comb_flux_lm_m_upper = comb_flux_upper/lm_m_factor
@@ -1712,7 +1852,7 @@ def fluxBatch(
         limits = [(comb_flux, comb_flux_lm_m, comb_zhr)]
         for index_limit in (comb_index_lower, comb_index_upper):
             flux_limit = comb_flux*(index_limit/comb_index)**(6.5 - reference[0])
-            limits.append((flux_limit, flux_limit*index_limit**(lm_m_mean - 6.5),
+            limits.append((flux_limit, flux_limit*cumulativeFluxRatio(lm_m_mean, index_limit),
                 flux_to_zhr(flux_limit, index_limit)))
 
         # The ZHR can have a minimum between the limits, so the range also has to include the used index
@@ -2125,10 +2265,14 @@ def _plotRatePanel(ax, sol, rate, rate_limits, index_limits, label, ylabel, expo
     # Smooth curve with its statistical error
     if curve:
         grid, smooth, error, width = curve
-        ax.fill_between(grid%360, smooth - error, smooth + error, color='tab:red', alpha=0.3, linewidth=0, zorder=5)
-        ax.plot(grid%360, smooth, color='tab:red', linewidth=1.8, zorder=6,
-            label="Smoothed over {:.1f} h, peak {:.3g} at {:.2f}$^\\circ$".format(2.355*width*24.35,
-                np.nanmax(smooth), grid[np.nanargmax(smooth)]%360))
+        peak = np.nanargmax(smooth)
+
+        # Interrupt the curve where the solar longitude starts from zero again
+        curve_sol = np.where(np.diff(grid%360, append=grid[-1]%360) < 0, np.nan, grid%360)
+        ax.fill_between(curve_sol, smooth - error, smooth + error, color='tab:red', alpha=0.3, linewidth=0, zorder=5)
+        ax.plot(curve_sol, smooth, color='tab:red', linewidth=1.8, zorder=6,
+            label="Smooth curve, peak {:.3g} at {:.2f}$^\\circ$ ({:.1f} h mean)".format(smooth[peak],
+                grid[peak]%360, 2.355*24.35*width[peak]))
 
     ax.legend()
     ax.set_ylim(bottom=0)
@@ -2202,8 +2346,8 @@ def _plotIndexPanel(ax, fbr):
     values, lower, upper = [index.table_index*np.exp(index.values - index.deviations + k*sigma*index.errors)
         for k in (0, -1, 1)]
     ax.errorbar(index.sol%360, values, yerr=[values - lower, upper - values],
-        xerr=[index.sol - index.beg, index.end - index.sol], c='0.5', marker='o', markersize=4, linestyle='none',
-        linewidth=1, zorder=2, label=label)
+        xerr=np.maximum([index.sol - index.beg, index.end - index.sol], 0), c='0.5', marker='o', markersize=4,
+        linestyle='none', linewidth=1, zorder=2, label=label)
 
     # Tell from which data the used index comes
     curve_label = "Used, {:s}{:s}".format("from all years, " if index.reference is not None else "",
@@ -2471,7 +2615,7 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
         ax_single = ax.get('flux_6_5', ax['flux'])
 
         for (station_id, sol_data, flux_lm_6_5_data, flux_lm_6_5_ci_lower_data, flux_lm_6_5_ci_upper_data, 
-            _) in fbr.single_station_flux:
+            *_) in fbr.single_station_flux:
 
             # plot data for night and interval
             plot_params = plot_info(station_id)
@@ -2489,8 +2633,8 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
                 zorder=3,
                 linestyle='none',
                 yerr=[
-                    np.array(flux_lm_6_5_data) - np.array(flux_lm_6_5_ci_lower_data),
-                    np.array(flux_lm_6_5_ci_upper_data) - np.array(flux_lm_6_5_data),
+                    np.atleast_1d(flux_lm_6_5_data) - np.array(flux_lm_6_5_ci_lower_data),
+                    np.array(flux_lm_6_5_ci_upper_data) - np.atleast_1d(flux_lm_6_5_data),
                 ],
             )
 
@@ -2527,6 +2671,12 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
     # Set X axis limits
     if xlim_shower_limits:
         ax['flux'].set_xlim(fbr.shower.lasun_beg, fbr.shower.lasun_end)
+
+    # Otherwise only show the time with observations. The curve of the Moon is longer than that.
+    elif block_geometry and len(fbr.comb_sol):
+        sol_beg, sol_end = fbr.comb_sol_bins[0], fbr.comb_sol_bin_ends[-1]
+        margin = 0.03*(sol_end - sol_beg)
+        ax['flux'].set_xlim(sol_beg - margin, sol_end + margin)
 
 
     # Add the UTC date on top of the flux plot. Skip it for multi-year data because the time of a given
@@ -2596,7 +2746,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("# r              = {:.2f}\n".format(fbr.population_index_mean))
             fout.write("# s              = {:.2f}\n".format(calculateMassIndex(fbr.population_index_mean)))
             if block_geometry:
-                r_source = "shower table"
+                r_source = "fixed" if fbr.population_index.fixed else "shower table"
                 if fbr.population_index.reference is not None:
                     r_source = "measured from all years"
                 elif fbr.population_index.measured:
@@ -2616,7 +2766,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                         peak = np.nanargmax(curve[1])
                         fout.write("# Smooth peak {:s} = {:.3f} +/- {:.3f} at {:.2f} deg, "
                             "smoothed over {:.1f} h\n".format(name, curve[1][peak], curve[2][peak],
-                            curve[0][peak]%360, 2.355*24.35*curve[3]))
+                            curve[0][peak]%360, 2.355*24.35*curve[3][peak]))
 
             fout.write("# m_lim @ +6.5M  = {:.2e} kg\n".format(fbr.mass_lim))
             fout.write("# Met LM mean    = {:.2e}\n".format(fbr.lm_m_mean))
@@ -2955,7 +3105,8 @@ if __name__ == "__main__":
     )
 
     arg_parser.add_argument('--block-geometry', action='store_true',
-        help='Use per-block range and trailing corrections and save reference flux alongside the batch CSV.')
+        help='Compute the exposures from the limiting magnitude of the meteor detector in every part of the field, ' \
+            'and measure the population index. See Guides/FluxGeometry.md.')
 
     arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
         help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
@@ -3196,7 +3347,7 @@ if __name__ == "__main__":
             )
             for entry in fbr.single_station_flux:
                 print(entry)
-                stationID, sol, flux, lower, upper, population_index = entry
+                stationID, sol, flux, lower, upper, population_index = entry[:6]
 
                 fout.write(
                     "{:s},{:.8f},{:.3f},{:.3f},{:.3f},{}\n".format(

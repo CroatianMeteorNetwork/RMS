@@ -118,7 +118,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     rows = []
     for weight, mag in [(1., 1.), (3., 3.)]:
         values = np.ones(4)
-        rows.append(('XX0001', (grid, [], np.arange(4), weight*1e9*values, values,
+        rows.append(('XX0001', (grid, [datetime.datetime(2021, 8, 12)], np.arange(4), weight*1e9*values, values,
             4*values, 45*values, 90*values, 20*values, 6e4*values, mag*values)))
 
     # Isolate the combination step with two cameras of unequal exposure.
@@ -134,17 +134,34 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     raw, filtered = outputs
     for key in ('comb_flux', 'comb_ta_prod', 'comb_flux_lower', 'comb_flux_upper', 'comb_zhr'):
         np.testing.assert_array_equal(getattr(filtered, key), getattr(raw, key))
-    np.testing.assert_allclose(filtered.comb_flux, np.arange(4)/2.)
-    np.testing.assert_allclose(filtered.comb_ta_prod, 4e9)
-    np.testing.assert_allclose(filtered.comb_reference_mag, 2.5)
-    np.testing.assert_allclose(filtered.comb_flux_lm_m, raw.comb_flux/16.)
+
+    # The camera with the brighter limit misses more meteors than for a power law
+    bright = np.exp(-0.5*Flux.INDEX_CURVATURE*0.5**2)
+    np.testing.assert_allclose(filtered.comb_flux, np.arange(4)*2/(bright + 3))
+    np.testing.assert_allclose(filtered.comb_ta_prod, (bright + 3)*1e9)
+    np.testing.assert_allclose(filtered.comb_reference_mag, (bright + 9)/(bright + 3))
+    np.testing.assert_allclose(filtered.comb_flux_lm_m, raw.comb_flux*2.**(raw.lm_m_mean - 6.5))
     np.testing.assert_array_equal(filtered.comb_num_cameras, 1)
     assert filtered.comb_flux_upper[0] > 0
 
-    # The index of the shower table has an uncertainty too, which changes the flux at +6.5 by r**(6.5 - 2.5)
-    measured = raw.comb_flux > 0
-    ratio = (raw.comb_index_upper/raw.comb_index)[measured]**4
-    np.testing.assert_allclose((raw.comb_flux_index_upper/raw.comb_flux)[measured], ratio)
+    # An index given by the user has no uncertainty
+    np.testing.assert_array_equal(raw.comb_index_upper, raw.comb_index)
+    np.testing.assert_allclose(raw.comb_flux_index_upper, raw.comb_flux)
+    assert raw.population_index.fixed
+
+    # One camera can't measure the index. The value of the shower table has an uncertainty, which changes the flux at
+    #   +6.5 by r**(6.5 - 3). The limits stay in the range where the ZHR is defined.
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows[1:], [], [2.]))
+    table = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=1,
+        min_bin_duration=0., block_geometry=True, metadata_dir=str(tmp_path))
+    measured = table.comb_flux > 0
+    assert not (table.population_index.measured or table.population_index.fixed)
+    np.testing.assert_allclose(table.comb_index_lower, Flux.VISUAL_INDEX_RANGE[0])
+    np.testing.assert_allclose(table.comb_index_upper, 2*np.exp(0.3*1.96), rtol=1e-4)
+    np.testing.assert_allclose((table.comb_flux_index_upper/table.comb_flux)[measured],
+        (table.comb_index_upper/2.)[measured]**3.5)
+    assert np.all(table.comb_zhr_index_lower[measured] < table.comb_zhr[measured])
+    assert np.all(table.comb_zhr_index_upper[measured] > table.comb_zhr[measured])
 
     # All quantities of the per-block model are in the same table, with one row per bin and the closing edge
     filtered.shower = SimpleNamespace(name='PER', name_full='Perseids')
@@ -153,7 +170,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     names = [name.strip(' #') for name in [l for l in lines if 'Sol bin start' in l][0].split(',')]
     rows = [l.split(',') for l in lines if not l.startswith('#')]
     assert {len(row) for row in rows} == {len(names)}
-    assert [float(row[names.index('Mean LM of the field')]) for row in rows[:-1]] == [2.5]*4
+    assert [float(row[names.index('Mean LM of the field')]) for row in rows[:-1]] == [round(raw.lm_m_mean, 2)]*4
     assert [float(row[names.index('Population index')]) for row in rows[:-1]] == [2.]*4
     assert not any(rows[-1][1:])
     assert not (tmp_path/'test_reference.csv').exists()
@@ -169,8 +186,8 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
 def test_batch_with_changing_index(monkeypatch, tmp_path):
     """ Measure the index of simulated cameras, use it for every bin and leave the gaps out of the bins. """
 
-    # Simulate the counts of 30 cameras with an index of 1.7, while the exposures are computed for 2.0. There are
-    #   no observations in the middle.
+    # Simulate the counts of 30 cameras with an index of 1.7, while the exposures are computed for a power law with
+    #   2.0. There are fewer bright meteors than for a power law, and no observations in the middle.
     rng = np.random.default_rng(5)
     grid = np.radians(np.arange(140., 141.001, 0.0035))
     n_bins = len(grid) - 1
@@ -178,9 +195,9 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     times = [datetime.datetime(2021, 8, 12) + datetime.timedelta(minutes=5.1*i) for i in range(n_bins + 1)]
     flux_6_5, rows = 40., []
     for i in range(30):
-        mag = np.full(n_bins, rng.uniform(0., 3.))
-        area, hours = np.where(observed, 2e9, 0.), np.full(n_bins, 0.0856)
-        expected = flux_6_5*1.7**(mag - 6.5)*2.**(6.5 - mag)*area*hours/1e9
+        mag = np.full(n_bins, rng.uniform(-0.5, 2.5))
+        area, hours = np.where(observed, 4e9, 0.), np.full(n_bins, 0.0856)
+        expected = flux_6_5*Flux.cumulativeFluxRatio(mag, 1.7)*2.**(6.5 - mag)*area*hours/1e9
         rows.append(('XX{:04d}'.format(i), (grid, times, rng.poisson(expected), area, hours, mag,
             np.full(n_bins, 45.), np.full(n_bins, 60.), np.full(n_bins, 20.), np.full(n_bins, 6e4), mag)))
 
@@ -188,7 +205,11 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER', name_full='Perseids',
         lasun_beg=140., lasun_max=140.5, lasun_end=141.))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
-    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*30))
+
+
+    # The flux of a single station at 100 magnitude units of its own, computed for the power law
+    single = [['XX0000', 140.2, flux_6_5*Flux.cumulativeFluxRatio(0.5, 1.7)*2.**6, 0., 1e5, 2., 0.5]]
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, single, [2.]*30))
     fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=200, min_tap=1,
         min_bin_duration=0.5, max_bin_duration=4, block_geometry=True, metadata_dir=str(tmp_path))
 
@@ -198,6 +219,14 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     np.testing.assert_allclose(np.average(fbr.comb_flux, weights=fbr.comb_ta_prod), flux_6_5, rtol=0.3)
     np.testing.assert_allclose(fbr.comb_zhr, Flux.calculateVisualZHR(fbr.comb_flux, fbr.comb_index))
 
+    # Single stations have to agree with the common flux. They depend on the index in the same way.
+    assert fbr.single_station_flux[0][2] == pytest.approx(flux_6_5, rel=0.4)
+    assert fbr.single_station_flux[0][5] == fbr.comb_index[0]
+
+    # The flux at the limiting magnitude of the cameras hardly depends on the index
+    np.testing.assert_allclose(np.average(fbr.comb_flux_lm_m, weights=fbr.comb_ta_prod),
+        flux_6_5*Flux.cumulativeFluxRatio(fbr.lm_m_mean, 1.7), rtol=0.1)
+
     # No bin extends over the gap, and the exposures and meteors in the bins add up
     assert np.all(fbr.comb_sol_bin_ends <= fbr.comb_sol_bins[1:] + 1e-9)
     gap = np.argmax(np.diff(fbr.comb_sol))
@@ -205,11 +234,64 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     assert np.max(fbr.comb_sol_bin_ends - fbr.comb_sol_bins[:-1])*24/0.9856 < 4.2
     np.testing.assert_array_equal(fbr.comb_num_cameras, 30)
 
-    # Both graphs have to work with the measured index
+    # Both graphs have to work with the measured index and with single stations
     for only_flux in (False, True):
         FluxBatch.plotBatchFlux(fbr, str(tmp_path), 'graph_{:d}'.format(only_flux), only_flux=only_flux,
-            show_plot=False)
+            compute_single=only_flux, show_plot=False)
         assert (tmp_path/'graph_{:d}.png'.format(only_flux)).exists()
+
+
+def test_batch_without_stations(monkeypatch, tmp_path):
+    """ A year in which all nights were rejected gives no bins, also if the index is known from other years. """
+
+    grid = np.radians(np.arange(140., 141., 0.01))
+    monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
+    monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER',
+        mass_index=Flux.calculateMassIndex(2.)))
+    monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], [], [], []))
+    fbr = FluxBatch.fluxBatch(None, 'PER', None, [], block_geometry=True, metadata_dir=str(tmp_path),
+        index_reference=FluxBatch.PopulationIndex(2.))
+    assert not len(fbr.comb_flux)
+    assert fbr.population_index.table_index == pytest.approx(2.)
+
+
+def test_smallest_exposure(monkeypatch, tmp_path):
+    """ The measured index changes the exposure at +6.5, but not the length of the bins. """
+
+    grid = np.radians(np.arange(140., 140.5, 0.01))
+    values = np.ones(len(grid) - 1)
+    rows = [('XX{:04d}'.format(i), (grid, [datetime.datetime(2021, 8, 12)]*len(grid), 30.*values, 1e9*values, values,
+        mag*values, 45*values, 60*values, 20*values, 6e4*values, mag*values)) for i, mag in enumerate((0., 1., 3.))]
+    monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
+    monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
+    monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*3))
+    results = [FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=1, min_tap=6,
+        min_bin_duration=0., block_geometry=True, measure_index=measure, metadata_dir=str(tmp_path))
+        for measure in (False, True)]
+
+    # Three cameras with 1000 km^2 h each reach the limit after two bins. All record the same number of meteors, so the
+    #   measured index is lower than the given one and the exposure is larger.
+    for fbr in results:
+        np.testing.assert_array_equal(np.diff(fbr.combined_bins, axis=1), 2)
+    assert np.min(results[1].comb_ta_prod/results[0].comb_ta_prod) > 1.1
+
+
+def test_curve_across_the_equinox():
+    """ The smooth curve is interrupted where the solar longitude starts from zero again. """
+
+    fig, ax = FluxBatch.plt.subplots()
+    sol = np.arange(358., 362., 0.05)
+    rate, ones = 2 + np.exp(-(sol - 360)**2), np.ones(len(sol))
+    FluxBatch._plotRatePanel(ax, sol, rate, (rate - 0.1, rate + 0.1), (rate - 0.2, rate + 0.2), 'Rate', 'Rate',
+        exposure=ones)
+
+    # There's one gap in the longest line, and no step back to zero
+    line = max((x.get_xdata() for x in ax.lines), key=len)
+    assert np.isnan(line).sum() == 1
+    assert np.nanmax(np.abs(np.diff(line))) < 1
+    FluxBatch.plt.close(fig)
 
 
 def test_missing_flux_calibration():
@@ -234,10 +316,12 @@ def test_missing_flux_calibration():
 def test_meteor_limit():
     """ The limit of the detector follows the zero point. A brightness cut and a longer lens make it brighter. """
 
-    flux_config = Flux.FluxConfig()
-    limits = [Flux.meteorLMModel(p0, scale, SimpleNamespace(min_patch_intensity_multiplier=cut), flux_config)
-        for p0, scale, cut in [(10., 15.6, 0.), (11., 15.6, 0.), (10., 15.6, 1.), (10., 15.6, 2.5), (10., 31.2, 0.),
-            (10., 50., 0.), (10., 90., 0.)]]
+    limits = []
+    for p0, scale, cut in [(10., 15.6, 0.), (11., 15.6, 0.), (10., 15.6, 1.), (10., 15.6, 2.5), (10., 31.2, 0.),
+            (10., 50., 0.), (10., 90., 0.)]:
+        flux_config = Flux.FluxConfig()
+        flux_config.min_patch_intensity_multiplier = cut
+        limits.append(Flux.meteorLMModel(p0, scale, flux_config))
     np.testing.assert_allclose(limits, [2.85, 3.85, 2.726, 2.54, 2.588, 2.41, 2.41], atol=1e-3)
 
     # It has to be brighter than the limit for stars, which is judged on averages of many frames
@@ -253,30 +337,74 @@ def test_meteor_limit_losses():
 
 
 def test_smooth_activity():
-    """ The smooth curve follows the activity, keeps a narrow peak and leaves out long gaps. """
+    """ The smooth curve keeps a narrow peak, averages the quiet parts and leaves out long gaps. """
 
     generator = np.random.default_rng(3)
-    sol = np.r_[np.arange(258., 261., 0.03), np.arange(261.6, 264., 0.03)]
+    sol = np.r_[np.arange(256., 259., 0.03), np.arange(260.6, 264., 0.03)]
     truth = 0.2 + 2*np.exp(-0.5*((sol - 262.1)/0.15)**2)
     exposure = np.full(len(sol), 500.)
 
-    # Every meteor is counted by four cameras, so the counts scatter two times more than independent counts
-    meteors = 4*generator.poisson(truth*exposure/4)
-    rate = meteors/exposure
+    # Every meteor is counted by four cameras
+    rate = 4*generator.poisson(truth*exposure/4)/exposure
     grid, smooth, error, width = FluxBatch.smoothActivity(sol, rate, exposure)
 
     peak = np.nanargmax(smooth)
     assert abs(grid[peak] - 262.1) < 0.1
     np.testing.assert_allclose(smooth[peak], 2.2, rtol=0.1)
-    assert 0 < error[peak] < 0.15
-    assert width < 0.2
-    assert np.isnan(smooth[(grid > 261.2) & (grid < 261.4)]).all()
+    assert width[peak] < 0.2 < width[0]
+    assert np.isnan(smooth[(grid > 259.6) & (grid < 260.)]).all()
 
-    np.testing.assert_allclose(FluxBatch.measureCountScatter(sol, rate, exposure, meteors), 4, rtol=0.35)
+    # The error can't be smaller than the errors which are common to all points of the peak
+    assert 0.5*FluxBatch.COMMON_ERROR < error[peak]/smooth[peak] < 2*FluxBatch.COMMON_ERROR
 
-    # There's no curve through a few points, and no correction of the errors
+    # There's no curve through a few points
     assert FluxBatch.smoothActivity(sol[:5], rate[:5], exposure[:5]) is None
-    assert FluxBatch.measureCountScatter(sol[:5], rate[:5], exposure[:5], meteors[:5]) == 1
+
+
+def test_smooth_activity_shared_errors(monkeypatch):
+    """ Errors which last for hours are not taken for changes of the activity. """
+
+    generator = np.random.default_rng(8)
+    sol = np.arange(200., 206., 0.04)
+    duration = (np.subtract.outer(sol, sol)/FluxBatch.COMMON_ERROR_DURATION)**2
+    shared = generator.multivariate_normal(np.zeros(len(sol)), 0.08**2*np.exp(-0.5*duration))
+    rate = 1 + shared + generator.normal(scale=0.03, size=len(sol))
+
+    # Without the correction the curve follows these errors
+    corrected = FluxBatch.smoothActivity(sol, rate, np.ones(len(sol)))[1]
+    monkeypatch.setattr(FluxBatch, "COMMON_ERROR", 0)
+    uncorrected = FluxBatch.smoothActivity(sol, rate, np.ones(len(sol)))[1]
+    assert np.std(corrected) < 0.5*np.std(uncorrected)
+
+
+def test_smoothing_weights():
+    """ The weights add up to one, and a slope hardly changes the values at the ends of the observations. """
+
+    sol = np.linspace(0, 1, 41)
+    weights = FluxBatch._smoothingWeights(sol, sol, np.ones(len(sol)), 0.2)
+    np.testing.assert_allclose(weights.sum(axis=1), 1)
+
+    # The mean of the points around the first one is off by the width times 0.8
+    assert abs((weights@sol)[0]) < 0.5*0.8*0.2
+
+    # An output without any points within reach gets no weight
+    assert not FluxBatch._smoothingWeights([50.], sol, np.ones(len(sol)), 0.2).any()
+
+
+def test_count_scatter():
+    """ Repeated detections of the same meteors are found from the differences between successive intervals. """
+
+    generator = np.random.default_rng(5)
+    exposure = generator.uniform(0.5, 1.5, 600)*np.repeat([1., 0., 1.], 200)
+
+    # The activity rises by a factor of ten, but this doesn't matter within a few minutes
+    expected = exposure*np.linspace(5, 50, 600)
+    for repeated in (1, 4):
+        meteors = repeated*generator.poisson(expected/repeated)
+        np.testing.assert_allclose(FluxBatch.measureCountScatter(meteors, exposure), repeated, rtol=0.2)
+
+    # Too few meteors for a measurement
+    assert FluxBatch.measureCountScatter([1, 0, 5], [1., 1., 1.]) == 1
 
 
 def test_zhr_visual_offset():
@@ -349,10 +477,18 @@ def test_geometry_cache_key():
     """ Nearby indices with identical printed file names must use distinct exposure tables. """
 
     grid = ([], np.arange(5)*0.01)
-    key = Flux._blockDirectory(1.75, 102.4, 5., 2., grid)
-    assert key != Flux._blockDirectory(1.752, 102.4, 5., 2., grid)
-    assert key != Flux._blockDirectory(1.75, None, 5., 2., grid)
-    assert key != Flux._blockDirectory(1.75, 102.4, 5., 2., ([], np.arange(5)*0.02))
+    cfg = Flux.FluxConfig()
+    key = Flux._blockDirectory(1.75, 102.4, 5., 2., grid, cfg)
+    assert key == Flux._blockDirectory(1.75, 102.4, 5., 2., grid, Flux.FluxConfig())
+    assert key != Flux._blockDirectory(1.752, 102.4, 5., 2., grid, cfg)
+    assert key != Flux._blockDirectory(1.75, None, 5., 2., grid, cfg)
+    assert key != Flux._blockDirectory(1.75, 102.4, 5., 2., ([], np.arange(5)*0.02), cfg)
+
+    # Settings of the detector limit from the code and from the configuration of the station
+    for name in ('meteor_limit_offset', 'min_patch_intensity_multiplier'):
+        other = Flux.FluxConfig()
+        setattr(other, name, getattr(other, name) + 0.5)
+        assert key != Flux._blockDirectory(1.75, 102.4, 5., 2., grid, other)
 
 
 @pytest.mark.parametrize("cached, unmasked, expected", [(0., 248, 27.), (0., 0, 0.), (8., 248, 8.)])

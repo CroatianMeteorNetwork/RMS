@@ -1136,9 +1136,6 @@ def computeCurrentPeakZHR(shower_models, dt=None, time_window=24, sporadic_zhr=2
 def loadFluxActivity(config):
     """ Load the flux activity file into ShowerActivityModel objects. """
 
-    # Init the flux shower object
-    flux_showers = FluxShowers(config)
-
     flux_activity_path = os.path.join(config.shower_path, config.shower_activity_file_name)
 
     shower_models = {}
@@ -1170,12 +1167,9 @@ def loadFluxActivity(config):
             # Create a parameter container
             params = ShowerActivityParameters(sol_peak, flux_bg, flux_peak, bp, bm)
 
-            # Find the shower in the flux shower list and get its population index
-            shw_obj = flux_showers.showerObjectFromCode(shower)
-            population_index = shw_obj.population_index
-
-            # Compute the ZHR parameters based on the population index
-            params.computeZHR(population_index)
+            # Use the ZHR from the file, because its relation to the flux depends on how the flux was computed
+            params.background_zhr = zhr_bg
+            params.peak_zhr = zhr_peak
 
             # If the shower is not in the list, create a new model and set the parameters as the base model
             if shower not in shower_models:

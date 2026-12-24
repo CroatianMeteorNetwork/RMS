@@ -73,8 +73,12 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
     cache = str(tmp_path/"flux.sqlite")
     FluxAuto.fluxAutoRun(config, str(tmp_path), datetime.datetime(2025, 12, 14), cache_path=cache, **options)
     yearly, all_years = [("GEM", 17), ("HYD", 50)], [("GEM", 100), ("HYD", 100)]
-    assert [(code, args["min_tap"]) for code, args in calls] == (all_years + yearly if use_blocks
-        else yearly + all_years)
+    expected = all_years + yearly if use_blocks else yearly + all_years
+
+    # The per-block geometry gives smaller exposures, and the limits of the shower table are converted to them
+    scale = FluxAuto.BLOCK_GEOMETRY_TAP_SCALE if use_blocks else 1
+    assert [code for code, _ in calls] == [code for code, _ in expected]
+    assert [args["min_tap"] for _, args in calls] == pytest.approx([scale*limit for _, limit in expected])
     assert all(args["block_geometry"] == use_blocks and args["cache_path"] == cache for _, args in calls)
 
     # The yearly data of every shower use its population index from all years
@@ -87,6 +91,21 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
     for path, name in products:
         assert path == str(target)
         assert os.path.isfile(target/(name + "_camera_tally.txt"))
+
+
+def test_custom_binning(tmp_path, monkeypatch):
+    """ Check that limits given by the user are not converted. """
+
+    config = makeNight(tmp_path)
+    catalog = SimpleNamespace(activeShowers=lambda *args, **kwargs: [makeShower("GEM", {"yearly": {"min_tap": 17}})])
+    monkeypatch.setattr(FluxAuto, "FluxShowers", lambda config: catalog)
+    limits = []
+    monkeypatch.setattr(FluxAuto, "fluxBatch", lambda *args, **kwargs: limits.append(kwargs["min_tap"]))
+
+    FluxAuto.fluxAutoRun(config, str(tmp_path), datetime.datetime(2025, 12, 14), block_geometry=True,
+        custom_binning_dict={"all_years": {"min_tap": 40}, "yearly": {"min_tap": 30}})
+    assert limits == [40, 30]
+
 
 
 @pytest.mark.parametrize("result", [None, SimpleNamespace(comb_flux=[])])
@@ -125,3 +144,16 @@ def test_activity_files(tmp_path):
     for name in names + ["GEM_year_2025_reference.csv", "GEM.png", "ORI_reference.csv"]:
         (tmp_path/name).touch()
     assert FluxFitActivityCurve._activityFiles(str(tmp_path)) == [str(tmp_path/name) for name in names]
+
+
+def test_activity_model_rates(tmp_path):
+    """ The rates of the activity file are used as given, because the conversion of the flux may have changed. """
+
+    (tmp_path/"activity.csv").write_text(
+        "# Shower | Year | Comp. | Sol peak | Flux bg | Flux peak | ZHR bg | ZHR peak | Bp | Bm\n"
+        "GEM | annual | 1 | 262.2 | 0.1 | 60.0 | 0.9 | 150.0 | 0.3 | 1.1\n"
+        "GEM | annual | 2 | 261.6 | 0 | 4.2 | 0 | 20.0 | 2.3 | 1.9\n")
+    config = SimpleNamespace(shower_path=str(tmp_path), shower_activity_file_name="activity.csv")
+    model = FluxFitActivityCurve.loadFluxActivity(config)["GEM"]
+    assert (model.base_fit.background_zhr, model.base_fit.peak_zhr) == (0.9, 150.0)
+    assert [fit.peak_zhr for fit in model.additional_fits] == [20.0]

@@ -25,6 +25,12 @@ from RMS.Misc import mkdirP, walkDirsToDepth, RmsDateTime
 from Utils.FluxFitActivityCurve import computeCurrentPeakZHR, loadFluxActivity, plotYearlyZHR
 
 
+# Exposures at +6.5 of the per-block geometry relative to the usual calculation for the same observations and population
+#   index. It was between 0.25 (Perseids) and 0.56 (Orionids) on 40 station nights of four showers, 0.35 on average. It
+#   converts the smallest exposures of the bins in the shower table, so the bins stay about as long as before.
+BLOCK_GEOMETRY_TAP_SCALE = 1/3
+
+
 def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
     """ Load the ZHR dial SVG and set the ZHR to the given number. 
     
@@ -492,7 +498,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             directory.
         skip_allyear: [bool] Skip computing the flux with all years.
         publication_quality: [bool] Produce plots in publication quality. False by default.
-        block_geometry: [bool] Apply per-block range and trailing corrections and export reference flux.
+        block_geometry: [bool] Compute the exposures from the limiting magnitude of the meteor detector in every part of
+            the field, and measure the population index. False by default.
     """
 
 
@@ -829,6 +836,13 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 
 
 
+            # The smallest exposures in the shower table are meant for the usual calculation. The per-block geometry
+            #   gives smaller exposures for the same observations and population index.
+            min_tap = fb_bin_params.min_tap
+            if block_geometry and (custom_binning_dict is None):
+                min_tap *= BLOCK_GEOMETRY_TAP_SCALE
+
+
             # Construct the dir input list
             dir_params = [(night_dir_path, None, None, None, None, None) for night_dir_path, _ in dir_list]
 
@@ -841,7 +855,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             # Compute the batch flux
             fbr = fluxBatch(config, shower_code, mass_index, dir_params, ref_ht=ref_height, 
                 min_meteors=fb_bin_params.min_meteors, 
-                min_tap=fb_bin_params.min_tap, 
+                min_tap=min_tap, 
                 min_bin_duration=fb_bin_params.min_bin_duration, 
                 max_bin_duration=fb_bin_params.max_bin_duration, 
                 compute_single=False,
@@ -989,7 +1003,8 @@ if __name__ == "__main__":
         help="Give the time in the YYYYMMDD_hhmmss.uuuuuu format at which the flux will be computed (instead of now).")
 
     arg_parser.add_argument('--block-geometry', action='store_true',
-        help="Use per-block range and trailing corrections and export reference flux for each shower.")
+        help="Compute the exposures from the limiting magnitude of the meteor detector in every part of the field, " \
+            "and measure the population index. See Guides/FluxGeometry.md.")
 
     arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
         help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")

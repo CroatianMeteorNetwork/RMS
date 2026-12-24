@@ -71,16 +71,18 @@ Detailed atmospheric and orbital analysis tools, particularly for computing mete
 - **`Flux.py`**: Computes single-station meteor shower flux and mass indexes.
 - **`FluxAuto.py`**: Automatically runs flux calculations and produces graphs based on available data from multiple stations.
 - **`FluxBatch.py`**: Batch runs the flux scripts using a defined batch configuration file.
+- **`FluxIndex.py`**: Measures the population index of a shower from the numbers of meteors seen by different cameras.
+- **`FluxCache.py`**: Optional local database which speeds up repeated FluxBatch runs (`--flux-cache`).
 - **`FluxFitActivityCurve.py`**: Provides functions for fitting the flux activity curve of a meteor shower based on the standard double-exponential profile.
 - **`ShowerAssociation.py`**: Calculates single-station shower associations using astrometric data.
 - **`SaturationCorrection.py`**: Corrects meteor magnitudes and levels in detection files, accounting for sensor saturation.
 - **`SaturationSimulation.py`**: Simulates pixel saturation given a moving Gaussian meteor profile.
 - **`RecomputeCollectionAreas.py`**: Recomputes the atmospheric collection area (`.json` files) across directories.
 
-FluxBatch and FluxAuto use the original geometry by default. Add `--block-geometry` to apply local range
-and trailing losses and export the reference magnitude and flux alongside the batch CSV.
-The optional daily filter now affects only the plot. See the [geometry and ZHR comparison](../Guides/FluxGeometry.md)
-for the equations, observing windows and limits of the model.
+FluxBatch and FluxAuto use the original calculation by default. Add `--block-geometry` for the new one, which uses the
+measured sensitivity of the cameras to meteors and measures the population index. See
+[the guide](../Guides/FluxGeometry.md) for the method, the results and what remains open. The optional daily
+filter only affects the plot.
 
 For repeated analyses, add `--flux-cache /path/to/flux.sqlite` to a FluxBatch or FluxAuto command.
 Choose a dedicated file on local storage in an existing writable directory. The first run decodes
