@@ -37,16 +37,19 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
 
 - The time is in UTC. Without `--shower` the active showers are chosen automatically. `--skipallyear` computes only the
   reference year.
-- FluxAuto measures the population index with all years together and uses it for every single year. FluxBatch measures
-  it from the nights it's given. `--popindex` or `--massindex` replaces the measurement by a fixed value without an
-  uncertainty.
-- The tables of the stations are kept in a folder called `block-v3`, separate from those of the usual calculation. The
-  names of its subfolders contain a code for the settings of the limiting magnitude, so tables computed with other
-  settings aren't used. Delete the folder if masks, calibration or the selection change.
+- FluxAuto measures the population index with all years together and uses it for every single year. Together with
+  `--shower`, the options `--popindex` or `--massindex` replace the measurement by a fixed value without an uncertainty.
+  FluxBatch measures the index from the nights it's given, or uses the mass index if there's one in the batch file.
+- The tables of the stations are kept separate from those of the usual calculation, in `<station>/<night>/block-v3_s=…`
+  in the folder given with `--metadir`, or in the folder of the night without this option. The names contain the mass
+  index and a code for the settings of the limiting magnitude, so tables computed with other settings aren't used.
+  Delete these folders if masks, calibration or the selection change.
 - The smallest exposures of the bins in the shower table are meant for the usual calculation. The exposures at +6.5 are
   about three times smaller here, so FluxAuto divides them by three. Bins given with `--binning` are used unchanged. The
   limit is compared with the exposures for the index in the shower table, so the bins don't depend on the measured
-  index. The graph shows it on the scale of the plotted exposures.
+  index. The graph shows it on the scale of the plotted exposures. Seasons with few cameras can have very few bins this
+  way, for example the Perseids of 2019. Give a smaller `min_tap` for them.
+- The bins of FluxAuto are often longer than two hours. Narrow maxima come out too low with them, see [Checks](#checks).
 - Without explicit output folders the products of FluxAuto go to `block-v3` in the data directory. Explicit folders are
   used as given, so don't share them with the usual products.
 
@@ -134,8 +137,8 @@ cameras.
 
 The measurements scatter, so they are not used directly:
 
-- **Level.** The value of the shower table is taken as a first guess with an uncertainty of 30%. It has a weight of
-  about 10% if only one year was observed, and less with more years.
+- **Level.** The value of the shower table is taken as a first guess with an uncertainty of 30%. Its weight is below 10%
+  with several years. For showers observed in one year it's 12 to 22%, and 39% for the sigma Hydrids.
 - **Change along the activity.** One smooth curve is fitted to all years together, with a length scale of 2.5° in solar
   longitude. This length predicts a year best from the other years. The change is only used if the data strongly support
   it (2 ln B > 6). Otherwise the index is constant.
@@ -150,7 +153,7 @@ Out of 13 showers only the Geminids need a change: the index falls from 2.3 thre
 at the maximum and is higher again afterwards. This follows from 2020 and 2021 separately, except for the rise after the
 maximum, which rests on 2021.
 
-| Shower | Measured index | Shower table | From the brightness of the meteors at +1.5 |
+| Shower | Measured index (±1σ) | Shower table | From the brightness of the meteors at +1.5 |
 |---|---|---|---|
 | QUA | 1.86 (1.70–2.05) | 2.10 | 2.06 |
 | LYR | 1.95 (1.77–2.14) | 2.10 | 2.23 |
@@ -201,8 +204,8 @@ open](#what-remains-open).
 ## Fluxes and ZHR
 
 1. **Flux at the mean limiting magnitude of the cameras.** This is what the cameras measure.
-2. **Flux at +6.5.** This is an extrapolation by 5 magnitudes with the measured index, so 9% in the index give about 50%
-   in the flux.
+2. **Flux at +6.5.** This is an extrapolation by 5 magnitudes with the measured index, so 9% in the index change the
+   flux by a factor of 1.6.
 3. **ZHR.** It's the number of meteors which a visual observer would see. The area in which an observer notices meteors
    is computed from the perception probabilities of Koschack & Rendtel (1990) for each magnitude, multiplied by the flux
    and added up (`calculateVisualZHR`). The usual conversion assumes a power law.
@@ -229,10 +232,12 @@ From top to bottom:
 7. Angular speed and limiting magnitude.
 
 - **Red curve.** Smooth activity (`smoothActivity`). At every position a straight line is fitted to the points around
-  it. The width of this smoothing is found by predicting every point from the others, and it changes along the activity:
-  1.3 hours in the Perseid outburst of 2021, 11 to 14 hours for the Geminids and a day or more for the broad showers.
-  Short gaps are bridged by straight lines, and there's no curve in long ones. The peak is given in the legend and in
-  the header of the table. Use this peak. The highest single point is always too high.
+  it. The width of this smoothing changes along the activity. It's the one with the smallest expected error of the
+  curve, which follows from the differences between the points and the curve and from the known errors of the points
+  (Mallows 1973, Technometrics 15, 661). It's 1 hour in the Perseid outburst of 2021, 11 to 14 hours for the Geminids
+  and two days or more for the Orionids, eta Aquariids and Southern delta Aquariids. Short gaps are bridged by straight
+  lines, and there's no curve in long ones. The peak is given in the legend and in the header of the table. Use this
+  peak. The highest single point is nearly always too high.
 - **Error bars.** They have two parts:
   - The same meteor is often recorded by several cameras, and each of them counts it. This doesn't bias the flux, but
     the numbers scatter more than independent counts. The variance is measured from the differences between successive
@@ -241,8 +246,9 @@ From top to bottom:
     clouds. They are 8% (`COMMON_ERROR`) and last for 2 to 3 hours. This was measured from the differences between years
     at the same solar longitude, when other parts of the world observe: 6% for the Geminids, 5% for the Lyrids, 9% for
     the Orionids, 10% for the Southern delta Aquariids and 12% for the Perseids. When the radiant is low, the error of
-    the zenith exponent is added (0.2, `ZENITH_EXPONENT_ERROR`). It's 14% at an elevation of 30° and 27% at 15°. The
-    smooth curve takes these errors into account. Otherwise it would follow them.
+    the zenith exponent is added (0.2, `ZENITH_EXPONENT_ERROR`). It's 14% at an elevation of 30° and 27% at 15°, and it
+    doesn't average out during the season. The smooth curve takes these errors into account. Otherwise it would follow
+    them.
 - **Blue bars.** Uncertainty of the population index. It's common to all points and moves them together.
 
 The CSV table has the usual columns, followed by the end of the bin, the number of cameras, the mean LM of the field,
@@ -251,40 +257,41 @@ the index with its limits, and the limits of the fluxes and the ZHR for this unc
 ## Results
 
 Peaks of the smooth curves for 30 seasons, from 429,000 meteors recorded in 20,600 clear station nights. Fluxes are in
-meteoroids per 1000 km² per hour. The errors are those of the smooth curves. The uncertainty of the scale is about 15%
-for the flux at the limiting magnitude and 50% at +6.5.
+meteoroids per 1000 km² per hour. The errors are those of the smooth curves. The scale is uncertain by about 15% for the
+flux at the limiting magnitude. The flux at +6.5 is uncertain by a factor of 1.6 to 1.9 for most showers, about 2 for
+the Ursids, Andromedids and Leonids and 3 for the sigma Hydrids, because of the index.
 
 | Shower | Year | Solar longitude | Flux at the LM | LM | Flux at +1.5 | Flux at +6.5 | ZHR |
 |---|---|---|---|---|---|---|---|
-| QUA | 2020 | 282.88° | 2.13 ± 0.24 | +1.60 | 2.00 | 45 | 174 |
-| QUA | 2021 | 283.01° | 3.70 ± 0.40 | +1.34 | 4.11 | 93 | 356 |
-| QUA | 2022 | 282.91° | 1.14 ± 0.10 | +1.25 | 1.33 | 30 | 116 |
-| QUA | 2025 | 282.93° | 1.23 ± 0.15 | +1.21 | 1.48 | 33 | 128 |
+| QUA | 2020 | 282.87° | 2.08 ± 0.30 | +1.60 | 1.96 | 44 | 170 |
+| QUA | 2021 | 283.00° | 3.74 ± 0.45 | +1.34 | 4.15 | 94 | 360 |
+| QUA | 2022 | 282.92° | 1.18 ± 0.13 | +1.25 | 1.38 | 31 | 119 |
+| QUA | 2025 | 282.93° | 1.23 ± 0.16 | +1.21 | 1.48 | 33 | 128 |
 | LYR | 2021 | 32.27° | 0.28 ± 0.03 | +1.16 | 0.35 | 9.9 | 30 |
 | LYR | 2022 | 32.43° | 0.26 ± 0.03 | +1.04 | 0.35 | 10 | 31 |
 | LYR | 2025 | 32.08° | 0.26 ± 0.03 | +0.95 | 0.39 | 11 | 34 |
-| ETA | 2020 | 46.09° | 1.11 ± 0.25 | +1.01 | 1.54 | 35 | 134 |
-| ETA | 2021 | 46.59° | 1.11 ± 0.10 | +0.80 | 1.78 | 41 | 154 |
-| ETA | 2025 | 46.40° | 1.02 ± 0.20 | +0.69 | 1.80 | 41 | 156 |
-| SDA | 2020 | 126.26° | 0.48 ± 0.03 | +1.40 | 0.52 | 31 | 48 |
-| SDA | 2021 | 126.33° | 0.40 ± 0.02 | +1.27 | 0.48 | 29 | 44 |
+| ETA | 2020 | 45.75° | 0.95 ± 0.21 | +1.01 | 1.31 | 30 | 114 |
+| ETA | 2021 | 46.40° | 1.05 ± 0.20 | +0.80 | 1.69 | 39 | 147 |
+| ETA | 2025 | 46.40° | 1.02 ± 0.21 | +0.69 | 1.80 | 41 | 156 |
+| SDA | 2020 | 126.26° | 0.48 ± 0.07 | +1.40 | 0.52 | 31 | 48 |
+| SDA | 2021 | 126.84° | 0.40 ± 0.05 | +1.27 | 0.48 | 29 | 44 |
 | SDA | 2025 | 125.39° | 0.59 ± 0.08 | +1.46 | 0.61 | 37 | 56 |
-| PER | 2019 | 140.17° | 2.47 ± 0.16 | +1.06 | 3.18 | 47 | 278 |
-| PER | 2020 | 140.48° | 1.30 ± 0.08 | +0.90 | 1.84 | 27 | 161 |
-| PER | 2021 | 141.47° | 2.96 ± 0.39 | +0.78 | 4.54 | 67 | 397 |
-| PER | 2025 | 139.95° | 1.36 ± 0.28 | +0.70 | 2.20 | 32 | 193 |
-| KCG | 2021 | 143.95° | 0.11 ± 0.01 | +1.59 | 0.098 | 8.3 | 10 |
-| ORI | 2020 | 208.97° | 0.50 ± 0.02 | +0.92 | 0.75 | 20 | 65 |
-| ORI | 2021 | 209.68° | 0.33 ± 0.01 | +0.71 | 0.58 | 15 | 50 |
+| PER | 2019 | 140.21° | 2.48 ± 0.21 | +1.06 | 3.18 | 47 | 279 |
+| PER | 2020 | 140.47° | 1.30 ± 0.12 | +0.90 | 1.84 | 27 | 161 |
+| PER | 2021 | 141.47° | 3.03 ± 0.40 | +0.78 | 4.64 | 68 | 407 |
+| PER | 2025 | 139.95° | 1.36 ± 0.29 | +0.70 | 2.20 | 32 | 193 |
+| KCG | 2021 | 142.60° | 0.081 ± 0.005 | +1.59 | 0.075 | 6.4 | 7 |
+| ORI | 2020 | 209.14° | 0.50 ± 0.03 | +0.92 | 0.75 | 20 | 65 |
+| ORI | 2021 | 209.71° | 0.32 ± 0.02 | +0.71 | 0.57 | 15 | 49 |
 | ORI | 2025 | 207.17° | 0.32 ± 0.05 | +0.84 | 0.51 | 13 | 44 |
-| NTA | 2020 | 226.98° | 0.072 ± 0.003 | +1.74 | 0.057 | 6.2 | 6 |
-| NTA | 2021 | 229.63° | 0.067 ± 0.003 | +1.67 | 0.057 | 6.2 | 6 |
+| NTA | 2020 | 227.62° | 0.070 ± 0.004 | +1.74 | 0.056 | 6.0 | 6 |
+| NTA | 2021 | 229.63° | 0.067 ± 0.005 | +1.67 | 0.057 | 6.2 | 6 |
 | LEO | 2025 | 235.55° | 0.16 ± 0.03 | +0.79 | 0.24 | 2.7 | 21 |
-| AND | 2021 | 245.88° | 0.028 ± 0.004 | +1.86 | 0.018 | 7.6 | 3 |
-| HYD | 2025 | 257.33° | 0.063 ± 0.007 | +1.02 | 0.097 | 6.9 | 9 |
-| GEM | 2020 | 262.03° | 2.53 ± 0.14 | +1.54 | 2.47 | 57 | 214 |
-| GEM | 2021 | 262.02° | 2.19 ± 0.13 | +1.44 | 2.27 | 50 | 197 |
-| GEM | 2025 | 261.61° | 2.38 ± 0.32 | +1.39 | 2.55 | 62 | 221 |
+| AND | 2021 | 245.92° | 0.028 ± 0.005 | +1.86 | 0.018 | 7.5 | 3 |
+| HYD | 2025 | 257.33° | 0.063 ± 0.008 | +1.02 | 0.097 | 6.9 | 9 |
+| GEM | 2020 | 262.02° | 2.58 ± 0.18 | +1.54 | 2.52 | 57 | 219 |
+| GEM | 2021 | 262.02° | 2.19 ± 0.14 | +1.44 | 2.27 | 50 | 197 |
+| GEM | 2025 | 261.61° | 2.38 ± 0.33 | +1.39 | 2.55 | 62 | 221 |
 | URS | 2025 | 270.39° | 0.48 ± 0.08 | +1.35 | 0.52 | 12 | 45 |
 
 - **Quadrantids 2021.** They were really stronger. Ten cameras observed the same part of the maximum in 2021 and 2025,
@@ -313,10 +320,10 @@ within 0.1 mag.
 
 **Change of the Geminid index.** If the index is higher before the maximum, faint Geminids must be active for longer
 than bright ones. The measured index predicts a width at 61% of the maximum of 30 hours for meteors brighter than −1.3
-and of 60 to 62 hours for those brighter than +6. Twenty years of radar observations gave 31 and 62 hours (McIntosh &
-Simek 1980, BAC 31, 39). With a constant index the width would be 35 hours for all of them. The mean profile of the
+and of 58 to 61 hours for those brighter than +6. Twenty years of radar observations gave 31 and 62 hours (McIntosh &
+Simek 1980, BAC 31, 39). With a constant index the width would be 34 hours for all of them. The mean profile of the
 Canadian radar CMOR at +6.5 (Moorhead, Campbell-Brown & Brown 2024, NASA MEO report 13) is wider as well: where it has
-risen to half of its maximum, it needs an increase of $\ln r$ by 0.15, and 0.20 was measured. For the Perseids,
+risen to half of its maximum, it needs an increase of $\ln r$ by 0.16, and 0.20 was measured. For the Perseids,
 Orionids, eta Aquariids and Lyrids the radar profiles are not wider than ours, which agrees with a constant index.
 
 **Zenith exponent.** The numbers of simultaneous cameras give 1.42 ± 0.04 (Geminids), 1.27 ± 0.09 (Perseids) and 1.23 ±
@@ -324,10 +331,12 @@ Orionids, eta Aquariids and Lyrids the radar profiles are not wider than ours, w
 0.05 for the other showers, with a scatter of 0.23 between seasons. The published value of 1.5 is kept. This changes the
 peak fluxes by less than 10%, but the flux of the Perseids is up to 20% too high while the radiant is low.
 
-**Smooth curve.** In simulated showers with the sampling and the errors of real seasons, the maxima come out 4% too low
-on average (at worst 10%) and scatter by 6 to 11%. The highest single point is 17% too high on average and up to 41%.
-The real errors of the curve are about 13% larger than the ones given. In the day before the Perseid outburst of 2021
-the curve still follows some false variations, because the outburst needs a narrow smoothing.
+**Smooth curve.** Showers with the sampling and the errors of the 30 seasons were simulated 30 times each. The maxima of
+the curves come out 2% too low on average and scatter by 10%, in agreement with the errors given for them. The highest
+single point is 22% too high on average, and 55% for a weak and broad shower. A maximum in a gap of the observations is
+missed: 24% too low for the Quadrantids of 2020. With the longer bins of FluxAuto the Perseid outburst of 2021 comes out
+34% too low. An outburst narrows the smoothing for about a day around it, so the curve follows some false variations
+there.
 
 **Meteors of other sources.** Meteors are assigned to a shower by their direction and angular speed at a single site.
 According to the GMN trajectories of 7,000 station nights, at least 96% of the members are recognized (89% for the

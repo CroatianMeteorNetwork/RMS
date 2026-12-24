@@ -93,8 +93,11 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
         assert os.path.isfile(target/(name + "_camera_tally.txt"))
 
 
-def test_custom_binning(tmp_path, monkeypatch):
-    """ Check that limits given by the user are not converted. """
+@pytest.mark.parametrize("binning, expected", [
+    ({"all_years": {"min_tap": 40}, "yearly": {"min_tap": 30}}, [40, 30]),
+    ({"yearly": {"min_tap": 30}}, [100*FluxAuto.BLOCK_GEOMETRY_TAP_SCALE, 30])])
+def test_custom_binning(tmp_path, monkeypatch, binning, expected):
+    """ Check that limits given by the user are not converted, but the defaults are. """
 
     config = makeNight(tmp_path)
     catalog = SimpleNamespace(activeShowers=lambda *args, **kwargs: [makeShower("GEM", {"yearly": {"min_tap": 17}})])
@@ -103,8 +106,8 @@ def test_custom_binning(tmp_path, monkeypatch):
     monkeypatch.setattr(FluxAuto, "fluxBatch", lambda *args, **kwargs: limits.append(kwargs["min_tap"]))
 
     FluxAuto.fluxAutoRun(config, str(tmp_path), datetime.datetime(2025, 12, 14), block_geometry=True,
-        custom_binning_dict={"all_years": {"min_tap": 40}, "yearly": {"min_tap": 30}})
-    assert limits == [40, 30]
+        custom_binning_dict=binning)
+    assert limits == pytest.approx(expected)
 
 
 

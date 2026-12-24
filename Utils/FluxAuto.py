@@ -837,9 +837,10 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
 
 
             # The smallest exposures in the shower table are meant for the usual calculation. The per-block geometry
-            #   gives smaller exposures for the same observations and population index.
+            #   gives smaller exposures for the same observations and population index. Those given by the user are kept.
             min_tap = fb_bin_params.min_tap
-            if block_geometry and (custom_binning_dict is None):
+            time_range = 'all_years' if time_extent_flag == "ALL" else 'yearly'
+            if block_geometry and (time_range not in (custom_binning_dict or {})):
                 min_tap *= BLOCK_GEOMETRY_TAP_SCALE
 
 
@@ -1030,10 +1031,10 @@ if __name__ == "__main__":
     
     group = arg_parser.add_mutually_exclusive_group()
     group.add_argument('--massindex', metavar='MASS_INDEX', type=float,
-        help="Force a specific mass index for the shower. If not given, the mass index from the flux showers file will be used. Can't be used with --popindex.")
+        help="Force a specific mass index for the shower. If not given, the mass index from the flux showers file will be used, or the measured one with --block-geometry. Only used together with --shower. Can't be used with --popindex.")
     
     group.add_argument('--popindex', metavar='POPULATION_INDEX', type=float,
-        help="Force a specific population index for the shower. If not given, the population index from the flux showers file will be used. Can't be used with --massindex.")
+        help="Force a specific population index for the shower. If not given, the population index from the flux showers file will be used, or the measured one with --block-geometry. Only used together with --shower. Can't be used with --massindex.")
 
     arg_parser.add_argument('--suffix', metavar='SUFFIX', type=str,
         help="Add a suffix to the shower name to differentiate the flux run it in case something special was done.")
