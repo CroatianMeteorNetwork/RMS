@@ -31,9 +31,9 @@ import scipy.special
 #   year is used, where it has a weight of about 10%.
 TABLE_INDEX_ERROR = 0.3
 
-# Scatter of ln(r) between the years of the same shower which the statistical errors don't explain (0.10 +- 0.02 from 23
-#   years of 7 showers). All showers deviate in the same way in a given year, so it comes from the changing set of
-#   cameras and not from the meteoroids. More meteors don't reduce it, but more years do.
+# Scatter of ln(r) between the years of the same shower which the statistical errors don't explain (0.10 +- 0.02 from 25
+#   returns of 8 showers). In a given year most showers deviate in the same direction, so it mainly comes from the
+#   changing set of cameras and not from the meteoroids. More meteors don't reduce it, but more years do.
 YEAR_SCATTER = 0.10
 
 # Uncertainty of ln(r) common to all years. It comes from the relations between the limiting magnitudes and the

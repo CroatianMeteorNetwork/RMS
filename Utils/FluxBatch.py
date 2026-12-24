@@ -1842,6 +1842,14 @@ def fluxBatch(
     flux_batch_results.comb_sol_bin_ends = np.degrees(np.asarray(sol_bins)[combined_bins[:, 1]])
     flux_batch_results.comb_num_cameras = countCameras(single_fixed_bin_information, sol_bins, combined_bins)
 
+    # Smallest exposure of every bin. The limit was compared with the exposures for the index in the shower table, so
+    #   refer it to the exposures which are reported.
+    flux_batch_results.comb_min_tap = np.full(len(combined_bins), min_tap, dtype=float)
+    if limit_tap is not None:
+        used, compared = [np.array([np.nansum(tap[beg:end]) for beg, end in combined_bins])
+            for tap in (time_area_product, limit_tap)]
+        flux_batch_results.comb_min_tap *= np.divide(used, compared, out=np.ones(len(used)), where=compared > 0)
+
     if block_geometry:
 
         # Magnitude for which the flux of a bin hardly depends on the population index
@@ -2404,9 +2412,12 @@ def _plotCoveragePanel(ax, fbr):
                 np.diff(fixed_beg[start_idx:end_idx + 1]), align='edge', color='0.35', edgecolor='none', alpha=0.5,
                 label=("Distribution within the bin" if start_idx == fbr.combined_bins[0][0] else None))
 
-    # Plot the minimum time-area product as a horizontal line
+    # Plot the minimum time-area product as a horizontal line, or for every bin if it isn't the same everywhere
     sol_range = [np.min(fbr.comb_sol%360), np.max(fbr.comb_sol%360)]
-    ax.hlines(fbr.min_tap, *sol_range, colors='k', linestyles='solid', label="Min. TAP")
+    if np.all(fbr.comb_min_tap == fbr.min_tap):
+        ax.hlines(fbr.min_tap, *sol_range, colors='k', linestyles='solid', label="Min. TAP")
+    else:
+        ax.hlines(fbr.comb_min_tap, beg%360, beg%360 + width, colors='k', linestyles='solid', label="Min. TAP")
     ax.set_ylabel("TAP (1000 $\\cdot$ km$^2$ $\\cdot$ h)")
 
     # Plot the number of meteors and cameras on the right axis

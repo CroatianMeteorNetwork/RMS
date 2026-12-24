@@ -277,6 +277,11 @@ def test_smallest_exposure(monkeypatch, tmp_path):
         np.testing.assert_array_equal(np.diff(fbr.combined_bins, axis=1), 2)
     assert np.min(results[1].comb_ta_prod/results[0].comb_ta_prod) > 1.1
 
+    # The limit in the graph is on the scale of the exposures. Here every bin has just reached it.
+    for fbr in results:
+        np.testing.assert_allclose(fbr.comb_ta_prod/1e9, fbr.comb_min_tap)
+    assert np.all(results[1].comb_min_tap > results[0].comb_min_tap)
+
 
 def test_curve_across_the_equinox():
     """ The smooth curve is interrupted where the solar longitude starts from zero again. """
