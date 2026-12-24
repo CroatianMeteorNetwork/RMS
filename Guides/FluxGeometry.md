@@ -237,7 +237,8 @@ From top to bottom:
   (Mallows 1973, Technometrics 15, 661). It's 1 hour in the Perseid outburst of 2021, 11 to 14 hours for the Geminids
   and two days or more for the Orionids, eta Aquariids and Southern delta Aquariids. Short gaps are bridged by straight
   lines, and there's no curve in long ones. The peak is given in the legend and in the header of the table. Use this
-  peak. The highest single point is nearly always too high.
+  peak. The highest single point is nearly always too high. If the curve doesn't fall by more than its error on both
+  sides, the legend and the table say that the maximum may be outside the data.
 - **Error bars.** They have two parts:
   - The same meteor is often recorded by several cameras, and each of them counts it. This doesn't bias the flux, but
     the numbers scatter more than independent counts. The variance is measured from the differences between successive
@@ -256,42 +257,46 @@ the index with its limits, and the limits of the fluxes and the ZHR for this unc
 
 ## Results
 
-Peaks of the smooth curves for 30 seasons, from 429,000 meteors recorded in 20,600 clear station nights. Fluxes are in
-meteoroids per 1000 km² per hour. The errors are those of the smooth curves. The scale is uncertain by about 15% for the
-flux at the limiting magnitude. The flux at +6.5 is uncertain by a factor of 1.6 to 1.9 for most showers, about 2 for
-the Ursids, Andromedids and Leonids and 3 for the sigma Hydrids, because of the index.
+Highest values of the smooth curves for 30 seasons, from 429,000 meteors recorded in 20,600 clear station nights. For
+the seasons with an asterisk, the curve doesn't fall by more than its error on both sides of this value. The maximum of
+the shower may then have been at another time and higher. Only one or two nights were used for 2025, and nine or ten for
+the Northern Taurids, kappa Cygnids and Andromedids.
+
+Fluxes are in meteoroids per 1000 km² per hour. The errors are those of the smooth curves. The scale is uncertain by
+about 15% for the flux at the limiting magnitude. The flux at +6.5 is uncertain by a factor of 1.6 to 1.9 for most
+showers, about 2 for the Ursids, Andromedids and Leonids and 3 for the sigma Hydrids, because of the index.
 
 | Shower | Year | Solar longitude | Flux at the LM | LM | Flux at +1.5 | Flux at +6.5 | ZHR |
 |---|---|---|---|---|---|---|---|
 | QUA | 2020 | 282.87° | 2.08 ± 0.30 | +1.60 | 1.96 | 44 | 170 |
 | QUA | 2021 | 283.00° | 3.74 ± 0.45 | +1.34 | 4.15 | 94 | 360 |
 | QUA | 2022 | 282.92° | 1.18 ± 0.13 | +1.25 | 1.38 | 31 | 119 |
-| QUA | 2025 | 282.93° | 1.23 ± 0.16 | +1.21 | 1.48 | 33 | 128 |
+| QUA | 2025 \* | 282.93° | 1.23 ± 0.16 | +1.21 | 1.48 | 33 | 128 |
 | LYR | 2021 | 32.27° | 0.28 ± 0.03 | +1.16 | 0.35 | 9.9 | 30 |
 | LYR | 2022 | 32.43° | 0.26 ± 0.03 | +1.04 | 0.35 | 10 | 31 |
 | LYR | 2025 | 32.08° | 0.26 ± 0.03 | +0.95 | 0.39 | 11 | 34 |
-| ETA | 2020 | 45.75° | 0.95 ± 0.21 | +1.01 | 1.31 | 30 | 114 |
+| ETA | 2020 \* | 45.75° | 0.95 ± 0.21 | +1.01 | 1.31 | 30 | 114 |
 | ETA | 2021 | 46.40° | 1.05 ± 0.20 | +0.80 | 1.69 | 39 | 147 |
-| ETA | 2025 | 46.40° | 1.02 ± 0.21 | +0.69 | 1.80 | 41 | 156 |
+| ETA | 2025 \* | 46.40° | 1.02 ± 0.21 | +0.69 | 1.80 | 41 | 156 |
 | SDA | 2020 | 126.26° | 0.48 ± 0.07 | +1.40 | 0.52 | 31 | 48 |
 | SDA | 2021 | 126.84° | 0.40 ± 0.05 | +1.27 | 0.48 | 29 | 44 |
-| SDA | 2025 | 125.39° | 0.59 ± 0.08 | +1.46 | 0.61 | 37 | 56 |
+| SDA | 2025 \* | 125.39° | 0.59 ± 0.08 | +1.46 | 0.61 | 37 | 56 |
 | PER | 2019 | 140.21° | 2.48 ± 0.21 | +1.06 | 3.18 | 47 | 279 |
 | PER | 2020 | 140.47° | 1.30 ± 0.12 | +0.90 | 1.84 | 27 | 161 |
 | PER | 2021 | 141.47° | 3.03 ± 0.40 | +0.78 | 4.64 | 68 | 407 |
-| PER | 2025 | 139.95° | 1.36 ± 0.29 | +0.70 | 2.20 | 32 | 193 |
-| KCG | 2021 | 142.60° | 0.081 ± 0.005 | +1.59 | 0.075 | 6.4 | 7 |
+| PER | 2025 \* | 139.95° | 1.36 ± 0.29 | +0.70 | 2.20 | 32 | 193 |
+| KCG | 2021 \* | 142.60° | 0.081 ± 0.005 | +1.59 | 0.075 | 6.4 | 7 |
 | ORI | 2020 | 209.14° | 0.50 ± 0.03 | +0.92 | 0.75 | 20 | 65 |
 | ORI | 2021 | 209.71° | 0.32 ± 0.02 | +0.71 | 0.57 | 15 | 49 |
-| ORI | 2025 | 207.17° | 0.32 ± 0.05 | +0.84 | 0.51 | 13 | 44 |
-| NTA | 2020 | 227.62° | 0.070 ± 0.004 | +1.74 | 0.056 | 6.0 | 6 |
-| NTA | 2021 | 229.63° | 0.067 ± 0.005 | +1.67 | 0.057 | 6.2 | 6 |
-| LEO | 2025 | 235.55° | 0.16 ± 0.03 | +0.79 | 0.24 | 2.7 | 21 |
-| AND | 2021 | 245.92° | 0.028 ± 0.005 | +1.86 | 0.018 | 7.5 | 3 |
-| HYD | 2025 | 257.33° | 0.063 ± 0.008 | +1.02 | 0.097 | 6.9 | 9 |
+| ORI | 2025 \* | 207.17° | 0.32 ± 0.05 | +0.84 | 0.51 | 13 | 44 |
+| NTA | 2020 \* | 227.62° | 0.070 ± 0.004 | +1.74 | 0.056 | 6.0 | 6 |
+| NTA | 2021 \* | 229.63° | 0.067 ± 0.005 | +1.67 | 0.057 | 6.2 | 6 |
+| LEO | 2025 \* | 235.55° | 0.16 ± 0.03 | +0.79 | 0.24 | 2.7 | 21 |
+| AND | 2021 \* | 245.92° | 0.028 ± 0.005 | +1.86 | 0.018 | 7.5 | 3 |
+| HYD | 2025 \* | 257.33° | 0.063 ± 0.008 | +1.02 | 0.097 | 6.9 | 9 |
 | GEM | 2020 | 262.02° | 2.58 ± 0.18 | +1.54 | 2.52 | 57 | 219 |
 | GEM | 2021 | 262.02° | 2.19 ± 0.14 | +1.44 | 2.27 | 50 | 197 |
-| GEM | 2025 | 261.61° | 2.38 ± 0.33 | +1.39 | 2.55 | 62 | 221 |
+| GEM | 2025 \* | 261.61° | 2.38 ± 0.33 | +1.39 | 2.55 | 62 | 221 |
 | URS | 2025 | 270.39° | 0.48 ± 0.08 | +1.35 | 0.52 | 12 | 45 |
 
 - **Quadrantids 2021.** They were really stronger. Ten cameras observed the same part of the maximum in 2021 and 2025,

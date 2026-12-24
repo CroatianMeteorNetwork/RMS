@@ -175,6 +175,17 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     assert not any(rows[-1][1:])
     assert not (tmp_path/'test_reference.csv').exists()
 
+    # The highest value of the smooth curve is marked if the maximum may be outside of the observed period
+    sol = np.linspace(139, 141, 201)
+    curve = np.exp(-(sol - 140)**2)
+    for beg, covered in [(0, True), (100, False)]:
+        filtered.smoothCurve = lambda rate: (sol[beg:], curve[beg:], 0.1*curve[beg:], curve[beg:])
+        FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'peak')
+        peaks = [l for l in open(str(tmp_path/'peak.csv')) if l.startswith('# Smooth peak')]
+        assert len(peaks) == 2
+        assert all(' = 1.000 +/- 0.100 at 140.00 deg' in l for l in peaks)
+        assert all(('maximum may be outside the data' in l) != covered for l in peaks)
+
     # A fixed index didn't come from the shower table
     assert any(l.startswith('# r source       = fixed') for l in lines)
     assert not any('shower table' in l for l in lines)
@@ -321,6 +332,22 @@ def test_curve_across_the_equinox():
     line = max((x.get_xdata() for x in ax.lines), key=len)
     assert np.isnan(line).sum() == 1
     assert np.nanmax(np.abs(np.diff(line))) < 1
+    FluxBatch.plt.close(fig)
+
+
+@pytest.mark.parametrize("beg, covered", [(138., True), (140., False)])
+def test_highest_value_in_the_graph(beg, covered):
+    """ The legend says if the maximum of the activity may be outside of the observed period. """
+
+    fig, ax = FluxBatch.plt.subplots()
+    sol = np.arange(beg, 142., 0.05)
+    rate, ones = 2 + np.exp(-(sol - 140)**2), np.ones(len(sol))
+    fbr = SimpleNamespace(comb_sol_tap_weighted=sol,
+        smoothCurve=lambda values: FluxBatch.smoothActivity(sol, values, 1e3*ones, 1e6*ones))
+    FluxBatch._plotRatePanel(ax, fbr, rate, (rate - 0.1, rate + 0.1), (rate - 0.2, rate + 0.2), 'Rate', 'Rate')
+    label = [line.get_label() for line in ax.lines if 'Smooth curve' in str(line.get_label())][0]
+    assert ('Smooth curve, peak' in label) == covered
+    assert ('maximum may be outside the data' in label) != covered
     FluxBatch.plt.close(fig)
 
 
@@ -487,6 +514,30 @@ def test_smooth_activity_low_radiant():
         max_gap=(1., 1.))
         for values in (elevation, None)]
     assert countMaxima(known[1]) == 1 < countMaxima(unknown[1])
+
+
+def test_smooth_peak():
+    """ The highest point only counts as the maximum if the curve falls by more than its error on both sides. """
+
+    sol = np.linspace(0, 4, 401)
+    curve = np.exp(-0.5*(sol - 2)**2)
+    error = np.full(len(sol), 0.1)
+
+    # The whole activity was observed
+    assert FluxBatch.findSmoothPeak(curve, error) == (200, True)
+
+    # The observations begin at the maximum, or shortly before it
+    assert FluxBatch.findSmoothPeak(curve[200:], error[200:]) == (0, False)
+    assert FluxBatch.findSmoothPeak(curve[170:], error[170:]) == (30, False)
+    assert FluxBatch.findSmoothPeak(curve[140:], error[140:]) == (60, True)
+
+    # A gap follows right after the highest point. The first point after the gap is lower, but this doesn't tell
+    #   what happened in between
+    gap = np.where((sol > 2) & (sol < 3), np.nan, curve)
+    assert FluxBatch.findSmoothPeak(gap, error) == (200, False)
+
+    # The error is larger than the changes of the activity
+    assert FluxBatch.findSmoothPeak(curve, np.full(len(sol), 0.9)) == (200, False)
 
 
 def test_smooth_activity_gaps():

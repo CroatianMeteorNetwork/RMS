@@ -1557,6 +1557,34 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
     return grid, smooth, error, width
 
 
+def findSmoothPeak(smooth, error):
+    """ Find the highest point of a smooth activity curve and check that it's the maximum of the activity.
+
+    Arguments:
+        smooth: [ndarray] Smooth rate along the solar longitude, nan where there's no curve.
+        error: [ndarray] Standard error of the smooth rate.
+
+    Return:
+        (peak, covered):
+            peak: [int] Index of the highest point.
+            covered: [bool] True if the curve falls by more than its error on both sides of this point before it ends.
+                Otherwise the maximum of the activity can be outside of the observed period or in a gap.
+    """
+
+    peak = int(np.nanargmax(smooth))
+
+    # Take the part of the curve without gaps around the highest point
+    gaps = np.flatnonzero(~np.isfinite(smooth))
+    beg = gaps[gaps < peak].max(initial=-1) + 1
+    end = gaps[gaps > peak].min(initial=len(smooth))
+
+    # The curve has to fall on both sides
+    significant = smooth[peak] - error[peak]
+    covered = (smooth[beg:peak + 1].min() < significant) and (smooth[peak:end].min() < significant)
+
+    return peak, bool(covered)
+
+
 def measureCountScatter(meteors, exposure):
     """ Measure how much more the numbers of meteors scatter than independent counts. One meteor is often recorded
         by several cameras with overlapping fields, and each of them counts it.
@@ -2326,14 +2354,15 @@ def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel):
     # Smooth curve with its statistical error
     if curve:
         grid, smooth, error, width = curve
-        peak = np.nanargmax(smooth)
+        peak, covered = findSmoothPeak(smooth, error)
 
         # Interrupt the curve where the solar longitude starts from zero again
         curve_sol = np.where(np.diff(grid%360, append=grid[-1]%360) < 0, np.nan, grid%360)
         ax.fill_between(curve_sol, smooth - error, smooth + error, color='tab:red', alpha=0.3, linewidth=0, zorder=5)
         ax.plot(curve_sol, smooth, color='tab:red', linewidth=1.8, zorder=6,
-            label="Smooth curve, peak {:.3g} at {:.2f}$^\\circ$ ({:.1f} h mean)".format(smooth[peak],
-                grid[peak]%360, 2.355*24.35*width[peak]))
+            label="Smooth curve, {:s} {:.3g} at {:.2f}$^\\circ$ ({:.1f} h mean){:s}".format(
+                "peak" if covered else "highest", smooth[peak], grid[peak]%360, 2.355*24.35*width[peak],
+                "" if covered else ", maximum may be outside the data"))
 
     ax.legend()
     ax.set_ylim(bottom=0)
@@ -2830,10 +2859,11 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                 for name, rate in [("flux@{:+.2f}M".format(fbr.lm_m_mean), fbr.comb_flux_lm_m), ("ZHR", fbr.comb_zhr)]:
                     curve = fbr.smoothCurve(rate)
                     if curve is not None:
-                        peak = np.nanargmax(curve[1])
+                        peak, covered = findSmoothPeak(curve[1], curve[2])
                         fout.write("# Smooth peak {:s} = {:.3f} +/- {:.3f} at {:.2f} deg, "
-                            "smoothed over {:.1f} h\n".format(name, curve[1][peak], curve[2][peak],
-                            curve[0][peak]%360, 2.355*24.35*curve[3][peak]))
+                            "smoothed over {:.1f} h{:s}\n".format(name, curve[1][peak], curve[2][peak],
+                            curve[0][peak]%360, 2.355*24.35*curve[3][peak],
+                            "" if covered else ", maximum may be outside the data"))
 
             fout.write("# m_lim @ +6.5M  = {:.2e} kg\n".format(fbr.mass_lim))
             fout.write("# Met LM mean    = {:.2e}\n".format(fbr.lm_m_mean))
