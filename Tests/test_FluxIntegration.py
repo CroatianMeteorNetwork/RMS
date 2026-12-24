@@ -97,6 +97,22 @@ def test_last_atomic_bin_counts():
     np.testing.assert_allclose(result[3], [25])
 
 
+@pytest.mark.parametrize("minutes", [5, 10, 30, 60])
+def test_bin_duration_reached_exactly(minutes):
+    """ Fixed bins of 5 min which add up exactly to the shortest duration are long enough. Rounding errors in the solar
+        longitudes don't change that. """
+
+    from Utils.FluxBatch import findCombinedBins
+
+    # One day of fixed bins with plenty of meteors
+    step = 2*np.pi/365.24219/24/12
+    edges = np.radians(261.3) + step*np.arange(289)
+    bins = findCombinedBins(edges, np.full(288, 100), np.full(288, 1e10), min_bin_duration=minutes/60)
+
+    expected = np.arange(0, 289, minutes//5)
+    np.testing.assert_array_equal(bins, np.column_stack((expected[:-1], expected[1:])))
+
+
 def test_radian_alignment():
     """ Match a bin across zero and report a grid mismatch instead of choosing index zero. """
 

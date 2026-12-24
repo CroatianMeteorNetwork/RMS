@@ -586,8 +586,9 @@ def findCombinedBins(sol_bins, meteors, time_area_prod, min_meteors=50, min_tap=
 
         sl = slice(start_idx, end_idx)
 
-        # Compute the total duration of the bin (convert from solar longitude)
-        bin_hours = (sol_bins[end_idx] - sol_bins[start_idx])/(2*np.pi)*24*365.24219
+        # Compute the total duration of the bin (convert from solar longitude). The fixed bins often add up exactly to the
+        #   given limits, so add a few milliseconds. Otherwise rounding errors decide if a bin is long enough
+        bin_hours = (sol_bins[end_idx] - sol_bins[start_idx])/(2*np.pi)*24*365.24219 + 1e-6
 
         # If the number of meteors, time-area product, and duration are larger than the limits, add this
         #   as a new bin
