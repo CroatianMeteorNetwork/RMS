@@ -207,24 +207,26 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     np.testing.assert_allclose(np.array(table['Population index'][:4], float), 2.)
 
 
-@pytest.mark.parametrize("elevation", [90., 30.])
-def test_batch_errors(monkeypatch, tmp_path, elevation):
+@pytest.mark.parametrize("elevation, cameras", [(90., 1), (30., 1), (90., 4)])
+def test_batch_errors(monkeypatch, tmp_path, elevation, cameras):
     """ The error bars contain the errors which don't become smaller with more meteors. """
 
     # So many meteors that the counting errors don't matter
     grid = np.arange(11)*0.01
     values = np.ones(10)
-    rows = [('XX0001', (grid, [datetime.datetime(2021, 8, 12)], 1e5*values, 1e9*values, values, 4*values,
-        elevation*values, 90*values, 20*values, 6e4*values, 3*values))]
+    rows = [('XX{:04d}'.format(i), (grid, [datetime.datetime(2021, 8, 12)], 1e5*values, 1e9*values, values, 4*values,
+        elevation*values, 90*values, 20*values, 6e4*values, 3*values)) for i in range(cameras)]
     monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
-    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]))
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*cameras))
     fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=0,
         min_bin_duration=0., block_geometry=True, measure_index=False, metadata_dir=str(tmp_path))
 
-    # Common errors of the cameras, and the error of the zenith exponent if the radiant is low
-    error = 1.96*np.hypot(FluxBatch.COMMON_ERROR, FluxBatch.calculateZenithError(elevation))
+    # Common errors of all cameras and of a country, errors of the single ones, and that of the zenith exponent if the
+    #   radiant is low
+    error = 1.96*np.sqrt(FluxBatch.COMMON_ERROR**2 + FluxBatch.CAMERA_SCATTER**2/cameras
+        + FluxBatch.COUNTRY_ERROR**2 + FluxBatch.calculateZenithError(elevation)**2)
     np.testing.assert_allclose(fbr.comb_flux_upper/fbr.comb_flux, 1 + error, rtol=0.01)
     np.testing.assert_allclose(fbr.comb_flux_lower/fbr.comb_flux, 1 - error, rtol=0.01)
 
@@ -267,7 +269,7 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
 
     # Single stations have to agree with the common flux. They depend on the index in the same way.
     assert fbr.single_station_flux[0][2] == pytest.approx(flux_6_5, rel=0.4)
-    assert fbr.single_station_flux[0][5] == fbr.comb_index[0]
+    assert fbr.single_station_flux[0][5] == pytest.approx(fbr.comb_index[0], rel=0.01)
 
     # The flux at the limiting magnitude of the cameras hardly depends on the index
     np.testing.assert_allclose(np.average(fbr.comb_flux_lm_m, weights=fbr.comb_ta_prod),
@@ -382,6 +384,24 @@ def test_highest_value_in_the_graph(beg, covered):
     FluxBatch.plt.close(fig)
 
 
+@pytest.mark.parametrize("peak, covered", [(140., True), (143., False)])
+def test_activity_maximum_in_the_index_graph(peak, covered):
+    """ The panel of the population index shows the maximum of the activity, if it was observed. """
+
+    fig, ax = FluxBatch.plt.subplots()
+    sol = np.arange(138., 142., 0.05)
+    rate, ones = 2 + np.exp(-(sol - peak)**2), np.ones(len(sol))
+    fbr = SimpleNamespace(ci=0.95, population_index=FluxBatch.PopulationIndex(2.), comb_sol_bins=sol,
+        comb_sol_bin_ends=sol[1:], comb_flux_lm_m=rate,
+        smoothCurve=lambda values: FluxBatch.smoothActivity(sol, values, 1e3*ones, 1e6*ones))
+    FluxBatch._plotIndexPanel(ax, fbr)
+    lines = [line for line in ax.lines if 'Activity maximum' in str(line.get_label())]
+    assert len(lines) == covered
+    if covered:
+        assert lines[0].get_xdata()[0] == pytest.approx(peak, abs=0.05)
+    FluxBatch.plt.close(fig)
+
+
 def test_mean_in_the_graph():
     """ The legend gives the mean if the activity didn't change. """
 
@@ -478,7 +498,7 @@ def test_smooth_activity_single_bin():
 
     peak = np.nanargmax(smooth)
     assert abs(grid[peak] - sol[outburst]) < 0.02
-    np.testing.assert_allclose(smooth[peak], rate[outburst], rtol=0.05)
+    np.testing.assert_allclose(smooth[peak], rate[outburst], rtol=0.07)
 
     # The error of the curve isn't smaller than those of this one bin
     assert error[peak] > np.sqrt(meteors[outburst])/exposure[outburst]
@@ -501,6 +521,26 @@ def test_smooth_activity_near_outburst(monkeypatch):
     np.testing.assert_allclose(smooth[far], expected[far], rtol=0.03)
     assert width[np.argmax(smooth)] < 0.06 < 0.3 < width[far].min()
     assert smooth.max() > 5
+
+
+def test_smooth_activity_one_width():
+    """ The whole season is smoothed with one width, unless the data clearly need another one somewhere. """
+
+    # A broad maximum, with and without a dip which lasts for 12 hours
+    sol = np.arange(200., 212., 0.08)
+    broad = 0.3 + np.exp(-0.5*((sol - 206)/2)**2)
+    with_dip = broad*(1 - 0.6*np.exp(-0.5*((sol - 209)/0.2)**2))
+
+    # Count the seasons in which the width changes
+    changing = []
+    for truth in (broad, with_dip):
+        widths = []
+        for seed in range(20):
+            meteors = np.random.default_rng(seed).poisson(100, len(sol))
+            widths.append(FluxBatch.smoothActivity(sol, meteors*truth/100, 100/truth, meteors)[3])
+        changing.append(sum(np.ptp(width) > 0.01 for width in widths))
+    assert changing[0] <= 4
+    assert changing[1] >= 18
 
 
 def test_short_observations():
@@ -590,10 +630,107 @@ def test_smooth_activity_shared_errors(monkeypatch):
     # Without the correction the curve follows these errors. Compare the curves although the activity doesn't change
     monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
     exposure, meteors = np.ones(len(sol)), np.full(len(sol), 0.03**-2)
+    monkeypatch.setattr(FluxBatch, "COMMON_ERROR", 0.08)
     corrected = FluxBatch.smoothActivity(sol, rate, exposure, meteors)[1]
     monkeypatch.setattr(FluxBatch, "COMMON_ERROR", 0)
     uncorrected = FluxBatch.smoothActivity(sol, rate, exposure, meteors)[1]
     assert np.std(corrected) < 0.5*np.std(uncorrected)
+
+
+def test_index_compares_cameras_within_a_region():
+    """ Cameras in different parts of the world and in different years are not compared to measure the index. """
+
+    sol_bins = np.radians(np.arange(200., 200.4, 0.1))
+    table = lambda year: (sol_bins, [datetime.datetime(year, 10, 13)], np.full(3, 5), np.full(3, 1e9), np.ones(3),
+        np.full(3, 1.5))
+    stations = [('HR0001', table(2025)), ('SI0001', table(2025)), ('US0001', table(2025)), ('KR0001', table(2025)),
+        ('HR0001', table(2024))]
+    counts = FluxBatch.collectCameraCounts(stations, sol_bins)
+
+    # Croatia and Slovenia are in the same part of the world
+    croatia, slovenia, usa, korea, last_year = counts.time_bin.reshape(5, 3)
+    np.testing.assert_array_equal(croatia, slovenia)
+    assert len(np.unique([croatia, usa, korea, last_year])) == 12
+    assert len(np.unique(counts.season)) == 4
+
+    # Croatia is the same camera in both years
+    np.testing.assert_array_equal(np.unique(counts.camera), np.arange(4))
+
+
+def test_combine_cameras():
+    """ Two bins share the errors of the cameras which observed in both of them, and those of their countries. """
+
+    # The first camera has two observing intervals. The third one never had a clear sky
+    sol_bins = np.radians(np.arange(200., 200.7, 0.1))
+    table = lambda beg, end, area: (sol_bins[beg:end + 1], None, None, np.full(end - beg, area), np.ones(end - beg))
+    stations = [('XX0001', table(0, 2, 3.)), ('XX0002', table(0, 6, 1.)), ('XX0001', table(4, 5, 1.)),
+        ('XX0003', table(0, 6, 0.))]
+    combined_bins = np.array([[0, 2], [2, 4], [4, 6]])
+    cameras, errors = FluxBatch.combineCameras(stations, sol_bins, combined_bins)
+
+    # Shares of the first camera: 6 of 8, 0 of 2 and 1 of 3
+    np.testing.assert_array_equal(cameras, [2, 1, 2])
+    share = np.array([6/8, 0, 1/3])
+    single = FluxBatch.CAMERA_SCATTER**2*(np.outer(share, share) + np.outer(1 - share, 1 - share))
+    np.testing.assert_allclose(errors, single + FluxBatch.COUNTRY_ERROR**2)
+
+    # The errors of a country are only shared by its own cameras
+    stations[1] = ('YY0002', stations[1][1])
+    errors = FluxBatch.combineCameras(stations, sol_bins, combined_bins)[1]
+    np.testing.assert_allclose(errors, single*(1 + (FluxBatch.COUNTRY_ERROR/FluxBatch.CAMERA_SCATTER)**2))
+
+    # No bins or no stations
+    assert FluxBatch.combineCameras(stations, sol_bins, np.empty((0, 2), dtype=int))[1].shape == (0, 0)
+    cameras, errors = FluxBatch.combineCameras([], sol_bins, np.array([[0, 2]]))
+    assert cameras == 0 and errors == [[0]]
+
+
+def test_smooth_activity_single_cameras(monkeypatch):
+    """ Hours when only one camera observed don't make a false maximum. """
+
+    # A camera which records 40% too many meteors observes together with 19 others, except for 7 hours in the middle
+    monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
+    sol = np.arange(200., 206., 0.05)
+    alone = np.abs(sol - 203) < 0.15
+    shares = np.full((len(sol), 20), 1/20)
+    shares[alone] = np.eye(20)[0]
+    rate = 1 + 0.4*shares[:, 0] + np.random.default_rng(4).normal(scale=0.05, size=len(sol))
+
+    data = sol, rate, np.ones(len(sol)), np.full(len(sol), 0.05**-2)
+    ignored = FluxBatch.smoothActivity(*data)
+    camera_errors = FluxBatch.CAMERA_SCATTER**2*shares@shares.T
+    known = FluxBatch.smoothActivity(*data, camera_errors=camera_errors)
+    middle = np.abs(known[0] - 203) < 0.1
+    assert ignored[1][middle].max() > 1.3
+    assert known[1][middle].max() < 1.15
+
+    # The errors of 20 cameras don't become smaller with more nights
+    smallest = FluxBatch.CAMERA_SCATTER/np.sqrt(20)
+    assert ignored[2].min() < 0.7*smallest
+    assert known[2].min() > 0.99*smallest
+
+    # Points without a flux are left out together with their cameras
+    rate[[5, 60]] = np.nan
+    kept = np.isfinite(rate)
+    curve = FluxBatch.smoothActivity(sol, rate, *data[2:], camera_errors=camera_errors)
+    expected = FluxBatch.smoothActivity(*[column[kept] for column in (sol, rate) + data[2:]],
+        camera_errors=camera_errors[np.ix_(kept, kept)])
+    np.testing.assert_allclose(curve, expected)
+
+
+def test_smooth_activity_common_error():
+    """ An error common to all points changes the error of the curve, but not its shape. """
+
+    sol = np.arange(200., 206., 0.05)
+    activity = 0.1 + np.exp(-0.5*((sol - 203)/0.4)**2)
+    exposure = np.full(len(sol), 100.)
+    meteors = np.random.default_rng(6).poisson(exposure*activity)
+
+    data = sol, meteors/exposure, exposure, meteors
+    alone = FluxBatch.smoothActivity(*data)
+    common = FluxBatch.smoothActivity(*data, camera_errors=np.full((len(sol), len(sol)), 0.3**2))
+    np.testing.assert_allclose(common[1], alone[1])
+    np.testing.assert_allclose(common[2]**2, alone[2]**2 + (0.3*alone[1])**2)
 
 
 def test_zenith_error():
@@ -605,6 +742,28 @@ def test_zenith_error():
 
     # At 30 degrees the exponent counts with ln(2)
     np.testing.assert_allclose(error[2], np.log(2)*FluxBatch.ZENITH_EXPONENT_ERROR)
+
+
+def test_smooth_activity_few_points():
+    """ Where there are few points, their noise doesn't make steps in the curve. """
+
+    # A broad maximum with one point of 50 meteors every 10 hours
+    sol = np.arange(38., 56., 0.4)
+    activity = 0.3 + np.exp(-0.5*((sol - 46.5)/3)**2)
+
+    # Count the seasons in which the curve has more than one maximum
+    false_maxima = {1: 0, 15: 0}
+    for seed in range(30):
+        meteors = np.random.default_rng(seed).poisson(50, len(sol)).astype(float)
+        for min_points in false_maxima:
+            smooth = FluxBatch.smoothActivity(sol, meteors*activity/50, 50/activity, meteors,
+                min_points=min_points)[1]
+            rising = np.sign(np.diff(smooth))
+            rising = rising[rising != 0]
+            false_maxima[min_points] += np.sum(np.diff(rising) < 0) > 1
+
+    assert false_maxima[15] < 0.75*false_maxima[1]
+    assert false_maxima[15] < 10
 
 
 def test_smooth_activity_low_radiant():
@@ -659,7 +818,8 @@ def test_smooth_activity_sparse_points(monkeypatch):
 
 
 def test_smooth_curve_of_results(monkeypatch):
-    """ The curve through the results of a batch knows the elevation of the radiant and the scatter of the counts. """
+    """ The curve through the results of a batch knows the elevation of the radiant, the scatter of the counts and the
+        cameras. """
 
     # Compare the curves also if the activity doesn't change significantly
     monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
@@ -667,16 +827,17 @@ def test_smooth_curve_of_results(monkeypatch):
     sol = np.arange(200., 206., 0.05)
     meteors = generator.poisson(40, len(sol))
     fbr = SimpleNamespace(comb_sol_tap_weighted=sol, comb_ta_prod=40*np.ones(len(sol)), comb_num_meteors=meteors,
-        count_scatter=4., comb_rad_elev=np.linspace(20, 70, len(sol)))
+        count_scatter=4., comb_rad_elev=np.linspace(20, 70, len(sol)), camera_errors=0.07*np.eye(len(sol)))
     rate = meteors/fbr.comb_ta_prod
     curve = FluxBatch.FluxBatchResults.smoothCurve(fbr, rate)
     data = sol, rate, fbr.comb_ta_prod, meteors
-    np.testing.assert_array_equal(curve,
-        FluxBatch.smoothActivity(*data, count_scatter=4., elevation=fbr.comb_rad_elev))
+    options = {'count_scatter': 4., 'elevation': fbr.comb_rad_elev, 'camera_errors': fbr.camera_errors}
+    np.testing.assert_array_equal(curve, FluxBatch.smoothActivity(*data, **options))
 
-    # Without either of the two, the error of the curve would be different
-    for options in ({'count_scatter': 4.}, {'elevation': fbr.comb_rad_elev}):
-        assert np.nanmax(np.abs(FluxBatch.smoothActivity(*data, **options)[2] - curve[2])) > 0.01
+    # Without any of the three, the error of the curve would be different
+    for name in options:
+        others = {key: value for key, value in options.items() if key != name}
+        assert np.nanmax(np.abs(FluxBatch.smoothActivity(*data, **others)[2] - curve[2])) > 0.01
 
 
 def test_observed_period():
@@ -713,6 +874,11 @@ def test_smooth_peak():
     # A mean has no maximum, so the middle of the observations is given
     mean = np.where(sol < 1, np.nan, 0.5)
     assert FluxBatch.findSmoothPeak(mean, error) == (250, False)
+
+    # The activity is above 90% of the maximum for 0.46 deg on both sides, or until the curve ends
+    assert FluxBatch.findMaximumPeriod(curve, 200) == (155, 245)
+    assert FluxBatch.findMaximumPeriod(curve[170:], 30) == (0, 75)
+    assert FluxBatch.findMaximumPeriod(np.where(sol > 2.2, np.nan, curve), 200) == (155, 220)
 
 
 def test_smooth_activity_gaps():

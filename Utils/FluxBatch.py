@@ -29,7 +29,7 @@ from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
 from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_INDEX_RANGE, VISUAL_MAG_OFFSET, \
     calculatePopulationIndex, calculateMassIndex, computeFlux, cumulativeFluxRatio, detectClouds, fluxParser, \
     calculateFixedBins, calculateZHR, calculateVisualZHR, massVerniani, loadShower, poissonCountBounds
-from Utils.FluxIndex import CameraCounts, MIN_EVIDENCE, PopulationIndex
+from Utils.FluxIndex import CAMERA_SCATTER, CameraCounts, PopulationIndex
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
 from RMS.QueuedPool import QueuedPool
@@ -37,19 +37,33 @@ from RMS.QueuedPool import QueuedPool
 
 # Errors of the flux which last for hours and are common to the cameras observing at the time, e.g. because of thin
 #   clouds: standard deviation relative to the flux, and how long they last as a standard deviation in degrees of solar
-#   longitude. They were measured from the differences between years at the same solar longitude, when other parts of
-#   the world observe (5 to 12% for five showers, related for 2 to 3 hours).
-COMMON_ERROR = 0.08
-COMMON_ERROR_DURATION = 0.1
+#   longitude
+COMMON_ERROR = 0.07
+COMMON_ERROR_DURATION = 0.07
+
+# Error which all cameras of a country share, relative to the flux. This one and the errors above were measured from the
+#   scatter of the points around the smooth curves of 24 seasons. The same fit gives 0.25 to 0.30 for the error of a
+#   single camera, as expected (CAMERA_SCATTER)
+COUNTRY_ERROR = 0.10
+
+# Countries in the Americas and in Asia and the Pacific, as the first two letters of the station codes. All others are
+#   in Europe and Africa. These three parts of the world observe at different times of the day. The stations in
+#   Antarctica (AQ) are south of New Zealand.
+AMERICAS = 'AR BO BR CA CL CO CR EC GL MX PE PR PY US UY VE'.split()
+ASIA_PACIFIC = 'AQ AU CK CN HK ID IN JP KR KZ MN MY NZ PH SG TH TJ TW UZ VN'.split()
 
 # Error of the zenith exponent. Simultaneous cameras with different elevations of the radiant gave 1.42 for the
-#   Geminids, 1.27 for the Perseids and 1.23 for the Quadrantids, but 1.5 is used for all showers.
+#   Geminids, 1.27 for the Perseids and 1.39 for the Quadrantids, but 1.5 is used for all showers.
 ZENITH_EXPONENT_ERROR = 0.2
 
 # Weight of the covariance between the points and the smooth curve in the choice of its width. The expected error of the
 #   curve follows from 2 (Mallows 1973), but this sometimes takes noise for changes of the activity. A value 1.4 times
 #   larger prevents this (Kim & Gu 2004). In simulated seasons the curve had fewer false maxima and the same error.
 SMOOTHING_PENALTY = 2.8
+
+# The activity is only drawn as a curve if the points clearly aren't constant, otherwise as their mean. This is the
+#   smallest value of 2*ln(B), where B says how much more probable the points are with a curve than with a constant.
+MIN_EVIDENCE = 6.0
 
 # Map FileNotFoundError to IOError in Python 2 as it does not exist
 if sys.version_info[0] < 3:
@@ -229,7 +243,7 @@ class FluxBatchResults(object):
         """
 
         return smoothActivity(self.comb_sol_tap_weighted, rate, self.comb_ta_prod, self.comb_num_meteors,
-            count_scatter=self.count_scatter, elevation=self.comb_rad_elev)
+            count_scatter=self.count_scatter, elevation=self.comb_rad_elev, camera_errors=self.camera_errors)
 
 
     def unpack(self):
@@ -400,6 +414,9 @@ def _aggregateFixedBins(stations, size, grid=None, block_geometry=False):
 def collectCameraCounts(stations, sol_bins):
     """ Collect the meteors and exposures of all cameras, to compare cameras which observed at the same time.
 
+    Only cameras in the same part of the world are compared. Every part has another set of cameras and only sees some
+    hours of the activity. Together they would make the index look as if it changed within a day.
+
     Arguments:
         stations: [list] Pairs of a station code and its table with the reference magnitude as the last column.
         sol_bins: [ndarray] Edges of all fixed bins in radians.
@@ -422,10 +439,12 @@ def collectCameraCounts(stations, sol_bins):
 
         bins = _fixedBinSlice(sol_bins, edges).start + np.flatnonzero(valid)
 
-        # All years are on the same solar longitude grid, but only bins of the same year are simultaneous. Counting
+        # All years are on the same solar longitude grid, so give every year and region its own time bins. Counting
         #   the revolutions of the Sun instead of the calendar years keeps showers around New Year together.
         years = (datetime2JD(times[0]) - 2451545.0)/365.24219
-        season = int(round(years - middle_sol[bins[0]]/360))
+        country = station[:2]
+        region = 1 if country in AMERICAS else 2 if country in ASIA_PACIFIC else 0
+        season = 3*int(round(years - middle_sol[bins[0]]/360)) + region
 
         camera = camera_index.setdefault(station, len(camera_index))
         values = (middle_sol[bins], season*len(sol_bins) + bins, np.full(len(bins), camera),
@@ -495,8 +514,9 @@ def applyPopulationIndex(stations, sol_bins, population_index):
     return result
 
 
-def countCameras(stations, sol_bins, combined_bins):
-    """ Count the cameras which observed during each combined bin.
+def combineCameras(stations, sol_bins, combined_bins):
+    """ Count the cameras of each combined bin and compute the errors which the bins share because of their cameras.
+        Every camera records somewhat too many or too few meteors, and so do all cameras of a country together.
 
     Arguments:
         stations: [list] Pairs of a station code and its table.
@@ -504,21 +524,32 @@ def countCameras(stations, sol_bins, combined_bins):
         combined_bins: [ndarray] Pairs of the first and the last (exclusive) fixed bin.
 
     Return:
-        [ndarray] Number of cameras per combined bin.
+        (cameras, camera_errors):
+            cameras: [ndarray] Number of cameras per combined bin.
+            camera_errors: [ndarray] Covariance matrix of the errors of the bins, relative to the flux.
     """
 
     # A camera can have several observing intervals, so combine them first
-    observed = {}
+    exposures = {}
     for station, (edges, _, _, area, duration, *_) in stations:
-        mask = observed.setdefault(station, np.zeros(len(sol_bins) - 1, dtype=bool))
-        mask[_fixedBinSlice(sol_bins, edges)] |= np.asarray(area)*np.asarray(duration) > 0
+        exposure = exposures.setdefault(station, np.zeros(len(sol_bins) - 1))
+        exposure[_fixedBinSlice(sol_bins, edges)] += np.nan_to_num(np.asarray(area, dtype=float)*duration)
 
-    cameras = np.zeros(len(combined_bins), dtype=int)
-    for mask in observed.values():
-        cumulative = np.concatenate(([0], np.cumsum(mask)))
-        cameras += cumulative[combined_bins[:, 1]] > cumulative[combined_bins[:, 0]]
+    # Exposure of every camera in the combined bins
+    cumulative = np.zeros((len(sol_bins), len(exposures)))
+    if exposures:
+        cumulative[1:] = np.cumsum(np.transpose(list(exposures.values())), axis=0)
+    exposure = cumulative[combined_bins[:, 1]] - cumulative[combined_bins[:, 0]]
 
-    return cameras
+    # Shares of the cameras in the exposure of the bins, and of the countries (first two letters of the station codes)
+    shares = exposure/np.maximum(exposure.sum(axis=1, keepdims=True), 1e-30)
+    countries = np.array([station[:2] for station in exposures])
+    country_shares = shares@(countries[:, np.newaxis] == np.unique(countries))
+
+    # The fewer cameras or countries there are, the less their errors average out
+    camera_errors = CAMERA_SCATTER**2*shares@shares.T + COUNTRY_ERROR**2*country_shares@country_shares.T
+
+    return np.count_nonzero(exposure > 0, axis=1), camera_errors
 
 
 def findCombinedBins(sol_bins, meteors, time_area_prod, min_meteors=50, min_tap=2, min_bin_duration=0.5,
@@ -1460,10 +1491,10 @@ def calculateZenithError(elevation):
     return np.where(np.isfinite(error), error, 0)
 
 
-def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=None,
-        widths=np.geomspace(0.02, 3.0, 23), neighborhood=0.5, max_gap=(0.15, 0.5)):
-    """ Smooth curve through the rates. The width of the smoothing is taken from the data. It changes along the
-        activity, because an outburst needs a narrower smoothing than the quiet parts.
+def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=None, camera_errors=None,
+        widths=np.geomspace(0.02, 3.0, 23), neighborhood=0.5, min_points=15, max_gap=(0.15, 0.5)):
+    """ Smooth curve through the rates. The width of the smoothing is taken from the data. It's the same for the whole
+        season, except where the data clearly need another one, e.g. a narrower one for an outburst.
 
     Arguments:
         sol: [ndarray] Solar longitudes of the points in degrees.
@@ -1475,10 +1506,14 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
         count_scatter: [float] Variance of the numbers of meteors relative to independent counts.
         elevation: [ndarray] Elevations of the radiant in degrees. The rates are less certain when it's low. If None,
             the radiant is taken to be in the zenith.
+        camera_errors: [ndarray] Covariance matrix of the errors which the points share because of their cameras, see
+            combineCameras. If None, these errors are left out.
         widths: [ndarray] Widths of the smoothing to be tried, standard deviations in degrees. Those above a quarter of
             the observed period are left out.
         neighborhood: [float] Smallest distance in degrees up to which the points decide on the width. For a wide
             smoothing it's three times the width.
+        min_points: [int] At least so many points decide on the width. Otherwise the noise of a few points would make
+            false steps where there are few observations.
         max_gap: [tuple] No curve is given further than 1.5 times the width of the smoothing from the nearest point.
             These are the smallest and the largest value of this limit in degrees.
 
@@ -1489,9 +1524,10 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
     """
 
     elevation = np.full(len(sol), 90.0) if elevation is None else elevation
+    camera_errors = np.zeros((len(sol), len(sol))) if camera_errors is None else camera_errors
     points = np.array([sol, rate, exposure, meteors, elevation], dtype=float)
-    points = points[:, np.isfinite(points[0]) & np.isfinite(points[1]) & (points[2] > 0)]
-    sol, rate, exposure, meteors, elevation = points
+    used = np.isfinite(points[0]) & np.isfinite(points[1]) & (points[2] > 0)
+    sol, rate, exposure, meteors, elevation = points[:, used]
 
     if len(sol) < 8:
         return None
@@ -1506,30 +1542,46 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
     # A few very long bins shouldn't dominate, so limit their weight
     exposure = np.minimum(exposure, 5*np.median(exposure))
 
-    # Points close in time share a part of their errors. An error of the zenith exponent lasts for the whole season
+    # Points share a part of their errors if they are close in time or if the same cameras observed. An error of the
+    #   zenith exponent lasts for the whole season
     zenith_error = calculateZenithError(elevation)
     shared_error = COMMON_ERROR**2*np.exp(-0.5*(np.subtract.outer(sol, sol)/COMMON_ERROR_DURATION)**2)
-    shared_error += np.outer(zenith_error, zenith_error)
+    shared_error += np.outer(zenith_error, zenith_error) + camera_errors[np.ix_(used, used)]
+
+    # An error which is the same for all points only scales the curve, and no width can reduce it. So choose the width
+    #   with the errors relative to the mean of the season. Otherwise wide curves with a low maximum would be preferred
+    mean_error = shared_error@exposure/exposure.sum()
+    relative_error = shared_error - mean_error - mean_error[:, np.newaxis] + mean_error@exposure/exposure.sum()
 
     # Estimate the error of the curve at every point for every width (Mallows 1973). The points differ less from a curve
     #   which follows them closely, so the first term is too small by twice the covariance of the points and the curve.
     #   Add a bit more, so that a narrow smoothing isn't chosen because of the noise
     widths = widths[widths <= max(np.ptp(sol)/4, widths[0])]
-    scores = []
+    scores, curves = [], []
     for width in widths:
         weights = _smoothingWeights(sol, sol, exposure, width)
         fitted = weights@rate
-        covariance = np.diag(weights)*variance + fitted**2*(weights*shared_error).sum(axis=1)
+        curves.append(fitted)
+        covariance = np.diag(weights)*variance + fitted**2*(weights*relative_error).sum(axis=1)
         scores.append(exposure*((rate - fitted)**2 + SMOOTHING_PENALTY*covariance))
 
-    # For every point take the width with the smallest error of the curve around it. The widths are compared step by
-    #   step, using only the points which the wider one can reach. So an outburst doesn't narrow the smoothing far away
+    # Find the best width around every point. The widths are compared step by step, using only the points which the
+    #   wider one can reach. So an outburst doesn't narrow the smoothing far away
     distance = np.subtract.outer(sol, sol)
+    reach = np.maximum(np.sort(np.abs(distance), axis=0)[min(min_points, len(sol) - 1)], neighborhood)
     total = np.zeros((len(widths), len(sol)))
     for i in range(1, len(widths)):
-        nearby = np.maximum(1 - (distance/np.hypot(neighborhood, 3*widths[i]))**2, 0)
+        nearby = np.maximum(1 - (distance/np.hypot(reach, 3*widths[i]))**2, 0)
         total[i] = total[i - 1] + (scores[i] - scores[i - 1])@nearby
-    log_width = np.log(widths)[np.argmin(total, axis=0)]
+
+    # Use it only if it's better than the best width for the whole season by more than the penalty for one additional
+    #   parameter of the curve. Otherwise the noise of a few points would make steps in the quiet parts
+    season = np.argmin(np.sum(scores, axis=1))
+    nearby = np.maximum(1 - (distance/np.hypot(reach, 3*widths[season]))**2, 0)
+    point_variance = exposure*(variance + curves[season]**2*np.diag(relative_error))
+    penalty = SMOOTHING_PENALTY*(point_variance@nearby)/nearby.sum(axis=0)
+    best = np.where(total[season] - total.min(axis=0) > penalty, np.argmin(total, axis=0), season)
+    log_width = np.log(widths)[best]
 
     # Let the width change smoothly along the curve
     grid = np.arange(sol.min(), sol.max() + 0.01, 0.01)
@@ -1643,6 +1695,25 @@ def findSmoothPeak(smooth, error):
     covered = (smooth[beg:peak + 1].min() < significant) and (smooth[peak:end].min() < significant)
 
     return peak, bool(covered)
+
+
+def findMaximumPeriod(smooth, peak, fraction=0.9):
+    """ Find the period around the maximum in which the activity stays close to it.
+
+    Arguments:
+        smooth: [ndarray] Smooth rate along the solar longitude, nan where there's no curve.
+        peak: [int] Index of the maximum.
+
+    Keyword arguments:
+        fraction: [float] Smallest rate in this period relative to the maximum.
+
+    Return:
+        (beg, end): [tuple of ints] Indices of the first and the last point of the period.
+    """
+
+    outside = np.flatnonzero(~(smooth >= fraction*smooth[peak]))
+
+    return int(outside[outside < peak].max(initial=-1) + 1), int(outside[outside > peak].min(initial=len(smooth)) - 1)
 
 
 def measureCountScatter(meteors, exposure):
@@ -1811,9 +1882,9 @@ def fluxBatch(
         print(population_index)
 
         # The fluxes of single stations were computed for a power law with the index in the shower table
-        for entry in single_station_flux:
-            _, sol, flux, flux_lower, flux_upper, _, mag = entry
-            index = population_index.evaluate([sol])[0][0]
+        indices = population_index.evaluate([entry[1] for entry in single_station_flux])[0]
+        for entry, index in zip(single_station_flux, indices):
+            _, _, flux, flux_lower, flux_upper, _, mag = entry
             ratio = cumulativeFluxRatio(mag, table_index, curvature=0)/cumulativeFluxRatio(mag, index)
             entry[2:6] = flux*ratio, flux_lower*ratio, flux_upper*ratio, index
 
@@ -1864,6 +1935,7 @@ def fluxBatch(
     combined_bins = findCombinedBins(sol_bins, num_meteors, time_area_product if limit_tap is None else limit_tap,
         min_meteors=min_meteors, min_tap=min_tap, min_bin_duration=min_bin_duration,
         max_bin_duration=max_bin_duration)
+    cameras, camera_errors = combineCameras(single_fixed_bin_information, sol_bins, combined_bins)
 
     # Evaluate the population index in every bin, with the same confidence interval as for the numbers of meteors
     comb_index, comb_index_lower, comb_index_upper = population_index.evaluate(comb_sol_tap_weighted,
@@ -1882,8 +1954,9 @@ def fluxBatch(
         exposure = np.where(comb_ta_prod > 0, comb_ta_prod, np.nan)
         comb_flux_lower, comb_flux_upper = 1e9*count_scatter*count_bounds.reshape(-1, 2).T/exposure
 
-        # Add the errors which are common to the cameras observing at the same time
-        common_error = np.hypot(COMMON_ERROR, calculateZenithError(comb_rad_elev))*comb_flux
+        # Add the errors of the single cameras and those which are common to all cameras observing at the time
+        common_error = comb_flux*np.sqrt(COMMON_ERROR**2 + calculateZenithError(comb_rad_elev)**2
+            + np.diag(camera_errors))
         common_error *= scipy.stats.norm.ppf(0.5 + ci/2)
         comb_flux_lower = np.maximum(comb_flux - np.hypot(comb_flux - comb_flux_lower, common_error), 0)
         comb_flux_upper = comb_flux + np.hypot(comb_flux_upper - comb_flux, common_error)
@@ -1982,7 +2055,8 @@ def fluxBatch(
     flux_batch_results.comb_index_upper = comb_index_upper
     flux_batch_results.combined_bins = combined_bins
     flux_batch_results.comb_sol_bin_ends = np.degrees(np.asarray(sol_bins)[combined_bins[:, 1]])
-    flux_batch_results.comb_num_cameras = countCameras(single_fixed_bin_information, sol_bins, combined_bins)
+    flux_batch_results.comb_num_cameras = cameras
+    flux_batch_results.camera_errors = camera_errors
 
     # Smallest exposure of every bin. The limit was compared with the exposures for the index in the shower table, so
     #   refer it to the exposures which are reported.
@@ -2296,14 +2370,14 @@ def _addTitle(ax, fbr):
         fbr: [FluxBatchResults]
     """
 
-    # Give the range of the index if it changes during the activity
+    # Give the range of the measured index along the activity
     index = [fbr.population_index_mean]
-    if fbr.population_index.changes:
+    if fbr.population_index.measured:
         index = [np.nanmin(fbr.comb_index), np.nanmax(fbr.comb_index)]
+    formatRange = lambda values: " - ".join(np.unique(["{:.2f}".format(value) for value in values]))
 
     ax.set_title("{:s}, v = {:.1f} km/s, s = {:s}, r = {:s}{:s}".format(fbr.shower.name_full, fbr.v_init/1000,
-        " - ".join("{:.2f}".format(calculateMassIndex(r)) for r in index),
-        " - ".join("{:.2f}".format(r) for r in index),
+        formatRange([calculateMassIndex(r) for r in index]), formatRange(index),
         " (measured)" if fbr.population_index.measured else ""))
 
 
@@ -2511,10 +2585,11 @@ def _plotIndexPanel(ax, fbr):
     index = fbr.population_index
     sigma = scipy.stats.norm.ppf(0.5 + fbr.ci/2)
 
-    # The level of a single year is not reliable, so its deviation from the common level is removed
+    # The level of a single year and part of the world isn't reliable, so remove its deviation from the common level
     label = "Measured"
-    if index.reference is not None and len(index.values):
-        label += ", scaled by {:.2f} to the level of all years".format(np.exp(-index.deviations[0]))
+    if len(index.values):
+        scales = np.exp(-index.deviations)
+        label += ", regions scaled by {:.2f} to {:.2f} to the same level".format(np.min(scales), np.max(scales))
 
     # Plot the measurements, with bars showing the solar longitudes from which the cameras were taken
     values, lower, upper = [index.table_index*np.exp(index.values - index.deviations + k*sigma*index.errors)
@@ -2523,19 +2598,30 @@ def _plotIndexPanel(ax, fbr):
         xerr=np.maximum([index.sol - index.beg, index.end - index.sol], 0), c='0.5', marker='o', markersize=4,
         linestyle='none', linewidth=1, zorder=2, label=label)
 
-    # Tell from which data the used index comes
-    curve_label = "Used, {:s}{:s}".format("from all years, " if index.reference is not None else "",
-        "changes" if index.changes else "constant")
-
     # Plot the curve between the first and the last bin
     sol = np.linspace(fbr.comb_sol_bins[0], fbr.comb_sol_bin_ends[-1], 500)
     curve, curve_lower, curve_upper = index.evaluate(sol, sigma=sigma)
     ax.fill_between(sol%360, curve_lower, curve_upper, color='tab:blue', alpha=0.25, linewidth=0, zorder=1)
-    ax.plot(sol%360, curve, color='tab:blue', zorder=3, label=curve_label)
+    ax.plot(sol%360, curve, color='tab:blue', zorder=3,
+        label="Used, from all years" if index.reference is not None else "Used")
     ax.axhline(index.table_index, color='k', linestyle='--', linewidth=1, label="Shower table")
 
-    # Show the full range of the curve and of the measurements, but not of the largest error bars
-    shown = np.concatenate((values, curve_lower, curve_upper, [index.table_index]))
+    # Mark the maximum of the activity to compare it with a change of the index, if it was observed
+    activity = fbr.smoothCurve(fbr.comb_flux_lm_m)
+    if activity is not None:
+        activity_sol, smooth, error, _ = activity
+        peak, covered = findSmoothPeak(smooth, error)
+        if covered:
+            ax.axvline(activity_sol[peak]%360, color='tab:purple', linewidth=1.5, zorder=1,
+                label="Activity maximum, flux above 90% shaded")
+
+            # Leave out the shading if it would go across 0 deg
+            beg, end = activity_sol[list(findMaximumPeriod(smooth, peak))]%360
+            if beg < end:
+                ax.axvspan(beg, end, color='tab:purple', alpha=0.15, linewidth=0, zorder=0)
+
+    # Show the full range of the curve and of the measurements, but not of those from a few meteors or of the error bars
+    shown = np.concatenate((values[index.errors < 0.3], curve_lower, curve_upper, [index.table_index]))
     lowest, highest = np.min(shown), np.max(shown)
     margin = 0.1*(highest - lowest)
     ax.set_ylim(max(lowest - margin, 1.0), highest + margin)
