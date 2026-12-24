@@ -187,6 +187,14 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
         assert all(' = 1.000 +/- 0.100 at 140.00 deg' in l for l in peaks)
         assert all(('maximum may be outside the data' in l) != covered for l in peaks)
 
+    # Without a change the table gives the mean
+    filtered.smoothCurve = lambda rate: (sol, 0*sol + 0.7, 0*sol + 0.1, 0*sol + np.inf)
+    FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'mean')
+    means = [l.strip() for l in open(str(tmp_path/'mean.csv')) if l.startswith(('# Smooth peak', '# Mean'))]
+    assert len(means) == 2
+    assert all(l.startswith('# Mean') for l in means)
+    assert all(l.endswith(' = 0.700 +/- 0.100 from 139.00 to 141.00 deg, no significant change') for l in means)
+
     # A fixed index didn't come from the shower table
     assert any(l.startswith('# r source       = fixed') for l in lines)
     assert not any('shower table' in l for l in lines)
@@ -374,6 +382,20 @@ def test_highest_value_in_the_graph(beg, covered):
     FluxBatch.plt.close(fig)
 
 
+def test_mean_in_the_graph():
+    """ The legend gives the mean if the activity didn't change. """
+
+    fig, ax = FluxBatch.plt.subplots()
+    sol = np.arange(140., 141., 0.05)
+    rate, ones = np.full(len(sol), 2.), np.ones(len(sol))
+    fbr = SimpleNamespace(comb_sol_tap_weighted=sol,
+        smoothCurve=lambda values: FluxBatch.smoothActivity(sol, values, 1e3*ones, 1e6*ones))
+    FluxBatch._plotRatePanel(ax, fbr, rate, (rate - 0.1, rate + 0.1), (rate - 0.2, rate + 0.2), 'Rate', 'Rate')
+    assert any(str(line.get_label()).startswith('Mean 2 $\\pm$ 0.0') for line in ax.lines)
+    assert not any('Smooth curve' in str(line.get_label()) for line in ax.lines)
+    FluxBatch.plt.close(fig)
+
+
 def test_missing_flux_calibration():
     """ Nights with cloud intervals but no flux platepars can use the meteor photometry. """
 
@@ -462,9 +484,11 @@ def test_smooth_activity_single_bin():
     assert error[peak] > np.sqrt(meteors[outburst])/exposure[outburst]
 
 
-def test_smooth_activity_near_outburst():
+def test_smooth_activity_near_outburst(monkeypatch):
     """ An outburst needs a narrow smoothing, but it doesn't change the curve far away from it. """
 
+    # Compare the curves also if the activity doesn't change significantly
+    monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
     generator = np.random.default_rng(8)
     sol = np.arange(130., 150., 0.05)
     normal = generator.normal(1, 0.05, len(sol))
@@ -479,9 +503,74 @@ def test_smooth_activity_near_outburst():
     assert smooth.max() > 5
 
 
-def test_smooth_activity_few_meteors():
+def test_short_observations():
+    """ A few hours of observations only give a curve if the data show that the activity has changed. """
+
+    # One night in which the radiant rises. The zenith exponent is off by its usual error
+    sol = np.arange(207.1, 207.7, 0.023)
+    elevation = np.linspace(30, 60, len(sol))
+    exposure = 8*np.ones(len(sol))
+    constant, changing = [], []
+    for seed in range(20):
+        generator = np.random.default_rng(seed)
+        for truth, results in ((np.ones(len(sol)), constant), (np.linspace(1, 2.5, len(sol)), changing)):
+            meteors = generator.poisson(10*exposure*truth*np.sin(np.radians(elevation))**0.2)
+            results.append(FluxBatch.smoothActivity(sol, meteors/exposure, exposure, meteors, elevation=elevation))
+
+    # The mean and its error, which contains the error of the zenith exponent
+    means = [result for result in constant if np.isinf(result[3]).all()]
+    assert len(means) >= 18
+    for grid, smooth, error, width in means:
+        assert np.ptp(smooth) == np.ptp(error) == 0
+        assert np.abs(smooth[0] - 10) < 3*error[0]
+        assert 0.05 < error[0]/smooth[0] < 0.15
+
+    # A real change is kept
+    assert sum(np.isfinite(result[3]).all() for result in changing) >= 18
+
+
+def test_constant_rate():
+    """ The curve has to describe the points better than a constant by more than its parameters do by chance. """
+
+    # Two points with a variance of 2 around their mean of 2
+    no_errors, ones = np.zeros((2, 2)), np.ones(2)
+    rate = np.array([1., 3.])
+    mean, error, evidence = FluxBatch.testConstantRate(rate, ones, ones, no_errors, rate, 2)
+    np.testing.assert_allclose((mean, error, evidence), (2, 1, 1 - np.log(2)))
+
+    # The second point has three times the exposure
+    mean, error, _ = FluxBatch.testConstantRate(rate, np.array([1., 3.]), ones, no_errors, rate, 2)
+    np.testing.assert_allclose((mean, error), (2.5, np.sqrt(2.5*(0.25**2 + 0.75**2))))
+
+    # An error of 10% which both points share doesn't average out, but it doesn't make them different either
+    mean, error, shared_evidence = FluxBatch.testConstantRate(rate, ones, ones, no_errors + 0.01, rate, 2)
+    np.testing.assert_allclose((error, shared_evidence), (np.sqrt(1 + 0.01*4), evidence))
+
+    # No meteors at all
+    assert FluxBatch.testConstantRate(0*ones, ones, ones, no_errors, 0*ones, 2) == (0, 0, 0)
+
+
+def test_smoothing_penalty(monkeypatch):
+    """ A stronger penalty for narrow widths leaves fewer false maxima in a broad activity. """
+
+    sol = np.arange(200., 210., 0.08)
+    truth = np.exp(-0.5*((sol - 205)/3)**2)
+    maxima = {}
+    for penalty in (2., FluxBatch.SMOOTHING_PENALTY):
+        monkeypatch.setattr(FluxBatch, 'SMOOTHING_PENALTY', penalty)
+        maxima[penalty] = 0
+        for seed in range(15):
+            meteors = np.random.default_rng(seed).poisson(60*truth)
+            smooth = FluxBatch.smoothActivity(sol, meteors/60, 60*np.ones(len(sol)), meteors)[1]
+            maxima[penalty] += np.sum(np.diff(np.sign(np.diff(smooth))) < 0)
+    assert 15 <= maxima[2.8] < maxima[2.]
+
+
+def test_smooth_activity_few_meteors(monkeypatch):
     """ The error of the curve contains the statistical errors, also where a point stands alone or has no meteors. """
 
+    # Compare the curves also if the activity doesn't change significantly
+    monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
     sol = 100 + 3.*np.arange(10)
     meteors = np.r_[1, np.zeros(9)]
     grid, smooth, error, _ = FluxBatch.smoothActivity(sol, meteors/10, np.full(10, 10.), meteors)
@@ -498,7 +587,8 @@ def test_smooth_activity_shared_errors(monkeypatch):
     shared = generator.multivariate_normal(np.zeros(len(sol)), 0.08**2*np.exp(-0.5*duration))
     rate = 1 + shared + generator.normal(scale=0.03, size=len(sol))
 
-    # Without the correction the curve follows these errors
+    # Without the correction the curve follows these errors. Compare the curves although the activity doesn't change
+    monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
     exposure, meteors = np.ones(len(sol)), np.full(len(sol), 0.03**-2)
     corrected = FluxBatch.smoothActivity(sol, rate, exposure, meteors)[1]
     monkeypatch.setattr(FluxBatch, "COMMON_ERROR", 0)
@@ -539,9 +629,11 @@ def test_smooth_activity_low_radiant():
     assert countMaxima(known[1]) == 1 < countMaxima(unknown[1])
 
 
-def test_smooth_activity_zenith_error_of_the_season():
+def test_smooth_activity_zenith_error_of_the_season(monkeypatch):
     """ The error of the zenith exponent doesn't become smaller with more nights, because it's always the same. """
 
+    # Compare the curves also if the activity doesn't change significantly
+    monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
     sol = (np.arange(200, 208)[:, np.newaxis] + np.arange(0, 0.4, 0.03)).ravel()
     ones = np.ones(len(sol))
     _, smooth, error, width = FluxBatch.smoothActivity(sol, ones, ones, 1e4*ones, elevation=30*ones)
@@ -551,9 +643,11 @@ def test_smooth_activity_zenith_error_of_the_season():
     assert np.nanmin(error/smooth) > FluxBatch.calculateZenithError(30.)
 
 
-def test_smooth_activity_sparse_points():
+def test_smooth_activity_sparse_points(monkeypatch):
     """ A wide smoothing is compared over a longer period, as there are only a few points nearby. """
 
+    # Compare the curves also if the activity doesn't change significantly
+    monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
     # The rate is constant, so everything the curve shows is noise
     sol = np.arange(200., 230.)
     scatter = []
@@ -564,9 +658,11 @@ def test_smooth_activity_sparse_points():
     assert np.mean(scatter) < 0.037
 
 
-def test_smooth_curve_of_results():
+def test_smooth_curve_of_results(monkeypatch):
     """ The curve through the results of a batch knows the elevation of the radiant and the scatter of the counts. """
 
+    # Compare the curves also if the activity doesn't change significantly
+    monkeypatch.setattr(FluxBatch, 'MIN_EVIDENCE', -np.inf)
     generator = np.random.default_rng(6)
     sol = np.arange(200., 206., 0.05)
     meteors = generator.poisson(40, len(sol))
@@ -613,6 +709,10 @@ def test_smooth_peak():
 
     # The error is larger than the changes of the activity
     assert FluxBatch.findSmoothPeak(curve, np.full(len(sol), 0.9)) == (200, False)
+
+    # A mean has no maximum, so the middle of the observations is given
+    mean = np.where(sol < 1, np.nan, 0.5)
+    assert FluxBatch.findSmoothPeak(mean, error) == (250, False)
 
 
 def test_smooth_activity_gaps():
@@ -805,6 +905,38 @@ def test_stored_areas_of_half_the_image(tmp_path):
     assert Flux.collectingAreasAgree(Flux.loadRawCollectionAreas(str(tmp_path), name)[100000.], areas[100000.])
 
 
+def test_grey_masks(monkeypatch):
+    """ Some masks were painted with a dark grey instead of black, or with a light grey instead of white. """
+
+    platepar = Platepar()
+    platepar.lat, platepar.lon, platepar.elev = 45., 15., 100.
+    platepar.X_res, platepar.Y_res, platepar.F_scale = 1280, 720, 15.
+    platepar.RA_d, platepar.dec_d = 100., 60.
+    platepar.updateRefAltAz()
+
+    # Stars all over the sky
+    ra, dec = np.meshgrid(np.arange(0, 360, 3.), np.arange(-88, 89, 2.))
+    stars = np.array([ra.ravel(), dec.ravel(), np.full(ra.size, 3.)]).T
+    monkeypatch.setattr(Flux.StarCatalog, 'readStarCatalog', lambda *args, **kwargs: (stars, None, None))
+    config = SimpleNamespace(fps=25., star_catalog_path='', star_catalog_file='', star_catalog_band_ratios=None)
+    ff_file = 'FF_XX0001_20211213_010000_000_0000000.fits'
+
+    areas, counts = {}, {}
+    for left, right in ((255, 255), (254, 248), (255, 0), (255, 15), (254, 1)):
+        img = np.full((720, 1280), left, dtype=np.uint8)
+        img[:, 640:] = right
+        mask = Flux.MaskStructure(img)
+        blocks = Flux.collectingArea(platepar, mask=mask, ht_min=100, ht_max=100, elev_limit=20)[100000.]
+        areas[left, right] = sum(block[0] for block in blocks.values())
+        counts[left, right] = Flux.predictStarNumberInFOV({ff_file: platepar}, {ff_file: 5.}, config, mask=mask,
+            show_plot=False)[ff_file]
+
+    for results in (areas, counts):
+        assert results[254, 248] == results[255, 255]
+        assert results[255, 15] == results[254, 1] == results[255, 0]
+        assert 0.3 < results[255, 0]/results[255, 255] < 0.7
+
+
 def test_agreement_of_areas():
     """ The sensitivity and the direction of the blocks are compared as well. """
 
@@ -819,6 +951,9 @@ def test_agreement_of_areas():
     assert not Flux.collectingAreasAgree(changeColumn(3, 0.1), blocks)
     assert not Flux.collectingAreasAgree({}, blocks)
     assert not Flux.collectingAreasAgree(blocks, {})
+
+    # An area isn't a number
+    assert not Flux.collectingAreasAgree(changeColumn(0, np.nan), blocks)
 
     # The same total area, but in another part of the image
     moved = {(x + 200, y): row for (x, y), row in blocks.items()}

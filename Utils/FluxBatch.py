@@ -29,7 +29,7 @@ from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
 from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_INDEX_RANGE, VISUAL_MAG_OFFSET, \
     calculatePopulationIndex, calculateMassIndex, computeFlux, cumulativeFluxRatio, detectClouds, fluxParser, \
     calculateFixedBins, calculateZHR, calculateVisualZHR, massVerniani, loadShower, poissonCountBounds
-from Utils.FluxIndex import CameraCounts, PopulationIndex
+from Utils.FluxIndex import CameraCounts, MIN_EVIDENCE, PopulationIndex
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
 from RMS.QueuedPool import QueuedPool
@@ -45,6 +45,11 @@ COMMON_ERROR_DURATION = 0.1
 # Error of the zenith exponent. Simultaneous cameras with different elevations of the radiant gave 1.42 for the
 #   Geminids, 1.27 for the Perseids and 1.23 for the Quadrantids, but 1.5 is used for all showers.
 ZENITH_EXPONENT_ERROR = 0.2
+
+# Weight of the covariance between the points and the smooth curve in the choice of its width. The expected error of the
+#   curve follows from 2 (Mallows 1973), but this sometimes takes noise for changes of the activity. A value 1.4 times
+#   larger prevents this (Kim & Gu 2004). In simulated seasons the curve had fewer false maxima and the same error.
+SMOOTHING_PENALTY = 2.8
 
 # Map FileNotFoundError to IOError in Python 2 as it does not exist
 if sys.version_info[0] < 3:
@@ -1456,7 +1461,7 @@ def calculateZenithError(elevation):
 
 
 def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=None,
-        widths=np.geomspace(0.02, 3.0, 23), neighborhood=0.8, max_gap=(0.15, 0.5)):
+        widths=np.geomspace(0.02, 3.0, 23), neighborhood=0.5, max_gap=(0.15, 0.5)):
     """ Smooth curve through the rates. The width of the smoothing is taken from the data. It changes along the
         activity, because an outburst needs a narrower smoothing than the quiet parts.
 
@@ -1479,7 +1484,8 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
 
     Return:
         [tuple] Arrays with the solar longitudes, the smooth rate, its standard error and the width of the smoothing.
-            None if there are fewer than 8 points.
+            If the data don't show that the activity has changed, the rate is their mean and the width is infinite. None
+            if there are fewer than 8 points.
     """
 
     elevation = np.full(len(sol), 90.0) if elevation is None else elevation
@@ -1506,14 +1512,15 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
     shared_error += np.outer(zenith_error, zenith_error)
 
     # Estimate the error of the curve at every point for every width (Mallows 1973). The points differ less from a curve
-    #   which follows them closely, so the first term is too small by twice the covariance of the points and the curve
+    #   which follows them closely, so the first term is too small by twice the covariance of the points and the curve.
+    #   Add a bit more, so that a narrow smoothing isn't chosen because of the noise
     widths = widths[widths <= max(np.ptp(sol)/4, widths[0])]
     scores = []
     for width in widths:
         weights = _smoothingWeights(sol, sol, exposure, width)
         fitted = weights@rate
         covariance = np.diag(weights)*variance + fitted**2*(weights*shared_error).sum(axis=1)
-        scores.append(exposure*((rate - fitted)**2 + 2*covariance))
+        scores.append(exposure*((rate - fitted)**2 + SMOOTHING_PENALTY*covariance))
 
     # For every point take the width with the smallest error of the curve around it. The widths are compared step by
     #   step, using only the points which the wider one can reach. So an outburst doesn't narrow the smoothing far away
@@ -1542,6 +1549,13 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
     error = np.sqrt((weights**2)@np.maximum(scatter**2, variance)
         + smooth**2*((weights@shared_error)*weights).sum(axis=1))
 
+    # A few hours of observations often can't tell if the activity has changed. A curve would then only show the errors
+    #   within these hours, so give the mean instead
+    mean, mean_error, evidence = testConstantRate(rate, exposure, count_scatter*single_rate, shared_error,
+        np.interp(sol, grid, smooth), own_weight.sum())
+    if evidence < MIN_EVIDENCE:
+        smooth, error, width = [np.full(len(grid), value) for value in (mean, mean_error, np.inf)]
+
     # Connect the ends of the curve across the gaps between the points, where the fitted lines would be extrapolated
     nearest = np.abs(np.subtract.outer(grid, sol)).min(axis=1)
     edges = np.r_[-np.inf, np.sort(sol), np.inf]
@@ -1557,6 +1571,47 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
     return grid, smooth, error, width
 
 
+def testConstantRate(rate, exposure, noise, shared_error, fitted, parameters):
+    """ Test if the rate has changed during the observations. With simulated constant rates the evidence is larger than
+        MIN_EVIDENCE in less than 1% of the cases.
+
+    Arguments:
+        rate: [ndarray] Flux or ZHR of the points.
+        exposure: [ndarray] Weights of the points, their time-area products.
+        noise: [ndarray] Statistical variance of every point divided by the rate.
+        shared_error: [ndarray] Covariance matrix of the errors which the points share, relative to the rate.
+        fitted: [ndarray] Smooth curve at the points.
+        parameters: [float] Effective number of parameters of this curve.
+
+    Return:
+        (mean, error, evidence):
+            mean: [float] Mean rate, weighted with the exposure.
+            error: [float] Standard error of the mean.
+            evidence: [float] Evidence for a change, 2*ln(B) as in FluxIndex. It's positive if the curve describes the
+                points better than a constant rate, although it has more parameters.
+    """
+
+    weights = exposure/exposure.sum()
+    mean = weights@rate
+
+    # There's nothing to compare without meteors
+    if mean <= 0:
+        return 0.0, 0.0, 0.0
+
+    # Errors of the points if the rate was constant
+    covariance = np.diag(noise*mean) + shared_error*mean**2
+    error = np.sqrt(weights@covariance@weights)
+
+    # Compare how well the best constant and the curve describe the points. The curve has to be better by more than its
+    #   additional parameters can achieve by chance (Bayesian information criterion)
+    inverse = np.linalg.inv(covariance)
+    constant = (inverse@rate).sum()/inverse.sum()
+    chi2_constant, chi2_curve = [(rate - model)@inverse@(rate - model) for model in (constant, fitted)]
+    evidence = chi2_constant - chi2_curve - (parameters - 1)*np.log(len(rate))
+
+    return mean, error, evidence
+
+
 def findSmoothPeak(smooth, error):
     """ Find the highest point of a smooth activity curve and check that it's the maximum of the activity.
 
@@ -1570,6 +1625,11 @@ def findSmoothPeak(smooth, error):
             covered: [bool] True if the curve falls by more than its error on both sides of this point before it ends.
                 Otherwise the maximum of the activity can be outside of the observed period or in a gap.
     """
+
+    # A constant rate has no maximum, so take the middle of the observations
+    observed = np.flatnonzero(np.isfinite(smooth))
+    if np.ptp(smooth[observed]) == 0:
+        return int(observed[len(observed)//2]), False
 
     peak = int(np.nanargmax(smooth))
 
@@ -2382,10 +2442,13 @@ def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel):
         # Interrupt the curve where the solar longitude starts from zero again
         curve_sol = np.where(np.diff(grid%360, append=grid[-1]%360) < 0, np.nan, grid%360)
         ax.fill_between(curve_sol, smooth - error, smooth + error, color='tab:red', alpha=0.3, linewidth=0, zorder=5)
-        ax.plot(curve_sol, smooth, color='tab:red', linewidth=1.8, zorder=6,
-            label="Smooth curve, {:s} {:.3g} at {:.2f}$^\\circ$ ({:.1f} h mean){:s}".format(
+        if np.isinf(width[peak]):
+            curve_label = "Mean {:.3g} $\\pm$ {:.2g}, no significant change".format(smooth[peak], error[peak])
+        else:
+            curve_label = "Smooth curve, {:s} {:.3g} at {:.2f}$^\\circ$ ({:.1f} h mean){:s}".format(
                 "peak" if covered else "highest", smooth[peak], grid[peak]%360, 2.355*24.35*width[peak],
-                "" if covered else ", maximum may be outside the data"))
+                "" if covered else ", maximum may be outside the data")
+        ax.plot(curve_sol, smooth, color='tab:red', linewidth=1.8, zorder=6, label=curve_label)
 
     ax.legend()
     ax.set_ylim(bottom=0)
@@ -2877,11 +2940,17 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                 for name, rate in [("flux@{:+.2f}M".format(fbr.lm_m_mean), fbr.comb_flux_lm_m), ("ZHR", fbr.comb_zhr)]:
                     curve = fbr.smoothCurve(rate)
                     if curve is not None:
-                        peak, covered = findSmoothPeak(curve[1], curve[2])
-                        fout.write("# Smooth peak {:s} = {:.3f} +/- {:.3f} at {:.2f} deg, "
-                            "smoothed over {:.1f} h{:s}\n".format(name, curve[1][peak], curve[2][peak],
-                            curve[0][peak]%360, 2.355*24.35*curve[3][peak],
-                            "" if covered else ", maximum may be outside the data"))
+                        curve_sol, smooth, error, width = curve
+                        peak, covered = findSmoothPeak(smooth, error)
+                        if np.isinf(width[peak]):
+                            fout.write("# Mean {:s} = {:.3f} +/- {:.3f} from {:.2f} to {:.2f} deg, "
+                                "no significant change\n".format(name, smooth[peak], error[peak], curve_sol[0]%360,
+                                curve_sol[-1]%360))
+                        else:
+                            fout.write("# Smooth peak {:s} = {:.3f} +/- {:.3f} at {:.2f} deg, "
+                                "smoothed over {:.1f} h{:s}\n".format(name, smooth[peak], error[peak],
+                                curve_sol[peak]%360, 2.355*24.35*width[peak],
+                                "" if covered else ", maximum may be outside the data"))
 
             fout.write("# m_lim @ +6.5M  = {:.2e} kg\n".format(fbr.mass_lim))
             fout.write("# Met LM mean    = {:.2e}\n".format(fbr.lm_m_mean))

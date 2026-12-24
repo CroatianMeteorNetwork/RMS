@@ -1773,9 +1773,9 @@ def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config
             mag_filtered = mag[bounds]
 
 
-            # Filter stars with mask
+            # Filter stars with mask. Some masks have a light grey instead of white
             mask_filter = np.take(
-                np.floor(mask.img/255),
+                mask.img > 127,
                 np.ravel_multi_index(
                     np.floor(np.array([y_filtered, x_filtered])).astype(int), (platepar.Y_res, platepar.X_res)
                 ),
@@ -1881,10 +1881,9 @@ def collectingArea(platepar, mask=None, side_points=20, ht_min=60, ht_max=130, d
                 if mask_segment.size == 0:
                     continue
 
-                # Compute ratio of masked portion of the segment. Assume that a masked area has a black pixel
-                #   and an unmasked area has a white pixel (0 and 255, respectively)
-                mask_thresholded = mask_segment > 0
-                unmasked_ratio = np.count_nonzero(mask_thresholded)/mask_segment.size
+                # Compute ratio of masked portion of the segment. Masked areas are black (0) and unmasked areas white
+                #   (255), but some masks were painted with a dark or a light grey, e.g. 15 or 254
+                unmasked_ratio = np.count_nonzero(mask_segment > 127)/mask_segment.size
 
                 # Compute the pointing direction and the vignetting and extinction loss for the mean location
 
@@ -2071,8 +2070,9 @@ def collectingAreasAgree(stored, computed, tolerance=0.02):
     old, new = [np.array([areas.get(block, np.zeros(5)) for block in blocks], dtype=float).reshape(-1, 5) \
         for areas in (stored, computed)]
 
-    # Compare the areas block by block, as a part of the image can be missing
-    if np.sum(np.abs(old[:, 0] - new[:, 0])) > tolerance*np.sum(new[:, 0]):
+    # Compare the areas block by block, as a part of the image can be missing. Areas which aren't a number don't agree
+    difference = np.sum(np.abs(old[:, 0] - new[:, 0]))
+    if not difference <= tolerance*np.sum(new[:, 0]):
         return False
 
     # If there is no area at all (everything is masked), there is nothing else to compare
