@@ -71,7 +71,37 @@ FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 # Version of the per-block geometry. It names the folders and is written in the tables of the flux products
 #   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
-BLOCK_GEOMETRY = 'block-v2'
+BLOCK_GEOMETRY = 'block-v3'
+
+# How much fainter visual observers see meteors than the cameras (mag), which is needed to convert the flux of the
+#   per-block geometry to the ZHR. The eye doesn't see the near infrared light of meteors and it averages their
+#   brightness in time. Published side by side comparisons of the same meteors: 0.69 mag from 213 estimates of
+#   Perseids (Molau 1995, WGN 23, 225), 0.5 mag for Perseids and sporadics, 1.0 mag for Geminids and 1.2 mag in an
+#   earlier session (Shigeno & Toda 2008, WGN 36, 79). The uncertainty is about 0.3 mag, i.e. 25% in the ZHR.
+VISUAL_MAG_OFFSET = 0.7
+
+# Field of view of a visual observer, used to convert a flux to the ZHR: radius and elevation of its center (deg),
+#   height of the meteors (km) and extinction (mag per air mass). They reproduce the area given by Koschack & Rendtel
+#   (1990, WGN 18, 44) within 2% for population indices between 1.8 and 3.5.
+VISUAL_FOV_RADIUS = 52.5
+VISUAL_FOV_ELEVATION = 50.0
+VISUAL_METEOR_HEIGHT = 100.0
+VISUAL_EXTINCTION = 0.2
+
+# Probability that a visual observer notices a meteor (Koschack & Rendtel 1990, WGN 18, 119), as fitted in the R package
+#   vismeteor by J. Richter. It's 1 - exp(-z), where z is this polynomial of the magnitude difference between the star
+#   limit and the meteor plus 0.5, starting with the linear term.
+VISUAL_PERCEPTION = (0.0037, 0.0019, 0.00271, 0.0009)
+
+# The magnitudes of shower meteors don't follow a single power law. The population index is measured at the limiting
+#   magnitude of the cameras, which is about +1.5. ln(r) increases by this much per magnitude toward brighter meteors.
+#   Fainter meteors are assumed to follow a power law with the measured index. See Guides/FluxGeometry.md.
+INDEX_REFERENCE_MAG = 1.5
+INDEX_CURVATURE = 0.16
+
+# Visual rate for a flux of 1 meteor / 1000 km^2 h at +6.5, tabulated at the first use: ln(r) and ln(rate) for every
+#   pair of the visual magnitude offset and the curvature of the magnitude distribution
+_visual_rate_tables = {}
 
 
 class FluxConfig(object):
@@ -104,11 +134,32 @@ class FluxConfig(object):
         # Opt in only when using a separate set of flux products.
         self.block_geometry = False
 
-        # Share of the trailing loss (in magnitudes) which the detector really has, used by the per-block
-        #   geometry. A faster meteor has a lower surface brightness, but its longer trail is easier to find,
-        #   so the loss is smaller than the drop in brightness (1.0). Measured with simultaneous cameras and
-        #   with the positions of meteors in the field of view.
-        self.trail_loss_share = 0.4
+        # Limiting magnitude of the meteor detector, used by the per-block geometry. Its numbers come from 116,000
+        #   views of meteors by 481 cameras, where the brightness of the meteor is known from at least two other
+        #   sites. They are not adjusted to any published rates.
+
+        # Difference between the limiting magnitude and the photometric zero point, for a meteor at 100 km which
+        #   leaves no trail during a frame. The faintest detected meteors have a sum of about 720 levels per frame.
+        self.meteor_limit_offset = -7.15
+
+        # Loss (mag) per unit of min_patch_intensity_multiplier, which rejects faint meteors by their peak
+        #   brightness. It's taken from the rates of cameras which observed at the same time with different
+        #   settings. The triangulated meteors fix the limit of the cameras with a multiplier of 2.5.
+        self.brightness_cut_loss = 0.124
+
+        # Loss (mag) per factor of 10 in the plate scale, relative to a 4 mm lens (px/deg). There are no
+        #   measurements for longer lenses than scale_max, so they get the same loss.
+        self.scale_loss = 0.87
+        self.scale_reference = 15.6
+        self.scale_max = 50.0
+
+        # Loss (mag) per factor of 10 in the distance, on top of the inverse square law
+        self.distance_loss = 0.65
+
+        # Trails longer than this number of star widths (FWHM) per frame are harder to detect. The loss is only
+        #   a share of the drop in the surface brightness, because a longer trail is easier to find.
+        self.trail_loss_start = 2.5
+        self.trail_loss_share = 0.5
 
         # Minimum distance of the end of the meteor to the radiant (deg)
         self.rad_dist_min = 15
@@ -130,6 +181,18 @@ class FluxConfig(object):
         # Filter out nights which have too many detections - it is assumed that the false positives are
         #   present if there are too many sporadic meteors
         self.max_sporadics_per_hr = 20
+
+
+    def meteorLimitSettings(self):
+        """ Settings of the limiting magnitude of the meteor detector, to be stored with the results.
+
+        Return:
+            [dict] Names and values of the settings.
+        """
+
+        names = ('meteor_limit_offset', 'brightness_cut_loss', 'scale_loss', 'scale_reference', 'scale_max',
+            'distance_loss', 'trail_loss_start', 'trail_loss_share')
+        return {name: getattr(self, name) for name in names}
 
 
 class FluxMeasurements(object):
@@ -432,7 +495,7 @@ def saveEmptyECSVTable(ecsv_file_path, shower_code, mass_index, flux_config, con
     flux_table = FluxMeasurements()
     if flux_config.block_geometry:
         flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
-        flux_table.table.meta['trail_loss_share'] = flux_config.trail_loss_share
+        flux_table.table.meta['meteor_limit'] = flux_config.meteorLimitSettings()
     flux_table.initMetadata(shower_code, mass_index, calculatePopulationIndex(mass_index), \
         flux_config.gamma, 0, 0, 0, 0, 0, 0, confidence_interval)
 
@@ -461,24 +524,129 @@ def calculateZHR(flux_lm_6_5, population_index):
 
     Arguments:
         flux_lm_6_5: [float or ndarray] Flux at +6.5M in meteors / 1000 km^2 h.
-        population_index: [float] Population index.
+        population_index: [float or ndarray] Population index, either one for all fluxes or one per flux.
 
     Return:
         zhr: [float or ndarray]
     """
 
-    if isinstance(flux_lm_6_5, list):
-        flux_lm_6_5 = np.array(flux_lm_6_5)
+    flux_lm_6_5 = np.asarray(flux_lm_6_5, dtype=float)
+    population_index = np.asarray(population_index, dtype=float)
 
     # The visual conversion is undefined at and below the fractional power's singularity.
     #   Keep the optical measurements available even when no ZHR can be reported.
-    if population_index <= 1.3:
-        return np.full_like(flux_lm_6_5, np.nan, dtype=float) if np.ndim(flux_lm_6_5) else np.nan
+    population_index = np.where(population_index > 1.3, population_index, np.nan)
 
     # Compute ZHR (Koschack & Rendtel, 1990 paper 2 method)
     zhr = flux_lm_6_5*37.2/((13.1*population_index - 16.5)*(population_index - 1.3)**0.748)
 
     return zhr
+
+
+def cumulativeFluxRatio(mag, population_index, curvature=INDEX_CURVATURE):
+    """ Compute the flux of all meteors brighter than a magnitude relative to the flux at +6.5.
+
+    The population index is the ratio of the fluxes at two limiting magnitudes one magnitude apart. It's constant for
+    meteors fainter than INDEX_REFERENCE_MAG and increases toward brighter ones, i.e. there are fewer bright meteors
+    than a power law predicts.
+
+    Arguments:
+        mag: [float or ndarray] Limiting magnitude in the magnitudes of the cameras.
+        population_index: [float or ndarray] Population index at INDEX_REFERENCE_MAG and at all fainter magnitudes.
+
+    Keyword arguments:
+        curvature: [float] Increase of the logarithm of the index per magnitude toward bright meteors. Zero gives a
+            power law.
+
+    Return:
+        [float or ndarray]
+    """
+
+    mag = np.asarray(mag, dtype=float)
+    brighter = np.maximum(INDEX_REFERENCE_MAG - mag, 0)
+
+    return np.exp(np.log(population_index)*(mag - 6.5) - curvature*brighter**2/2)
+
+
+def visualObserverArea(mag):
+    """ Compute the area in which a visual observer notices meteors of the given brightness. The limiting magnitude of
+        the sky is +6.5 and the radiant is in the zenith.
+
+    The observer notices most bright but only few faint meteors, and the meteors low above the horizon are farther away
+    and dimmed by the atmosphere.
+
+    Arguments:
+        mag: [ndarray] Visual magnitudes of the meteors at a distance of 100 km.
+
+    Return:
+        [ndarray] Area in 1000 km^2.
+    """
+
+    # Divide the field of view into small cells
+    distance_step = np.radians(0.25)
+    azimuth_step = np.radians(1.0)
+    distance = np.arange(distance_step/2, np.radians(VISUAL_FOV_RADIUS), distance_step)
+    distance, azimuth = np.meshgrid(distance, np.arange(0, 2*np.pi, azimuth_step))
+
+    # Only use the part of the field above the horizon
+    center = np.radians(VISUAL_FOV_ELEVATION)
+    sin_elevation = np.sin(center)*np.cos(distance) + np.cos(center)*np.sin(distance)*np.cos(azimuth)
+    visible = sin_elevation > 0.02
+    distance, sin_elevation = distance[visible], sin_elevation[visible]
+
+    # Compute the distance to the meteor layer and the area of each cell on it
+    earth_radius = 6371.0
+    layer_radius = earth_radius + VISUAL_METEOR_HEIGHT
+    meteor_range = np.sqrt((earth_radius*sin_elevation)**2 + layer_radius**2 - earth_radius**2) \
+        - earth_radius*sin_elevation
+    cos_incidence = (earth_radius*sin_elevation + meteor_range)/layer_radius
+    area = np.sin(distance)*distance_step*azimuth_step*meteor_range**2/cos_incidence/1000
+
+    # Collect the area in bins of the brightness which the meteors lose due to their distance and the extinction
+    loss = 5*np.log10(meteor_range/100) + VISUAL_EXTINCTION*(1/sin_elevation - 1)
+    loss_step = 0.02
+    loss_area = np.bincount((loss/loss_step).astype(int), area)
+    loss = loss_step*(np.arange(len(loss_area)) + 0.5)
+
+    # Add up the area where the meteors are noticed
+    margin = np.maximum(6.5 - np.subtract.outer(np.asarray(mag, dtype=float), -loss) + 0.5, 0)
+    perception = 1 - np.exp(-sum(c*margin**(i + 1) for i, c in enumerate(VISUAL_PERCEPTION)))
+
+    return perception.dot(loss_area)
+
+
+def calculateVisualZHR(flux_lm_6_5, population_index, visual_offset=VISUAL_MAG_OFFSET, curvature=INDEX_CURVATURE):
+    """ Compute the ZHR from a flux measured in the magnitudes of the cameras.
+
+    The ZHR is defined by what a visual observer sees, so the difference between visual and camera magnitudes is taken
+    into account. The meteors are counted magnitude by magnitude instead of using the fit in calculateZHR, which is
+    only valid for a power law with a population index above about 1.8.
+
+    Arguments:
+        flux_lm_6_5: [float or ndarray] Flux at +6.5M in meteors / 1000 km^2 h.
+        population_index: [float or ndarray] Population index, either one for all fluxes or one per flux.
+
+    Keyword arguments:
+        visual_offset: [float] How much fainter the visual observers see the meteors than the cameras (mag).
+        curvature: [float] Increase of the logarithm of the index per magnitude toward bright meteors.
+
+    Return:
+        zhr: [float or ndarray] NaN if the index is not between 1.2 and 6.
+    """
+
+    # Tabulate the rate as a function of the index
+    if (visual_offset, curvature) not in _visual_rate_tables:
+
+        log_index = np.linspace(np.log(1.2), np.log(6.0), 100)
+        edges = np.arange(-40, 8.01, 0.05)
+        area = visualObserverArea((edges[:-1] + edges[1:])/2 + visual_offset)
+        rate = [np.diff(cumulativeFluxRatio(edges, np.exp(x), curvature)).dot(area) for x in log_index]
+        _visual_rate_tables[(visual_offset, curvature)] = (log_index, np.log(rate))
+
+    log_index = np.log(np.asarray(population_index, dtype=float))
+    rate = np.exp(np.interp(log_index, *_visual_rate_tables[(visual_offset, curvature)], left=np.nan, right=np.nan))
+
+    return np.asarray(flux_lm_6_5, dtype=float)*rate
 
 
 def massVerniani(mag, vel):
@@ -2028,6 +2196,55 @@ def stellarLMModel(p0):
     return lm_s
 
 
+def meteorLMModel(p0, scale, config, flux_config):
+    """ Limiting magnitude of the meteor detector for a meteor at 100 km which leaves no trail during a frame.
+
+    The stellar limiting magnitude is judged on averages of 256 frames, which have much less noise than the few
+    frames with the meteor. It's thus about 2.5 mag too faint for meteors. The faintest detected meteors have a
+    fixed brightness on the image, so the limit follows the photometric zero point one to one.
+
+    Arguments:
+        p0: [float] Photometric zeropoint.
+        scale: [float] Plate scale in px/deg.
+        config: [Config] Configuration used for the detection.
+        flux_config: [FluxConfig]
+
+    Return:
+        lm: [float] Limiting magnitude in the band of the camera.
+    """
+
+    lm = p0 + flux_config.meteor_limit_offset
+
+    # Some detector settings reject the faintest meteors by their peak brightness
+    lm -= flux_config.brightness_cut_loss*config.min_patch_intensity_multiplier
+
+    # Longer lenses gain less than their zero point promises
+    lm -= flux_config.scale_loss*np.log10(min(scale, flux_config.scale_max)/flux_config.scale_reference)
+
+    return lm
+
+
+def meteorLMLoss(distance, trail, flux_config):
+    """ Loss of the limiting magnitude of the meteor detector due to the distance and the motion of the meteor.
+
+    Arguments:
+        distance: [float or ndarray] Distance of the meteor in metres.
+        trail: [float or ndarray] Length of the trail during one frame in star widths (FWHM).
+        flux_config: [FluxConfig]
+
+    Return:
+        [tuple] Losses in magnitudes due to the distance (zero at 100 km) and due to the trail.
+    """
+
+    # The inverse square law and the additional loss of distant meteors
+    distance_loss = (5 + flux_config.distance_loss)*np.log10(distance/1e5)
+
+    # A short trail costs nothing, a longer one a part of the drop in its surface brightness
+    trail_loss = 2.5*flux_config.trail_loss_share*np.log10(np.maximum(1., trail/flux_config.trail_loss_start))
+
+    return distance_loss, trail_loss
+
+
 def _referenceHeight(height):
     """ Map the batch model sentinel to None and validate an explicit layer height in km.
 
@@ -2203,12 +2420,11 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
         speed_corr = ang_vel/ang_vel_mid
         total = (sensitivity*range_corr*elevation_corr*speed_corr)**(mass_index - 1)
     else:
-        # The centre limiting magnitude already includes inverse square and trailing losses.
-        #   Replace those factors by the local ones. A sub-PSF trail gives no sensitivity gain.
-        range_corr = (centre_range/distance)**2
-        centre_loss = max(1., trail_scale*np.degrees(ang_vel_mid))**flux_config.trail_loss_share
-        local_loss = np.maximum(1., trail_scale*np.degrees(ang_vel))**flux_config.trail_loss_share
-        speed_corr = centre_loss/local_loss
+        # The centre limiting magnitude already includes the losses due to the distance and the trail.
+        #   Replace them by the local ones.
+        centre_loss = meteorLMLoss(centre_range, trail_scale*np.degrees(ang_vel_mid), flux_config)
+        local_loss = meteorLMLoss(distance, trail_scale*np.degrees(ang_vel), flux_config)
+        range_corr, speed_corr = [10**(0.4*(centre - local)) for centre, local in zip(centre_loss, local_loss)]
 
         # The sensitivity, range and trailing change the limiting magnitude, so their effect on the number of
         #   meteors depends on the mass index. The zenith exponent is defined for the number of meteors itself.
@@ -2226,9 +2442,8 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
     offset = np.nan
     if result[0] > 0:
         valid = contributions > 0
-        absolute = sensitivity[valid]*range_corr[valid]*speed_corr[valid]
-        absolute *= (1e5/centre_range)**2/centre_loss
-        offset = 2.5*np.dot(contributions[valid], np.log10(absolute))/result[0]
+        relative = sensitivity[valid]*range_corr[valid]*speed_corr[valid]
+        offset = 2.5*np.dot(contributions[valid], np.log10(relative))/result[0] - sum(centre_loss)
     return result + (offset,)
 
 
@@ -2317,7 +2532,7 @@ def computeFluxCorrectionsOnBins(
     flux_table = FluxMeasurements()
     if flux_config.block_geometry:
         flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
-        flux_table.table.meta['trail_loss_share'] = flux_config.trail_loss_share
+        flux_table.table.meta['meteor_limit'] = flux_config.meteorLimitSettings()
     flux_table.initMetadata(shower.name, mass_index, population_index, flux_config.gamma, v_init/1000, 
         meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
 
@@ -2558,6 +2773,11 @@ def computeFluxCorrectionsOnBins(
             # Add a loss due to minimum number of frames used
             lm_s += frame_min_loss
 
+            # The per-block geometry uses the measured limit of the meteor detector instead of the one for stars
+            lm_detector = lm_s
+            if flux_config.block_geometry:
+                lm_detector = meteorLMModel(mag_lev_bin, platepar.F_scale, config, flux_config)
+
 
 
             ## Compute apparent meteor magnitude ##
@@ -2584,24 +2804,24 @@ def computeFluxCorrectionsOnBins(
             if d_m_ang_vel_loss > 0:
                 d_m_ang_vel_loss = 0
 
-            # The per-block geometry uses the part of the loss which the detector really has
-            if flux_config.block_geometry:
-                d_m_ang_vel_loss *= flux_config.trail_loss_share
-
-
-            # Add all magnitude losses and compute the apparent magnitude
-            lm_m = lm_s + d_m_range + d_m_ang_vel_loss
-
-
-            # Sum the contributions of all active heights and field positions.
+            # The per-block geometry uses the losses which the meteor detector really has
             geometry = {}
             if flux_config.block_geometry:
                 geometry = dict(centre_range=r_mid, trail_scale=platepar.F_scale/(config.fps*fwhm_bin_mean))
+                losses = meteorLMLoss(r_mid, geometry['trail_scale']*np.degrees(ang_vel_mid), flux_config)
+                d_m_range, d_m_ang_vel_loss = [-loss for loss in losses]
+
+
+            # Add all magnitude losses and compute the apparent magnitude
+            lm_m = lm_detector + d_m_range + d_m_ang_vel_loss
+
+
+            # Sum the contributions of all active heights and field positions.
             area_result = _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init,
                 ang_vel_mid, mass_index, flux_config, **geometry)
             (collection_area, sensitivity_corr_avg, range_corr_avg, radiant_elev_corr_avg,
                 ang_vel_corr_avg, total_corr_avg) = area_result[:6]
-            reference_mag = lm_s + area_result[6] if geometry else np.nan
+            reference_mag = lm_detector + area_result[6] if geometry else np.nan
 
             if verbose:
                 log.info("Effective collection area: {:.2f} km^2".format(collection_area/1e6))
@@ -3801,14 +4021,15 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             # Create the right axis
             zhr_ax = ax_flux.twinx()
 
+            # The per-block geometry measures the flux on the magnitude scale of the cameras
+            fluxToZHR = calculateVisualZHR if block_geometry else calculateZHR
+
             # Set the same range on the Y axis
-            y_min, y_max = ax_flux.get_ylim()
-            zhr_min, zhr_max = calculateZHR([y_min, y_max], population_index)
-            zhr_ax.set_ylim(zhr_min, zhr_max)
+            zhr_ax.set_ylim(*fluxToZHR(np.array(ax_flux.get_ylim()), population_index))
 
             # Get the flux ticks and set them to the zhr axis
             flux_ticks = ax_flux.get_yticks()
-            zhr_ax.set_yscale('segmented', points=calculateZHR(flux_ticks, population_index))
+            zhr_ax.set_yscale('segmented', points=fluxToZHR(flux_ticks, population_index))
 
             zhr_ax.set_ylabel("ZHR")
 

@@ -758,6 +758,10 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
     results_ref_year = {}
 
 
+    # Store the population index of every shower measured from all years
+    index_all_years = {}
+
+
     # Make a list of shower parameters
     shower_params = []
     
@@ -767,6 +771,10 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
     # Add all year data
     if not skip_allyear:
         shower_params.append([     shower_dirs, "ALL", fluxbatch_binning_params_all_years])
+
+    # The per-block geometry uses the population index from all years for the yearly data, so all years go first
+    if block_geometry:
+        shower_params.reverse()
 
 
     # Process batch fluxes for all showers
@@ -841,10 +849,16 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 cpu_cores=cpu_cores,
                 cache_path=cache_path,
                 block_geometry=block_geometry,
+                measure_index=(forced_mass_index is None),
+                index_reference=(index_all_years.get(shower_code) if time_extent_flag == "REF" else None),
                 diurnal_correction=fb_bin_params.diurnal_correction,
                 diurnal_bandwidth=fb_bin_params.diurnal_bandwidth,
                 )
 
+
+            # Keep the index even if there are not enough data for a combined bin
+            if block_geometry and (time_extent_flag == "ALL") and (fbr is not None):
+                index_all_years[shower_code] = fbr.population_index
 
             # Keep the previous products until the data support at least one measured bin.
             if fbr is None or not len(fbr.comb_flux):

@@ -59,7 +59,7 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
 
         assert len(directories) == 1
         calls.append((code, kwargs))
-        return SimpleNamespace(shower=makeShower(code), comb_flux=[1.])
+        return SimpleNamespace(shower=makeShower(code), comb_flux=[1.], population_index=len(calls))
 
     # Keep the real tally writer to check the output location.
     products = []
@@ -72,9 +72,14 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
     options = {"block_geometry": True} if use_blocks else {}
     cache = str(tmp_path/"flux.sqlite")
     FluxAuto.fluxAutoRun(config, str(tmp_path), datetime.datetime(2025, 12, 14), cache_path=cache, **options)
-    assert [(code, args["min_tap"]) for code, args in calls] == [
-        ("GEM", 17), ("HYD", 50), ("GEM", 100), ("HYD", 100)]
+    yearly, all_years = [("GEM", 17), ("HYD", 50)], [("GEM", 100), ("HYD", 100)]
+    assert [(code, args["min_tap"]) for code, args in calls] == (all_years + yearly if use_blocks
+        else yearly + all_years)
     assert all(args["block_geometry"] == use_blocks and args["cache_path"] == cache for _, args in calls)
+
+    # The yearly data of every shower use its population index from all years
+    assert [args["index_reference"] for _, args in calls] == [None, None] + ([1, 2] if use_blocks else [None, None])
+    assert all(args["measure_index"] for _, args in calls)
 
     # Check the published names and ensure trial results have a separate default destination.
     target = tmp_path/FluxAuto.BLOCK_GEOMETRY if use_blocks else tmp_path

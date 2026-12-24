@@ -18,7 +18,7 @@ from RMS.Formats.Showers import FluxShowers
 from RMS.Misc import formatScientific, RmsDateTime
 from RMS.Math import lineFunc
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
-from Utils.Flux import calculateZHR, massVerniani
+from Utils.Flux import calculateVisualZHR, calculateZHR, massVerniani
 
 def showerActivity(sol, sol_peak, background_flux, peak_flux, bp, bm):
     """ Shower activity model described with a double exponential. 
@@ -177,14 +177,21 @@ class ShowerActivityParameters(object):
         self.peak_zhr = None
 
 
-    def computeZHR(self, population_index):
-        """ Compute the background and peak ZHR. """
+    def computeZHR(self, population_index, flux_to_zhr=calculateZHR):
+        """ Compute the background and peak ZHR.
+
+        Arguments:
+            population_index: [float] Shower population index.
+
+        Keyword arguments:
+            flux_to_zhr: [function] Function of the flux and the population index which computes the ZHR.
+        """
 
         # Compute the background ZHR
-        self.background_zhr = calculateZHR(self.background_flux, population_index)
+        self.background_zhr = flux_to_zhr(self.background_flux, population_index)
 
         # Compute the peak ZHR
-        self.peak_zhr = calculateZHR(self.peak_flux, population_index)
+        self.peak_zhr = flux_to_zhr(self.peak_flux, population_index)
 
 
     def fluxParameters(self, no_bg=False):
@@ -408,7 +415,7 @@ class ShowerActivityModel(object):
 
 
     def monteCarloErrorEstimation(self, sol_data, flux_data, base_fit, additional_fits, weights, 
-        population_index, mc_runs=100):
+        population_index, mc_runs=100, flux_to_zhr=calculateZHR):
         """ Estimate the errors on the fit parameters by performing a Monte Carlo simulation.
 
         Arguments:
@@ -421,6 +428,7 @@ class ShowerActivityModel(object):
 
         Keyword arguments:
             mc_runs: [int] Number of Monte Carlo runs. 100 by default.
+            flux_to_zhr: [function] Function of the flux and the population index which computes the ZHR.
 
         Return:
             base_fit_std: [list] List of the standard deviations of the base fit parameters.
@@ -455,14 +463,14 @@ class ShowerActivityModel(object):
         base_fit_std, additional_fits_std = self.splitFitParameters(fit_results_std)
 
         # Compute the standard deviations of the ZHR
-        base_fit_std.computeZHR(population_index)
+        base_fit_std.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
         for peak in additional_fits_std:
-            peak.computeZHR(population_index)
+            peak.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
 
         return base_fit_std, additional_fits_std
 
 
-    def fit(self, sol_data, flux_data, population_index, weights=None):
+    def fit(self, sol_data, flux_data, population_index, weights=None, flux_to_zhr=calculateZHR):
         """ Fit the activity model to the given data.
         
         Arguments:
@@ -472,6 +480,7 @@ class ShowerActivityModel(object):
 
         Keyword arguments:
             weights: [ndarray] Weights for the data points. If None, all points are weighted equally.
+            flux_to_zhr: [function] Function of the flux and the population index which computes the ZHR.
         """
 
         # Save the fit data
@@ -541,9 +550,9 @@ class ShowerActivityModel(object):
         self.base_fit, self.additional_fits = self.splitFitParameters(fit_results)
 
         # Compute the ZHR of the fitted peaks
-        self.base_fit.computeZHR(population_index)
+        self.base_fit.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
         for peak in self.additional_fits:
-            peak.computeZHR(population_index)
+            peak.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
 
         # Set the standard deviation of all parameters to None, until they get computed
         self.base_fit_std = ShowerActivityParameters(None, None, None, None, None)
@@ -553,7 +562,8 @@ class ShowerActivityModel(object):
         # Compute the standard deviations of the fit parameters using Monte Carlo
         if self.mc_error_estimation:
             self.base_fit_std, self.additional_fits_std = self.monteCarloErrorEstimation(sol_data, flux_data,\
-                self.base_fit, self.additional_fits, weights, population_index, mc_runs=self.mc_runs)
+                self.base_fit, self.additional_fits, weights, population_index, mc_runs=self.mc_runs,
+                flux_to_zhr=flux_to_zhr)
 
 
 
@@ -1981,7 +1991,15 @@ if __name__ == "__main__":
             flux_data = data[flux_column].value if hasattr(data[flux_column], 'value') else data[flux_column]
             
             # Calculate ZHR
+            flux_to_zhr = calculateZHR
             zhr_data = calculateZHR(flux_data, population_index)
+
+            # The tables of the per-block geometry give the index and the ZHR of every bin. The model gets the
+            #   index at the peak.
+            if str(data.meta.get('Geometry', '')).startswith('block'):
+                flux_to_zhr = calculateVisualZHR
+                zhr_data = np.array(data['ZHR'])
+                population_index = float(data['Population index'][np.argmax(flux_data)])
 
 
             ### Compute the fit weights ###
@@ -2006,7 +2024,8 @@ if __name__ == "__main__":
             flux_label = r"Flux at ${:s}$ kg (meteoroids / 1000 $\cdot$ km$^2$ $\cdot$ h)".format(formatScientific(m_lim_6_5m, 0))
 
             # Fit the model
-            shower_model.fit(sol_data, flux_data, population_index, weights=flux_weights)
+            shower_model.fit(sol_data, flux_data, population_index, weights=flux_weights,
+                flux_to_zhr=flux_to_zhr)
 
             # Save the fitted model to a text file
             shower_model.saveModelFluxAndFitParameters(plot_dir, shower_code, year_str)

@@ -1,5 +1,6 @@
 """ Checks for optical collecting areas, reference magnitudes and raw batch rates. """
 
+import datetime
 import json
 from types import SimpleNamespace
 
@@ -7,25 +8,29 @@ import numpy as np
 import pytest
 
 from Utils import Flux, FluxBatch
+from Utils.FluxFitActivityCurve import loadFluxCSV
 
 
 def test_block_response():
-    """ The same camera centre must cancel from the absolute response, even across the trail cap. """
+    """ The same camera centre must cancel from the absolute response, even across the shortest harmful trail. """
 
-    # Perpendicular trails at 100 and 200 km. Only the first moves more than one PSF per frame.
+    # Perpendicular trails at 100 and 200 km. Only the first is long enough to reduce the sensitivity.
     blocks = (np.array([100]), np.array([0, 0]), np.array([10., 30.]), np.full(2, np.pi/2),
         np.zeros(2), np.array([1., 0.8]), np.array([1e5, 2e5]))
     cfg = Flux.FluxConfig()
-    scale = 1.6/np.degrees(0.4)
+    scale = 4./np.degrees(0.4)
     # Vary the index and field centre while holding the two physical blocks fixed.
     for s in (1.5, 1.75, 2.):
         r = Flux.calculatePopulationIndex(s)
         assert r == pytest.approx(10**((s - 1)/2.5))
-        # The trailing loss has a reduced share, and the zenith exponent acts on the counts themselves.
-        response = np.array([1./1.6**cfg.trail_loss_share, 0.8/4])
+        # The loss begins at a certain length of the trail, distant meteors lose more than the inverse square, and
+        #   the zenith exponent acts on the counts themselves.
+        fall = 2 + 0.4*cfg.distance_loss
+        response = np.array([(cfg.trail_loss_start/4.)**cfg.trail_loss_share, 0.8/2**fall])
         expected = 0.5**cfg.gamma*np.array([10., 30.])*response**(s - 1)
         for distance, speed in [(1e5, 0.4), (3e5, 0.1)]:
-            centre = (1e5/distance)**2/max(1., scale*np.degrees(speed))**cfg.trail_loss_share
+            trail = scale*np.degrees(speed)/cfg.trail_loss_start
+            centre = (1e5/distance)**fall/max(1., trail)**cfg.trail_loss_share
             result = Flux._effectiveArea(blocks, np.ones(1), 0., 30., 4e4, speed, s, cfg,
                 centre_range=distance, trail_scale=scale)
             assert result[0]*centre**(s - 1) == pytest.approx(expected.sum())
@@ -107,7 +112,7 @@ def test_compact_batch():
 
 
 def test_batch_reference_and_filter(monkeypatch, tmp_path):
-    """ Pool reference magnitudes by exposure and keep all measured quantities when filtering. """
+    """ Pool reference magnitudes by exposure, keep the measured quantities when filtering and save one table. """
 
     grid = np.arange(5)*0.01
     rows = []
@@ -124,7 +129,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     monkeypatch.setattr(FluxBatch, 'stftNotchFilter', lambda x, y, **k: y + 42)
     outputs = [FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0,
         min_tap=1, min_bin_duration=0., diurnal_correction=enabled, block_geometry=True,
-        metadata_dir=str(tmp_path)) for enabled in (False, True)]
+        measure_index=False, metadata_dir=str(tmp_path)) for enabled in (False, True)]
     # The plot option must leave rates and confidence intervals unchanged.
     raw, filtered = outputs
     for key in ('comb_flux', 'comb_ta_prod', 'comb_flux_lower', 'comb_flux_upper', 'comb_zhr'):
@@ -132,15 +137,79 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     np.testing.assert_allclose(filtered.comb_flux, np.arange(4)/2.)
     np.testing.assert_allclose(filtered.comb_ta_prod, 4e9)
     np.testing.assert_allclose(filtered.comb_reference_mag, 2.5)
-    np.testing.assert_allclose(filtered.comb_reference_flux, raw.comb_flux/16.)
+    np.testing.assert_allclose(filtered.comb_flux_lm_m, raw.comb_flux/16.)
+    np.testing.assert_array_equal(filtered.comb_num_cameras, 1)
     assert filtered.comb_flux_upper[0] > 0
 
-    # Check the extra file produced by the per-block model.
-    FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'test')
-    table = np.loadtxt(str(tmp_path/'test_reference.csv'), delimiter=',', comments='#')
-    np.testing.assert_allclose(table[:, 1], 2.5)
-    np.testing.assert_allclose(table[:, 2], raw.comb_flux/16.)
+    # The index of the shower table has an uncertainty too, which changes the flux at +6.5 by r**(6.5 - 2.5)
+    measured = raw.comb_flux > 0
+    ratio = (raw.comb_index_upper/raw.comb_index)[measured]**4
+    np.testing.assert_allclose((raw.comb_flux_index_upper/raw.comb_flux)[measured], ratio)
 
+    # All quantities of the per-block model are in the same table, with one row per bin and the closing edge
+    filtered.shower = SimpleNamespace(name='PER', name_full='Perseids')
+    FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'test')
+    lines = open(str(tmp_path/'test.csv')).read().splitlines()
+    names = [name.strip(' #') for name in [l for l in lines if 'Sol bin start' in l][0].split(',')]
+    rows = [l.split(',') for l in lines if not l.startswith('#')]
+    assert {len(row) for row in rows} == {len(names)}
+    assert [float(row[names.index('Mean LM of the field')]) for row in rows[:-1]] == [2.5]*4
+    assert [float(row[names.index('Population index')]) for row in rows[:-1]] == [2.]*4
+    assert not any(rows[-1][1:])
+    assert not (tmp_path/'test_reference.csv').exists()
+
+    # The activity fit reads the index and the ZHR of every bin from the same table
+    table = loadFluxCSV(str(tmp_path/'test.csv'))
+    assert table.meta['Geometry'] == Flux.BLOCK_GEOMETRY
+    zhr = Flux.calculateVisualZHR(raw.comb_flux, 2.)
+    np.testing.assert_allclose(np.array(table['ZHR'][:4], float), zhr, atol=1e-3)
+    np.testing.assert_allclose(np.array(table['Population index'][:4], float), 2.)
+
+
+def test_batch_with_changing_index(monkeypatch, tmp_path):
+    """ Measure the index of simulated cameras, use it for every bin and leave the gaps out of the bins. """
+
+    # Simulate the counts of 30 cameras with an index of 1.7, while the exposures are computed for 2.0. There are
+    #   no observations in the middle.
+    rng = np.random.default_rng(5)
+    grid = np.radians(np.arange(140., 141.001, 0.0035))
+    n_bins = len(grid) - 1
+    observed = np.abs(np.arange(n_bins)/n_bins - 0.5) > 0.1
+    times = [datetime.datetime(2021, 8, 12) + datetime.timedelta(minutes=5.1*i) for i in range(n_bins + 1)]
+    flux_6_5, rows = 40., []
+    for i in range(30):
+        mag = np.full(n_bins, rng.uniform(0., 3.))
+        area, hours = np.where(observed, 2e9, 0.), np.full(n_bins, 0.0856)
+        expected = flux_6_5*1.7**(mag - 6.5)*2.**(6.5 - mag)*area*hours/1e9
+        rows.append(('XX{:04d}'.format(i), (grid, times, rng.poisson(expected), area, hours, mag,
+            np.full(n_bins, 45.), np.full(n_bins, 60.), np.full(n_bins, 20.), np.full(n_bins, 6e4), mag)))
+
+    monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
+    monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER', name_full='Perseids',
+        lasun_beg=140., lasun_max=140.5, lasun_end=141.))
+    monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*30))
+    fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=200, min_tap=1,
+        min_bin_duration=0.5, max_bin_duration=4, block_geometry=True, metadata_dir=str(tmp_path))
+
+    # The index of the table would give a flux three times too high
+    assert fbr.population_index.measured
+    np.testing.assert_allclose(fbr.comb_index, 1.7, rtol=0.08)
+    np.testing.assert_allclose(np.average(fbr.comb_flux, weights=fbr.comb_ta_prod), flux_6_5, rtol=0.3)
+    np.testing.assert_allclose(fbr.comb_zhr, Flux.calculateVisualZHR(fbr.comb_flux, fbr.comb_index))
+
+    # No bin extends over the gap, and the exposures and meteors in the bins add up
+    assert np.all(fbr.comb_sol_bin_ends <= fbr.comb_sol_bins[1:] + 1e-9)
+    gap = np.argmax(np.diff(fbr.comb_sol))
+    assert fbr.comb_sol_bin_ends[gap] < 140.43 and fbr.comb_sol_bins[gap + 1] > 140.57
+    assert np.max(fbr.comb_sol_bin_ends - fbr.comb_sol_bins[:-1])*24/0.9856 < 4.2
+    np.testing.assert_array_equal(fbr.comb_num_cameras, 30)
+
+    # Both graphs have to work with the measured index
+    for only_flux in (False, True):
+        FluxBatch.plotBatchFlux(fbr, str(tmp_path), 'graph_{:d}'.format(only_flux), only_flux=only_flux,
+            show_plot=False)
+        assert (tmp_path/'graph_{:d}.png'.format(only_flux)).exists()
 
 
 def test_missing_flux_calibration():
@@ -160,6 +229,91 @@ def test_missing_flux_calibration():
     calibration = Flux._BinCalibration(sensor, {other: stamps[other]}, {good: stamps[good]})
     assert calibration.measure([good], epoch) == (3., 10.)
     assert calibration.measure([], epoch + 0.04) == (5., 10.)
+
+
+def test_meteor_limit():
+    """ The limit of the detector follows the zero point. A brightness cut and a longer lens make it brighter. """
+
+    flux_config = Flux.FluxConfig()
+    limits = [Flux.meteorLMModel(p0, scale, SimpleNamespace(min_patch_intensity_multiplier=cut), flux_config)
+        for p0, scale, cut in [(10., 15.6, 0.), (11., 15.6, 0.), (10., 15.6, 1.), (10., 15.6, 2.5), (10., 31.2, 0.),
+            (10., 50., 0.), (10., 90., 0.)]]
+    np.testing.assert_allclose(limits, [2.85, 3.85, 2.726, 2.54, 2.588, 2.41, 2.41], atol=1e-3)
+
+    # It has to be brighter than the limit for stars, which is judged on averages of many frames
+    assert limits[0] < Flux.stellarLMModel(10.) - 2
+
+
+def test_meteor_limit_losses():
+    """ Distant meteors and long trails are harder to detect, a trail of a few star widths costs nothing. """
+
+    distance, trail = Flux.meteorLMLoss(np.array([1e5, 2e5, 1e6]), np.array([0., 2.5, 10.]), Flux.FluxConfig())
+    np.testing.assert_allclose(distance, [0., 1.701, 5.65], atol=1e-3)
+    np.testing.assert_allclose(trail, [0., 0., 0.753], atol=1e-3)
+
+
+def test_smooth_activity():
+    """ The smooth curve follows the activity, keeps a narrow peak and leaves out long gaps. """
+
+    generator = np.random.default_rng(3)
+    sol = np.r_[np.arange(258., 261., 0.03), np.arange(261.6, 264., 0.03)]
+    truth = 0.2 + 2*np.exp(-0.5*((sol - 262.1)/0.15)**2)
+    exposure = np.full(len(sol), 500.)
+
+    # Every meteor is counted by four cameras, so the counts scatter two times more than independent counts
+    meteors = 4*generator.poisson(truth*exposure/4)
+    rate = meteors/exposure
+    grid, smooth, error, width = FluxBatch.smoothActivity(sol, rate, exposure)
+
+    peak = np.nanargmax(smooth)
+    assert abs(grid[peak] - 262.1) < 0.1
+    np.testing.assert_allclose(smooth[peak], 2.2, rtol=0.1)
+    assert 0 < error[peak] < 0.15
+    assert width < 0.2
+    assert np.isnan(smooth[(grid > 261.2) & (grid < 261.4)]).all()
+
+    np.testing.assert_allclose(FluxBatch.measureCountScatter(sol, rate, exposure, meteors), 4, rtol=0.35)
+
+    # There's no curve through a few points, and no correction of the errors
+    assert FluxBatch.smoothActivity(sol[:5], rate[:5], exposure[:5]) is None
+    assert FluxBatch.measureCountScatter(sol[:5], rate[:5], exposure[:5], meteors[:5]) == 1
+
+
+def test_zhr_visual_offset():
+    """ Visual observers see fewer meteors brighter than +6.5 by the population index per magnitude. """
+
+    index = np.array([2., 2.5])
+    rates = [Flux.calculateVisualZHR(1., index, visual_offset=offset, curvature=0.) for offset in (0., 1.)]
+    np.testing.assert_allclose(rates[1]/rates[0], 1/index, rtol=1e-3)
+
+
+def test_magnitude_distribution():
+    """ The index is constant for faint meteors and increases toward bright ones. """
+
+    ratio = Flux.cumulativeFluxRatio(np.array([6.5, 4.5, 1.5]), 2., curvature=0.2)
+    np.testing.assert_allclose(ratio, [1., 1/4., 1/32.])
+
+    # The local index at magnitude 0 is measured across a small step
+    local = np.diff(np.log(Flux.cumulativeFluxRatio(np.array([-0.01, 0.01]), 2., curvature=0.2)))[0]/0.02
+    assert local == pytest.approx(np.log(2) + 0.2*1.5)
+
+    # A visual observer mostly sees meteors brighter than the limit of the cameras, so the rate is lower
+    power_law, curved = [Flux.calculateVisualZHR(1., 2., curvature=curvature) for curvature in (0., 0.2)]
+    assert 0.6 < curved/power_law < 0.85
+
+
+def test_visual_zhr_agrees_with_fit():
+    """ The direct conversion agrees with the published fit in its range and stays finite below it. """
+
+    index = np.array([1.8, 2., 2.5, 3., 3.5])
+    direct = Flux.calculateVisualZHR(1., index, visual_offset=0., curvature=0.)
+    np.testing.assert_allclose(direct, Flux.calculateZHR(1., index), rtol=0.06)
+
+    # The fit has a singularity at 1.3, so it overestimates the rate already at 1.5
+    ratio = Flux.calculateZHR(1., 1.5)/Flux.calculateVisualZHR(1., 1.5, visual_offset=0., curvature=0.)
+    assert 1.4 < ratio < 1.8
+    assert np.isfinite(Flux.calculateVisualZHR(1., 1.3))
+    assert np.isnan(Flux.calculateVisualZHR(1., 1.1))
 
 
 def test_zhr_domain():

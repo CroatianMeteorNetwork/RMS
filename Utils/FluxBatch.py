@@ -17,8 +17,8 @@ import numpy as np
 import scipy
 import scipy.interpolate
 import scipy.signal
+import scipy.stats
 import matplotlib.pyplot as plt
-from matplotlib import scale as mscale
 from cycler import cycler
 
 
@@ -26,21 +26,17 @@ from RMS.Astrometry.Conversions import datetime2JD, jd2Date
 import RMS.ConfigReader as cr
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
-from Utils.Flux import BLOCK_GEOMETRY, calculatePopulationIndex, calculateMassIndex, computeFlux, \
-    detectClouds, fluxParser, calculateFixedBins, calculateZHR, massVerniani, loadShower, poissonCountBounds
+from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_MAG_OFFSET, \
+    calculatePopulationIndex, calculateMassIndex, computeFlux, detectClouds, fluxParser, calculateFixedBins, \
+    calculateZHR, calculateVisualZHR, massVerniani, loadShower, poissonCountBounds
+from Utils.FluxIndex import CameraCounts, PopulationIndex
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
-from RMS.Misc import formatScientific, roundToSignificantDigits, SegmentedScale, mkdirP, \
-    setMultiprocessingStartMethod
+from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
 from RMS.QueuedPool import QueuedPool
 
 # Map FileNotFoundError to IOError in Python 2 as it does not exist
 if sys.version_info[0] < 3:
     FileNotFoundError = IOError
-
-# Now that the Scale class has been defined, it must be registered so
-# that ``matplotlib`` can find it.
-mscale.register_scale(SegmentedScale)
-
 
 
 class StationPlotParams:
@@ -369,6 +365,156 @@ def _aggregateFixedBins(stations, size, grid=None, block_geometry=False):
     return counts, exposure, means, weights
 
 
+def collectCameraCounts(stations, sol_bins):
+    """ Collect the meteors and exposures of all cameras, to compare cameras which observed at the same time.
+
+    Arguments:
+        stations: [list] Pairs of a station code and its table with the reference magnitude as the last column.
+        sol_bins: [ndarray] Edges of all fixed bins in radians.
+
+    Return:
+        [CameraCounts]
+    """
+
+    camera_index = {}
+    columns = [[] for _ in CameraCounts._fields]
+    sol_bins = np.asarray(sol_bins)
+    middle_sol = np.degrees(sol_bins[1:] + sol_bins[:-1])/2
+    for station, (edges, times, meteors, area, duration, *diagnostics) in stations:
+
+        exposure = np.asarray(area, dtype=float)*np.asarray(duration, dtype=float)
+        reference_mag = np.asarray(diagnostics[-1], dtype=float)
+        valid = (exposure > 0) & np.isfinite(reference_mag)
+        if not valid.any():
+            continue
+
+        bins = _fixedBinSlice(sol_bins, edges).start + np.flatnonzero(valid)
+
+        # All years are on the same solar longitude grid, but only bins of the same year are simultaneous. Counting
+        #   the revolutions of the Sun instead of the calendar years keeps showers around New Year together.
+        years = (datetime2JD(times[0]) - 2451545.0)/365.24219
+        season = int(round(years - middle_sol[bins[0]]/360))
+
+        camera = camera_index.setdefault(station, len(camera_index))
+        values = (middle_sol[bins], season*len(sol_bins) + bins, np.full(len(bins), camera),
+            np.asarray(meteors, dtype=float)[valid], exposure[valid], reference_mag[valid], np.full(len(bins), season))
+        for column, value in zip(columns, values):
+            column.append(value)
+
+    if not camera_index:
+        return CameraCounts(*[np.empty(0) for _ in columns])
+
+    counts = CameraCounts(*[np.concatenate(column) for column in columns])
+
+    # Bins in which no camera recorded a meteor contain no information about the index
+    _, group = np.unique(counts.time_bin, return_inverse=True)
+    used = np.bincount(group, counts.meteors)[group] > 0
+
+    return CameraCounts(*[column[used] for column in counts])
+
+
+def applyPopulationIndex(stations, sol_bins, population_index):
+    """ Refer the station exposures at +6.5 magnitude to the measured population index.
+
+    Arguments:
+        stations: [list] Pairs of a station code and its table with the reference magnitude as the last column.
+        sol_bins: [ndarray] Edges of all fixed bins in radians.
+        population_index: [PopulationIndex] Index along the activity.
+
+    Return:
+        [list] Pairs of the station code and the table with changed areas.
+    """
+
+    sol_bins = np.asarray(sol_bins)
+    log_index = population_index.logIndex(np.degrees(sol_bins[1:] + sol_bins[:-1])/2)[0]
+
+    result = []
+    for station, (edges, times, meteors, area, *others) in stations:
+
+        # The reference magnitude is defined so that the exposure changes as (r/r0)**(M - 6.5)
+        offset = np.asarray(others[-1], dtype=float) - 6.5
+        factor = np.exp(log_index[_fixedBinSlice(sol_bins, edges)]*np.where(np.isfinite(offset), offset, 0))
+        result.append((station, (edges, times, meteors, np.asarray(area, dtype=float)*factor, *others)))
+
+    return result
+
+
+def countCameras(stations, sol_bins, combined_bins):
+    """ Count the cameras which observed during each combined bin.
+
+    Arguments:
+        stations: [list] Pairs of a station code and its table.
+        sol_bins: [ndarray] Edges of all fixed bins in radians.
+        combined_bins: [ndarray] Pairs of the first and the last (exclusive) fixed bin.
+
+    Return:
+        [ndarray] Number of cameras per combined bin.
+    """
+
+    # A camera can have several observing intervals, so combine them first
+    observed = {}
+    for station, (edges, _, _, area, duration, *_) in stations:
+        mask = observed.setdefault(station, np.zeros(len(sol_bins) - 1, dtype=bool))
+        mask[_fixedBinSlice(sol_bins, edges)] |= np.asarray(area)*np.asarray(duration) > 0
+
+    cameras = np.zeros(len(combined_bins), dtype=int)
+    for mask in observed.values():
+        cumulative = np.concatenate(([0], np.cumsum(mask)))
+        cameras += cumulative[combined_bins[:, 1]] > cumulative[combined_bins[:, 0]]
+
+    return cameras
+
+
+def findCombinedBins(sol_bins, meteors, time_area_prod, min_meteors=50, min_tap=2, min_bin_duration=0.5,
+    max_bin_duration=12):
+    """ Join consecutive fixed bins until they hold enough meteors and exposure and are long enough.
+
+    Fixed bins which don't reach the limits within the maximum duration are left out, so the combined bins don't have
+    to follow each other.
+
+    Arguments:
+        sol_bins: [ndarray] Edges of the fixed bins in radians.
+        meteors: [ndarray] Number of meteors per fixed bin.
+        time_area_prod: [ndarray] Time-area product per fixed bin in m^2 h.
+
+    Keyword arguments:
+        min_meteors: [int] Minimum number of meteors in a combined bin.
+        min_tap: [float] Minimum time-area product in 1000 km^2 h.
+        min_bin_duration: [float] Minimum duration in hours.
+        max_bin_duration: [float] Maximum duration in hours.
+
+    Return:
+        [ndarray] Pairs of the first and the last (exclusive) fixed bin of every combined bin.
+    """
+
+    # In some cases meteors can be an integer, which means that there is no data
+    if isinstance(meteors, int):
+        return np.empty((0, 2), dtype=int)
+
+    combined_bins = []
+    start_idx = 0
+    for end_idx in range(1, len(meteors) + 1):
+
+        sl = slice(start_idx, end_idx)
+
+        # Compute the total duration of the bin (convert from solar longitude)
+        bin_hours = (sol_bins[end_idx] - sol_bins[start_idx])/(2*np.pi)*24*365.24219
+
+        # If the number of meteors, time-area product, and duration are larger than the limits, add this
+        #   as a new bin
+        if (np.sum(meteors[sl]) >= min_meteors) and (np.nansum(time_area_prod[sl])/1e9 >= min_tap) \
+            and (bin_hours >= min_bin_duration):
+
+            combined_bins.append((start_idx, end_idx))
+            start_idx = end_idx
+
+        # If the total duration is over the maximum duration, skip the bin
+        elif bin_hours >= max_bin_duration:
+            start_idx = end_idx
+
+    return np.array(combined_bins, dtype=int).reshape(-1, 2)
+
+
 def combineFixedBinsAndComputeFlux(
     sol_bins, meteors, time_area_prod, lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data,
     ci=0.95,
@@ -432,72 +578,59 @@ def combineFixedBinsAndComputeFlux(
     v_init_list = []
     reference_list = []
 
-    # In some cases meteors can be an integer and the program crashes, so we need to check
-    if not isinstance(meteors, int):
+    combined_bins = findCombinedBins(sol_bins, meteors, time_area_prod, min_meteors=min_meteors, min_tap=min_tap,
+        min_bin_duration=min_bin_duration, max_bin_duration=max_bin_duration)
 
-        start_idx = 0
-        for end_idx in range(1, len(meteors) + 1):
+    for start_idx, end_idx in combined_bins:
 
-            sl = slice(start_idx, end_idx)
+        sl = slice(start_idx, end_idx)
 
-            # Compute the total duration of the bin (convert from solar longitude)
-            bin_hours = (sol_bins[end_idx] - sol_bins[start_idx])/(2*np.pi)*24*365.24219
+        # Sum up the values in the bin
+        ta_prod = np.sum(time_area_prod[sl])
+        num_meteors = np.sum(meteors[sl])
 
-            # If the number of meteors, time-area product, and duration are larger than the limits, add this  
-            #   as a new bin
-            if (np.sum(meteors[sl]) >= min_meteors) and (np.nansum(time_area_prod[sl])/1e9 >= min_tap) \
-                and (bin_hours >= min_bin_duration):
+        meteor_count_list.append(num_meteors)
+        time_area_product_list.append(ta_prod)
 
-                # Sum up the values in the bin
-                ta_prod = np.sum(time_area_prod[sl])
-                num_meteors = np.sum(meteors[sl])
+        if ta_prod == 0:
+            flux_list.append(np.nan)
+            flux_upper_list.append(np.nan)
+            flux_lower_list.append(np.nan)
+            lm_m_list.append(np.nan)
+            rad_elev_list.append(np.nan)
+            rad_dist_list.append(np.nan)
+            ang_vel_list.append(np.nan)
+            v_init_list.append(np.nan)
+            reference_list.append(np.nan)
 
-                meteor_count_list.append(num_meteors)
-                time_area_product_list.append(ta_prod)
+        else:
 
-                if ta_prod == 0:
-                    flux_list.append(np.nan)
-                    flux_upper_list.append(np.nan)
-                    flux_lower_list.append(np.nan)
-                    lm_m_list.append(np.nan)
-                    rad_elev_list.append(np.nan)
-                    rad_dist_list.append(np.nan)
-                    ang_vel_list.append(np.nan)
-                    v_init_list.append(np.nan)
-                    reference_list.append(np.nan)
+            # Compute Poisson errors
+            n_meteors_lower, n_meteors_upper = poissonCountBounds(num_meteors, ci)
 
-                else:
+            # Compute the flux
+            flux_list.append(1e9*num_meteors/ta_prod)
+            flux_upper_list.append(1e9*n_meteors_upper/ta_prod)
+            flux_lower_list.append(1e9*n_meteors_lower/ta_prod)
 
-                    # Compute Poisson errors
-                    n_meteors_lower, n_meteors_upper = poissonCountBounds(num_meteors, ci)
+            # Only the stations and time bins with a measurement contribute to its mean.
+            outputs = (lm_m_list, rad_elev_list, rad_dist_list, ang_vel_list, v_init_list)
+            if reference_mag is not None:
+                outputs += (reference_list,)
+            for values, weights, output in zip(diagnostics, diagnostic_weights, outputs):
+                data = np.asarray(values[sl])
+                weight = np.asarray(weights[sl])
+                valid = np.isfinite(data) & (weight > 0)
+                mean = np.average(data[valid], weights=weight[valid]) if valid.any() else np.nan
+                output.append(mean)
 
-                    # Compute the flux
-                    flux_list.append(1e9*num_meteors/ta_prod)
-                    flux_upper_list.append(1e9*n_meteors_upper/ta_prod)
-                    flux_lower_list.append(1e9*n_meteors_lower/ta_prod)
-
-                    # Only the stations and time bins with a measurement contribute to its mean.
-                    outputs = (lm_m_list, rad_elev_list, rad_dist_list, ang_vel_list, v_init_list)
-                    if reference_mag is not None:
-                        outputs += (reference_list,)
-                    for values, weights, output in zip(diagnostics, diagnostic_weights, outputs):
-                        data = np.asarray(values[sl])
-                        weight = np.asarray(weights[sl])
-                        valid = np.isfinite(data) & (weight > 0)
-                        mean = np.average(data[valid], weights=weight[valid]) if valid.any() else np.nan
-                        output.append(mean)
-
-                sol_list.append(np.mean(middle_bin_sol[sl]))
-                sol_tap_weighted_list.append(np.average(middle_bin_sol[sl], weights=time_area_prod[sl])
-                    if ta_prod > 0 else np.nan)
-                sol_bin_list.append(sol_bins[start_idx])
-                start_idx = end_idx
-
-            # If the total duration is over the maximum duration, skip the bin
-            elif bin_hours >= max_bin_duration:
-                start_idx = end_idx
-
+        sol_list.append(np.mean(middle_bin_sol[sl]))
+        sol_tap_weighted_list.append(np.average(middle_bin_sol[sl], weights=time_area_prod[sl])
+            if ta_prod > 0 else np.nan)
         sol_bin_list.append(sol_bins[start_idx])
+
+    # Close the last bin
+    sol_bin_list.append(sol_bins[combined_bins[-1][1] if len(combined_bins) else 0])
 
     return (
         np.array(sol_list),
@@ -517,7 +650,7 @@ def combineFixedBinsAndComputeFlux(
 
 
 
-def cameraTally(comb_sol, comb_sol_bins, single_fixed_bin_information):
+def cameraTally(comb_sol, comb_sol_bins, single_fixed_bin_information, comb_sol_bin_ends=None):
     """ Tally contributions from individual cameras in every time bin. 
         
     Arguments:
@@ -525,6 +658,10 @@ def cameraTally(comb_sol, comb_sol_bins, single_fixed_bin_information):
         comb_sol_bins: [list] List of combined solar longitude bin edges (degrees).
         single_fixed_bin_information: [list] A list of [station, [sol (rad)], [meteor_num], [area (m^2)], 
             [time_bin (hour)]] entries for every station.
+
+    Keyword arguments:
+        comb_sol_bin_ends: [list] End of every combined bin (degrees). If not given, every bin ends where the next one
+            starts, including times which were left out because there was not enough data.
     """
 
     def _sortByParam(bin_tally, sol_bin, param, reverse=True):
@@ -556,11 +693,14 @@ def cameraTally(comb_sol, comb_sol_bins, single_fixed_bin_information):
     bin_tally_highest_ang_vel  = collections.OrderedDict()
     bin_tally_lowest_ang_vel   = collections.OrderedDict()
 
+    if comb_sol_bin_ends is None:
+        comb_sol_bin_ends = comb_sol_bins[1:]
+
     # Go through all solar longitude bins
     for i in range(len(comb_sol_bins) - 1):
 
         sol_start = np.radians(comb_sol_bins[i])
-        sol_end   = np.radians(comb_sol_bins[i + 1])
+        sol_end   = np.radians(comb_sol_bin_ends[i])
         sol_mean  = comb_sol[i]
 
         # Add an entry for the bin
@@ -579,7 +719,7 @@ def cameraTally(comb_sol, comb_sol_bins, single_fixed_bin_information):
                 rad_elev, 
                 rad_dist, 
                 ang_vel, 
-                _
+                *_
                 ) in single_fixed_bin_information:
 
 
@@ -697,7 +837,8 @@ def reportCameraTally(fbr, top_n_stations=5):
     ) = cameraTally(
         fbr.comb_sol, 
         fbr.comb_sol_bins,
-        fbr.single_fixed_bin_information
+        fbr.single_fixed_bin_information,
+        comb_sol_bin_ends=fbr.comb_sol_bin_ends
         )
 
     out_str = ""
@@ -1184,12 +1325,117 @@ def computeBatchFluxParallel(file_data, shower_code, mass_index, ref_ht, bin_dat
         total_summary_population_index
 
 
+def _smoothingKernel(sol_out, sol, exposure, width):
+    """ Weights of the points in the smooth activity curve.
+
+    Arguments:
+        sol_out: [ndarray] Solar longitudes at which the curve is evaluated, in degrees.
+        sol: [ndarray] Solar longitudes of the points in degrees.
+        exposure: [ndarray] Time-area products of the points.
+        width: [float] Standard deviation of the smoothing in degrees.
+
+    Return:
+        [ndarray] Weights, not normalized. One row per output, one column per point.
+    """
+
+    # A few very long bins shouldn't dominate, so limit their weight
+    weight = np.minimum(exposure, 5*np.median(exposure))
+
+    return np.exp(-0.5*(np.subtract.outer(sol_out, sol)/width)**2)*weight
+
+
+def smoothActivity(sol, rate, exposure, widths=np.geomspace(0.02, 3.0, 23), max_gap=0.15):
+    """ Smooth curve through the rates. The width of the smoothing is taken from the data, by predicting every
+        point from the other points.
+
+    Arguments:
+        sol: [ndarray] Solar longitudes of the points in degrees.
+        rate: [ndarray] Flux or ZHR of the points.
+        exposure: [ndarray] Time-area products, the weights of the points.
+
+    Keyword arguments:
+        widths: [ndarray] Widths of the smoothing to be tried, standard deviations in degrees.
+        max_gap: [float] No curve is given further than this from the nearest point, in degrees.
+
+    Return:
+        [tuple] Solar longitudes, smooth rate, its standard error and the chosen width. None if there are fewer
+            than 8 points.
+    """
+
+    sol, rate, exposure = [np.asarray(values, dtype=float) for values in (sol, rate, exposure)]
+    good = np.isfinite(sol) & np.isfinite(rate) & (exposure > 0)
+    sol, rate, exposure = sol[good], rate[good], exposure[good]
+
+    if len(sol) < 8:
+        return None
+
+    # Predict each point from all others, for every width of the smoothing
+    scores = []
+    for width in widths:
+        kernel = _smoothingKernel(sol, sol, exposure, width)
+        weight = np.diag(kernel).copy()
+        np.fill_diagonal(kernel, 0)
+
+        # A point without any neighbours within the width is predicted badly, so such a width isn't chosen
+        total = kernel.sum(axis=1)
+        predicted = np.where(total > 1e-3*np.median(weight), kernel@rate/np.maximum(total, 1e-30), 0)
+        scores.append(weight*(rate - predicted)**2)
+
+    # Take the width with the best prediction, which also keeps narrow features such as outbursts
+    width = widths[np.argmin(np.mean(scores, axis=1))]
+
+    # Evaluate the curve, and estimate its error from the scatter of the points around it
+    grid = np.arange(sol.min(), sol.max() + 0.01, 0.01)
+    kernel = _smoothingKernel(grid, sol, exposure, width)
+    kernel /= np.maximum(kernel.sum(axis=1), 1e-30)[:, np.newaxis]
+    smooth = kernel@rate
+    error = np.sqrt((kernel**2)@(rate - np.interp(sol, grid, smooth))**2)
+
+    # Leave out the parts without any observations
+    nearest = np.abs(np.subtract.outer(grid, sol)).min(axis=1)
+    smooth[nearest > max_gap], error[nearest > max_gap] = np.nan, np.nan
+
+    return grid, smooth, error, width
+
+
+def measureCountScatter(sol, rate, exposure, meteors):
+    """ Measure how much more the numbers of meteors scatter than independent counts. One meteor is often recorded
+        by several cameras with overlapping fields, and each of them counts it.
+
+    Arguments:
+        sol: [ndarray] Solar longitudes of the points in degrees.
+        rate: [ndarray] Flux of the points.
+        exposure: [ndarray] Time-area products of the points.
+        meteors: [ndarray] Numbers of meteors.
+
+    Return:
+        [float] Variance of the numbers of meteors relative to independent counts, at least 1.
+    """
+
+    curve = smoothActivity(sol, rate, exposure)
+    if curve is None:
+        return 1.0
+
+    # Numbers of meteors expected from the smooth activity
+    good = np.isfinite(rate) & (rate > 0) & (exposure > 0)
+    sol, rate, exposure, meteors = sol[good], rate[good], exposure[good], meteors[good]
+    kernel = _smoothingKernel(sol, sol, exposure, curve[3])
+    expected = kernel@rate/kernel.sum(axis=1)*meteors/rate
+
+    # Each point pulls the curve toward itself, which makes the differences smaller
+    own_share = np.diag(kernel)/kernel.sum(axis=1)
+
+    return max(1.0, np.mean((meteors - expected)**2/expected/(1 - np.minimum(own_share, 0.9))))
+
+
+
 def fluxBatch(
         config, shower_code, mass_index, dir_params, 
         ref_ht=-1, atomic_bin_duration=5, ci=0.95, 
         min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, 
         compute_single=False, metadata_dir=None, cpu_cores=1,
-        diurnal_correction=False, diurnal_bandwidth=0.05, cache_path=None, block_geometry=False):
+        diurnal_correction=False, diurnal_bandwidth=0.05, cache_path=None, block_geometry=False,
+        measure_index=True, index_reference=None):
     """ Compute flux by combining flux measurements from multiple stations.
     
     Arguments:
@@ -1219,6 +1465,11 @@ def fluxBatch(
             used.
         cpu_cores: [int] Number of CPU cores to use. If -1, all available cores will be used. 1 by default.
         block_geometry: [bool] Apply per-block range and trailing losses and report reference flux.
+        measure_index: [bool] Measure the population index from the data and use it for the fluxes and the ZHR.
+            It requires the per-block geometry. If False, the index of the given mass index is used. True by
+            default.
+        index_reference: [PopulationIndex] Index of this shower measured from all years. The level measured in a
+            single year is less reliable, so this one is used instead if given.
         diurnal_correction: [bool] Overlay a filtered curve on the plot. Measurements stay unfiltered.
         diurnal_bandwidth: [float] Half-width of the plot notch in cycles per degree.
             0.05 by default.
@@ -1289,15 +1540,23 @@ def fluxBatch(
         cpu_cores=cpu_cores, cache_path=cache_path, block_geometry=block_geometry, compact=True
         )
 
+    # The station exposures were computed using this population index
+    table_index = np.mean(summary_population_index)
+    population_index = PopulationIndex(table_index)
+
+    # Measure the index by comparing cameras which observed at the same time and refer the exposures to it
+    if block_geometry and measure_index:
+        population_index = PopulationIndex(table_index, collectCameraCounts(single_fixed_bin_information, sol_bins),
+            reference=index_reference)
+        single_fixed_bin_information = applyPopulationIndex(single_fixed_bin_information, sol_bins,
+            population_index)
+        print(population_index)
+
     # Combine station measurements on the common grid before applying the adaptive bin rules.
     num_meteors, time_area_product, means, diagnostic_weights = _aggregateFixedBins(
         (row for _, row in single_fixed_bin_information), max(0, len(sol_bins) - 1),
         grid=sol_bins, block_geometry=block_geometry)
     lm_m_data, rad_elev_data, rad_dist_data, ang_vel_data, v_init_data = means[:5]
-
-    # Keep the ten-field camera tally interface independent of the geometry model.
-    if block_geometry:
-        single_fixed_bin_information = [(station, row[:10]) for station, row in single_fixed_bin_information]
 
     (
         comb_sol,
@@ -1335,6 +1594,24 @@ def fluxBatch(
     comb_sol_tap_weighted = np.degrees(comb_sol_tap_weighted)
     comb_sol_bins = np.degrees(comb_sol_bins)
 
+    # Fixed bins without enough data are left out, so a combined bin doesn't always end where the next one starts
+    combined_bins = findCombinedBins(sol_bins, num_meteors, time_area_product, min_meteors=min_meteors,
+        min_tap=min_tap, min_bin_duration=min_bin_duration, max_bin_duration=max_bin_duration)
+
+    # Evaluate the population index in every bin, with the same confidence interval as for the numbers of meteors
+    comb_index, comb_index_lower, comb_index_upper = population_index.evaluate(comb_sol_tap_weighted,
+        sigma=scipy.stats.norm.ppf(0.5 + ci/2))
+
+
+    # Widen the limits, because the same meteor is often counted by several cameras
+    count_scatter = 1.0
+    if block_geometry:
+        count_scatter = measureCountScatter(comb_sol_tap_weighted, comb_flux, comb_ta_prod, comb_num_meteors)
+        count_bounds = np.array([poissonCountBounds(count/count_scatter, ci) for count in comb_num_meteors])
+        exposure = np.where(comb_ta_prod > 0, comb_ta_prod, np.nan)
+        comb_flux_lower, comb_flux_upper = 1e9*count_scatter*count_bounds.reshape(-1, 2).T/exposure
+        print("Variance of the numbers of meteors relative to independent counts = {:.1f}".format(count_scatter))
+
 
     # Retain the original CSV column. The optional filter belongs only to the plot.
     comb_flux_nodiurnal = comb_flux.copy()
@@ -1349,10 +1626,12 @@ def fluxBatch(
     # Compute the mass limit at 6.5 mag
     mass_lim = massVerniani(6.5, summary_v_init/1000)
 
-    # Compute the weighted mean meteor magnitude
+    # Compute the weighted mean meteor magnitude. The per-block geometry gives the mean over the whole field, which is
+    #   the magnitude down to which the flux is measured. Otherwise only the center of the field is available.
+    comb_lm_field = reference[0] if block_geometry else comb_lm_m
     lm_m_mean = np.sum(
-        comb_lm_m[~np.isnan(comb_lm_m)]*comb_ta_prod[~np.isnan(comb_lm_m)]) \
-            /np.sum(comb_ta_prod[~np.isnan(comb_lm_m)]
+        comb_lm_field[~np.isnan(comb_lm_field)]*comb_ta_prod[~np.isnan(comb_lm_field)]) \
+            /np.sum(comb_ta_prod[~np.isnan(comb_lm_field)]
         )
 
     # Compute the mass limit at the mean meteor LM
@@ -1362,21 +1641,27 @@ def fluxBatch(
     print("                         limiting mass      = {:.2e} g".format(1000*mass_lim_lm_m_mean))
 
     # Compute the mean population index
-    population_index_mean = np.mean(summary_population_index)
+    population_index_mean = table_index
+    if population_index.measured and np.any(comb_ta_prod > 0):
+        observed = comb_ta_prod > 0
+        population_index_mean = np.average(comb_index[observed], weights=comb_ta_prod[observed])
 
     # Compute the flux conversion factor
     lm_m_to_6_5_factor = population_index_mean**(6.5 - lm_m_mean)
 
     # Compute the flux to the mean meteor limiting magnitude
-    comb_flux_lm_m = comb_flux/lm_m_to_6_5_factor
-    comb_flux_lm_m_lower = comb_flux_lower/lm_m_to_6_5_factor
-    comb_flux_lm_m_upper = comb_flux_upper/lm_m_to_6_5_factor
+    lm_m_factor = comb_index**(6.5 - lm_m_mean) if population_index.measured else lm_m_to_6_5_factor
+    comb_flux_lm_m = comb_flux/lm_m_factor
+    comb_flux_lm_m_lower = comb_flux_lower/lm_m_factor
+    comb_flux_lm_m_upper = comb_flux_upper/lm_m_factor
 
 
-    # Compute the ZHR
-    comb_zhr = calculateZHR(comb_flux, population_index_mean)
-    comb_zhr_lower = calculateZHR(comb_flux_lower, population_index_mean)
-    comb_zhr_upper = calculateZHR(comb_flux_upper, population_index_mean)
+    # Compute the ZHR. The per-block geometry gives the flux in the magnitudes of the cameras, not in visual ones.
+    flux_to_zhr = calculateVisualZHR if block_geometry else calculateZHR
+    zhr_index = comb_index if population_index.measured else population_index_mean
+    comb_zhr = flux_to_zhr(comb_flux, zhr_index)
+    comb_zhr_lower = flux_to_zhr(comb_flux_lower, zhr_index)
+    comb_zhr_upper = flux_to_zhr(comb_flux_upper, zhr_index)
 
 
     # Store the results into a structure
@@ -1405,13 +1690,37 @@ def fluxBatch(
         summary_v_init, summary_population_index, population_index_mean, single_fixed_bin_information,
         single_station_flux)
 
+    # Variance of the numbers of meteors relative to independent counts, included in the limits of the rates
+    flux_batch_results.count_scatter = count_scatter
+
+    # Population index along the activity and the true end of every bin
+    flux_batch_results.population_index = population_index
+    flux_batch_results.comb_index = comb_index
+    flux_batch_results.comb_index_lower = comb_index_lower
+    flux_batch_results.comb_index_upper = comb_index_upper
+    flux_batch_results.combined_bins = combined_bins
+    flux_batch_results.comb_sol_bin_ends = np.degrees(np.asarray(sol_bins)[combined_bins[:, 1]])
+    flux_batch_results.comb_num_cameras = countCameras(single_fixed_bin_information, sol_bins, combined_bins)
+
     if block_geometry:
-        # Scale the rate and its count limits to the same reference for each combined interval.
+
+        # Magnitude for which the flux of a bin hardly depends on the population index
         flux_batch_results.comb_reference_mag = reference[0]
-        factor = population_index_mean**(reference[0] - 6.5)
-        flux_batch_results.comb_reference_flux = comb_flux*factor
-        flux_batch_results.comb_reference_lower = comb_flux_lower*factor
-        flux_batch_results.comb_reference_upper = comb_flux_upper*factor
+
+        # Compute how the fluxes and the ZHR would change within the limits of the population index. The number of
+        #   meteors stays the same, while the exposure at +6.5 changes.
+        limits = [(comb_flux, comb_flux_lm_m, comb_zhr)]
+        for index_limit in (comb_index_lower, comb_index_upper):
+            flux_limit = comb_flux*(index_limit/comb_index)**(6.5 - reference[0])
+            limits.append((flux_limit, flux_limit*index_limit**(lm_m_mean - 6.5),
+                flux_to_zhr(flux_limit, index_limit)))
+
+        # The ZHR can have a minimum between the limits, so the range also has to include the used index
+        lower, upper = np.fmin.reduce(limits), np.fmax.reduce(limits)
+        flux_batch_results.comb_flux_index_lower, flux_batch_results.comb_flux_index_upper = lower[0], upper[0]
+        flux_batch_results.comb_flux_lm_m_index_lower = lower[1]
+        flux_batch_results.comb_flux_lm_m_index_upper = upper[1]
+        flux_batch_results.comb_zhr_index_lower, flux_batch_results.comb_zhr_index_upper = lower[2], upper[2]
 
     return flux_batch_results
 
@@ -1666,9 +1975,429 @@ def addDateAxis(ax, dt_ref, sol_ref_deg, max_labels=12):
     return date_ax
 
 
+def _addHeadroom(ax, fraction=0.22):
+    """ Extend the vertical axis at the top, so that the legend doesn't cover the data. """
+
+    bottom, top = ax.get_ylim()
+    if ax.get_yscale() == 'log':
+        ax.set_ylim(bottom, top*(top/bottom)**fraction)
+    else:
+        ax.set_ylim(bottom, top + fraction*(top - bottom))
+
+
+def _addPanelLegend(ax, side_ax):
+    """ Combine the legends of both axes of a panel and put them in one row above the data. """
+
+    lines, labels = ax.get_legend_handles_labels()
+    side_lines, side_labels = side_ax.get_legend_handles_labels()
+
+    for axis in (ax, side_ax):
+        _addHeadroom(axis)
+
+    side_ax.legend(lines + side_lines, labels + side_labels, loc='upper left', ncol=6, fontsize='small',
+        columnspacing=1.2, handletextpad=0.5)
+
+
+def _addTitle(ax, fbr):
+    """ Write the name of the shower, the speed and the used mass and population index above the panel.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    # Give the range of the index if it changes during the activity
+    index = [fbr.population_index_mean]
+    if fbr.population_index.changes:
+        index = [np.nanmin(fbr.comb_index), np.nanmax(fbr.comb_index)]
+
+    ax.set_title("{:s}, v = {:.1f} km/s, s = {:s}, r = {:s}{:s}".format(fbr.shower.name_full, fbr.v_init/1000,
+        " - ".join("{:.2f}".format(calculateMassIndex(r)) for r in index),
+        " - ".join("{:.2f}".format(r) for r in index),
+        " (measured)" if fbr.population_index.measured else ""))
+
+
+def _plotFluxPanel(ax, fbr, publication_quality=False):
+    """ Plot the flux to +6.5 magnitude and to the limiting magnitude of the cameras.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+
+    Keyword arguments:
+        publication_quality: [bool] Leave out the grid and the title.
+    """
+
+    sol = fbr.comb_sol_tap_weighted%360
+
+    # Plotting weighted flux
+    ax.errorbar(
+        sol,
+        fbr.comb_flux,
+        yerr=[fbr.comb_flux - fbr.comb_flux_lower, fbr.comb_flux_upper - fbr.comb_flux],
+        label="Weighted average flux at:\n" \
+            + "LM = +6.5$^{\\mathrm{M}}$, " \
+            + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim, 0)),
+        c='k',
+        marker='o',
+        linestyle='none',
+        zorder=4,
+        capsize=3,
+    )
+
+    # Display the harmonic filter separately. Its values are not Poisson measurements.
+    if fbr.diurnal_correction:
+        filtered = stftNotchFilter(fbr.comb_sol_tap_weighted, fbr.comb_flux, bandwidth=fbr.diurnal_bandwidth)
+        ax.plot(sol, filtered, color='tab:blue', label="Filtered +6.5 (display only)")
+
+    # Plot the flux to the meteor LM
+    ax.errorbar(
+        sol,
+        fbr.comb_flux_lm_m,
+        yerr=[fbr.comb_flux_lm_m - fbr.comb_flux_lm_m_lower, fbr.comb_flux_lm_m_upper - fbr.comb_flux_lm_m],
+        label="Flux (1/{:.2f}x) at:\n".format(fbr.lm_m_to_6_5_factor) \
+            + "LM = {:+.2f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$, " \
+            + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim_lm_m_mean, 0)),
+        c='0.5',
+        marker='o',
+        linestyle='none',
+        zorder=4,
+        capsize=3,
+    )
+
+    ax.legend()
+
+    # Set the minimum flux to 0
+    ax.set_ylim(bottom=0)
+
+    ax.set_ylabel("Flux (meteoroids / 1000 $\\cdot$ km$^2$ $\\cdot$ h)")
+
+    if not publication_quality:
+
+        # Add the grid
+        ax.grid(color='0.9')
+        _addTitle(ax, fbr)
+
+
+def _addZHRAxis(ax, population_index):
+    """ Add a ZHR axis on the right side of the flux plot. It's only valid for a constant population index.
+
+    Arguments:
+        ax: [Axis] Flux plot axis.
+        population_index: [float]
+    """
+
+    if population_index <= 1.3:
+        return None
+
+    # The ZHR is proportional to the flux, so both axes can show the same points at round numbers
+    zhr_ax = ax.twinx()
+    zhr_ax.set_ylim(calculateZHR(ax.get_ylim(), population_index))
+    zhr_ax.set_ylabel("ZHR at +6.5$^{\\mathrm{M}}$")
+
+
+def _plotRatePanel(ax, sol, rate, rate_limits, index_limits, label, ylabel, exposure=None):
+    """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        sol: [ndarray] Solar longitudes in degrees.
+        rate: [ndarray] Flux or ZHR.
+        rate_limits: [tuple] Lower and upper limits for the number of meteors.
+        index_limits: [tuple] Lower and upper limits for the uncertainty of the population index.
+        label: [str] Text for the legend.
+        ylabel: [str] Text for the axis.
+
+    Keyword arguments:
+        exposure: [ndarray] Time-area products. If given, a smooth curve is drawn through the points.
+    """
+
+    # The uncertainty of the index is common to all points, so it's shown separately from the error bars
+    ax.vlines(sol%360, *index_limits, color='tab:blue', alpha=0.25, linewidth=5, zorder=2,
+        label="Uncertainty of the population index")
+    curve = smoothActivity(sol, rate, exposure) if exposure is not None else None
+
+    # Keep the single points in the background if there's a curve
+    ax.errorbar(sol%360, rate, yerr=[rate - rate_limits[0], rate_limits[1] - rate], c='0.45' if curve else 'k',
+        marker='o', markersize=3 if curve else 6, elinewidth=0.8 if curve else 1.5, linestyle='none', zorder=4,
+        capsize=0 if curve else 3, label=label)
+
+    # Smooth curve with its statistical error
+    if curve:
+        grid, smooth, error, width = curve
+        ax.fill_between(grid%360, smooth - error, smooth + error, color='tab:red', alpha=0.3, linewidth=0, zorder=5)
+        ax.plot(grid%360, smooth, color='tab:red', linewidth=1.8, zorder=6,
+            label="Smoothed over {:.1f} h, peak {:.3g} at {:.2f}$^\\circ$".format(2.355*width*24.35,
+                np.nanmax(smooth), grid[np.nanargmax(smooth)]%360))
+
+    ax.legend()
+    ax.set_ylim(bottom=0)
+    ax.set_ylabel(ylabel)
+    ax.grid(color='0.9')
+
+
+def _plotMeasuredFluxPanel(ax, fbr):
+    """ Plot the flux at the mean limiting magnitude of the cameras, which hardly depends on the population index.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    _plotRatePanel(ax, fbr.comb_sol_tap_weighted, fbr.comb_flux_lm_m,
+        (fbr.comb_flux_lm_m_lower, fbr.comb_flux_lm_m_upper),
+        (fbr.comb_flux_lm_m_index_lower, fbr.comb_flux_lm_m_index_upper),
+        "Flux at the mean LM of the cameras, {:+.2f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$ " \
+            + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim_lm_m_mean, 0)),
+        "Flux (meteoroids / 1000 $\\cdot$ km$^2$ $\\cdot$ h)", exposure=fbr.comb_ta_prod)
+
+
+def _plotExtrapolatedFluxPanel(ax, fbr):
+    """ Plot the flux at +6.5 magnitude, which strongly depends on the population index.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    _plotRatePanel(ax, fbr.comb_sol_tap_weighted, fbr.comb_flux, (fbr.comb_flux_lower, fbr.comb_flux_upper),
+        (fbr.comb_flux_index_lower, fbr.comb_flux_index_upper),
+        "Flux extrapolated to +6.5$^{\\mathrm{M}}$ " \
+            + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim, 0)), "Flux at +6.5$^{\\mathrm{M}}$",
+        exposure=fbr.comb_ta_prod)
+
+
+def _plotZHRPanel(ax, fbr):
+    """ Plot the ZHR computed using the population index at the time of every point.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    # The ZHR depends strongly on the difference between the visual and the camera magnitudes, so state it
+    _plotRatePanel(ax, fbr.comb_sol_tap_weighted, fbr.comb_zhr, (fbr.comb_zhr_lower, fbr.comb_zhr_upper),
+        (fbr.comb_zhr_index_lower, fbr.comb_zhr_index_upper),
+        "ZHR, visual magnitudes {:.1f} mag fainter than in the cameras".format(VISUAL_MAG_OFFSET), "ZHR",
+        exposure=fbr.comb_ta_prod)
+
+
+def _plotIndexPanel(ax, fbr):
+    """ Plot the measured population index and the curve used for the fluxes and the ZHR.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    index = fbr.population_index
+    sigma = scipy.stats.norm.ppf(0.5 + fbr.ci/2)
+
+    # The level of a single year is not reliable, so its deviation from the common level is removed
+    label = "Measured"
+    if index.reference is not None and len(index.values):
+        label += ", scaled by {:.2f} to the level of all years".format(np.exp(-index.deviations[0]))
+
+    # Plot the measurements, with bars showing the solar longitudes from which the cameras were taken
+    values, lower, upper = [index.table_index*np.exp(index.values - index.deviations + k*sigma*index.errors)
+        for k in (0, -1, 1)]
+    ax.errorbar(index.sol%360, values, yerr=[values - lower, upper - values],
+        xerr=[index.sol - index.beg, index.end - index.sol], c='0.5', marker='o', markersize=4, linestyle='none',
+        linewidth=1, zorder=2, label=label)
+
+    # Tell from which data the used index comes
+    curve_label = "Used, {:s}{:s}".format("from all years, " if index.reference is not None else "",
+        "changes" if index.changes else "constant")
+
+    # Plot the curve between the first and the last bin
+    sol = np.linspace(fbr.comb_sol_bins[0], fbr.comb_sol_bin_ends[-1], 500)
+    curve, curve_lower, curve_upper = index.evaluate(sol, sigma=sigma)
+    ax.fill_between(sol%360, curve_lower, curve_upper, color='tab:blue', alpha=0.25, linewidth=0, zorder=1)
+    ax.plot(sol%360, curve, color='tab:blue', zorder=3, label=curve_label)
+    ax.axhline(index.table_index, color='k', linestyle='--', linewidth=1, label="Shower table")
+
+    # Show the full range of the curve and of the measurements, but not of the largest error bars
+    shown = np.concatenate((values, curve_lower, curve_upper, [index.table_index]))
+    lowest, highest = np.min(shown), np.max(shown)
+    margin = 0.1*(highest - lowest)
+    ax.set_ylim(max(lowest - margin, 1.0), highest + margin)
+    ax.set_ylabel("Population index")
+    ax.grid(color='0.9')
+
+    # Show the corresponding mass indices on the right side
+    mass_ax = ax.twinx()
+    _addPanelLegend(ax, mass_ax)
+    mass_ax.set_ylim(ax.get_ylim())
+    mass_index = np.arange(1.0, 4.0, 0.1)
+    positions = np.array([calculatePopulationIndex(s) for s in mass_index])
+    visible = (positions >= ax.get_ylim()[0]) & (positions <= ax.get_ylim()[1])
+    step = 1 + np.count_nonzero(visible)//7
+    mass_ax.set_yticks(positions[visible][::step])
+    mass_ax.set_yticklabels(["{:.1f}".format(s) for s in mass_index[visible][::step]])
+    mass_ax.set_ylabel("Mass index")
+
+
+def _plotCoveragePanel(ax, fbr):
+    """ Plot the time-area product and the numbers of meteors and cameras.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    # Every bar covers only the time from which the data were taken
+    beg = fbr.comb_sol_bins[:-1]
+    width = fbr.comb_sol_bin_ends - beg
+    ax.bar(beg%360, fbr.comb_ta_prod/1e9, width, align='edge', label='Time-area product (TAP)', color='0.65',
+        edgecolor='0.45')
+
+    # Show how the TAP is distributed within the bins, scaled to the height of the bar
+    fixed_beg = np.degrees(fbr.sol_bins)
+    for (start_idx, end_idx), tap in zip(fbr.combined_bins, fbr.comb_ta_prod/1e9):
+        fixed_tap = fbr.time_area_product[start_idx:end_idx]
+        if fixed_tap.max() > 0:
+            ax.bar(fixed_beg[start_idx:end_idx]%360, fixed_tap/fixed_tap.max()*tap,
+                np.diff(fixed_beg[start_idx:end_idx + 1]), align='edge', color='0.35', edgecolor='none', alpha=0.5,
+                label=("Distribution within the bin" if start_idx == fbr.combined_bins[0][0] else None))
+
+    # Plot the minimum time-area product as a horizontal line
+    sol_range = [np.min(fbr.comb_sol%360), np.max(fbr.comb_sol%360)]
+    ax.hlines(fbr.min_tap, *sol_range, colors='k', linestyles='solid', label="Min. TAP")
+    ax.set_ylabel("TAP (1000 $\\cdot$ km$^2$ $\\cdot$ h)")
+
+    # Plot the number of meteors and cameras on the right axis
+    side_ax = ax.twinx()
+    side_ax.scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_num_meteors, c='k', label='Meteors', s=8)
+    side_ax.scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_num_cameras, c='tab:orange', label='Cameras', s=8,
+        marker='s')
+
+    # Plot the minimum meteors line
+    side_ax.hlines(fbr.min_meteors, *sol_range, colors='k', linestyles='--', label="Min. meteors")
+    side_ax.set_yscale('log')
+    side_ax.set_ylabel('Number')
+
+    _addPanelLegend(ax, side_ax)
+
+
+def _plotGeometryPanel(ax, fbr):
+    """ Plot the position of the radiant and the illumination of the Moon.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    # Plot the radiant elevation and distance
+    ax.scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_rad_elev, label="Rad. elev. (TAP-weighted)", color='0.75',
+        s=15, marker='s')
+    ax.scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_rad_dist, label="Rad. dist.", color='0.25', s=20, marker='x')
+    ax.set_ylabel("Angle (deg)")
+
+    ### Plot the illuminated part of the Moon per year ###
+
+    moon_ax = ax.twinx()
+
+    # Set line plot cycler
+    line_cycler   = (
+        cycler(color=["#E69F00", "#56B4E9", "#009E73", "#0072B2", "#D55E00", "#CC79A7", "#F0E442"]) +
+        cycler(linestyle=["-", "--", "-.", ":", "-", "--", "-."])
+        )
+
+    moon_ax.set_prop_cycle(line_cycler)
+
+
+    # Set up observer
+    o = ephem.Observer()
+    o.lat = str(0)
+    o.long = str(0)
+    o.elevation = 0
+    o.horizon = '0:0'
+
+    year_list = []
+    for dt_range, dt_arr in fbr.bin_datetime_yearly:
+
+        dt_bin_beg, dt_bin_end = dt_range
+        dt_mid = jd2Date((datetime2JD(dt_bin_beg) + datetime2JD(dt_bin_end))/2, dt_obj=True)
+
+        # Make sure the years are not repeated
+        if dt_mid.year in year_list:
+            continue
+
+        year_list.append(dt_mid.year)
+
+        moon_phases = []
+
+        for dt in dt_arr:
+
+            o.date = dt
+            m = ephem.Moon()
+            m.compute(o)
+
+            moon_phases.append(m.phase)
+
+        # Plot the illumination
+        moon_ax.plot(np.degrees(fbr.sol_bins), moon_phases, label="{:d} Moon".format(dt_mid.year))
+
+    moon_ax.set_ylabel("Moon illum. (%)")
+    moon_ax.set_ylim([0, 100])
+
+    _addPanelLegend(ax, moon_ax)
+
+    ### ###
+
+
+def _plotLimitPanel(ax, fbr):
+    """ Plot the meteor limiting magnitude and the angular velocity.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+    """
+
+    ### Plot the TAP-weighted limiting magnitude ###
+
+    # The per-block geometry gives the mean over the field, for which the mean magnitude was computed too
+    lm_ax = ax.twinx()
+    comb_lm = getattr(fbr, 'comb_reference_mag', fbr.comb_lm_m)
+    lm_ax.scatter(fbr.comb_sol_tap_weighted%360, comb_lm, label="Meteor LM", color='0.5', s=20)
+
+    lm_ax.invert_yaxis()
+    lm_ax.set_ylabel("Meteor LM")
+
+    # Add one magnitude of buffer to every end, round to 0.5
+    lm_min, lm_max = lm_ax.get_ylim()
+    lm_ax.set_ylim(np.ceil(2*(lm_min))/2, np.floor(2*(lm_max))/2)
+
+
+    # Plot the mean TAP-weighted meteor LM
+    lm_ax.hlines(
+        fbr.lm_m_mean,
+        np.min(fbr.comb_sol%360),
+        np.max(fbr.comb_sol%360),
+        colors='k',
+        alpha=0.5,
+        linestyles='dashed',
+        label="Mean meteor LM = {:+.2f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$",
+    )
+
+    ### ###
+
+
+    # Plot the angular velocity
+    ax.scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_ang_vel, label="Angular velocity", color='0.0', s=30,
+        marker='+')
+    ax.set_ylabel("Ang. vel. (deg/s)")
+
+    _addPanelLegend(ax, lm_ax)
+
+
 def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_single=False, show_plot=True,
     xlim_shower_limits=False, sol_marker=None, publication_quality=False, date_axis=True):
     """ Make a plot showing the batch flux results. 
+
+    The overview consists of the flux, the coverage, the position of the radiant and the limiting magnitude. The
+    results of the per-block geometry have separate panels for the flux at the limiting magnitude of the cameras,
+    the ZHR, the population index and the flux at +6.5, because they are not proportional if the index changes.
     
     Arguments:
         fbr: [FluxBatchResults object]
@@ -1693,25 +2422,34 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
     ### Init the plot ###
 
     plot_info = StationPlotParams()
-    
-    if only_flux:
 
-        subplot_rows = 1
-        figsize = (15, 5)
+    # Choose the panels and their relative heights
+    block_geometry = hasattr(fbr, 'comb_reference_mag')
+    panels = [('flux', 3)]
+    if block_geometry:
+        panels = [('flux', 2.4), ('zhr', 2.4)]
 
-    else:
+        if fbr.population_index.measured and not only_flux:
+            panels.append(('index', 1.5))
 
-        if publication_quality:
-            subplot_rows = 2
-            figsize = (15, 10)
+        # The fluxes of single stations are only available for +6.5
+        if compute_single or not only_flux:
+            panels.append(('flux_6_5', 1.8))
 
-        else:
-            subplot_rows = 4
-            figsize = (15, 10)
+    if not only_flux:
 
-    fig, ax = plt.subplots(nrows=subplot_rows, figsize=figsize, sharex=True, \
-        gridspec_kw={'height_ratios': [3, 1, 1, 1][:subplot_rows]})
-    
+        panels.append(('coverage', 1.2))
+
+        if not publication_quality:
+            panels += [('geometry', 1), ('limit', 1)]
+
+    # Every unit of height takes 1.6 inches
+    heights = [height for _, height in panels]
+    fig, axes = plt.subplots(nrows=len(panels), figsize=(15, max(5, 1.6*sum(heights))), sharex=True, squeeze=False,
+        gridspec_kw={'height_ratios': heights})
+    axes = axes[:, 0]
+    ax = {name: axis for (name, _), axis in zip(panels, axes)}
+
 
     # If the plot is for publication, set the plot parameters
     if publication_quality:
@@ -1724,15 +2462,13 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
         plt.rcParams.update({'figure.autolayout': True})
         plt.rcParams.update({'axes.grid': False})
 
-
-    if not isinstance(ax, np.ndarray):
-        ax = [ax]
-
     ### ###
 
 
     # Plot single-station data
     if compute_single:
+
+        ax_single = ax.get('flux_6_5', ax['flux'])
 
         for (station_id, sol_data, flux_lm_6_5_data, flux_lm_6_5_ci_lower_data, flux_lm_6_5_ci_upper_data, 
             _) in fbr.single_station_flux:
@@ -1741,10 +2477,10 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
             plot_params = plot_info(station_id)
 
             # Plot the single-station flux line
-            ax[0].plot(sol_data, flux_lm_6_5_data, linestyle='dashed', **plot_params)
+            ax_single.plot(sol_data, flux_lm_6_5_data, linestyle='dashed', **plot_params)
 
             # Plot single-station error bars
-            ax[0].errorbar(
+            ax_single.errorbar(
                 sol_data,
                 flux_lm_6_5_data,
                 color=plot_params['color'],
@@ -1762,297 +2498,35 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
     # If data was able to be combined, plot the weighted flux
     if len(fbr.comb_sol):
 
-        # Plotting weighted flux
-        ax[0].errorbar(
-            fbr.comb_sol_tap_weighted%360,
-            fbr.comb_flux,
-            yerr=[fbr.comb_flux - fbr.comb_flux_lower, fbr.comb_flux_upper - fbr.comb_flux],
-            label="Weighted average flux at:\n" \
-                + "LM = +6.5$^{\\mathrm{M}}$, " \
-                + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim, 0)),
-                #+ "$m_{\\mathrm{lim}} = $" + "${:s}$".format(formatScientific(1000*mass_lim, 0)) + " g (+6.5$^{\\mathrm{M}}$)",
-            c='k',
-            marker='o',
-            linestyle='none',
-            zorder=4,
-            capsize=3,
-        )
-
-        # Display the harmonic filter separately. Its values are not Poisson measurements.
-        if fbr.diurnal_correction:
-            filtered = stftNotchFilter(fbr.comb_sol_tap_weighted, fbr.comb_flux,
-                bandwidth=fbr.diurnal_bandwidth)
-            ax[0].plot(fbr.comb_sol_tap_weighted%360, filtered, color='tab:blue',
-                label="Filtered +6.5 (display only)")
-
-        # Plot the flux to the meteor LM
-        lm_flux_plot = ax[0].errorbar(
-            fbr.comb_sol_tap_weighted%360,
-            fbr.comb_flux_lm_m,
-            yerr=[fbr.comb_flux_lm_m - fbr.comb_flux_lm_m_lower, 
-                  fbr.comb_flux_lm_m_upper - fbr.comb_flux_lm_m],
-            label="Flux (1/{:.2f}x) at:\n".format(fbr.lm_m_to_6_5_factor) \
-                + "LM = {:+.2f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$, " \
-                + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim_lm_m_mean, 0)),
-                #+ "$m_{\\mathrm{lim}} = $" + "${:s}$".format(formatScientific(1000*mass_lim_lm_m_mean, 0)) + " g ({:+.2f}".format(lm_m_mean) + "$^{\\mathrm{M}}$) ", \
-            c='0.5',
-            marker='o',
-            linestyle='none',
-            zorder=4,
-            capsize=3,
-        )
-
-        ax[0].legend()
-
-        # Set the minimum flux to 0
-        ax[0].set_ylim(bottom=0)
-
-        ax[0].set_ylabel("Flux (meteoroids / 1000 $\\cdot$ km$^2$ $\\cdot$ h)")
-
-
-        if not publication_quality:
-
-            # Add the grid
-            ax[0].grid(color='0.9')
-            
-            # Set the title
-            ax[0].set_title("{:s}, v = {:.1f} km/s, s = {:.2f}, r = {:.2f}".format(fbr.shower.name_full, 
-                fbr.v_init/1000, calculateMassIndex(np.mean(fbr.summary_population_index)), 
-                np.mean(fbr.summary_population_index)) 
-                        # + ", $\\mathrm{m_{lim}} = $" + r"${:s}$ g ".format(formatScientific(1000*mass_lim, 0))
-                        # + "at LM = +6.5$^{\\mathrm{M}}$"
-                        )
-            
-
-            # Plot the marker
-            if sol_marker is not None:
-                ax[0].axvline(x=sol_marker, color='r', linewidth=1)
-
-
-        ### Plot the ZHR on another axis ###
-
-        population_index = fbr.population_index_mean
-        if population_index > 1.3:
-            # Create the right axis
-            zhr_ax = ax[0].twinx()
-
-            # Set the same range on the Y axis
-            y_min, y_max = ax[0].get_ylim()
-            zhr_min, zhr_max = calculateZHR([y_min, y_max], population_index)
-            zhr_ax.set_ylim(zhr_min, zhr_max)
-
-            # Get the flux ticks and set them to the zhr axis
-            flux_ticks = ax[0].get_yticks()
-            zhr_ax.set_yscale('segmented',
-                points=roundToSignificantDigits(calculateZHR(flux_ticks, population_index), n=2))
-
-            zhr_ax.set_ylabel("ZHR at +6.5$^{\\mathrm{M}}$")
-
-        ### ###
-
-
-        if not only_flux:
-
-
-            ##### SUBPLOT 1 #####
-
-            # Plot time-area product in the bottom plot
-            ax[1].bar(
-                ((fbr.comb_sol_bins[1:] + fbr.comb_sol_bins[:-1])/2)%360,
-                fbr.comb_ta_prod/1e9,
-                fbr.comb_sol_bins[1:] - fbr.comb_sol_bins[:-1],
-                label='Time-area product (TAP)',
-                color='0.65',
-                edgecolor='0.45'
-            )
-
-
-
-            # Plot TAP distribution within individual bins
-            for i, sol_end_temp in enumerate(fbr.comb_sol_bins[1:]):
-
-                sol_beg_temp = fbr.comb_sol_bins[i]
-
-                # Select the current TAP height
-                tap_temp = fbr.comb_ta_prod[i]/1e9
-
-                # Select the range of sols for the current bar
-                selection_mask = (np.degrees(fbr.sol_bins) >= sol_beg_temp) \
-                                    & (np.degrees(fbr.sol_bins) <= sol_end_temp)
-
-                sol_range = np.degrees(fbr.sol_bins[selection_mask])
-                tap_range = fbr.time_area_product[selection_mask[1:]]
-
-                if len(sol_range) > len(tap_range):
-                    sol_range = sol_range[(len(sol_range) - len(tap_range)):]
-
-                ax[1].bar(
-                    ((sol_range[1:] + sol_range[:-1])/2)%360,
-                    tap_range[1:]/np.max(tap_range)*tap_temp,
-                    sol_range[1:] - sol_range[:-1],
-                    color='0.35',
-                    edgecolor='none',
-                    alpha=0.5
-                )
-
-
-            # Plot the minimum time-area product as a horizontal line
-            ax[1].hlines(
-                fbr.min_tap,
-                np.min(fbr.comb_sol%360),
-                np.max(fbr.comb_sol%360),
-                colors='k',
-                linestyles='solid',
-                label="Min. TAP",
-            )
-
-            ax[1].set_ylabel("TAP (1000 $\\cdot$ km$^2$ $\\cdot$ h)")
-
-
-            # Plot the number of meteors on the right axis
-            side_ax = ax[1].twinx()
-            side_ax.scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_num_meteors, c='k', label='Meteors', s=8)
-
-            # Plot the minimum meteors line
-            side_ax.hlines(
-                fbr.min_meteors,
-                np.min(fbr.comb_sol%360),
-                np.max(fbr.comb_sol%360),
-                colors='k',
-                linestyles='--',
-                label="Min. meteors"
-            )
-            side_ax.set_ylabel('Num meteors')
-            side_ax.set_ylim(bottom=0)
-
-
-            # Add a combined legend
-            lines, labels = ax[1].get_legend_handles_labels()
-            lines2, labels2 = side_ax.get_legend_handles_labels()
-            side_ax.legend(lines + lines2, labels + labels2)
-
-            
+        if block_geometry:
+            _plotMeasuredFluxPanel(ax['flux'], fbr)
             if not publication_quality:
+                _addTitle(ax['flux'], fbr)
 
-                ##### SUBPLOT 2 #####
+        # Both fluxes and the ZHR are proportional if they are computed with a constant index
+        else:
+            _plotFluxPanel(ax['flux'], fbr, publication_quality=publication_quality)
+            _addZHRAxis(ax['flux'], fbr.population_index_mean)
 
-                # Plot the radiant elevation
-                ax[2].scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_rad_elev, \
-                    label="Rad. elev. (TAP-weighted)", color='0.75', s=15, marker='s')
+        # Plot the marker
+        if (sol_marker is not None) and not publication_quality:
+            ax['flux'].axvline(x=sol_marker, color='r', linewidth=1)
 
-                # Plot the radiant distance
-                ax[2].scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_rad_dist, \
-                    label="Rad. dist.", color='0.25', s=20, marker='x')
+        # Plot the remaining panels of the overview
+        for name, plotPanel in [('zhr', _plotZHRPanel), ('index', _plotIndexPanel),
+            ('flux_6_5', _plotExtrapolatedFluxPanel), ('coverage', _plotCoveragePanel),
+            ('geometry', _plotGeometryPanel), ('limit', _plotLimitPanel)]:
 
-                ax[2].set_ylabel("Angle (deg)")
-
-                ### Plot lunar phases per year ###
-
-                moon_ax = ax[2].twinx()
-
-                # Set line plot cycler
-                line_cycler   = (
-                    cycler(color=["#E69F00", "#56B4E9", "#009E73", "#0072B2", "#D55E00", "#CC79A7", "#F0E442"]) +
-                    cycler(linestyle=["-", "--", "-.", ":", "-", "--", "-."])
-                    )
-
-                moon_ax.set_prop_cycle(line_cycler)
+            if name in ax:
+                plotPanel(ax[name], fbr)
 
 
-                # Set up observer
-                o = ephem.Observer()
-                o.lat = str(0)
-                o.long = str(0)
-                o.elevation = 0
-                o.horizon = '0:0'
-
-                year_list = []
-                for dt_range, dt_arr in fbr.bin_datetime_yearly:
-
-                    dt_bin_beg, dt_bin_end = dt_range
-                    dt_mid = jd2Date((datetime2JD(dt_bin_beg) + datetime2JD(dt_bin_end))/2, dt_obj=True)
-
-                    # Make sure the years are not repeated
-                    if dt_mid.year in year_list:
-                        continue
-
-                    year_list.append(dt_mid.year)
-
-                    moon_phases = []
-
-                    for dt in dt_arr:
-
-                        o.date = dt
-                        m = ephem.Moon()
-                        m.compute(o)
-
-                        moon_phases.append(m.phase)
-
-                    # Plot Moon phases
-                    moon_ax.plot(np.degrees(fbr.sol_bins), moon_phases, label="{:d} moon phase".format(dt_mid.year))
-
-                moon_ax.set_ylabel("Moon phase")
-                moon_ax.set_ylim([0, 100])
-
-                # Add a combined legend
-                lines, labels = ax[2].get_legend_handles_labels()
-                lines2, labels2 = moon_ax.get_legend_handles_labels()
-                moon_ax.legend(lines + lines2, labels + labels2)
-
-                ### ###
-
-
-                ##### SUBPLOT 3 #####
-
-                ### Plot the TAP-weighted limiting magnitude ###
-
-                lm_ax = ax[3].twinx()
-
-                lm_ax.scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_lm_m, label="Meteor LM", color='0.5', s=20)
-
-                lm_ax.invert_yaxis()
-                lm_ax.set_ylabel("Meteor LM")
-                #lm_ax.legend()
-
-                # Add one magnitude of buffer to every end, round to 0.5
-                lm_min, lm_max = lm_ax.get_ylim()
-                lm_ax.set_ylim(np.ceil(2*(lm_min))/2, np.floor(2*(lm_max))/2)
-
-
-                # Plot the TAP-weighted meteor LM
-
-                lm_ax.hlines(
-                    fbr.lm_m_mean,
-                    np.min(fbr.comb_sol%360),
-                    np.max(fbr.comb_sol%360),
-                    colors='k',
-                    alpha=0.5,
-                    linestyles='dashed',
-                    label="Mean meteor LM = {:+.2f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$",
-                )
-
-
-                ###
-
-                
-                # Plot the angular velocity
-                ax[3].scatter(fbr.comb_sol_tap_weighted%360, fbr.comb_ang_vel, \
-                    label="Angular velocity", color='0.0', s=30, marker='+')
-                ax[3].set_ylabel("Ang. vel. (deg/s)")
-
-
-                # Add a combined legend
-                lines, labels = ax[3].get_legend_handles_labels()
-                lines2, labels2 = lm_ax.get_legend_handles_labels()
-                lm_ax.legend(lines + lines2, labels + labels2)
-
-
-        ax[subplot_rows - 1].set_xlabel("Solar longitude (deg)")
+        axes[-1].set_xlabel("Solar longitude (deg)")
 
 
     # Set X axis limits
     if xlim_shower_limits:
-        ax[0].set_xlim(fbr.shower.lasun_beg, fbr.shower.lasun_end)
+        ax['flux'].set_xlim(fbr.shower.lasun_beg, fbr.shower.lasun_end)
 
 
     # Add the UTC date on top of the flux plot. Skip it for multi-year data because the time of a given
@@ -2063,7 +2537,7 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
         dt_list = fbr.bin_datetime_yearly[0][1]
         ref_idx = len(dt_list)//2
 
-        addDateAxis(ax[0], dt_list[ref_idx], np.degrees(fbr.sol_bins[ref_idx])%360,
+        addDateAxis(ax['flux'], dt_list[ref_idx], np.degrees(fbr.sol_bins[ref_idx])%360,
             max_labels=(8 if publication_quality else 12))
 
 
@@ -2096,12 +2570,54 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
     # Write the computed weighted flux to disk
     if len(fbr.comb_sol):
 
+        # The per-block geometry adds columns after the usual ones: format, name and values
+        block_geometry = hasattr(fbr, 'comb_reference_mag')
+        extra_columns = []
+        if block_geometry:
+            extra_columns = [
+                ("{:.8f}", "Sol bin end (deg)", fbr.comb_sol_bin_ends),
+                ("{:d}", "Cameras", fbr.comb_num_cameras),
+                ("{:.2f}", "Mean LM of the field", fbr.comb_reference_mag),
+                ("{:.3f}", "Population index", fbr.comb_index),
+                ("{:.3f}", "Population index CI low", fbr.comb_index_lower),
+                ("{:.3f}", "Population index CI high", fbr.comb_index_upper),
+                ("{:.3f}", "Flux@+6.5M low for index CI", fbr.comb_flux_index_lower),
+                ("{:.3f}", "Flux@+6.5M high for index CI", fbr.comb_flux_index_upper),
+                ("{:.3f}", "Flux@{:+.2f}M low for index CI".format(fbr.lm_m_mean), fbr.comb_flux_lm_m_index_lower),
+                ("{:.3f}", "Flux@{:+.2f}M high for index CI".format(fbr.lm_m_mean), fbr.comb_flux_lm_m_index_upper),
+                ("{:.3f}", "ZHR low for index CI", fbr.comb_zhr_index_lower),
+                ("{:.3f}", "ZHR high for index CI", fbr.comb_zhr_index_upper),
+            ]
+
         data_out_path = os.path.join(dir_path, output_filename + ".csv")
         with open(data_out_path, 'w') as fout:
             fout.write("# Shower parameters:\n")
             fout.write("# Shower         = {:s}\n".format(fbr.shower.name))
             fout.write("# r              = {:.2f}\n".format(fbr.population_index_mean))
             fout.write("# s              = {:.2f}\n".format(calculateMassIndex(fbr.population_index_mean)))
+            if block_geometry:
+                r_source = "shower table"
+                if fbr.population_index.reference is not None:
+                    r_source = "measured from all years"
+                elif fbr.population_index.measured:
+                    r_source = "measured"
+                fout.write("# r source       = {:s}\n".format(r_source))
+                fout.write("# r shower table = {:.2f}\n".format(fbr.population_index.table_index))
+                fout.write("# Count variance = {:.2f} times that of independent counts (repeated detections)\n".format(
+                    fbr.count_scatter))
+                fout.write("# Visual mag offset = {:.2f}\n".format(VISUAL_MAG_OFFSET))
+                fout.write("# r curvature    = {:.2f} per mag, brighter than {:+.1f}M\n".format(INDEX_CURVATURE,
+                    INDEX_REFERENCE_MAG))
+
+                # Peaks of the smooth curves, because the highest single point is always too high
+                for name, rate in [("flux@{:+.2f}M".format(fbr.lm_m_mean), fbr.comb_flux_lm_m), ("ZHR", fbr.comb_zhr)]:
+                    curve = smoothActivity(fbr.comb_sol_tap_weighted, rate, fbr.comb_ta_prod)
+                    if curve is not None:
+                        peak = np.nanargmax(curve[1])
+                        fout.write("# Smooth peak {:s} = {:.3f} +/- {:.3f} at {:.2f} deg, "
+                            "smoothed over {:.1f} h\n".format(name, curve[1][peak], curve[2][peak],
+                            curve[0][peak]%360, 2.355*24.35*curve[3]))
+
             fout.write("# m_lim @ +6.5M  = {:.2e} kg\n".format(fbr.mass_lim))
             fout.write("# Met LM mean    = {:.2e}\n".format(fbr.lm_m_mean))
             fout.write("# m_lim @ {:+.2f}M = {:.2e} kg\n".format(fbr.lm_m_mean, fbr.mass_lim_lm_m_mean))
@@ -2112,7 +2628,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("# Min bin duration = {:.2f} h\n".format(fbr.min_bin_duration))
             fout.write("# Max bin duration = {:.2f} h\n".format(fbr.max_bin_duration))
             fout.write("# Diurnal correction = False\n")
-            if hasattr(fbr, 'comb_reference_mag'):
+            if block_geometry:
                 fout.write("# Geometry = {:s}\n".format(BLOCK_GEOMETRY))
             fout.write("# Diurnal bandwidth   = {:.2f} cycles/deg\n".format(fbr.diurnal_bandwidth))
             fout.write(
@@ -2120,9 +2636,10 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                 "Flux@+6.5M no diurnal corr, Flux@+6.5M (met / 1000 km^2 h), Flux CI low, Flux CI high, "
                 "Flux@+{:.2f}M (met / 1000 km^2 h), Flux CI low, Flux CI high, ZHR, ZHR CI low, "
                 "ZHR CI high, Meteor Count, Time-area product (corrected to +6.5M) (1000 km^2 h), "
-                "Meteor LM, Radiant elev (deg), Radiat dist (deg), Ang vel (deg/s)\n".format(fbr.lm_m_mean)
+                "Meteor LM, Radiant elev (deg), Radiat dist (deg), Ang vel (deg/s)".format(fbr.lm_m_mean)
+                + "".join(", " + name for _, name, _ in extra_columns) + "\n"
             )
-            for (
+            for i, (
                 _sol_bin_start,
                 _mean_sol,
                 _tap_weighted_sol,
@@ -2142,7 +2659,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                 _rad_elev,
                 _rad_dist,
                 _ang_vel) \
-            in zip(
+            in enumerate(zip(
                     fbr.comb_sol_bins,
                     fbr.comb_sol,
                     fbr.comb_sol_tap_weighted,
@@ -2162,10 +2679,11 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     fbr.comb_rad_elev,
                     fbr.comb_rad_dist,
                     fbr.comb_ang_vel
-                    ):
+                    )):
 
                 fout.write(
-                    "{:.8f},{:.8f},{:.8f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:d},{:.3f},{:.2f},{:.2f},{:.2f},{:.2f}\n".format(
+                    ("{:.8f},{:.8f},{:.8f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},"
+                    "{:d},{:.3f},{:.2f},{:.2f},{:.2f},{:.2f}").format(
                     _sol_bin_start,
                     _mean_sol,
                     _tap_weighted_sol,
@@ -2185,18 +2703,10 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     _rad_elev,
                     _rad_dist,
                     _ang_vel,
-                    ))
+                    ) + "".join("," + fmt.format(values[i]) for fmt, _, values in extra_columns) + "\n")
 
-            # The final edge has a longitude and eighteen empty fields.
-            fout.write("{:.8f}".format(fbr.comb_sol_bins[-1]) + ","*18 + "\n")
-
-
-        # A separate table keeps the historical batch columns and final edge intact.
-        if hasattr(fbr, 'comb_reference_mag'):
-            values = np.column_stack((fbr.comb_sol_tap_weighted, fbr.comb_reference_mag,
-                fbr.comb_reference_flux, fbr.comb_reference_lower, fbr.comb_reference_upper))
-            np.savetxt(os.path.join(dir_path, output_filename + "_reference.csv"), values, delimiter=",",
-                header="TAP-weighted Sol (deg),reference magnitude,flux (met / 1000 km^2 h),CI low,CI high")
+            # The final edge has a longitude, and all other fields are empty.
+            fout.write("{:.8f}".format(fbr.comb_sol_bins[-1]) + ","*(18 + len(extra_columns)) + "\n")
 
         return data_out_path
 
@@ -2572,7 +3082,8 @@ if __name__ == "__main__":
             min_tap=fb_bin_params.min_tap, min_bin_duration=fb_bin_params.min_bin_duration, 
             max_bin_duration=fb_bin_params.max_bin_duration, compute_single=fluxbatch_cml_args.single,
             metadata_dir=fluxbatch_cml_args.metadir, cpu_cores=fluxbatch_cml_args.cpucores,
-            cache_path=fluxbatch_cml_args.flux_cache, block_geometry=fluxbatch_cml_args.block_geometry)
+            cache_path=fluxbatch_cml_args.flux_cache, block_geometry=fluxbatch_cml_args.block_geometry,
+            measure_index=(mass_index is None))
 
 
     # Do not replace earlier products when the requested interval has no measurements.
