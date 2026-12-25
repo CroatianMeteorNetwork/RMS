@@ -747,6 +747,9 @@ class Config:
         # Path to file with shower activity parameters
         self.shower_activity_file_name = "flux_activity.csv"
 
+        # Table for converting the magnitudes of shower meteors to masses
+        self.flux_masses_file_name = "flux_masses.csv"
+
         # Sporadic ZHR to be used in the dial on the flux website. It's the mean over the night and the year of the
         #   rates which GMN measured relative to the showers of the same nights, about 5 in the evening and up to 19
         #   in autumn mornings.

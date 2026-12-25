@@ -19,12 +19,14 @@ from RMS.Formats.Showers import FluxShowers
 from RMS.Math import isAngleBetween
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert
 from RMS.Misc import mkdirP, walkDirsToDepth
-from Utils.Flux import BLOCK_GEOMETRY, VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED, calculateMassIndex
+from Utils.Flux import BLOCK_GEOMETRY, VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED, calculateMassIndex, \
+    calculatePopulationIndex
 from Utils.FluxBatch import fluxBatch, plotBatchFlux, FluxBatchBinningParams, saveBatchFluxCSV, \
     reportCameraTally
 from RMS.Misc import mkdirP, walkDirsToDepth, RmsDateTime
 from Utils.FluxCameras import CameraTable
 from Utils.FluxFitActivityCurve import computeCurrentPeakZHR, loadFluxActivity, loadMeasuredZHR, plotYearlyZHR
+from Utils.FluxMass import loadMassRelation
 
 
 def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
@@ -439,7 +441,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
     </p>
 
     <p>
-        When a plot on the front page is clicked, a full plot including additional metadata will open. It also shows the flux extrapolated to a limiting meteor magnitude of +6.5, where the equivalent meteoroid mass uses the Mass-Magnitude-Velocity relationship of Verniani (1973), the number of meteors and cameras, the time-area product (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the radiant, the phase of the Moon and the limiting magnitude of the cameras.
+        When a plot on the front page is clicked, a full plot including additional metadata will open. It also shows the flux extrapolated to a limiting meteor magnitude of +6.5, where the equivalent meteoroid mass follows from the brightness and from how long the meteors of the same shower shine (or those of other showers at the same speed), for a luminous efficiency of 0.7% (Subasinghe and Campbell-Brown, 2018), the number of meteors and cameras, the time-area product (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the radiant, the phase of the Moon and the limiting magnitude of the cameras.
     </p>""".format(VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED)
 
     # Define the website footer
@@ -459,7 +461,7 @@ PLOT_DESCRIPTION
     <b>References</b>
     <ul>
     REFERENCE_ZHR
-    <li>Verniani, F., 1973. An analysis of the physical parameters of 5759 faint radio meteors. <i>Journal of Geophysical Research</i>, 78(35), pp.8429-8462.</li>
+    REFERENCE_MASS
     
     <li>Vida, D., Erskine, R.C.B., Brown, P.G., Kambulow, J., Campbell-Brown, M. and Mazur, M.J., 2022. Computing optical meteor flux using global meteor network data. <i>Monthly Notices of the Royal Astronomical Society</i>, in press. <a href="https://doi.org/10.1093/mnras/stac1766" target="_blank">MNRAS</a>, <a href="https://arxiv.org/abs/2206.11365" target="_blank">arxiv</a>.</li>
     
@@ -494,13 +496,19 @@ PLOT_DESCRIPTION
 </center>
 </html>
     """
+    reference_mass = "<li>Verniani, F., 1973. An analysis of the physical parameters of 5759 faint radio meteors. " \
+        "<i>Journal of Geophysical Research</i>, 78(35), pp.8429-8462.</li>\n"
     reference_zhr = ""
     if block_geometry:
+        reference_mass = "<li>Subasinghe, D. and Campbell-Brown, M., 2018. Luminous efficiency estimates of meteors. " \
+            "II. Application to Canadian Automated Meteor Observatory meteor events. <i>The Astronomical Journal</i>, " \
+            "155(2), 88.</li>\n"
         reference_zhr = "<li>Koschack, R. and Rendtel, J., 1990. Determination of spatial number density and mass " \
             "index from visual meteor observations (I, II). <i>WGN, Journal of the International Meteor " \
             "Organization</i>, 18, pp.44-58 and 119-140.</li>\n"
 
-    html_code += website_footer.replace("PLOT_DESCRIPTION", plot_description).replace("REFERENCE_ZHR", reference_zhr)
+    html_code += website_footer.replace("PLOT_DESCRIPTION", plot_description).replace("REFERENCE_ZHR",
+        reference_zhr).replace("REFERENCE_MASS", reference_mass)
 
 
     # Save the HTML file
@@ -1150,7 +1158,7 @@ if __name__ == "__main__":
     
     group = arg_parser.add_mutually_exclusive_group()
     group.add_argument('--massindex', metavar='MASS_INDEX', type=float,
-        help="Force a specific mass index for the shower. If not given, the mass index from the flux showers file will be used, or the measured one with --block-geometry. Only used together with --shower. Can't be used with --popindex.")
+        help="Force a specific mass index for the shower. If not given, the mass index from the flux showers file will be used, or the measured one with --block-geometry, where it refers to the masses in share/flux_masses.csv. Only used together with --shower. Can't be used with --popindex.")
     
     group.add_argument('--popindex', metavar='POPULATION_INDEX', type=float,
         help="Force a specific population index for the shower. If not given, the population index from the flux showers file will be used, or the measured one with --block-geometry. Only used together with --shower. Can't be used with --massindex.")
@@ -1207,16 +1215,21 @@ if __name__ == "__main__":
     forced_mass_index = None
     if cml_args.shower is not None:
         
-        # Set the mass index if given
+        # Set the mass index if given. With the new calculation it refers to the masses of the shower, while the flux
+        #   code uses masses which are proportional to the peak brightness.
         if cml_args.massindex is not None:
             forced_mass_index = cml_args.massindex
+            if cml_args.block_geometry:
+                mass_relation = loadMassRelation(config, cml_args.shower)
+                forced_mass_index = calculateMassIndex(mass_relation.populationIndex(cml_args.massindex))
 
         # Set the population index if given
         if cml_args.popindex is not None:
             forced_mass_index = calculateMassIndex(cml_args.popindex)
 
         if forced_mass_index is not None:
-            print("Forcing mass index: {:.2f} for shower {:s}".format(forced_mass_index, cml_args.shower))
+            print("Forcing population index: {:.2f} for shower {:s}".format(
+                calculatePopulationIndex(forced_mass_index), cml_args.shower))
 
 
     previous_start_time = None

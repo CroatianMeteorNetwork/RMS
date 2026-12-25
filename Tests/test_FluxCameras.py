@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from RMS.Astrometry.Conversions import datetime2JD
+from RMS.ConfigReader import Config
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert
 from Utils import Flux, FluxBatch
 from Utils.FluxCameras import CAMERA_MEMORY, CAMERA_SPREAD, CameraTable, calculateSeason
@@ -113,7 +114,7 @@ def test_batch(monkeypatch, tmp_path):
         monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
         monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*len(rows)))
 
-        return FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], block_geometry=True,
+        return FluxBatch.fluxBatch(Config(), 'PER', Flux.calculateMassIndex(2.), [], block_geometry=True,
             measure_index=False, metadata_dir=str(tmp_path), camera_table=camera_table)
 
     monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])

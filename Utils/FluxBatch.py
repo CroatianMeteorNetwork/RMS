@@ -33,6 +33,7 @@ from Utils.FluxCameras import CAMERA_ERROR, CAMERA_SPREAD, COUNTRY_ERROR, COUNTR
     calculateSeason
 from Utils.FluxFitActivityCurve import MEASURED_COLOR
 from Utils.FluxIndex import CameraCounts, PopulationIndex
+from Utils.FluxMass import loadMassRelation
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
 from RMS.QueuedPool import QueuedPool
@@ -1084,7 +1085,7 @@ def reportCameraTally(fbr, top_n_stations=5):
     out_str += "# Shower parameters:\n"
     out_str += "# Shower         = {:s}\n".format(fbr.shower.name)
     out_str += "# r              = {:.2f}\n".format(fbr.population_index_mean)
-    out_str += "# s              = {:.2f}\n".format(calculateMassIndex(fbr.population_index_mean))
+    out_str += "# s              = {:.2f}\n".format(_massIndex(fbr, fbr.population_index_mean))
     out_str += "# m_lim @ +6.5M  = {:.2e} kg\n".format(fbr.mass_lim)
     out_str += "# Met LM mean    = {:.2e}\n".format(fbr.lm_m_mean)
     out_str += "# m_lim @ {:+.2f}M = {:.2e} kg\n".format(fbr.lm_m_mean, fbr.mass_lim_lm_m_mean)
@@ -2155,9 +2156,6 @@ def fluxBatch(
             )
 
 
-    # Compute the mass limit at 6.5 mag
-    mass_lim = massVerniani(6.5, summary_v_init/1000)
-
     # Compute the weighted mean meteor magnitude. The per-block geometry gives the mean over the whole field, which is
     #   the magnitude down to which the flux is measured. Otherwise only the center of the field is available.
     comb_lm_field = reference[0] if block_geometry else comb_lm_m
@@ -2166,8 +2164,13 @@ def fluxBatch(
             /np.sum(comb_ta_prod[~np.isnan(comb_lm_field)]
         )
 
-    # Compute the mass limit at the mean meteor LM
-    mass_lim_lm_m_mean = massVerniani(lm_m_mean, summary_v_init/1000)
+    # Compute the mass limits at 6.5 mag and at the mean meteor LM. The new calculation uses the relation which was
+    #   measured for the shower.
+    if block_geometry:
+        mass_relation = loadMassRelation(config, shower.name, summary_v_init)
+        mass_lim, mass_lim_lm_m_mean = [mass_relation.mass(mag) for mag in (6.5, lm_m_mean)]
+    else:
+        mass_lim, mass_lim_lm_m_mean = [massVerniani(mag, summary_v_init/1000) for mag in (6.5, lm_m_mean)]
 
     print("Mean TAP-weighted meteor limiting magnitude = {:.2f}M".format(lm_m_mean))
     print("                         limiting mass      = {:.2e} g".format(1000*mass_lim_lm_m_mean))
@@ -2262,6 +2265,9 @@ def fluxBatch(
 
         # Difference between the visual and the camera magnitudes, used for the ZHR
         flux_batch_results.visual_offset = visual_offset
+
+        # Relation between the magnitudes and the masses of the shower
+        flux_batch_results.mass_relation = mass_relation
 
         # Mean limiting magnitude of the cameras over the field
         flux_batch_results.comb_reference_mag = reference[0]
@@ -2559,6 +2565,24 @@ def _addPanelLegend(ax, side_ax):
         columnspacing=1.2, handletextpad=0.5)
 
 
+def _massIndex(fbr, population_index):
+    """ Compute the mass index with the relation between the magnitudes and the masses which was measured for the shower.
+        The original calculation assumes that the mass is proportional to the peak brightness.
+
+    Arguments:
+        fbr: [FluxBatchResults]
+        population_index: [float]
+
+    Return:
+        [float]
+    """
+
+    if hasattr(fbr, 'mass_relation'):
+        return fbr.mass_relation.massIndex(population_index)
+
+    return calculateMassIndex(population_index)
+
+
 def _addTitle(ax, fbr, show_values=True):
     """ Write the name of the shower, the speed and the used mass and population index above the panel.
 
@@ -2581,7 +2605,7 @@ def _addTitle(ax, fbr, show_values=True):
     formatRange = lambda values: " - ".join(np.unique(["{:.2f}".format(value) for value in values]))
 
     ax.set_title("{:s}, v = {:.1f} km/s, s = {:s}, r = {:s}{:s}".format(fbr.shower.name_full, fbr.v_init/1000,
-        formatRange([calculateMassIndex(r) for r in index]), formatRange(index),
+        formatRange([_massIndex(fbr, r) for r in index]), formatRange(index),
         " (measured)" if fbr.population_index.measured else ""))
 
 
@@ -2981,7 +3005,7 @@ def _plotIndexPanel(ax, fbr, simple=False, model=None):
         mass_ax.get_legend().get_frame().set_alpha(1)
     mass_ax.set_ylim(ax.get_ylim())
     mass_index = np.arange(1.0, 4.0, 0.1)
-    positions = np.array([calculatePopulationIndex(s) for s in mass_index])
+    positions = fbr.mass_relation.populationIndex(mass_index)
     visible = (positions >= ax.get_ylim()[0]) & (positions <= ax.get_ylim()[1])
     step = 1 + np.count_nonzero(visible)//7
     mass_ax.set_yticks(positions[visible][::step])
@@ -3390,7 +3414,7 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("# Shower parameters:\n")
             fout.write("# Shower         = {:s}\n".format(fbr.shower.name))
             fout.write("# r              = {:.2f}\n".format(fbr.population_index_mean))
-            fout.write("# s              = {:.2f}\n".format(calculateMassIndex(fbr.population_index_mean)))
+            fout.write("# s              = {:.2f}\n".format(_massIndex(fbr, fbr.population_index_mean)))
             if block_geometry:
                 r_source = "fixed" if fbr.population_index.fixed else "shower table"
                 if fbr.population_index.reference is not None:
@@ -3405,6 +3429,9 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                 if fbr.camera_factors:
                     fout.write("# Camera factors = {:.2f} to {:.2f} for 90 % of the cameras\n".format(
                         *np.percentile(fbr.camera_factors, [5, 95])))
+                fout.write("# Mass slope     = {:.2f} mag per factor of 10 in mass, {:s}\n".format(
+                    fbr.mass_relation.slope, "measured for this shower" if fbr.mass_relation.measured
+                    else "mean of other showers"))
                 fout.write("# Visual mag offset = {:.2f}\n".format(fbr.visual_offset))
                 fout.write("# r curvature    = {:.2f} per mag, brighter than {:+.1f}M\n".format(INDEX_CURVATURE,
                     INDEX_REFERENCE_MAG))
@@ -3715,6 +3742,11 @@ if __name__ == "__main__":
 
 
 
+
+    # A mass index in the batch file refers to the masses of the shower, while the flux code uses masses which are
+    #   proportional to the peak brightness
+    if fluxbatch_cml_args.block_geometry and (mass_index is not None):
+        mass_index = calculateMassIndex(loadMassRelation(config, shower_code).populationIndex(mass_index))
 
     # Load the numbers of meteors which the cameras recorded in other seasons
     camera_table = None

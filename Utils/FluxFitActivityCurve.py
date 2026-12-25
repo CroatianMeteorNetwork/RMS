@@ -20,7 +20,7 @@ from RMS.Formats.Showers import FluxShowers
 from RMS.Misc import formatScientific, RmsDateTime
 from RMS.Math import lineFunc
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
-from Utils.Flux import BLOCK_GEOMETRY, calculateVisualZHR, calculateZHR, describeVisualZHR, massVerniani
+from Utils.Flux import BLOCK_GEOMETRY, calculateVisualZHR, calculateZHR, describeVisualZHR
 
 
 # Color of the measurements in the graphs which compare them to the activity model
@@ -2052,13 +2052,8 @@ if __name__ == "__main__":
             elif 'r' in data.meta:
                 population_index = float(data.meta['r'])
 
-            # Calculate m_lim_6_5m
-            m_lim_6_5m = 0.0
-            if 'shower_velocity' in data.meta:
-                v_inf = data.meta['shower_velocity']
-                if hasattr(v_inf, 'value'):
-                    v_inf = v_inf.value
-                m_lim_6_5m = massVerniani(6.5, v_inf)
+            # Read the limiting mass at +6.5 magnitude, in kg
+            m_lim_6_5m = data.meta.get('m_lim @ +6.5M', np.nan)
 
             # Prune the first and the last point (some points are outliers)
             if len(data) > 2:

@@ -7,9 +7,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from RMS.ConfigReader import Config
 from RMS.Formats.Platepar import Platepar
 from Utils import Flux, FluxBatch
 from Utils.FluxFitActivityCurve import loadFluxCSV
+from Utils.FluxMass import MassRelation
 
 
 def test_block_response():
@@ -183,7 +185,7 @@ def test_batch_end_of_activity(monkeypatch, tmp_path, block_geometry):
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel',
         lambda *a, **k: ([], [('XX0001', row)], points, [2.]))
-    fbr = FluxBatch.fluxBatch(None, 'KCG', Flux.calculateMassIndex(2.), [], min_meteors=100, min_tap=0,
+    fbr = FluxBatch.fluxBatch(Config(), 'KCG', Flux.calculateMassIndex(2.), [], min_meteors=100, min_tap=0,
         min_bin_duration=0., block_geometry=block_geometry, measure_index=False, metadata_dir=str(tmp_path))
 
     # The three bins with 100 meteors each have the same exposure, and there is nothing after the end
@@ -208,7 +210,7 @@ def test_batch_reference(monkeypatch, tmp_path):
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2., 2.]))
-    result = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=1,
+    result = FluxBatch.fluxBatch(Config(), 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=1,
         min_bin_duration=0., block_geometry=True, measure_index=False, metadata_dir=str(tmp_path))
 
     # The camera with the brighter limit misses more meteors than for a power law. The low radiant makes the limits
@@ -230,7 +232,7 @@ def test_batch_reference(monkeypatch, tmp_path):
     # One camera can't measure the index. The value of the shower table has an uncertainty, which changes the flux at
     #   +6.5 by r**(6.5 - 3 + loss). The limits stay in the range where the ZHR is defined.
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows[1:], [], [2.]))
-    table = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=1,
+    table = FluxBatch.fluxBatch(Config(), 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=1,
         min_bin_duration=0., block_geometry=True, metadata_dir=str(tmp_path))
     measured = table.comb_flux > 0
     assert not (table.population_index.measured or table.population_index.fixed)
@@ -304,7 +306,7 @@ def test_batch_errors(monkeypatch, tmp_path, elevation, cameras):
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*cameras))
-    fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=0,
+    fbr = FluxBatch.fluxBatch(Config(), 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=0,
         min_bin_duration=0., block_geometry=True, measure_index=False, metadata_dir=str(tmp_path))
 
     # Common errors of all cameras and of a country, errors of the single ones, and that of the zenith exponent if the
@@ -345,7 +347,7 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     # The flux of a single station at 100 magnitude units of its own, computed for the power law
     single = [['XX0000', 140.2, flux_6_5*Flux.cumulativeFluxRatio(0.5, 1.7)*2.**6, 0., 1e5, 2., 0.5]]
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, single, [2.]*30))
-    fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=200, min_tap=1,
+    fbr = FluxBatch.fluxBatch(Config(), 'PER', Flux.calculateMassIndex(2.), [], min_meteors=200, min_tap=1,
         min_bin_duration=0.5, max_bin_duration=4, block_geometry=True, metadata_dir=str(tmp_path))
 
     # The index of the table would give a flux three times too high
@@ -402,14 +404,14 @@ def test_batch_without_stations(monkeypatch, tmp_path):
         mass_index=Flux.calculateMassIndex(2.)))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], [], [], []))
-    fbr = FluxBatch.fluxBatch(None, 'PER', None, [], block_geometry=True, metadata_dir=str(tmp_path),
+    fbr = FluxBatch.fluxBatch(Config(), 'PER', None, [], block_geometry=True, metadata_dir=str(tmp_path),
         index_reference=FluxBatch.PopulationIndex(2.))
     assert not len(fbr.comb_flux)
     assert fbr.population_index.table_index == pytest.approx(2.)
 
     # Showers which are only in the general list have no mass index
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='NOO'))
-    assert not len(FluxBatch.fluxBatch(None, 'NOO', None, [], metadata_dir=str(tmp_path)).comb_flux)
+    assert not len(FluxBatch.fluxBatch(Config(), 'NOO', None, [], metadata_dir=str(tmp_path)).comb_flux)
 
 
 def test_smallest_exposure(monkeypatch, tmp_path):
@@ -423,7 +425,7 @@ def test_smallest_exposure(monkeypatch, tmp_path):
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*3))
-    results = [FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=1, min_tap=6,
+    results = [FluxBatch.fluxBatch(Config(), 'PER', Flux.calculateMassIndex(2.), [], min_meteors=1, min_tap=6,
         min_bin_duration=0., block_geometry=True, measure_index=measure, metadata_dir=str(tmp_path))
         for measure in (False, True)]
 
@@ -473,13 +475,19 @@ def test_activity_maximum_in_the_index_graph(peak, covered):
     sol = np.arange(138., 142., 0.05)
     rate, ones = 2 + np.exp(-(sol - peak)**2), np.ones(len(sol))
     fbr = SimpleNamespace(ci=0.95, population_index=FluxBatch.PopulationIndex(2.), comb_sol_bins=sol,
-        comb_sol_bin_ends=sol[1:], comb_flux_lm_m=rate,
+        comb_sol_bin_ends=sol[1:], comb_flux_lm_m=rate, mass_relation=MassRelation(1e-6, 2.2, True),
         smoothCurve=lambda values: FluxBatch.smoothActivity(sol, values, 1e3*ones, 1e6*ones))
     FluxBatch._plotIndexPanel(ax, fbr)
     lines = [line for line in ax.lines if 'Activity maximum' in str(line.get_label())]
     assert len(lines) == covered
     if covered:
         assert lines[0].get_xdata()[0] == pytest.approx(peak, abs=0.05)
+
+    # The scale on the right side gives the mass indices of this shower
+    mass_ax, = [other for other in fig.axes if other.get_ylabel() == "Mass index"]
+    labels = [float(label.get_text()) for label in mass_ax.get_yticklabels()]
+    assert len(labels) > 2
+    np.testing.assert_allclose(labels, 1 + 2.2*np.log10(mass_ax.get_yticks()), atol=1e-6)
     FluxBatch.plt.close(fig)
 
 
@@ -1065,7 +1073,7 @@ def test_curve_through_short_outburst(monkeypatch, tmp_path):
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='SPE'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*6))
-    fbr = FluxBatch.fluxBatch(None, 'SPE', Flux.calculateMassIndex(2.), [], block_geometry=True, measure_index=False,
+    fbr = FluxBatch.fluxBatch(Config(), 'SPE', Flux.calculateMassIndex(2.), [], block_geometry=True, measure_index=False,
         metadata_dir=str(tmp_path))
 
     # The bins of the graph hold at least 50 meteors

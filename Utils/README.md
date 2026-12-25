@@ -72,6 +72,8 @@ Detailed atmospheric and orbital analysis tools, particularly for computing mete
 - **`FluxAuto.py`**: Automatically runs flux calculations and produces graphs based on available data from multiple stations.
 - **`FluxBatch.py`**: Batch runs the flux scripts using a defined batch configuration file.
 - **`FluxIndex.py`**: Measures the population index of a shower from the numbers of meteors seen by different cameras.
+- **`FluxCameras.py`**: Compares the numbers of meteors which the cameras record, for the factors of the cameras.
+- **`FluxMass.py`**: Converts magnitudes to masses with the values of every shower in `share/flux_masses.csv`.
 - **`FluxCache.py`**: Optional local database which speeds up repeated FluxBatch runs (`--flux-cache`).
 - **`FluxFitActivityCurve.py`**: Provides functions for fitting the flux activity curve of a meteor shower based on the standard double-exponential profile.
 - **`ShowerAssociation.py`**: Calculates single-station shower associations using astrometric data.
@@ -81,8 +83,7 @@ Detailed atmospheric and orbital analysis tools, particularly for computing mete
 
 FluxBatch and FluxAuto use the original calculation by default. Add `--block-geometry` for the new one, which uses the
 measured sensitivity of the cameras to meteors and measures the population index. See
-[the guide](../Guides/FluxGeometry.md) for the method, the results and what remains open. The optional daily
-filter only affects the plot.
+[the guide](../Guides/FluxGeometry.md) for the method, the results and what remains open.
 
 For repeated analyses, add `--flux-cache /path/to/flux.sqlite` to a FluxBatch or FluxAuto command.
 Choose a dedicated file on local storage in an existing writable directory. The first run decodes

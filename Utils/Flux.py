@@ -538,13 +538,15 @@ def saveEmptyECSVTable(ecsv_file_path, shower_code, mass_index, flux_config, con
 
 
 def calculatePopulationIndex(mass_index):
-    """ Compute the population index given the mass index. """
+    """ Compute the population index given the mass index, for masses which are proportional to the peak brightness. The
+        relation of a shower to the real masses is given by loadMassRelation in Utils/FluxMass.py.
+    """
 
     return 10**((mass_index - 1)/2.5)
 
 
 def calculateMassIndex(population_index):
-    """ Compute the mass index given the population index. """
+    """ Compute the mass index given the population index, for masses which are proportional to the peak brightness. """
 
     return 2.5*np.log10(population_index) + 1
 

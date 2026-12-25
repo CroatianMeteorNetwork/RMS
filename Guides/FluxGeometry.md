@@ -12,6 +12,8 @@ With the option `--block-geometry`, RMS computes the flux of a meteor shower in 
   index. The flux at +6.5 and the ZHR are derived from it, and their uncertainty due to the index is shown.
 - Meteors which are lost in moonlight and twilight are corrected, and so are cameras which always record fewer or more
   meteors than the others.
+- Limiting masses and mass indices use a relation between the magnitude and the mass which was measured for every
+  shower.
 
 The fluxes aren't adjusted to visual, video or radar rates. Only the scale of the ZHR is, because the ZHR is defined by
 what visual observers see: one number for all showers was [calibrated with published visual
@@ -28,8 +30,8 @@ The option is off by default. The usual calculation gives the same numbers as be
 **Contents:** [Running it](#running-it) · [Exposure of a camera](#exposure-of-a-camera) · [Limiting magnitude for
 meteors](#limiting-magnitude-for-meteors) · [Population index](#population-index) · [Magnitude
 distribution](#magnitude-distribution) · [Fluxes and ZHR](#fluxes-and-zhr) · [Calibration of the
-ZHR](#calibration-of-the-zhr) · [Overview graph and table](#overview-graph-and-table) · [Results](#results) ·
-[Checks](#checks) · [What remains open](#what-remains-open) · [Changes to the earlier
+ZHR](#calibration-of-the-zhr) · [Masses](#masses) · [Overview graph and table](#overview-graph-and-table) ·
+[Results](#results) · [Checks](#checks) · [What remains open](#what-remains-open) · [Changes to the earlier
 formula](#changes-to-the-earlier-formula)
 
 ## Running it
@@ -517,6 +519,65 @@ arXiv:2611.30331 (Geminids 2025); Miskotte in eMetN (Geminids 2020, Perseids 202
 and Ursids 2025). Comparisons and spectra: Davis 1963, MNRAS 126:445; Molau 1995, WGN 23:225; Shigeno & Toda 2008, WGN
 36:79; Vojáček et al. 2015, A&A 580, A67; Vojáček et al. 2022, A&A 668, A102.
 
+## Masses
+
+The fluxes are given down to a magnitude. Masses are only needed to compare them with other instruments and with models.
+Neither the fluxes nor the ZHR depend on them.
+
+The mass of a meteoroid follows from the light which it radiates during its whole flight:
+
+$$
+m = \frac{2 P_0 T}{\tau v^2}~10^{-0.4 M} ,
+$$
+
+where $M$ is the peak magnitude, $v$ the speed, $P_0 = 945$ W the power radiated by a meteor of magnitude 0 (Brown et
+al. 2017) and $\tau = 0.7$% the luminous efficiency (Subasinghe & Campbell-Brown 2018). $T$ is the duration of the
+light, which is the whole radiated energy divided by the power at the peak. It depends on the structure of the
+meteoroids, so it was measured for every shower.
+
+The light curves of the GMN cameras can't be used for this. They only contain about half of the path, because the faint
+beginning and end are missing, and bright meteors are saturated. The durations come from 2543 light curves of 29
+showers, recorded with cameras which see meteors down to about +7. The duration also changes with the brightness, so
+every shower has its own slope $c$ between the magnitude and the logarithm of the mass:
+
+$$
+\log_{10} m = \log_{10} m_0 - \frac{M - 1.5}{c} , \qquad s = 1 + c \log_{10} r .
+$$
+
+| Shower | Speed (km/s) | Light curves | $c$ | $T$ at +1.5 (s) | Mass at +1.5, $m_0$ (mg) | Mass at +6.5 (mg) |
+|---|---|---|---|---|---|---|
+| Quadrantids | 42 | 9 | 2.45 ± 0.15 | 0.18 | 5.6 ± 0.7 | 0.052 |
+| Lyrids | 48 | 28 | 2.35 ± 0.12 | 0.17 | 4.2 ± 0.4 | 0.031 |
+| eta Aquariids | 67 | 36 | 2.61 ± 0.19 | 0.11 | 1.4 ± 0.2 | 0.017 |
+| Southern delta Aquariids | 42 | 206 | 2.87 ± 0.14 | 0.17 | 5.6 ± 0.4 | 0.100 |
+| Perseids | 60 | 641 | 2.54 ± 0.04 | 0.12 | 1.9 ± 0.1 | 0.020 |
+| Orionids | 66 | 316 | 2.61 ± 0.07 | 0.15 | 1.9 ± 0.1 | 0.023 |
+| Leonids | 71 | 23 | 2.36 ± 0.13 | 0.15 | 1.7 ± 0.2 | 0.013 |
+| Geminids | 36 | 325 | 2.73 ± 0.06 | 0.21 | 9.3 ± 0.4 | 0.137 |
+| Ursids | 35 | 31 | 2.46 ± 0.11 | 0.20 | 9.3 ± 0.8 | 0.086 |
+| Southern Taurids | 30 | 351 | 2.20 ± 0.04 | 0.37 | 23.8 ± 1.3 | 0.127 |
+
+The values of all 29 showers are in `share/flux_masses.csv`. FluxBatch and FluxAuto use them for the limiting masses and
+the mass indices on the graphs and in the tables (`Utils/FluxMass.py`). Showers without light curves get the mean
+values, $c = 2.47 \pm 0.21$ and $m_0 = 6.7$ mg $(v / 40~\mathrm{km/s})^{-2.89}$, with an error of 18%.
+
+- **Slope.** It would be 2.5 if all light curves of a shower had the same shape, and this is right on average. Bright
+  Taurids shine for longer than faint ones, which makes their slope smaller. The Southern delta Aquariids and the
+  Geminids are the opposite.
+- **Why earlier slopes are smaller.** If the faint ends of the same light curves are cut off at +5, +4, +3 and +2, the
+  slope falls from 2.6 to 2.5, 2.3, 2.2 and 2.1. The GMN light curves of 274 meteors give 2.15, and those of the more
+  sensitive cameras 2.66 for the same meteors.
+- **Range.** The slopes were measured for peaks between +1.5 and +5.5. They are an extrapolation for brighter meteors
+  and shouldn't be used for fireballs.
+- **Radiant.** Like the magnitudes of the fluxes, the masses are for a radiant at the zenith.
+- **Uncertainty.** The largest one is the luminous efficiency. The published values differ by more than a factor of 10,
+  and the masses are inversely proportional to it. The errors in the table don't include this.
+- **Earlier masses.** The usual calculation uses the relation of bright photographic meteors for all showers (Jacchia et
+  al. 1967). At +1.5, the new masses are 0.3 (Ursids) to 0.9 (Leonids) times those, and half of them on average.
+- **Mass index as an option.** `--massindex` and a mass index in a batch file refer to these masses, so the graph shows
+  the index which was given. Inside the code and in the names of the folders with the station tables, the mass index is
+  the one for $c = 2.5$. There it's only another way to write the population index.
+
 ## Overview graph and table
 
 ![Overview of the Geminids in 2021](media/flux_overview.png)
@@ -776,8 +837,8 @@ times.
 2. **Faint meteors.** The flux at +6.5 assumes that the index stays the same between +1.5 and +6.5. The cameras with
    limits between +1.5 and +2.7 don't settle it: they give a fall of 0.07 ± 0.05 per magnitude in $\ln r$. Radar
    measurements around +7 which exclude sporadic meteors (Kipreos et al. 2025) give mass indices which are lower than
-   those here by 0.07 ± 0.08. If the index falls evenly between the two, the flux at +6.5 is too high by 7% for the
-   Orionids and by up to 67% for the Southern delta Aquariids. The flux at the limit of the cameras isn't affected.
+   those here by 0.13 ± 0.05. If the index falls evenly between the two, the flux at +6.5 is too high by 14% for the
+   Orionids and by up to 91% for the Southern delta Aquariids. The flux at the limit of the cameras isn't affected.
 3. **Perseids.** The 15% between the single cameras and the count of whole regions are not explained. Long-lasting
    Perseids are easier to record than the formula says, but this isn't seen for the Geminids, so it's not in the
    formula.
@@ -816,6 +877,7 @@ points:
 | All cameras count alike | Factors for cameras which always record fewer or more meteors |
 | ZHR for a power law, and cameras which see meteors like the eye | Measured distribution, and the difference calibrated with visual ZHRs |
 | Independent counts assumed for the error bars | Measured scatter |
+| Masses and mass indices from one relation for all showers | Measured for every shower |
 
 The corrected geometry alone reduced the false daily variation of the flux from about 15% to 5%, and the fluxes of
 cameras which observe at the same time agree better in all seven seasons in 2019–2021 and nine of ten showers in 2025.
