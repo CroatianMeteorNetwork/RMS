@@ -56,7 +56,8 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
   Delete these folders if masks, calibration or the selection change.
 - FluxAuto uses the short bins of FluxBatch, 0.5 to 12 hours with at least 50 meteors, instead of the longer ones in the
   shower table. The smooth curve averages the noise, and long bins would only flatten narrow maxima. Bins given with
-  `--binning` are used unchanged.
+  `--binning` are used unchanged. The curve always goes through bins of its own, which are even shorter (at least 15
+  minutes and 20 meteors, `CURVE_BINS`), so it doesn't depend on the bins in the graph.
 - The collecting areas stored with the nights are compared at one height with the present mask and platepar. If they
   don't agree within 2%, they are computed again, and the stored file stays as it is. Before June 2022 the stored areas
   covered only a part of the image if there was no mask. This check also works in the usual calculation, but that one
@@ -533,12 +534,13 @@ From top to bottom:
   1973, Technometrics 15, 661). The penalty for narrow widths is 1.4 times larger than in this method, so that the curve
   doesn't follow the noise (Kim & Gu 2004, J. R. Stat. Soc. B 66, 337). Another width is only used where it's clearly
   better, for example during an outburst. The points within half a degree decide on this, but at least 15. An error
-  which is the same for the whole season doesn't influence the width, because it only scales the curve. The width is 1.4
-  hours in the Perseid outburst of 2021, 18 hours for the Geminids and 44 to 69 hours for the Orionids, eta Aquariids
-  and Southern delta Aquariids if the whole season was observed. Short gaps are bridged by straight lines, and there's
+  which is the same for the whole season doesn't influence the width, because it only scales the curve. The width is 1.1
+  hours in the Perseid outburst of 2021, 7 to 14 hours for the Geminids and 44 to 69 hours in most seasons of the
+  Orionids, eta Aquariids and Southern delta Aquariids. Short gaps are bridged by straight lines, and there's
   no curve in long ones. The peak is given in the legend and in the header of the table. Use this peak. The highest
-  single point is nearly always too high. If the curve doesn't fall by more than its error on both sides, the legend and
-  the table say that the maximum may be outside the data.
+  single point is nearly always too high. If another part of the curve is higher but much more uncertain, because
+  only a few cameras observed, it isn't taken as the peak. If the curve doesn't fall by more than its error on both
+  sides, the legend and the table say that the maximum may be outside the data.
 - **Mean instead of a curve.** One or two nights often can't tell if the activity has changed, because the cameras see
   the radiant at another elevation and through other clouds every hour. The curve is only drawn if it describes the
   points better than a constant rate by 2 ln(B) > 6. Otherwise the graph and the table give the mean of the points and
@@ -696,11 +698,21 @@ the Quadrantids and 1.27 ± 0.08 for the Perseids, in agreement with the 1.46, 1
 
 **Smooth curve.** The seasons were simulated 20 times each, with their real observing times and errors and with the
 usual activity as the true one. The curves differ from the true ones by 10% on average, as expected from their errors
-(0.98 times). Their maxima come out 5% too low on average because of the smoothing, and scatter by 8%. The highest
-single points would be 26% too high. The narrow maxima come out too low by 7% for the Perseid outburst of 2021 and by 3
-to 16% for the Quadrantids. Near an outburst the smoothing is narrow, so the curve follows some false variations there.
+(1.02 times). Their maxima come out 5% too low on average because of the smoothing, and scatter by 8%. The highest
+single points would be 26% too high. The narrow maxima come out too low by 6% for the Perseid outburst of 2021 and by 4
+to 13% for the Quadrantids. Near an outburst the smoothing is narrow, so the curve follows some false variations there.
 With the long bins of the shower table the outburst would be 34% too low, and the Quadrantids of 2020 even half. That's
 why FluxAuto doesn't use these bins.
+
+The bins of the curve were tested in the same way. Compared to the bins of the graph, they change the maxima of the
+major showers without an outburst by less than their errors. But the maximum of the Leonid outburst of 2026, which
+lasted for two hours, comes out only 4% too low instead of 24%. That of the September epsilon Perseids of 2026 has an
+error of 22% instead of 51%. They were above half of their maximum for only an hour, and such an outburst is still
+flattened, in this case by 37% instead of 47%.
+
+If the activity changes faster than the curve can follow, a point can be far from the curve although its value is well
+known. The error of the curve follows from these differences, but they count only up to three times the known error of
+the point.
 
 **Meteors of other sources.** Meteors are assigned to a shower by their direction and angular speed at a single site.
 According to the GMN trajectories of 7,000 station nights, at least 96% of the members are recognized (89% for the

@@ -66,6 +66,10 @@ ZENITH_EXPONENT_ERROR = 0.1
 #   larger prevents this (Kim & Gu 2004). In simulated seasons the curve had fewer false maxima and the same error.
 SMOOTHING_PENALTY = 2.8
 
+# The smooth curve averages the noise itself, so it goes through shorter bins than those in the graphs. With 50 meteors
+#   per bin, the maximum of an outburst which lasted for an hour was in a single bin and its error was twice as large.
+CURVE_BINS = {'min_meteors': 20, 'min_tap': 1, 'min_bin_duration': 0.25, 'max_bin_duration': 12}
+
 # The activity is only drawn as a curve if the points clearly aren't constant, otherwise as their mean. This is the
 #   smallest value of 2*ln(B), where B says how much more probable the points are with a curve than with a constant.
 MIN_EVIDENCE = 6.0
@@ -237,7 +241,8 @@ class FluxBatchResults(object):
 
 
     def smoothCurve(self, rate):
-        """ Smooth curve through the fluxes or the ZHR, see smoothActivity.
+        """ Smooth curve through the fluxes or the ZHR, see smoothActivity. It's fitted to the shorter bins in
+            curve_points and not to the combined bins, which are too long for a short outburst.
 
         Arguments:
             rate: [ndarray] Flux or ZHR in the combined bins.
@@ -247,8 +252,16 @@ class FluxBatchResults(object):
                 are too few points.
         """
 
-        return smoothActivity(self.comb_sol_tap_weighted, rate, self.comb_ta_prod, self.comb_num_meteors,
-            count_scatter=self.count_scatter, elevation=self.comb_rad_elev, camera_errors=self.camera_errors)
+        # The rate is the flux at +6.5 times a factor which only changes slowly with the population index
+        measured = self.comb_flux > 0
+        if not np.any(measured):
+            return None
+        points = self.curve_points
+        factor = np.interp(points['sol'], self.comb_sol_tap_weighted[measured],
+            rate[measured]/self.comb_flux[measured])
+
+        return smoothActivity(points['sol'], points['flux']*factor, points['ta_prod'], points['num_meteors'],
+            count_scatter=self.count_scatter, elevation=points['rad_elev'], camera_errors=points['camera_errors'])
 
 
     def unpack(self):
@@ -1708,7 +1721,11 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
 
     # Scatter of the points. Every point pulls the curve toward itself, which makes the differences smaller
     own_weight = np.diag(_smoothingWeights(sol, sol, exposure, np.interp(sol, grid, width)))
-    scatter = (rate - np.interp(sol, grid, smooth))/(1 - np.minimum(own_weight, 0.9))
+    scatter = np.abs(rate - np.interp(sol, grid, smooth))/(1 - np.minimum(own_weight, 0.9))
+
+    # A point which is off by much more than its known error isn't wrong. The activity changed too fast for the curve
+    known_variance = variance + rate**2*np.maximum(np.diag(relative_error), 0)
+    scatter = np.minimum(scatter, 3*np.sqrt(known_variance))
 
     # The error of the curve follows from this scatter and from the shared errors. The scatter of a point which stands
     #   alone isn't known, but it can't be smaller than its statistical error
@@ -1787,7 +1804,7 @@ def findSmoothPeak(smooth, error):
 
     Return:
         (peak, covered):
-            peak: [int] Index of the highest point.
+            peak: [int] Index of the highest point. A maximum which is higher but much more uncertain isn't used.
             covered: [bool] True if the curve falls by more than its error on both sides of this point before it ends.
                 Otherwise the maximum of the activity can be outside of the observed period or in a gap.
     """
@@ -1797,7 +1814,13 @@ def findSmoothPeak(smooth, error):
     if np.ptp(smooth[observed]) == 0:
         return int(observed[len(observed)//2]), False
 
-    peak = int(np.nanargmax(smooth))
+    # The curve can be highest by chance where there are few observations. So take the point with the highest lower
+    #   limit and go up to the maximum from there.
+    heights = np.nan_to_num(np.pad(smooth, 1, constant_values=np.nan), nan=-np.inf)
+    peak = int(np.nanargmax(smooth - error))
+    for step in (-1, 1):
+        while heights[peak + 1 + step] > heights[peak + 1]:
+            peak += step
 
     # Take the part of the curve without gaps around the highest point
     gaps = np.flatnonzero(~np.isfinite(smooth))
@@ -2061,6 +2084,16 @@ def fluxBatch(
     cameras, camera_errors = combineCameras(single_fixed_bin_information, sol_bins, combined_bins,
         uncertainties=camera_uncertainties)
 
+    # Join the fixed bins again to shorter ones for the smooth curve
+    curve_data = combineFixedBinsAndComputeFlux(sol_bins, num_meteors, time_area_product, *means[:5],
+        diagnostic_weights=diagnostic_weights, limit_tap=limit_tap, **CURVE_BINS)
+    curve_bins = findCombinedBins(sol_bins, num_meteors, time_area_product if limit_tap is None else limit_tap,
+        **CURVE_BINS)
+    curve_points = {'sol': np.degrees(curve_data[1]), 'flux': curve_data[3], 'num_meteors': curve_data[6],
+        'ta_prod': curve_data[7], 'rad_elev': curve_data[9],
+        'camera_errors': combineCameras(single_fixed_bin_information, sol_bins, curve_bins,
+            uncertainties=camera_uncertainties)[1]}
+
     # Evaluate the population index in every bin, with the same confidence interval as for the numbers of meteors
     comb_index, comb_index_lower, comb_index_upper = population_index.evaluate(comb_sol_tap_weighted,
         sigma=scipy.stats.norm.ppf(0.5 + ci/2))
@@ -2185,6 +2218,7 @@ def fluxBatch(
     flux_batch_results.comb_sol_bin_ends = np.degrees(np.asarray(sol_bins)[combined_bins[:, 1]])
     flux_batch_results.comb_num_cameras = cameras
     flux_batch_results.camera_errors = camera_errors
+    flux_batch_results.curve_points = curve_points
 
     # Smallest exposure of every bin. The limit was compared with the exposures for the index in the shower table, so
     #   refer it to the exposures which are reported.

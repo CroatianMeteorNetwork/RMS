@@ -992,18 +992,73 @@ def test_smooth_curve_of_results(monkeypatch):
     generator = np.random.default_rng(6)
     sol = np.arange(200., 206., 0.05)
     meteors = generator.poisson(40, len(sol))
-    fbr = SimpleNamespace(comb_sol_tap_weighted=sol, comb_ta_prod=40*np.ones(len(sol)), comb_num_meteors=meteors,
-        count_scatter=4., comb_rad_elev=np.linspace(20, 70, len(sol)), camera_errors=0.07*np.eye(len(sol)))
-    rate = meteors/fbr.comb_ta_prod
-    curve = FluxBatch.FluxBatchResults.smoothCurve(fbr, rate)
-    data = sol, rate, fbr.comb_ta_prod, meteors
-    options = {'count_scatter': 4., 'elevation': fbr.comb_rad_elev, 'camera_errors': fbr.camera_errors}
-    np.testing.assert_array_equal(curve, FluxBatch.smoothActivity(*data, **options))
+    points = {'sol': sol, 'flux': meteors/40., 'ta_prod': 40*np.ones(len(sol)), 'num_meteors': meteors,
+        'rad_elev': np.linspace(20, 70, len(sol)), 'camera_errors': 0.07*np.eye(len(sol))}
+
+    # The bins of the graph are longer, and one of them has no meteors. The ZHR is a multiple of the flux.
+    flux = np.array([1., 0., 2., 1.5])
+    fbr = SimpleNamespace(comb_sol_tap_weighted=np.array([200., 202., 204., 206.]), comb_flux=flux, count_scatter=4.,
+        curve_points=points)
+    curve = FluxBatch.FluxBatchResults.smoothCurve(fbr, 2.5*flux)
+    data = sol, 2.5*points['flux'], points['ta_prod'], meteors
+    options = {'count_scatter': 4., 'elevation': points['rad_elev'], 'camera_errors': points['camera_errors']}
+    np.testing.assert_allclose(curve, FluxBatch.smoothActivity(*data, **options), rtol=1e-12)
 
     # Without any of the three, the error of the curve would be different
     for name in options:
         others = {key: value for key, value in options.items() if key != name}
         assert np.nanmax(np.abs(FluxBatch.smoothActivity(*data, **others)[2] - curve[2])) > 0.01
+
+    # There's no curve without a measured flux
+    fbr.comb_flux = np.zeros(4)
+    assert FluxBatch.FluxBatchResults.smoothCurve(fbr, flux) is None
+
+
+def test_error_of_single_high_point():
+    """ An outburst which was recorded in a single point is uncertain, but not by its whole height. """
+
+    sol = np.arange(334., 335.4, 0.05)
+    rate, meteors = np.full(len(sol), 1.), np.full(len(sol), 20.)
+    rate[14], meteors[14] = 28., 130.
+    grid, smooth, error, width = FluxBatch.smoothActivity(sol, rate, meteors/rate, meteors)
+    peak, covered = FluxBatch.findSmoothPeak(smooth, error)
+    assert covered
+    assert grid[peak] == pytest.approx(sol[14], abs=0.01) and smooth[peak] > 15
+
+    # The known error of the point is 13% with the error of thin clouds, and three times this value is allowed
+    assert 0.1*smooth[peak] < error[peak] < 0.5*smooth[peak]
+
+
+def test_curve_through_short_outburst(monkeypatch, tmp_path):
+    """ An outburst which lasts for an hour is only in one or two of the bins in the graph. The curve follows it. """
+
+    grid = np.radians(np.arange(167., 168., 0.0034))
+    sol, values = np.degrees(grid[:-1]) + 0.0017, np.ones(len(grid) - 1)
+    truth = 1 + 15*np.exp(-0.5*((sol - 167.5)/0.03)**2)
+
+    # Six cameras which record one meteor in 5 minutes together, but 16 at the maximum
+    generator = np.random.default_rng(3)
+    rows = [('XX{:04d}'.format(i), (grid, [datetime.datetime(2026, 9, 10)]*len(grid), generator.poisson(truth/6),
+        2e9*values, values/12, values, 60*values, 100*values, 20*values, 6e4*values, values)) for i in range(6)]
+    monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
+    monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='SPE'))
+    monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*6))
+    fbr = FluxBatch.fluxBatch(None, 'SPE', Flux.calculateMassIndex(2.), [], block_geometry=True, measure_index=False,
+        metadata_dir=str(tmp_path))
+
+    # The bins of the graph hold at least 50 meteors
+    assert np.min(fbr.comb_num_meteors) >= 50 and np.sum(fbr.comb_flux > 0.5*np.max(fbr.comb_flux)) < 4
+    assert len(fbr.curve_points['sol']) > 2*len(fbr.comb_flux)
+    assert np.shape(fbr.curve_points['camera_errors']) == 2*(len(fbr.curve_points['sol']),)
+
+    # The curve has the correct maximum
+    curve_sol, smooth, error, _ = fbr.smoothCurve(fbr.comb_flux)
+    peak, covered = FluxBatch.findSmoothPeak(smooth, error)
+    assert covered
+    assert curve_sol[peak] == pytest.approx(167.5, abs=0.02)
+    expected = np.sum(truth)/np.sum(fbr.time_area_product)*1e9*16/np.mean(truth)
+    assert smooth[peak] == pytest.approx(expected, rel=0.3) and error[peak] < 0.25*smooth[peak]
 
 
 def test_observed_period():
@@ -1036,6 +1091,11 @@ def test_smooth_peak():
 
     # The error is larger than the changes of the activity
     assert FluxBatch.findSmoothPeak(curve, np.full(len(sol), 0.9)) == (200, False)
+
+    # A few points at the end give a higher value, but it's much more uncertain
+    higher = curve + 1.5*np.exp(-0.5*((sol - 3.8)/0.1)**2)
+    assert FluxBatch.findSmoothPeak(higher, error + 1.2*(sol > 3.4)) == (200, True)
+    assert FluxBatch.findSmoothPeak(higher, error)[0] == pytest.approx(380, abs=2)
 
     # A mean has no maximum, so the middle of the observations is given
     mean = np.where(sol < 1, np.nan, 0.5)
