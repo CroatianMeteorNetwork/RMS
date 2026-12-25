@@ -533,7 +533,9 @@ $$
 where $M$ is the peak magnitude, $v$ the speed, $P_0 = 945$ W the power radiated by a meteor of magnitude 0 (Brown et
 al. 2017) and $\tau = 0.7$% the luminous efficiency (Subasinghe & Campbell-Brown 2018). $T$ is the duration of the
 light, which is the whole radiated energy divided by the power at the peak. It depends on the structure of the
-meteoroids, so it was measured for every shower.
+meteoroids, so it was measured for every shower. The GMN cameras measure the peaks 0.20 ± 0.02 mag brighter than the
+cameras which recorded the light curves. 0.2 mag are therefore added to the GMN magnitudes in this formula. All other
+magnitudes in this section are those of the GMN.
 
 The light curves of the GMN cameras can't be used for this. They only contain about half of the path, because the faint
 beginning and end are missing, and bright meteors are saturated. The durations come from 2543 light curves of 29
@@ -573,7 +575,8 @@ values, $c = 2.47 \pm 0.21$ and $m_0 = 6.7$ mg $(v / 40~\mathrm{km/s})^{-2.89}$,
 - **Uncertainty.** The largest one is the luminous efficiency. The published values differ by more than a factor of 10,
   and the masses are inversely proportional to it. The errors in the table don't include this.
 - **Earlier masses.** The usual calculation uses the relation of bright photographic meteors for all showers (Jacchia et
-  al. 1967). At +1.5, the new masses are 0.3 (Ursids) to 0.9 (Leonids) times those, and half of them on average.
+  al. 1967). At +1.5, the new masses are 0.2 (Andromedids) to 0.9 (Leonids) times those, and about half of them on
+  average.
 - **Mass index as an option.** `--massindex` and a mass index in a batch file refer to these masses, so the graph shows
   the index which was given. Inside the code and in the names of the folders with the station tables, the mass index is
   the one for $c = 2.5$. There it's only another way to write the population index.

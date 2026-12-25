@@ -226,6 +226,23 @@ class FluxConfig(object):
         return {name: float(getattr(self, name)) for name in names}
 
 
+    def zenithExponent(self, population_index):
+        """ Exponent of the sine of the radiant elevation, by which the number of meteors falls when the radiant is lower.
+
+        Arguments:
+            population_index: [float] Population index.
+
+        Return:
+            [float] The same value for all showers with the earlier geometry. With the per-block geometry it follows from
+                the entry angle.
+        """
+
+        if self.block_geometry:
+            return 1 + self.entry_angle_loss*np.log10(population_index)
+
+        return self.gamma
+
+
 class FluxMeasurements(object):
     def __init__(self):
         """ Container for flux measurements. """
@@ -528,7 +545,7 @@ def saveEmptyECSVTable(ecsv_file_path, shower_code, mass_index, flux_config, con
         flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
         flux_table.table.meta['meteor_limit'] = flux_config.meteorLimitSettings()
     flux_table.initMetadata(shower_code, mass_index, calculatePopulationIndex(mass_index), \
-        flux_config.gamma, 0, 0, 0, 0, 0, 0, confidence_interval)
+        flux_config.zenithExponent(calculatePopulationIndex(mass_index)), 0, 0, 0, 0, 0, 0, confidence_interval)
 
     flux_table.table.meta['fixed_bins'] = fixed_bins
     flux_table.table.meta['sol_range'] = [0, 0]
@@ -2739,8 +2756,8 @@ def computeFluxCorrectionsOnBins(
     if flux_config.block_geometry:
         flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
         flux_table.table.meta['meteor_limit'] = flux_config.meteorLimitSettings()
-    flux_table.initMetadata(shower.name, mass_index, population_index, flux_config.gamma, v_init/1000, 
-        meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
+    flux_table.initMetadata(shower.name, mass_index, population_index, flux_config.zenithExponent(population_index), \
+        v_init/1000, meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
 
 
     ### Prepare the fixed camera geometry ###
@@ -3217,15 +3234,17 @@ def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced
         [str] Subdirectory for this geometry, bin grid and detector.
     """
 
-    # The batch grid is anchored at zero solar longitude. Record its phase and spacing for
-    #   callers with other grids. Round sub-microarcsecond noise from subtraction far from zero.
+    # The batch grid is anchored at zero solar longitude. Record its phase and spacing for callers with other grids. The
+    #   mean spacing of all bins has a much smaller rounding error than a single one, so the name is the same for all
+    #   parts of the grid.
     spacing = phase = 0.
     if forced_bins and len(forced_bins[1]) >= 2:
         edges = forced_bins[1]
-        spacing = round(float(edges[1] - edges[0]), 14)
+        spacing = float(edges[-1] - edges[0])/(len(edges) - 1)
         if spacing <= 0:
             raise ValueError("Expected increasing solar longitude edges")
-        phase = round(float(edges[0]/spacing)%1, 5)%1
+        phase = round(float(edges[0]/spacing)%1, 3)%1
+        spacing = "{:.6e}".format(spacing)
 
     # A change of the settings of the detector limit has to give new tables. The settings are written in the tables.
     settings = json.dumps(flux_config.meteorLimitSettings(), sort_keys=True)
@@ -3367,10 +3386,11 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
     if not isinstance(shower_code, str):
         shower_code = shower_code.name
 
-    # Otherwise, get the shower object
+    # Otherwise, get the shower object. The meteors are assigned with the flux list, so the collecting area needs the
+    #   same radiant and speed, also when a mass index is given.
     else:   
 
-        shower = loadShower(config, shower_code, mass_index)
+        shower = loadShower(config, shower_code, mass_index, force_flux_list=True)
 
 
     # If the mass index is not given, read if from the default list
@@ -3567,7 +3587,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         # Associate all showers
         log.info("Checking the number of sporadics...")
         associations_check, _ = showerAssociation(config, [ftpdetectinfo_path], \
-            show_plot=False, save_plot=False, plot_activity=False, flux_showers=True)
+            show_plot=False, save_plot=False, plot_activity=False, flux_showers=True, target_shower=shower)
 
         # Keep track of the actual shower members
         associations = {}
@@ -3617,10 +3637,10 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         #   their middle instead, together with the other limits of the area.
         filtered_associations = {}
         for key in associations:
-            meteor, shower = associations[key]
+            meteor, _ = associations[key]
 
             if block_geometry or (meteor.beg_alt > flux_config.elev_limit):
-                filtered_associations[key] = (meteor, shower)
+                filtered_associations[key] = associations[key]
 
         associations = filtered_associations
 
@@ -3676,19 +3696,17 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         else:
             meteor_ht = 1000*ref_height
 
+        # The earlier geometry computes the collecting area at the height of the velocity model, also if a height is given
+        area_height = ref_height if block_geometry else None
+
 
         ### Sort meteors into bins ###
 
-        for meteor, shower in associations.values():
+        for meteor, _ in associations.values():
             meteor_date = jd2Date(meteor.jdt_ref, dt_obj=True)
 
-            # Skip meteors which don't belong to the shower or which are outside of the bin
-            if (
-                shower is None
-                or (shower.name != shower_code)
-                or (meteor_date < dt_beg)
-                or (meteor_date > dt_end)
-            ):
+            # Skip meteors which are outside of the bin
+            if (meteor_date < dt_beg) or (meteor_date > dt_end):
                 continue
 
             # Get the apparent radiant at the time of the meteor
@@ -3763,12 +3781,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
         # Print the list of used meteors
         peak_mags = []
-        for meteor, shower in associations.values():
-            if shower is not None:
-                # Compute peak magnitude
-                peak_mag = np.min(meteor.mag_array)
-                peak_mags.append(peak_mag)
-                log.info("{:.6f}, {:3s}, {:+.2f}".format(meteor.jdt_ref, shower.name, peak_mag))
+        for meteor, _ in associations.values():
+
+            # Compute peak magnitude
+            peak_mag = np.min(meteor.mag_array)
+            peak_mags.append(peak_mag)
+            log.info("{:.6f}, {:3s}, {:+.2f}".format(meteor.jdt_ref, shower_code, peak_mag))
 
 
 
@@ -3899,7 +3917,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 platepar,
                 frame_min_loss,
                 sensor_data,
-                ref_height=ref_height,
+                ref_height=area_height,
                 confidence_interval=confidence_interval,
                 binduration=binduration,
                 verbose=verbose
@@ -3968,7 +3986,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 platepar,
                 frame_min_loss,
                 sensor_data,
-                ref_height=ref_height,
+                ref_height=area_height,
                 confidence_interval=confidence_interval,
                 fixed_bins=True,
                 verbose=verbose
@@ -4024,21 +4042,20 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
 
             corrected_peak_mags = []
-            for meteor, shower in associations.values():
-                if shower is not None:
+            for meteor, _ in associations.values():
 
-                    # Compute peak magnitude
-                    peak_mag = np.min(meteor.mag_array)
+                # Compute peak magnitude
+                peak_mag = np.min(meteor.mag_array)
 
 
-                    # Get the closest meteor LM measurement
-                    meteor_sol = jd2SolLonSteyaert(meteor.jdt_ref)
-                    closest_lm_m = lm_m_data[np.argmin(np.abs(sol_data - meteor_sol))]
+                # Get the closest meteor LM measurement
+                meteor_sol = jd2SolLonSteyaert(meteor.jdt_ref)
+                closest_lm_m = lm_m_data[np.argmin(np.abs(sol_data - meteor_sol))]
 
-                    # Compute the corrected peak magnitude
-                    corr_peak_mag = peak_mag + (lm_m_mean - closest_lm_m)
+                # Compute the corrected peak magnitude
+                corr_peak_mag = peak_mag + (lm_m_mean - closest_lm_m)
 
-                    corrected_peak_mags.append(corr_peak_mag)
+                corrected_peak_mags.append(corr_peak_mag)
 
             
 
@@ -4103,7 +4120,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
 
         fig.suptitle("{:s}, s = {:.2f}, r = {:.2f}, $\\gamma = {:.2f}$".format(shower_code, mass_index, \
-            population_index, flux_config.gamma))
+            population_index, flux_config.zenithExponent(population_index)))
 
 
 

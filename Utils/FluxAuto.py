@@ -94,7 +94,7 @@ def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
 
 
 def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_ref_year, 
-    website_plot_url, dial_svg_str, yearly_zhr_plot_name, block_geometry=False):
+    website_plot_url, dial_svg_str, yearly_zhr_plot_name, block_geometry=False, measured_points=False):
     """ Write the page with the current activity of the meteor showers.
 
     Arguments:
@@ -110,6 +110,7 @@ def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_
 
     Keyword arguments:
         block_geometry: [bool] The graphs show the results of the per-block geometry. False by default.
+        measured_points: [bool] The graph of the whole year also shows the measured activity. False by default.
     """
 
     # Decide which joining function to use, considering the given website URL or local path
@@ -193,6 +194,12 @@ def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_
     """
 
 
+    # The measurements in the graph of the whole year are only explained if there are any
+    points_text = ""
+    if measured_points:
+        points_text = (", and the points show the activity measured by the Global Meteor Network,\n"
+            "        averaged over the years")
+
     html_code += """
 <div style="max-width: 800px; margin: 0px auto; text-align: left;">
     <br>
@@ -225,15 +232,14 @@ def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_
         worth watching are the Perseids (Aug 11 - 13), Geminids (Dec 13 - 14) and Quadrantids (Jan 3 - 4).
         <br>
         The plot below summarizes the usual activity of annual meteor showers and excludes outbursts. The lines are the
-        model which is also used for the dial, and the points show the activity measured by the Global Meteor Network,
-        averaged over the years. The grey area is the sporadic background, the meteors which don't belong to
-        these showers.
+        model which is also used for the dialMEASURED_POINTS. The grey area is the sporadic background, the meteors which
+        don't belong to these showers.
         Northern hemisphere showers (declination > 30 deg) are shown in blue, while southern hemisphere showers
         (declination < -30 deg) are shown in red (none currently). The showers in between are shown in black and are usually visible
         from both hemispheres.
     </p>
 </div>
-<br> """
+<br> """.replace("MEASURED_POINTS", points_text)
 
     # Add the image with the yearly ZHR
     html_code += """
@@ -998,8 +1004,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             # Keep the numbers of this season for the factors of the cameras in other seasons. A forced index is only
             #   used for trials.
             if (fbr.camera_counts is not None) and (forced_mass_index is None):
-                camera_table.update(shower_code, *fbr.camera_counts)
-                camera_table.save()
+                camera_table.updateFile(shower_code, *fbr.camera_counts)
 
             if time_extent_flag == "ALL":
                 plot_suffix = "all_years"
@@ -1092,10 +1097,12 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
         dial_svg_str = generateZHRDialSVG(config.flux_dial_template_svg, peak_zhr, 
                                           config.background_sporadic_zhr)
         
+        measured_zhr = {}
         try:
             # Make a plot of the ZHR across the year
+            measured_zhr = loadMeasuredZHR(csv_dir)
             plotYearlyZHR(config, os.path.join(output_dir, config.yearly_zhr_plot_name), 
-                          sporadic_zhr=config.background_sporadic_zhr, measured_zhr=loadMeasuredZHR(csv_dir))
+                          sporadic_zhr=config.background_sporadic_zhr, measured_zhr=measured_zhr)
         
         except:
             # Log the error
@@ -1104,7 +1111,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
 
         # Generate the website
         generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_ref_year, 
-            website_plot_url, dial_svg_str, config.yearly_zhr_plot_name, block_geometry=block_geometry)
+            website_plot_url, dial_svg_str, config.yearly_zhr_plot_name, block_geometry=block_geometry,
+            measured_points=len(measured_zhr) > 0)
         
 
         print("   ... done!")

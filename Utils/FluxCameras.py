@@ -13,6 +13,13 @@ import os
 
 import numpy as np
 
+try:
+    import fcntl
+except ImportError:
+
+    # Windows doesn't have file locks of this type
+    fcntl = None
+
 
 # Error of a camera and the part of it which the cameras of a country share, relative to the flux. These errors remain
 #   if the factor of the camera is well known. They were measured as the scatter of the recorded relative to the
@@ -65,12 +72,17 @@ class CameraTable(object):
         """
 
         self.path = path
+        self.load()
+
+
+    def load(self):
+        """ Read the table from its file, if there is one. """
 
         # Time, recorded and expected number of meteors: {station: {(shower code, season): (time, recorded, expected)}}
         self.counts = {}
 
-        if (path is not None) and os.path.isfile(path):
-            with open(path) as f:
+        if (self.path is not None) and os.path.isfile(self.path):
+            with open(self.path) as f:
                 for row in csv.DictReader(f):
                     self.counts.setdefault(row['station'], {})[(row['shower'], int(row['season']))] = \
                         tuple(float(row[name]) for name in ('time', 'recorded', 'expected'))
@@ -137,7 +149,7 @@ class CameraTable(object):
         """ Write the table to its file. """
 
         # Write a new file first, so that the table isn't lost if the program is stopped
-        temporary_path = self.path + '.tmp'
+        temporary_path = '{:s}.{:d}.tmp'.format(self.path, os.getpid())
         with open(temporary_path, 'w') as f:
             f.write("station,shower,season,time,recorded,expected\n")
             for station in sorted(self.counts):
@@ -145,6 +157,29 @@ class CameraTable(object):
                     f.write("{:s},{:s},{:d},{:.3f},{:.0f},{:.1f}\n".format(station, shower_code, season, time, recorded,
                         expected))
 
-        if os.path.isfile(self.path):
-            os.remove(self.path)
-        os.rename(temporary_path, self.path)
+        # Other runs always find either the old or the new file
+        os.replace(temporary_path, self.path)
+
+
+    def updateFile(self, shower_code, season, counts):
+        """ Replace the numbers of a season in the table and in its file.
+
+        Arguments:
+            shower_code: [str] Code of the shower.
+            season: [int] Season, see calculateSeason.
+            counts: [dict] Time in years, recorded and expected number of meteors of every station.
+        """
+
+        # Another run can have added other seasons to the file, so read it again. Only one run changes it at a time.
+        with open(self.path + '.lock', 'w') as lock_file:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX)
+
+                # Some network drives don't support locks. The file stays complete without them.
+                except OSError as e:
+                    print("The table of the cameras can't be locked: {:s}".format(str(e)))
+
+            self.load()
+            self.update(shower_code, season, counts)
+            self.save()

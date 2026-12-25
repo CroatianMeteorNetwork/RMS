@@ -2020,9 +2020,10 @@ def fluxBatch(
         )
 
     # The first and the last nights also cover the time outside the activity period, where no meteors are assigned
-    single_fixed_bin_information = limitToActivityPeriod(single_fixed_bin_information, shower)
-    inside = insideActivityPeriod([entry[1] for entry in single_station_flux], shower)
-    single_station_flux = [entry for entry, use in zip(single_station_flux, inside) if use]
+    if block_geometry:
+        single_fixed_bin_information = limitToActivityPeriod(single_fixed_bin_information, shower)
+        inside = insideActivityPeriod([entry[1] for entry in single_station_flux], shower)
+        single_station_flux = [entry for entry, use in zip(single_station_flux, inside) if use]
 
     # The station exposures were computed using this population index. There are no stations if all of them were
     #   rejected.
@@ -3769,8 +3770,7 @@ if __name__ == "__main__":
 
     # Keep the numbers of this season for the factors of the cameras in other seasons
     if fbr.camera_counts is not None:
-        camera_table.update(shower_code, *fbr.camera_counts)
-        camera_table.save()
+        camera_table.updateFile(shower_code, *fbr.camera_counts)
 
     ### Print camera tally
     print()

@@ -1,6 +1,7 @@
 """ Tests of the factors which compare the numbers of meteors recorded by the cameras. """
 
 import datetime
+import multiprocessing
 from types import SimpleNamespace
 
 import numpy as np
@@ -80,6 +81,34 @@ def test_table_file(tmp_path):
     assert loaded.counts == table.counts
     assert loaded.mean_factor == table.mean_factor
     assert [file.name for file in tmp_path.iterdir()] == ['flux_cameras.csv']
+
+
+def addSeasons(path, shower_code):
+    """ Add ten seasons of a shower to the file, one after the other. """
+
+    table = CameraTable(path)
+    for season in range(2016, 2026):
+        table.updateFile(shower_code, season, dict(XX0001=(season + 0.5, 10, 12.5)))
+
+
+def test_simultaneous_runs(tmp_path):
+    """ Several runs can use the same file. None of them removes the seasons which another one has added. """
+
+    path = str(tmp_path/'flux_cameras.csv')
+    first, second = CameraTable(path), CameraTable(path)
+    first.updateFile('PER', 2025, dict(XX0001=(2025.6, 50, 60.)))
+    second.updateFile('GEM', 2025, dict(XX0001=(2025.95, 70, 80.)))
+    assert set(CameraTable(path).counts['XX0001']) == {('PER', 2025), ('GEM', 2025)}
+
+    # Write from four processes at the same time
+    codes = ['QUA', 'LYR', 'ETA', 'SDA']
+    processes = [multiprocessing.Process(target=addSeasons, args=(path, code)) for code in codes]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join()
+    assert [process.exitcode for process in processes] == [0]*4
+    assert len(CameraTable(path).counts['XX0001']) == 42
 
 
 def simulateSeason(year, seed, alone=False):

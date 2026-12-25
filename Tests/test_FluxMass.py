@@ -36,7 +36,8 @@ def test_table():
         assert float(slope) == pytest.approx(mean.slope, abs=0.45)
 
 
-@pytest.mark.parametrize('code, slope, mass', [('GEM', 2.73, 9.30e-6), ('oAND2021', 2.42, 47.3e-6)])
+@pytest.mark.parametrize('code, slope, mass', [('GEM', 2.73, 9.30e-6), ('gem', 2.73, 9.30e-6),
+    ('oAND2021', 2.42, 47.3e-6)])
 def test_measured_shower(code, slope, mass):
     """ Outbursts have the values of the annual shower, and the slope belongs to both the mass and the mass index. """
 

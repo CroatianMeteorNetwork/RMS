@@ -41,6 +41,17 @@ def test_block_response():
             assert result[-1] == pytest.approx(np.average(mag, weights=expected))
 
 
+def test_zenith_exponent():
+    """ The tables and graphs of the per-block geometry contain the exponent which follows from the entry angle. """
+
+    cfg = Flux.FluxConfig()
+    assert cfg.zenithExponent(2.) == cfg.gamma
+
+    cfg.block_geometry = True
+    assert cfg.zenithExponent(1.) == 1
+    assert cfg.zenithExponent(10.) == pytest.approx(1 + cfg.entry_angle_loss)
+
+
 def test_radiant_elevation():
     """ The zenith exponent of the per-block rate grows with the population index, unlike in the earlier geometry. """
 
@@ -167,32 +178,34 @@ def test_activity_period(sol_beg, sol_end, expected):
     np.testing.assert_array_equal(row[3], 2.)
 
 
-@pytest.mark.parametrize('block_geometry', [True, False])
-def test_batch_end_of_activity(monkeypatch, tmp_path, block_geometry):
-    """ The time after the end of the activity period doesn't lower the flux of the last bin. """
+@pytest.mark.parametrize('block_geometry, numbers, points', [(True, [120, 120], [152.]),
+    (False, [120, 120, 60], [152., 152.25])])
+def test_batch_end_of_activity(monkeypatch, tmp_path, block_geometry, numbers, points):
+    """ The time after the end of the activity period doesn't lower the flux of the last bin in the new calculation. The
+        usual one still counts it.
+    """
 
-    # Bins of 0.01 deg from 151.9 to 152.3 deg. No meteors are assigned after the end of the period at 152.2 deg.
+    # Steps of 0.01 deg from 151.9 to 152.3 deg. No meteors are assigned after the end of the period at 152.2 deg.
     grid = np.radians(151.9 + 0.01*np.arange(41))
     values = np.ones(40)
     meteors = np.where(np.arange(40) < 30, 10, 0)
     row = (grid, [datetime.datetime(2021, 8, 25)], meteors, 1e9*values, values, 4*values, 45*values, 90*values,
         20*values, 6e4*values) + ((3*values,) if block_geometry else ())
     shower = SimpleNamespace(name='KCG', lasun_beg=130., lasun_end=152.2)
-    points = [['XX0001', sol, 1., 0.5, 2., 2., 3.][:7 if block_geometry else 6] for sol in (152., 152.25)]
+    station_points = [['XX0001', sol, 1., 0.5, 2., 2., 3.][:7 if block_geometry else 6] for sol in (152., 152.25)]
 
     monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: shower)
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel',
-        lambda *a, **k: ([], [('XX0001', row)], points, [2.]))
-    fbr = FluxBatch.fluxBatch(Config(), 'KCG', Flux.calculateMassIndex(2.), [], min_meteors=100, min_tap=0,
-        min_bin_duration=0., block_geometry=block_geometry, measure_index=False, metadata_dir=str(tmp_path))
+        lambda *a, **k: ([], [('XX0001', row)], station_points, [2.]))
 
-    # The three bins with 100 meteors each have the same exposure, and there is nothing after the end
-    np.testing.assert_array_equal(fbr.comb_num_meteors, 100)
-    np.testing.assert_allclose(fbr.comb_ta_prod, fbr.comb_ta_prod[0])
-    assert len(fbr.comb_flux) == 3
-    assert [entry[1] for entry in fbr.single_station_flux] == [152.]
+    # Every bin needs the exposure of 12 steps, so a third one can only be completed after the end
+    fbr = FluxBatch.fluxBatch(Config(), 'KCG', Flux.calculateMassIndex(2.), [], min_meteors=50, min_tap=12,
+        min_bin_duration=0., block_geometry=block_geometry, measure_index=False, metadata_dir=str(tmp_path))
+    np.testing.assert_array_equal(fbr.comb_num_meteors, numbers)
+    np.testing.assert_allclose(fbr.comb_flux/fbr.comb_flux[0], np.array(numbers)/120, rtol=1e-6)
+    assert [entry[1] for entry in fbr.single_station_flux] == points
 
 
 def test_batch_reference(monkeypatch, tmp_path):
@@ -1264,6 +1277,12 @@ def test_geometry_cache_key():
     assert key != Flux._blockDirectory(1.752, 102.4, 5., 2., grid, cfg)
     assert key != Flux._blockDirectory(1.75, None, 5., 2., grid, cfg)
     assert key != Flux._blockDirectory(1.75, 102.4, 5., 2., ([], np.arange(5)*0.02), cfg)
+
+    # All parts of the same grid have the same name, wherever they begin
+    step = 2*np.pi/60/24/365.24219*5
+    names = {Flux._blockDirectory(1.75, 102.4, 5., 2., ([], np.arange(first, first + number)*step), cfg)
+        for first in range(67000, 68000) for number in (2, 300)}
+    assert len(names) == 1
 
     # Settings of the detector limit from the code and from the configuration of the station
     for name in ('meteor_limit_offset', 'min_patch_intensity_multiplier'):

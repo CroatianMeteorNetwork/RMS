@@ -6,6 +6,10 @@
 # m0 - Mass of a meteoroid which makes a meteor of +1.5 mag, in milligrams.
 # c  - Change of the magnitude if the mass changes by a factor of 10.
 # T  - Duration for which a meteor of +1.5 mag would have to shine at its peak brightness to radiate the same energy.
+# v  - Initial speed in the atmosphere.
+#
+# The mass is m0 = 2*945 W*T/(0.007*v^2)*10^(-0.4*(1.5 + 0.2)). The 0.2 mag are the difference between the cameras which
+# recorded the light curves and the GMN cameras, which measure the peaks brighter.
 #
 # Measured with light curves of the showers from cameras which record meteors down to about +7 mag, for peaks between
 # +1.5 and +5.5 mag. The masses are for a luminous efficiency of 0.7 % and scale with its inverse. The errors don't

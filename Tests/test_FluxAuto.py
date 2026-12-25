@@ -242,4 +242,20 @@ def test_website_zhr_equation(tmp_path, block_geometry):
     equation = "m<sub>eye</sub> = m<sub>camera</sub> + 1.95 + 2.5 log<sub>10</sub>(v / 50 km s<sup>&minus;1</sup>)"
     assert page.count(equation) == (2 if block_geometry else 0)
     assert ("Koschack" in page) == block_geometry
-    assert "PLOT_DESCRIPTION" not in page and "REFERENCE_ZHR" not in page
+
+    # The masses come from the light curves of the showers, or from the relation of photographic meteors
+    assert ("Subasinghe" in page) == block_geometry
+    assert ("Verniani" in page) != block_geometry
+    for placeholder in ("PLOT_DESCRIPTION", "REFERENCE_ZHR", "REFERENCE_MASS", "MEASURED_POINTS"):
+        assert placeholder not in page
+
+
+@pytest.mark.parametrize("measured_points", [False, True])
+def test_website_measured_points(tmp_path, measured_points):
+    """ The page only explains the measurements in the graph of the whole year if there are any. """
+
+    FluxAuto.generateWebsite(str(tmp_path), SimpleNamespace(showers=[]), datetime.datetime(2025, 12, 14), {}, {},
+        "https://example.org", "<svg></svg>", "yearly.png", measured_points=measured_points)
+    page = (tmp_path/"index.html").read_text()
+    assert ("averaged over the years" in page) == measured_points
+    assert ("model which is also used for the dial. The grey area" in page) != measured_points

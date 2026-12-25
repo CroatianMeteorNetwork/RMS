@@ -75,8 +75,8 @@ def loadMassRelation(config, shower_code, v_init=np.nan):
 
     Arguments:
         config: [Config object]
-        shower_code: [str] Code of the shower. Outbursts of a single year (e.g. oAND2021) use the values of the annual
-            shower.
+        shower_code: [str] Code of the shower in capital or small letters. Outbursts of a single year (e.g. oAND2021)
+            use the values of the annual shower.
 
     Keyword arguments:
         v_init: [float] Initial speed in m/s. It's only used for the masses of showers without light curves.
@@ -86,7 +86,8 @@ def loadMassRelation(config, shower_code, v_init=np.nan):
     """
 
     # Find the annual shower of an outburst
-    outburst = re.match(r"o([A-Z]{3})\d{4}$", shower_code)
+    shower_code = shower_code.upper()
+    outburst = re.match(r"O([A-Z]{3})\d{4}$", shower_code)
     if outburst:
         shower_code = outburst.group(1)
 
