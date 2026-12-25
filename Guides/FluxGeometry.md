@@ -402,7 +402,7 @@ which is `cumulativeFluxRatio` in the code. It's used in three places:
   by a few percent only.
 - In the flux at the limit of the cameras.
 - In the ZHR, because visual observers mostly see meteors which are bright for the cameras. At the same flux at +6.5 the
-  ZHR is 16 to 45% lower than with a power law.
+  ZHR is 18 to 55% lower than with a power law.
 
 For meteors fainter than +1.5 a power law is assumed. This can't be tested well with these cameras, see [What remains
 open](#what-remains-open).
@@ -424,7 +424,7 @@ m_{eye} - m_{camera} = 1.95 + 2.5 \log_{10} \frac{v}{50~\mathrm{km/s}} ,
 $$
 
 where $v$ is the apparent speed of the shower (`visualMagOffset`). It's 1.6 mag for the Geminids, 2.2 mag for the
-Perseids and 2.3 mag for the Orionids. **0.3 mag more make the ZHR 20 to 25% lower.** The fluxes don't depend on it.
+Perseids and 2.3 mag for the Orionids. **0.3 mag more make the ZHR 17 to 22% lower.** The fluxes don't depend on it.
 Every graph with a ZHR and the header of the table give the number which was used.
 
 ## Calibration of the ZHR
@@ -621,6 +621,41 @@ showers, and about 2 for the Ursids and Leonids, because of the index.
   hours of the night before, and 2.0 ± 0.3 times more than in the night after. In 2026 the share of the Leonids among
   the meteors triangulated by the GMN rose from 7 to 36%.
 
+### Small showers
+
+The shower list contains 16 more annual showers and five more outbursts (chi Cygnids of 2020 and 2025, A-Carinids of
+2025 and 2026, and Volantids of 2025). Their radiants, speeds and activity periods are from the GMN trajectories of 2018
+to 2026. The fluxes were computed for 2025 and 2026 with half of the cameras:
+
+| Shower | Maximum | ZHR | Index | Members |
+|---|---|---|---|---|
+| e-Velids (EVE) | 254.7° | 3.0 | 2.0 | 71% |
+| phi-Piscids (PPS) | 93.2° | 1.7 | 1.7 | 68% |
+| delta-Piscids (DPI) | 91.2° | 1.4 | 1.9 | 58% |
+| Comae Berenicids (COM) | 268.1° | 1.2 | 1.8 | 76% |
+| November Orionids (NOO) | 247.7° | 1.2 | 2.0 | 80% |
+| December kappa-Draconids (DKD) | 250.9° | 1.2 | 2.1 | 80% |
+| October Ursae Majorids (OCU) | 202.2° | 1.2 | 1.6 | 75% |
+| eta-Lyrids (ELY) | 50.0° | 1.0 | 2.0 | 84% |
+| c-Andromedids (CAN) | 106.3° | 1.0 | 1.7 | 68% |
+| Southern June Aquilids (SZC) | 103.0° | 1.0 | 1.9 | 56% |
+| Northern June Aquilids (NZC) | 102.5° | 0.9 | 2.0 | 65% |
+| h-Virginids (HVI) | 39.1° | 0.9 | 2.0 | 58% |
+| July Pegasids (JPE) | 109.0° | 0.6 | 1.7 | 64% |
+| December theta-Pyxidids (DTP) | 249.7° | 0.6 | 1.8 | 53% |
+| January xi-Ursae Majorids (XUM) | 298.6° | 0.4 | 1.8 | 66% |
+| gamma-Ursae Minorids (GUM) | 299.6° | 0.3 | 2.2 | 67% |
+
+*Members: share of the meteors assigned to the shower at the maximum which belong to it according to their
+trajectories. The ZHR is that of the members alone, so the graphs show higher values (see [Checks](#checks)). The errors
+are about 0.2 for the index and 30% for the ZHR. The h-Virginids and gamma-Ursae Minorids are slower than the showers
+used for the calibration of the ZHR.*
+
+Five more showers (AHY, AVB, JEO, JXA and XVI) are in the list as comments, because less than half of the meteors
+assigned to them are members. The same is true for some showers which have been in the list before: the Piscis
+Austrinids (PAU, 18%), the Andromedids (AND, 34%), the Southern mu Sagittariids (SSG, 39%), and the kappa Cygnids (KCG),
+Draconids (DRA) and Aurigids (AUR) in years without an outburst.
+
 ## Checks
 
 **Scale, by counting the meteors of whole regions.** The flux was determined a second time without the exposures of
@@ -669,11 +704,20 @@ why FluxAuto doesn't use these bins.
 
 **Meteors of other sources.** Meteors are assigned to a shower by their direction and angular speed at a single site.
 According to the GMN trajectories of 7,000 station nights, at least 96% of the members are recognized (89% for the
-Northern Taurids and 95% for the kappa Cygnids). Around the maximum, 1 to 5% of the meteors assigned to a major shower
-just happen to be aligned with its radiant. For the Northern Taurids, kappa Cygnids and sigma Hydrids it's 11 to 20%.
-They aren't subtracted. They are equally frequent at all elevations of the radiant. Their share is larger in the wings,
-up to a third for the Quadrantids. Sporadic meteors have a higher index (2.6), so the measured index is somewhat too
-high there.
+Northern Taurids and 95% for the kappa Cygnids). Some other meteors just happen to be aligned with the radiant. They
+aren't subtracted. Around the maximum they are 2 to 6% of the meteors assigned to a major shower.
+
+There are about equally many of them for every shower. In 26 small showers, the assigned meteors which weren't members
+according to the trajectories correspond to a ZHR of 0.6 (0.3 to 1.0 for two thirds of the showers). The fits of the
+usual activity contain a constant background, which gives the same without any trajectories: 0.7 (0.4 to 0.9). This has
+three consequences:
+
+- The flux of a shower with a ZHR of 2 is about 30% too high, and that of a shower with a ZHR of 20 only 3%.
+- The activity curves don't fall to zero before and after a shower, but to a ZHR of 0.6.
+- Showers with a ZHR well below 1 can't be measured with single cameras.
+
+These meteors are equally frequent at all elevations of the radiant. Their share is larger in the wings, up to a third
+for the Quadrantids. Sporadic meteors have a higher index (2.6), so the measured index is somewhat too high there.
 
 **Code.** The tables of 24 station nights with all settings agree with an independent calculation. Without the option
 all numbers of the usual calculation are identical to those before (40 station nights), except for nights which end with
