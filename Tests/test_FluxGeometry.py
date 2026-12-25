@@ -25,10 +25,10 @@ def test_block_response():
         r = Flux.calculatePopulationIndex(s)
         assert r == pytest.approx(10**((s - 1)/2.5))
         # The loss begins at a certain length of the trail, distant meteors lose more than the inverse square, and
-        #   the zenith exponent acts on the counts themselves.
+        #   the radiant at 30 degrees reduces the number of meteors.
         fall = 2 + 0.4*cfg.distance_loss
         response = np.array([(cfg.trail_loss_start/4.)**cfg.trail_loss_share, 0.8/2**fall])
-        expected = 0.5**cfg.gamma*np.array([10., 30.])*response**(s - 1)
+        expected = 0.5**(1 + cfg.entry_angle_loss*np.log10(r))*np.array([10., 30.])*response**(s - 1)
         for distance, speed in [(1e5, 0.4), (3e5, 0.1)]:
             trail = scale*np.degrees(speed)/cfg.trail_loss_start
             centre = (1e5/distance)**fall/max(1., trail)**cfg.trail_loss_share
@@ -40,7 +40,7 @@ def test_block_response():
 
 
 def test_radiant_elevation():
-    """ The per-block rate follows sin(elevation)**gamma for any mass index, unlike the earlier geometry. """
+    """ The zenith exponent of the per-block rate grows with the population index, unlike in the earlier geometry. """
 
     # A single block at the zenith, far away from the radiant and with a trail shorter than the star width
     blocks = (np.array([100]), np.array([0]), np.ones(1), np.zeros(1), np.full(1, np.pi/2), np.ones(1),
@@ -49,12 +49,41 @@ def test_radiant_elevation():
     for s in (1.5, 2.):
         block = [Flux._effectiveArea(blocks, np.ones(1), 0., elev, 6e4, 0.3, s, cfg, centre_range=1e5,
             trail_scale=1e-3)[0] for elev in (30., 60.)]
-        assert block[0]/block[1] == pytest.approx((0.5/np.sin(np.pi/3))**cfg.gamma)
+        exponent = 1 + cfg.entry_angle_loss*np.log10(Flux.calculatePopulationIndex(s))
+        assert block[0]/block[1] == pytest.approx((0.5/np.sin(np.pi/3))**exponent)
 
         # The published convention raises the same factor to the power of s - 1, and divides by the speed ratio
         legacy = [Flux._effectiveArea(blocks, np.ones(1), 0., elev, 6e4, 0.3, s, cfg)[0] for elev in (30., 60.)]
         speed = np.cos(np.radians(30))/np.cos(np.radians(60))
         assert legacy[0]/legacy[1] == pytest.approx(((0.5/np.sin(np.pi/3))**cfg.gamma*speed)**(s - 1))
+
+
+def test_radiant_elevation_measured_index():
+    """ The zenith exponent follows the measured population index, not the one of the shower table. """
+
+    # A single block at the zenith, observed with the radiant at two elevations
+    blocks = (np.array([100]), np.array([0]), np.ones(1), np.zeros(1), np.full(1, np.pi/2), np.ones(1),
+        np.array([1e5]))
+    cfg = Flux.FluxConfig()
+    table_index, measured_index = Flux.calculatePopulationIndex(2.0), 1.6
+    results = [Flux._effectiveArea(blocks, np.ones(1), 0., elev, 6e4, 0.3, 2.0, cfg, centre_range=1e5,
+        trail_scale=1e-3) for elev in (30., 60.)]
+    area, offset = np.array(results)[:, [0, -1]].T
+
+    # The elevation has no influence on the reference magnitude and so on the measurement of the index
+    assert offset[0] == pytest.approx(offset[1])
+
+    # Refer the exposures to +6.5 magnitude, as it's done for the stations
+    limit = 1.0
+    area = area*table_index**(limit - 6.5)
+    edges, ones = np.radians([10., 10.1, 10.2]), np.ones(2)
+    station = ('XX0001', (edges, None, ones, area, ones, ones, np.array([30., 60.]), ones, ones, ones, limit + offset))
+
+    # Then to the measured index
+    population_index = SimpleNamespace(logIndex=lambda sol: (np.full(len(sol), np.log(measured_index/table_index)),))
+    [(_, changed)] = FluxBatch.applyPopulationIndex([station], edges, population_index)
+    exponent = 1 + cfg.entry_angle_loss*np.log10(measured_index)
+    assert changed[3][0]/changed[3][1] == pytest.approx((0.5/np.sin(np.pi/3))**exponent)
 
 
 @pytest.mark.parametrize("beg, end, counted", [
@@ -207,6 +236,13 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     np.testing.assert_allclose(np.array(table['Population index'][:4], float), 2.)
 
 
+def unknownCameraErrors():
+    """ Errors of a camera without a factor, and those which it shares with the other cameras of its country. """
+
+    return np.hypot(FluxBatch.CAMERA_ERROR, FluxBatch.CAMERA_SPREAD), np.hypot(FluxBatch.COUNTRY_ERROR,
+        FluxBatch.COUNTRY_SPREAD)
+
+
 @pytest.mark.parametrize("elevation, cameras", [(90., 1), (30., 1), (90., 4)])
 def test_batch_errors(monkeypatch, tmp_path, elevation, cameras):
     """ The error bars contain the errors which don't become smaller with more meteors. """
@@ -225,8 +261,9 @@ def test_batch_errors(monkeypatch, tmp_path, elevation, cameras):
 
     # Common errors of all cameras and of a country, errors of the single ones, and that of the zenith exponent if the
     #   radiant is low
-    error = 1.96*np.sqrt(FluxBatch.COMMON_ERROR**2 + FluxBatch.CAMERA_SCATTER**2/cameras
-        + FluxBatch.COUNTRY_ERROR**2 + FluxBatch.calculateZenithError(elevation)**2)
+    camera_error, country_error = unknownCameraErrors()
+    error = 1.96*np.sqrt(FluxBatch.COMMON_ERROR**2 + camera_error**2/cameras + country_error**2
+        + FluxBatch.calculateZenithError(elevation)**2)
     np.testing.assert_allclose(fbr.comb_flux_upper/fbr.comb_flux, 1 + error, rtol=0.01)
     np.testing.assert_allclose(fbr.comb_flux_lower/fbr.comb_flux, 1 - error, rtol=0.01)
 
@@ -241,11 +278,13 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     n_bins = len(grid) - 1
     observed = np.abs(np.arange(n_bins)/n_bins - 0.5) > 0.1
     times = [datetime.datetime(2021, 8, 12) + datetime.timedelta(minutes=5.1*i) for i in range(n_bins + 1)]
+    #   The meteors are also fainter because the radiant isn't at the zenith.
     flux_6_5, rows = 40., []
+    loss = Flux.entryAngleLoss(45., Flux.FluxConfig())
     for i in range(30):
         mag = np.full(n_bins, rng.uniform(-0.5, 2.5))
         area, hours = np.where(observed, 4e9, 0.), np.full(n_bins, 0.0856)
-        expected = flux_6_5*Flux.cumulativeFluxRatio(mag, 1.7)*2.**(6.5 - mag)*area*hours/1e9
+        expected = flux_6_5*Flux.cumulativeFluxRatio(mag, 1.7)*2.**(6.5 - mag)*(2./1.7)**loss*area*hours/1e9
         rows.append(('XX{:04d}'.format(i), (grid, times, rng.poisson(expected), area, hours, mag,
             np.full(n_bins, 45.), np.full(n_bins, 60.), np.full(n_bins, 20.), np.full(n_bins, 6e4), mag)))
 
@@ -256,7 +295,8 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
 
 
     # The flux of a single station at 100 magnitude units of its own, computed for the power law
-    single = [['XX0000', 140.2, flux_6_5*Flux.cumulativeFluxRatio(0.5, 1.7)*2.**6, 0., 1e5, 2., 0.5]]
+    single = [['XX0000', 140.2, flux_6_5*Flux.cumulativeFluxRatio(0.5, 1.7)*2.**6*(2./1.7)**loss, 0., 1e5, 2., 0.5,
+        loss]]
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, single, [2.]*30))
     fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=200, min_tap=1,
         min_bin_duration=0.5, max_bin_duration=4, block_geometry=True, metadata_dir=str(tmp_path))
@@ -782,13 +822,18 @@ def test_combine_cameras():
     # Shares of the first camera: 6 of 8, 0 of 2 and 1 of 3
     np.testing.assert_array_equal(cameras, [2, 1, 2])
     share = np.array([6/8, 0, 1/3])
-    single = FluxBatch.CAMERA_SCATTER**2*(np.outer(share, share) + np.outer(1 - share, 1 - share))
-    np.testing.assert_allclose(errors, single + FluxBatch.COUNTRY_ERROR**2)
+    camera_error, country_error = unknownCameraErrors()
+    single = camera_error**2*(np.outer(share, share) + np.outer(1 - share, 1 - share))
+    np.testing.assert_allclose(errors, single + country_error**2)
+
+    # The errors are smaller if the factors of the cameras are known
+    known = FluxBatch.combineCameras(stations, sol_bins, combined_bins, dict(XX0001=0, XX0002=0, XX0003=0))[1]
+    np.testing.assert_allclose(known, single*(FluxBatch.CAMERA_ERROR/camera_error)**2 + FluxBatch.COUNTRY_ERROR**2)
 
     # The errors of a country are only shared by its own cameras
     stations[1] = ('YY0002', stations[1][1])
     errors = FluxBatch.combineCameras(stations, sol_bins, combined_bins)[1]
-    np.testing.assert_allclose(errors, single*(1 + (FluxBatch.COUNTRY_ERROR/FluxBatch.CAMERA_SCATTER)**2))
+    np.testing.assert_allclose(errors, single*(1 + (country_error/camera_error)**2))
 
     # No bins or no stations
     assert FluxBatch.combineCameras(stations, sol_bins, np.empty((0, 2), dtype=int))[1].shape == (0, 0)
@@ -809,14 +854,14 @@ def test_smooth_activity_single_cameras(monkeypatch):
 
     data = sol, rate, np.ones(len(sol)), np.full(len(sol), 0.05**-2)
     ignored = FluxBatch.smoothActivity(*data)
-    camera_errors = FluxBatch.CAMERA_SCATTER**2*shares@shares.T
+    camera_errors = 0.27**2*shares@shares.T
     known = FluxBatch.smoothActivity(*data, camera_errors=camera_errors)
     middle = np.abs(known[0] - 203) < 0.1
     assert ignored[1][middle].max() > 1.3
     assert known[1][middle].max() < 1.15
 
     # The errors of 20 cameras don't become smaller with more nights
-    smallest = FluxBatch.CAMERA_SCATTER/np.sqrt(20)
+    smallest = 0.27/np.sqrt(20)
     assert ignored[2].min() < 0.7*smallest
     assert known[2].min() > 0.99*smallest
 
@@ -880,20 +925,21 @@ def test_smooth_activity_few_points():
 def test_smooth_activity_low_radiant():
     """ A flux which is too high whenever the radiant is low doesn't make additional maxima. """
 
-    # The radiant rises every night, and the zenith exponent is off by 0.3
+    # The radiant rises every night, and the zenith exponent is off by twice its usual error
     generator = np.random.default_rng(4)
     time = np.arange(0, 0.4, 0.03)
     sol = (np.arange(200, 208)[:, np.newaxis] + time).ravel()
-    elevation = np.tile(np.linspace(20, 75, len(time)), 8)
+    elevation = np.tile(np.linspace(15, 75, len(time)), 8)
     truth = np.exp(-0.5*((sol - 204)/2)**2)
-    rate = truth*np.sin(np.radians(elevation))**-0.3*generator.normal(1, 0.05, len(sol))
+    offset = 2*FluxBatch.ZENITH_EXPONENT_ERROR
+    rate = truth*np.sin(np.radians(elevation))**-offset*generator.normal(1, 0.025, len(sol))
 
     def countMaxima(smooth):
         smooth = smooth[np.isfinite(smooth)]
         return np.sum(np.diff(np.sign(np.diff(smooth))) < 0)
 
     exposure = np.sin(np.radians(elevation))
-    known, unknown = [FluxBatch.smoothActivity(sol, rate, exposure, np.full(len(sol), 400), elevation=values,
+    known, unknown = [FluxBatch.smoothActivity(sol, rate, exposure, np.full(len(sol), 2000), elevation=values,
         max_gap=(1., 1.))
         for values in (elevation, None)]
     assert countMaxima(known[1]) == 1 < countMaxima(unknown[1])

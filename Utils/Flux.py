@@ -73,7 +73,7 @@ FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 # Version of the per-block geometry. It names the folders and is written in the tables of the flux products
 #   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
-BLOCK_GEOMETRY = 'block-v4'
+BLOCK_GEOMETRY = 'block-v5'
 
 # Elevations of the Moon (deg) between which its light in the sky grows from nothing to its full strength, and elevation
 #   of the Sun (deg) at which the twilight is as bright as the dark sky. Both are measured with the background level of
@@ -142,6 +142,7 @@ class FluxConfig(object):
 
         # Radiant elevation correction exponent
         # See: Molau & Barentsen (2013) - Meteoroid stream flux densities and the zenith exponent
+        # The per-block geometry uses entry_angle_loss instead.
         self.gamma = 1.5
 
         # Opt in only when using a separate set of flux products.
@@ -175,6 +176,12 @@ class FluxConfig(object):
         #   a share of the drop in the surface brightness, because a longer trail is easier to find.
         self.trail_loss_start = 2.5
         self.trail_loss_share = 0.5
+
+        # A meteoroid which enters the atmosphere at a low angle produces a longer and fainter meteor. This is the loss
+        #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors is
+        #   thus 1 + entry_angle_loss*log10(r). The value was measured with 1.5 million meteors of nine showers. It
+        #   agrees with 1.53 from photographic meteors (Bellot Rubio 1995, A&A 301, 602).
+        self.entry_angle_loss = 1.56
 
         # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
         #   the number under the bright sky. It was measured with cameras which observed at the same time under skies
@@ -218,7 +225,7 @@ class FluxConfig(object):
 
         names = ('meteor_limit_offset', 'brightness_cut_loss', 'min_patch_intensity_multiplier', 'scale_loss',
             'scale_reference', 'scale_max', 'distance_loss', 'trail_loss_start', 'trail_loss_share',
-            'moonlight_loss', 'moonlight_scale', 'twilight_loss', 'twilight_scale')
+            'entry_angle_loss', 'moonlight_loss', 'moonlight_scale', 'twilight_loss', 'twilight_scale')
         return {name: float(getattr(self, name)) for name in names}
 
 
@@ -2341,6 +2348,22 @@ def meteorLMLoss(distance, trail, flux_config):
     return distance_loss, trail_loss
 
 
+def entryAngleLoss(radiant_elev, flux_config):
+    """ Loss of brightness of a meteor whose radiant isn't at the zenith. It spreads its light over a longer path.
+
+    Arguments:
+        radiant_elev: [float or ndarray] Elevation of the radiant in degrees.
+        flux_config: [FluxConfig]
+
+    Return:
+        [float or ndarray] Loss in magnitudes. NaN if the elevation isn't known or if the radiant is below the horizon.
+    """
+
+    sin_elev = np.sin(np.radians(radiant_elev))
+
+    return -flux_config.entry_angle_loss*np.log10(np.where(sin_elev > 0, sin_elev, np.nan))
+
+
 def moonBrightness(moon_elev, phase_angle, distance, elev):
     """ Compute how much the Moon brightens the sky.
         Source: Krisciunas & Schaefer (1991, PASP 103, 1033), with an extinction of 0.3 mag per air mass. The images of
@@ -2598,9 +2621,10 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
         np.degrees(ang_vel) < flux_config.ang_vel_min)
     weighted_area = weights[layer[active]]*np.where(excluded, 0.0, area[active])
 
-    elevation_corr = np.sin(np.radians(radiant_elev))**flux_config.gamma
+    sin_elev = np.sin(np.radians(radiant_elev))
     if centre_range is None:
         # Preserve the existing convention for published products.
+        elevation_corr = sin_elev**flux_config.gamma
         range_corr = (1e5/distance)**2
         speed_corr = ang_vel/ang_vel_mid
         total = (sensitivity*range_corr*elevation_corr*speed_corr)**(mass_index - 1)
@@ -2612,7 +2636,9 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
         range_corr, speed_corr = [10**(0.4*(centre - local)) for centre, local in zip(centre_loss, local_loss)]
 
         # The sensitivity, range and trailing change the limiting magnitude, so their effect on the number of
-        #   meteors depends on the mass index. The zenith exponent is defined for the number of meteors itself.
+        #   meteors depends on the mass index. When the radiant is low, fewer meteoroids cross a horizontal area, and
+        #   their meteors are fainter.
+        elevation_corr = sin_elev*10**(-0.4*(mass_index - 1)*entryAngleLoss(radiant_elev, flux_config))
         total = elevation_corr*(sensitivity*range_corr*speed_corr)**(mass_index - 1)
 
     contributions = weighted_area*total
@@ -2623,7 +2649,7 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
 
     # r = 10**((s - 1)/2.5). Differentiating log exposure with respect to log r gives
     #   the exposure-weighted magnitude offset. Exclude zero throughput before taking logs.
-    #   The radiant elevation doesn't depend on r, so it's left out.
+    #   The radiant elevation is left out, so that it has no influence on the measurement of the population index.
     offset = np.nan
     if result[0] > 0:
         valid = contributions > 0

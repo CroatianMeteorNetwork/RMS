@@ -23,6 +23,7 @@ from Utils.Flux import BLOCK_GEOMETRY, VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED
 from Utils.FluxBatch import fluxBatch, plotBatchFlux, FluxBatchBinningParams, saveBatchFluxCSV, \
     reportCameraTally
 from RMS.Misc import mkdirP, walkDirsToDepth, RmsDateTime
+from Utils.FluxCameras import CameraTable
 from Utils.FluxFitActivityCurve import computeCurrentPeakZHR, loadFluxActivity, loadMeasuredZHR, plotYearlyZHR
 
 
@@ -560,7 +561,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
     metadata_dir=None, output_dir=None, csv_dir=None, index_dir=None, generate_website=False, 
     website_plot_url=None, shower_code=None, forced_mass_index=None, shower_suffix_filename=None, 
     custom_binning_dict=None, cpu_cores=1, excluded_stations_file="excluded_stations.txt",
-    skip_allyear=False, publication_quality=False, cache_path=None, block_geometry=False):
+    skip_allyear=False, publication_quality=False, cache_path=None, block_geometry=False,
+    camera_table_file="flux_cameras.csv"):
     """ Given the reference time, automatically identify active showers and produce the flux graphs and
         CSV files.
 
@@ -596,6 +598,9 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
         publication_quality: [bool] Produce plots in publication quality. False by default.
         block_geometry: [bool] Compute the exposures from the limiting magnitude of the meteor detector in every part of
             the field, and measure the population index. False by default.
+        camera_table_file: [str] File in the metadata directory with the numbers of meteors which the cameras recorded
+            in all seasons, used for the factors of the cameras with the per-block geometry. It's updated with the
+            numbers of the reference year.
     """
 
 
@@ -648,6 +653,11 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             excluded_stations_dir, 
             excluded_stations_file=excluded_stations_file
             )
+
+    # Load the numbers of meteors which the cameras recorded in other seasons
+    camera_table = None
+    if block_geometry:
+        camera_table = CameraTable(os.path.join(excluded_stations_dir, camera_table_file))
 
 
 
@@ -965,6 +975,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 block_geometry=block_geometry,
                 measure_index=(forced_mass_index is None),
                 index_reference=(index_all_years.get(shower_code) if time_extent_flag == "REF" else None),
+                camera_table=camera_table,
                 diurnal_correction=fb_bin_params.diurnal_correction,
                 diurnal_bandwidth=fb_bin_params.diurnal_bandwidth,
                 )
@@ -977,6 +988,12 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             # Keep the previous products until the data support at least one measured bin.
             if fbr is None or not len(fbr.comb_flux):
                 continue
+
+            # Keep the numbers of this season for the factors of the cameras in other seasons. A forced index is only
+            #   used for trials.
+            if (fbr.camera_counts is not None) and (forced_mass_index is None):
+                camera_table.update(shower_code, *fbr.camera_counts)
+                camera_table.save()
 
             if time_extent_flag == "ALL":
                 plot_suffix = "all_years"

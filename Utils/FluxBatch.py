@@ -27,12 +27,14 @@ from RMS.Astrometry.Conversions import datetime2JD, jd2Date
 import RMS.ConfigReader as cr
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
-from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_INDEX_RANGE, \
-    calculatePopulationIndex, calculateMassIndex, computeFlux, cumulativeFluxRatio, detectClouds, fluxParser, \
-    calculateFixedBins, calculateZHR, calculateVisualZHR, describeVisualZHR, massVerniani, loadShower, \
-    poissonCountBounds, visualMagOffset
+from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VISUAL_INDEX_RANGE, FluxConfig, \
+    calculatePopulationIndex, calculateMassIndex, computeFlux, cumulativeFluxRatio, detectClouds, \
+    entryAngleLoss, fluxParser, calculateFixedBins, calculateZHR, calculateVisualZHR, describeVisualZHR, \
+    massVerniani, loadShower, poissonCountBounds, visualMagOffset
+from Utils.FluxCameras import CAMERA_ERROR, CAMERA_SPREAD, COUNTRY_ERROR, COUNTRY_SPREAD, CameraTable, \
+    calculateSeason
 from Utils.FluxFitActivityCurve import MEASURED_COLOR
-from Utils.FluxIndex import CAMERA_SCATTER, CameraCounts, PopulationIndex
+from Utils.FluxIndex import CameraCounts, PopulationIndex
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
 from RMS.QueuedPool import QueuedPool
@@ -40,14 +42,10 @@ from RMS.QueuedPool import QueuedPool
 
 # Errors of the flux which last for hours and are common to the cameras observing at the time, e.g. because of thin
 #   clouds: standard deviation relative to the flux, and how long they last as a standard deviation in degrees of solar
-#   longitude
+#   longitude. They were measured from the scatter of the points around the smooth curves of 24 seasons. FluxCameras has
+#   the errors of the single cameras and of the countries.
 COMMON_ERROR = 0.07
 COMMON_ERROR_DURATION = 0.07
-
-# Error which all cameras of a country share, relative to the flux. This one and the errors above were measured from the
-#   scatter of the points around the smooth curves of 24 seasons. The same fit gives 0.25 to 0.30 for the error of a
-#   single camera, as expected (CAMERA_SCATTER)
-COUNTRY_ERROR = 0.10
 
 # Countries in the Americas and in Asia and the Pacific, as the first two letters of the station codes. All others are
 #   in Europe and Africa. These three parts of the world observe at different times of the day. The stations in
@@ -55,9 +53,13 @@ COUNTRY_ERROR = 0.10
 AMERICAS = 'AR BO BR CA CL CO CR EC GL MX PE PR PY US UY VE'.split()
 ASIA_PACIFIC = 'AQ AU CK CN HK ID IN JP KR KZ MN MY NZ PH SG TH TJ TW UZ VN'.split()
 
-# Error of the zenith exponent. Simultaneous cameras with different elevations of the radiant gave 1.42 for the
-#   Geminids, 1.27 for the Perseids and 1.39 for the Quadrantids, but 1.5 is used for all showers.
-ZENITH_EXPONENT_ERROR = 0.2
+# Column of the station tables with the elevation of the radiant: solar longitudes, times, meteors, areas, durations,
+#   limiting magnitudes, radiant elevations, radiant distances, angular speeds, speeds, reference magnitudes
+RADIANT_ELEVATION_COLUMN = 6
+
+# Error of the zenith exponent, which is 1 + 1.56*log10(r) (see FluxConfig.entry_angle_loss). The exponents measured for
+#   nine single showers differ from this by 0.05 on average, which is not more than their errors.
+ZENITH_EXPONENT_ERROR = 0.1
 
 # Weight of the covariance between the points and the smooth curve in the choice of its width. The expected error of the
 #   curve follows from 2 (Mallows 1973), but this sometimes takes noise for changes of the activity. A value 1.4 times
@@ -444,10 +446,9 @@ def collectCameraCounts(stations, sol_bins):
 
         # All years are on the same solar longitude grid, so give every year and region its own time bins. Counting
         #   the revolutions of the Sun instead of the calendar years keeps showers around New Year together.
-        years = (datetime2JD(times[0]) - 2451545.0)/365.24219
         country = station[:2]
         region = 1 if country in AMERICAS else 2 if country in ASIA_PACIFIC else 0
-        season = 3*int(round(years - middle_sol[bins[0]]/360)) + region
+        season = 3*calculateSeason(datetime2JD(times[0]), middle_sol[bins[0]])[0] + region
 
         camera = camera_index.setdefault(station, len(camera_index))
         values = (middle_sol[bins], season*len(sol_bins) + bins, np.full(len(bins), camera),
@@ -506,18 +507,103 @@ def applyPopulationIndex(stations, sol_bins, population_index):
     sol_bins = np.asarray(sol_bins)
     log_index = population_index.logIndex(np.degrees(sol_bins[1:] + sol_bins[:-1])/2)[0]
 
-    result = []
-    for station, (edges, times, meteors, area, *others) in stations:
+    flux_config = FluxConfig()
 
-        # The reference magnitude is defined so that the exposure changes as (r/r0)**(M - 6.5)
-        offset = np.asarray(others[-1], dtype=float) - 6.5
-        factor = np.exp(log_index[_fixedBinSlice(sol_bins, edges)]*np.where(np.isfinite(offset), offset, 0))
+    result = []
+    for station, row in stations:
+
+        # The reference magnitude is defined so that the exposure changes as (r/r0)**(M - 6.5) for a radiant at the
+        #   zenith. The lower the radiant, the fainter are the meteors.
+        offset = np.asarray(row[-1], dtype=float) - 6.5
+        offset = offset - entryAngleLoss(np.asarray(row[RADIANT_ELEVATION_COLUMN], dtype=float), flux_config)
+        factor = np.exp(log_index[_fixedBinSlice(sol_bins, row[0])]*np.where(np.isfinite(offset), offset, 0))
+
+        edges, times, meteors, area, *others = row
         result.append((station, (edges, times, meteors, np.asarray(area, dtype=float)*factor, *others)))
 
     return result
 
 
-def combineCameras(stations, sol_bins, combined_bins):
+def applyCameraFactors(stations, camera_table, shower_code):
+    """ Take into account in the station exposures that some cameras always record fewer or more meteors than others.
+
+    Arguments:
+        stations: [list] Pairs of a station code and its table.
+        camera_table: [CameraTable] Recorded and expected numbers of meteors in all seasons.
+        shower_code: [str] Code of the shower.
+
+    Return:
+        (stations, factors, uncertainties):
+            stations: [list] Pairs of the station code and the table with changed areas.
+            factors: [list] Factor of every table.
+            uncertainties: [dict] How uncertain the factor of every station is, from 0 to 1 (unknown).
+    """
+
+    result, factors, uncertainties = [], [], {}
+    for station, (edges, times, meteors, area, *others) in stations:
+
+        season, time = calculateSeason(datetime2JD(times[0]), np.degrees(edges[0]))
+        factor, uncertainty = camera_table.evaluate(station, shower_code, season, time)
+
+        result.append((station, (edges, times, meteors, np.asarray(area, dtype=float)*factor, *others)))
+        factors.append(factor)
+
+        # With several years in one batch, use the least certain factor of the station
+        uncertainties[station] = max(uncertainty, uncertainties.get(station, 0))
+
+    return result, factors, uncertainties
+
+
+def countExpectedMeteors(stations, factors, sol_bins, curve):
+    """ Compare the meteors of every camera in a season with the number expected from the activity curve of all cameras.
+
+    Arguments:
+        stations: [list] Pairs of a station code and its table, with the factors of the cameras in the areas.
+        factors: [list] Factor of every table.
+        sol_bins: [ndarray] Edges of all fixed bins in radians.
+        curve: [tuple] Smooth flux of all cameras from FluxBatchResults.smoothCurve.
+
+    Return:
+        (season, counts):
+            season: [int] Season, see calculateSeason.
+            counts: [dict] Mean time in years, recorded and expected number of meteors of every station. The expected
+                number doesn't contain the factor.
+        None if there is no curve or if the stations observed in several years, because the activity isn't the same
+        every year.
+    """
+
+    if (curve is None) or not len(stations):
+        return None
+
+    curve_sol, smooth_flux = curve[:2]
+    middle_sol = np.degrees(np.asarray(sol_bins)[1:] + np.asarray(sol_bins)[:-1])/2
+
+    seasons, sums = set(), {}
+    for (station, (edges, times, meteors, area, duration, *_)), factor in zip(stations, factors):
+
+        season, time = calculateSeason(datetime2JD(times[0]), np.degrees(edges[0]))
+        seasons.add(season)
+
+        # Expected number of meteors in every bin. Bins without a curve are left out.
+        flux = np.interp(middle_sol[_fixedBinSlice(sol_bins, edges)], curve_sol, smooth_flux, left=np.nan,
+            right=np.nan)
+        expected = flux*np.asarray(area, dtype=float)*np.asarray(duration, dtype=float)/(1e9*factor)
+        used = expected > 0
+
+        # A camera can have several observing intervals
+        total = sums.setdefault(station, np.zeros(3))
+        total += np.sum(expected[used]), np.sum(np.asarray(meteors, dtype=float)[used]), time*np.sum(expected[used])
+
+    if len(seasons) > 1:
+        return None
+
+    counts = {station: (time/expected, recorded, expected) for station, (expected, recorded, time) in sums.items()
+        if expected >= 1}
+
+    return seasons.pop(), counts
+
+
+def combineCameras(stations, sol_bins, combined_bins, uncertainties=None):
     """ Count the cameras of each combined bin and compute the errors which the bins share because of their cameras.
         Every camera records somewhat too many or too few meteors, and so do all cameras of a country together.
 
@@ -525,6 +611,10 @@ def combineCameras(stations, sol_bins, combined_bins):
         stations: [list] Pairs of a station code and its table.
         sol_bins: [ndarray] Edges of all fixed bins in radians.
         combined_bins: [ndarray] Pairs of the first and the last (exclusive) fixed bin.
+
+    Keyword arguments:
+        uncertainties: [dict] How uncertain the factors of the stations are, see applyCameraFactors. If None, there are
+            no factors.
 
     Return:
         (cameras, camera_errors):
@@ -547,10 +637,15 @@ def combineCameras(stations, sol_bins, combined_bins):
     # Shares of the cameras in the exposure of the bins, and of the countries (first two letters of the station codes)
     shares = exposure/np.maximum(exposure.sum(axis=1, keepdims=True), 1e-30)
     countries = np.array([station[:2] for station in exposures])
-    country_shares = shares@(countries[:, np.newaxis] == np.unique(countries))
+    same_country = countries[:, np.newaxis] == np.unique(countries)
+
+    # The errors are larger the less is known about the camera
+    unknown = np.array([1.0 if uncertainties is None else uncertainties[station] for station in exposures])
+    camera_shares = shares*np.sqrt(CAMERA_ERROR**2 + CAMERA_SPREAD**2*unknown)
+    country_shares = (shares*np.sqrt(COUNTRY_ERROR**2 + COUNTRY_SPREAD**2*unknown))@same_country
 
     # The fewer cameras or countries there are, the less their errors average out
-    camera_errors = CAMERA_SCATTER**2*shares@shares.T + COUNTRY_ERROR**2*country_shares@country_shares.T
+    camera_errors = camera_shares@camera_shares.T + country_shares@country_shares.T
 
     return np.count_nonzero(exposure > 0, axis=1), camera_errors
 
@@ -1194,21 +1289,22 @@ def computeTimeIntervalsParallel(dir_params, cpu_cores=1):
 
 
 
-def _referenceMagnitudes(sol, table):
-    """ Find the reference magnitudes of a station at the given solar longitudes.
+def _interpolateColumn(sol, table, column):
+    """ Find the values of a column of a station table at the given solar longitudes.
 
     Arguments:
         sol: [list] Solar longitudes in degrees.
-        table: [tuple] Fixed bins of the station with the reference magnitude as the last column.
+        table: [tuple] Fixed bins of the station.
+        column: [int] Index of the column.
 
     Return:
-        [ndarray] Magnitudes, or NaN if there are none.
+        [ndarray] Values, or NaN if there are none.
     """
 
     edges = np.degrees(np.asarray(table[0], dtype=float))
     middle = (edges[1:] + edges[:-1])/2
-    reference_mag = np.asarray(table[-1], dtype=float)
-    valid = np.isfinite(reference_mag)
+    values = np.asarray(table[column], dtype=float)
+    valid = np.isfinite(values)
     if not valid.any():
         return np.full(len(sol), np.nan)
 
@@ -1216,7 +1312,7 @@ def _referenceMagnitudes(sol, table):
     sol = np.asarray(sol, dtype=float)
     sol = sol + 360*np.rint((np.mean(middle) - sol)/360)
 
-    return np.interp(sol, middle[valid], reference_mag[valid])
+    return np.interp(sol, middle[valid], values[valid])
 
 
 def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref_ht, bin_datetime_yearly, \
@@ -1318,10 +1414,13 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
             )
         ]
 
-        # The reference magnitude is needed to change the population index later
+        # The reference magnitude and the loss at low entry angles are needed to change the population index later
         if block_geometry:
-            for entry, mag in zip(interval_flux, _referenceMagnitudes(sol_data, bin_information)):
-                entry.append(mag)
+            reference_mag = _interpolateColumn(sol_data, bin_information, -1)
+            loss = entryAngleLoss(_interpolateColumn(sol_data, bin_information, RADIANT_ELEVATION_COLUMN),
+                FluxConfig())
+            for entry, *values in zip(interval_flux, reference_mag, loss):
+                entry += values
 
         single_station_flux += interval_flux
 
@@ -1480,8 +1579,7 @@ def _smoothingWeights(sol_out, sol, exposure, width):
 
 
 def calculateZenithError(elevation):
-    """ Error of the flux because the zenith exponent isn't the same for all showers. It's larger when the radiant is
-        low.
+    """ Error of the flux because of the error of the zenith exponent. It's larger when the radiant is low.
 
     Arguments:
         elevation: [ndarray] Elevations of the radiant in degrees.
@@ -1754,7 +1852,7 @@ def fluxBatch(
         min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, 
         compute_single=False, metadata_dir=None, cpu_cores=1,
         diurnal_correction=False, diurnal_bandwidth=0.05, cache_path=None, block_geometry=False,
-        measure_index=True, index_reference=None):
+        measure_index=True, index_reference=None, camera_table=None):
     """ Compute flux by combining flux measurements from multiple stations.
     
     Arguments:
@@ -1790,6 +1888,8 @@ def fluxBatch(
             default.
         index_reference: [PopulationIndex] Index of this shower measured from all years. The level measured in a
             single year is less reliable, so this one is used instead if given.
+        camera_table: [CameraTable] Recorded and expected numbers of meteors of all cameras, used for the factors of the
+            cameras. It requires the per-block geometry. No factors are used if it's None.
         diurnal_correction: [bool] Overlay a filtered curve on the plot. Measurements stay unfiltered.
         diurnal_bandwidth: [float] Half-width of the plot notch in cycles per degree.
             0.05 by default.
@@ -1868,6 +1968,7 @@ def fluxBatch(
     population_index = PopulationIndex(table_index)
 
     limit_tap = None
+    camera_factors, camera_uncertainties = [], None
     if block_geometry:
 
         # The bins shouldn't depend on the measured index, so keep the exposures for the index in the shower table
@@ -1885,11 +1986,18 @@ def fluxBatch(
             population_index = PopulationIndex(table_index, table_error=0.0, systematic=0.0)
         print(population_index)
 
+        # Some cameras always record fewer or more meteors than others. The index was measured without this, because the
+        #   factors depend on the indices of the other showers.
+        if camera_table is not None:
+            single_fixed_bin_information, camera_factors, camera_uncertainties = applyCameraFactors(
+                single_fixed_bin_information, camera_table, shower_code)
+
         # The fluxes of single stations were computed for a power law with the index in the shower table
         indices = population_index.evaluate([entry[1] for entry in single_station_flux])[0]
         for entry, index in zip(single_station_flux, indices):
-            _, _, flux, flux_lower, flux_upper, _, mag = entry
+            _, _, flux, flux_lower, flux_upper, _, mag, loss = entry
             ratio = cumulativeFluxRatio(mag, table_index, curvature=0)/cumulativeFluxRatio(mag, index)
+            ratio *= (index/table_index)**loss
             entry[2:6] = flux*ratio, flux_lower*ratio, flux_upper*ratio, index
 
     # Combine station measurements on the common grid before applying the adaptive bin rules.
@@ -1939,7 +2047,8 @@ def fluxBatch(
     combined_bins = findCombinedBins(sol_bins, num_meteors, time_area_product if limit_tap is None else limit_tap,
         min_meteors=min_meteors, min_tap=min_tap, min_bin_duration=min_bin_duration,
         max_bin_duration=max_bin_duration)
-    cameras, camera_errors = combineCameras(single_fixed_bin_information, sol_bins, combined_bins)
+    cameras, camera_errors = combineCameras(single_fixed_bin_information, sol_bins, combined_bins,
+        uncertainties=camera_uncertainties)
 
     # Evaluate the population index in every bin, with the same confidence interval as for the numbers of meteors
     comb_index, comb_index_lower, comb_index_upper = population_index.evaluate(comb_sol_tap_weighted,
@@ -2073,6 +2182,14 @@ def fluxBatch(
         used, compared = [np.array([np.nansum(tap[beg:end]) for beg, end in combined_bins])
             for tap in (time_area_product, limit_tap)]
         flux_batch_results.comb_min_tap *= np.divide(used, compared, out=np.ones(len(used)), where=compared > 0)
+
+    # Numbers of meteors of the cameras in this season, for the factors in other seasons
+    flux_batch_results.camera_factors = camera_factors
+    flux_batch_results.camera_uncertainties = camera_uncertainties
+    flux_batch_results.camera_counts = None
+    if camera_factors:
+        flux_batch_results.camera_counts = countExpectedMeteors(single_fixed_bin_information, camera_factors, sol_bins,
+            flux_batch_results.smoothCurve(comb_flux))
 
     if block_geometry:
 
@@ -3249,6 +3366,9 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     fout.write("# r shower table = {:.2f}\n".format(fbr.population_index.table_index))
                 fout.write("# Count variance = {:.2f} times that of independent counts (repeated detections)\n".format(
                     fbr.count_scatter))
+                if fbr.camera_factors:
+                    fout.write("# Camera factors = {:.2f} to {:.2f} for 90 % of the cameras\n".format(
+                        *np.percentile(fbr.camera_factors, [5, 95])))
                 fout.write("# Visual mag offset = {:.2f}\n".format(fbr.visual_offset))
                 fout.write("# r curvature    = {:.2f} per mag, brighter than {:+.1f}M\n".format(INDEX_CURVATURE,
                     INDEX_REFERENCE_MAG))
@@ -3609,6 +3729,12 @@ if __name__ == "__main__":
         help='Compute the exposures from the limiting magnitude of the meteor detector in every part of the field, ' \
             'and measure the population index. See Guides/FluxGeometry.md.')
 
+    arg_parser.add_argument('--camera-table', metavar='CSV', type=str,
+        help="CSV file with the numbers of meteors which the cameras recorded in other seasons, compared to the "
+            "numbers expected from all cameras. The exposure of every camera is multiplied by the ratio. If the batch "
+            "only contains one season, its numbers are added to the file, which is created if it doesn't exist. This "
+            "requires --block-geometry.")
+
     arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
         help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
 
@@ -3624,6 +3750,10 @@ if __name__ == "__main__":
 
     # Parse the command line arguments
     fluxbatch_cml_args = arg_parser.parse_args()
+
+    # The factors of the cameras are only defined for the exposures of the per-block geometry
+    if (fluxbatch_cml_args.camera_table is not None) and not fluxbatch_cml_args.block_geometry:
+        arg_parser.error("--camera-table requires --block-geometry")
 
     #########################
 
@@ -3728,6 +3858,11 @@ if __name__ == "__main__":
 
 
 
+    # Load the numbers of meteors which the cameras recorded in other seasons
+    camera_table = None
+    if fluxbatch_cml_args.camera_table is not None:
+        camera_table = CameraTable(fluxbatch_cml_args.camera_table)
+
     # Compute the batch flux
     fbr = fluxBatch(config, shower_code, mass_index, dir_params, ref_ht=ref_ht, ci=ci,
             atomic_bin_duration=atomic_bin_duration, min_meteors=fb_bin_params.min_meteors, 
@@ -3735,12 +3870,17 @@ if __name__ == "__main__":
             max_bin_duration=fb_bin_params.max_bin_duration, compute_single=fluxbatch_cml_args.single,
             metadata_dir=fluxbatch_cml_args.metadir, cpu_cores=fluxbatch_cml_args.cpucores,
             cache_path=fluxbatch_cml_args.flux_cache, block_geometry=fluxbatch_cml_args.block_geometry,
-            measure_index=(mass_index is None))
+            measure_index=(mass_index is None), camera_table=camera_table)
 
 
     # Do not replace earlier products when the requested interval has no measurements.
     if fbr is None or not len(fbr.comb_flux):
         sys.exit("No flux bins met the observing and binning criteria.")
+
+    # Keep the numbers of this season for the factors of the cameras in other seasons
+    if fbr.camera_counts is not None:
+        camera_table.update(shower_code, *fbr.camera_counts)
+        camera_table.save()
 
     ### Print camera tally
     print()

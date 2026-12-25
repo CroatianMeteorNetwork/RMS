@@ -10,6 +10,7 @@ import pytest
 
 from Utils import FluxAuto, FluxBatch, FluxFitActivityCurve
 from Utils.Flux import BLOCK_GEOMETRY
+from Utils.FluxCameras import CameraTable
 
 
 def makeNight(tmp_path):
@@ -64,7 +65,9 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
 
         assert len(directories) == 1
         calls.append((code, kwargs))
-        return SimpleNamespace(shower=makeShower(code), comb_flux=[1.], population_index=len(calls))
+        season = 2025 if kwargs["index_reference"] is not None else None
+        return SimpleNamespace(shower=makeShower(code), comb_flux=[1.], population_index=len(calls),
+            camera_counts=None if season is None else (season, {"XX0001": (2025.95, 30., 60.)}))
 
     # Keep the real tally writer to check the output location.
     products = []
@@ -90,6 +93,14 @@ def test_automatic_geometry(tmp_path, monkeypatch, use_blocks):
     # The yearly data of every shower use its population index from all years
     assert [args["index_reference"] for _, args in calls] == [None, None] + ([1, 2] if use_blocks else [None, None])
     assert all(args["measure_index"] for _, args in calls)
+
+    # The numbers of the cameras in the reference year are kept for other seasons
+    table = tmp_path/"flux_cameras.csv"
+    assert table.is_file() == use_blocks
+    assert all((args["camera_table"] is not None) == use_blocks for _, args in calls)
+    if use_blocks:
+        assert CameraTable(str(table)).counts == {"XX0001": {("GEM", 2025): (2025.95, 30., 60.),
+            ("HYD", 2025): (2025.95, 30., 60.)}}
 
     # Check the published names and ensure trial results have a separate default destination.
     target = tmp_path/FluxAuto.BLOCK_GEOMETRY if use_blocks else tmp_path
