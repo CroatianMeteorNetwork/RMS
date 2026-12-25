@@ -23,7 +23,9 @@ def makeNight(tmp_path):
     night = tmp_path/"XX0001_20251213_210000_000000_detected"
     night.mkdir()
     (night/"platepar.cal").touch()
-    return SimpleNamespace(platepar_name="platepar.cal")
+    share = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "share")
+    return SimpleNamespace(platepar_name="platepar.cal", shower_path=share,
+        shower_activity_file_name="flux_activity.csv")
 
 
 def makeShower(name, params=None):
@@ -40,7 +42,7 @@ def makeShower(name, params=None):
     """
 
     return SimpleNamespace(name=name, lasun_beg=256., lasun_max=262., lasun_end=266.,
-        ref_height=90.3, mass_index=1.7, flux_binning_params=params, isAnnual=lambda: True)
+        ref_height=90.3, mass_index=1.7, flux_binning_params=params, flux_year="annual", isAnnual=lambda: True)
 
 
 @pytest.mark.parametrize("use_blocks", [False, True])

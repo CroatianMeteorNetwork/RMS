@@ -9,6 +9,7 @@ import time
 import datetime
 import copy
 import json
+import re
 import traceback
 
 import numpy as np
@@ -22,7 +23,7 @@ from Utils.Flux import BLOCK_GEOMETRY, calculateMassIndex
 from Utils.FluxBatch import fluxBatch, plotBatchFlux, FluxBatchBinningParams, saveBatchFluxCSV, \
     reportCameraTally
 from RMS.Misc import mkdirP, walkDirsToDepth, RmsDateTime
-from Utils.FluxFitActivityCurve import computeCurrentPeakZHR, loadFluxActivity, plotYearlyZHR
+from Utils.FluxFitActivityCurve import computeCurrentPeakZHR, loadFluxActivity, loadMeasuredZHR, plotYearlyZHR
 
 
 def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
@@ -58,8 +59,11 @@ def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
     if zhr > max_zhr:
         hand_angle = -180 + (max_zhr*9/5)
 
-    # Compute the angle of the sporadic zhr
-    sporadic_pie_angle = -180 + (sporadic_zhr*9/5)
+    # Compute the end of the arc which marks the sporadic background. It starts at 0 ZHR on the left, and the numbers
+    #   are the center and the two radii of the arc in the template.
+    sporadic_angle = np.radians(sporadic_zhr*9/5)
+    outer_x, inner_x = 501.667 - np.array([325.365, 311.52])*np.cos(sporadic_angle)
+    outer_y, inner_y = 462 - np.array([325.365, 311.52])*np.sin(sporadic_angle)
 
     
     for i, line in enumerate(svg):
@@ -72,9 +76,10 @@ def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
         if "ZHR_NUM" in line:
             svg[i] = line.replace("ZHR_NUM", "{:.0f}".format(zhr))
 
-        # Set the size of the sporadic pie
+        # Set the length of the sporadic arc
         if "id=\"sporadic-portion\"" in line:
-            svg[i] = line.replace("270 315 1@2e9970e6", "270 {:.2f} 1@2e9970e6".format(sporadic_pie_angle))
+            svg[i] = re.sub(" d=\"[^\"]*\"", " d=\"M 176.302 462 A 325.365 325.365 0 0 1 {:.3f} {:.3f} L {:.3f} {:.3f} "
+                "A 311.52 311.52 0 0 0 190.147 462 Z\"".format(outer_x, outer_y, inner_x, inner_y), line)
 
     
     # Merge the list of strings into a single string
@@ -86,8 +91,23 @@ def generateZHRDialSVG(ref_svg_path, zhr, sporadic_zhr):
 
 
 def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_ref_year, 
-    website_plot_url, dial_svg_str, yearly_zhr_plot_name):
-    
+    website_plot_url, dial_svg_str, yearly_zhr_plot_name, block_geometry=False):
+    """ Write the page with the current activity of the meteor showers.
+
+    Arguments:
+        index_dir: [str] Directory where index.html will be saved.
+        flux_showers: [FluxShowers] Showers in the table on the page.
+        ref_dt: [datetime] Time of the update.
+        results_all_years: [dict] Shower, list of the used nights, and file names of the simple and the full graph for
+            every shower code, from all years together.
+        results_ref_year: [dict] The same for the current year.
+        website_plot_url: [str] Public URL of the graphs, or a local directory.
+        dial_svg_str: [str] SVG image of the dial.
+        yearly_zhr_plot_name: [str] File name of the graph with the activity throughout the year.
+
+    Keyword arguments:
+        block_geometry: [bool] The graphs show the results of the per-block geometry. False by default.
+    """
 
     # Decide which joining function to use, considering the given website URL or local path
     if os.path.isdir(website_plot_url):
@@ -105,12 +125,21 @@ def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_
 <center>
 <head>
         <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>Meteor shower flux</title>
         <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.3.7/css/bootstrap.min.css" />
+        <style>
+            body { padding: 0 10px; }
+            .flux-plot { width: 80%; height: auto; }
+
+            /* Use the whole width of a phone */
+            @media (max-width: 800px) {
+                .flux-plot { width: 100%; }
+                .paddingBetweenCols td { display: inline-block; }
+                .logo-imgl { height: 70px; width: auto; }
+            }
+        </style>
 </head>
-
-<body>
-
 
 <body>
 
@@ -178,7 +207,7 @@ def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_
     </p>
     <p>
         The ZHR is not the number of meteors an observer will see in reality - for example, during the 
-        peak of the Perseids when their ZHR is about 100, you can expect to see about one Perseid every minute.
+        peak of the Geminids when their ZHR is above 100, you can expect to see about one Geminid every minute.
         However, if the Moon is full this number is easily halved, and if the radiant is low in the sky
         (below 30 degrees) you will see even less.
     </p>
@@ -186,14 +215,16 @@ def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_
     <h3>When should I observe?</h3>
     <p>
         An average observer will notice significantly increased meteor activity when the ZHR is above ~50 
-        (the needle is in the green), which corresponds to the peak activity of the top 10 most active 
-        showers.
+        (the needle is in the green), which only happens around the peaks of the most active showers.
     </p>
     <p>
         Outside rare meteor shower outbursts, the three showers which put on a regular annual show that is
-        worth watching (ZHR > 100) are the Perseids (Aug 11 - 13), Geminids (Dec 13 - 14) and Quadrantids (Jan 3 - 4).
+        worth watching are the Perseids (Aug 11 - 13), Geminids (Dec 13 - 14) and Quadrantids (Jan 3 - 4).
         <br>
-        The plot below which summarizes the usual activity of annual meteor showers but excludes outbursts.
+        The plot below summarizes the usual activity of annual meteor showers and excludes outbursts. The lines are the
+        model which is also used for the dial, and the points show the activity measured by the Global Meteor Network,
+        averaged over the years. The grey area is the sporadic background, the meteors which don't belong to
+        these showers.
         Northern hemisphere showers (declination > 30 deg) are shown in blue, while southern hemisphere showers
         (declination < -30 deg) are shown in red (none currently). The showers in between are shown in black and are usually visible
         from both hemispheres.
@@ -203,7 +234,7 @@ def generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_
 
     # Add the image with the yearly ZHR
     html_code += """
-        <a href="{:s}" target="_blank"><img src="{:s}" style="width: 80%; height: auto;"/></a>""".format(
+        <a href="{:s}" target="_blank"><img src="{:s}" class="flux-plot"/></a>""".format(
             joinFunc(website_plot_url, yearly_zhr_plot_name), 
             joinFunc(website_plot_url, yearly_zhr_plot_name)
             )
@@ -236,6 +267,18 @@ Information about the data is provided in a section below: <a href="#about">Abou
 </p>
     """.format(website_plot_url)
 
+    if block_geometry:
+        html_code += """
+<div style="max-width: 800px; margin: 0px auto; text-align: left;">
+    <p>
+        The points in the plots are the measurements, and the black lines are the usual activity of the shower and
+        its population index. <b>The flux is given as measured by the Global Meteor Network. The ZHR is
+        calibrated with the rates reported by visual observers</b>, because the eye doesn't see the same meteors as
+        the cameras.
+    </p>
+</div>
+    """
+
     # Generate HTML with the latest results
     for shower_code in results_ref_year:
 
@@ -253,7 +296,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
         # Add the image with latest flux
         img_ref_html = """
         <h3>Year {:d}</h3>
-        <a href="{:s}" target="_blank"><img src="{:s}" style="width: 80%; height: auto;"/></a>""".format(
+        <a href="{:s}" target="_blank"><img src="{:s}" class="flux-plot"/></a>""".format(
             ref_dt.year, 
             joinFunc(website_plot_url, plot_name_ref_full), 
             joinFunc(website_plot_url, plot_name_ref)
@@ -276,7 +319,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
             img_all_html = """
             <br>
             <h3>Years {:d} - {:d}</h3>
-            <a href="{:s}" target="_blank"><img src="{:s}" style="width: 80%; height: auto;"/></a>""".format(
+            <a href="{:s}" target="_blank"><img src="{:s}" class="flux-plot"/></a>""".format(
                 year_min, year_max, 
                 joinFunc(website_plot_url, plot_name_all_full),
                 joinFunc(website_plot_url, plot_name_all)
@@ -287,7 +330,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
     ### Generate a table with the used showers ###
     shower_table_html = """
 <h1>Operational shower table</h1>
-<div style="width: 1000px; margin: 0px auto;">
+<div style="max-width: 1000px; margin: 0px auto; overflow-x: auto;">
 <div class="table-container">
     <table class="table table-striped table-responsive">
     <thead class="thead-default" >
@@ -299,8 +342,14 @@ Information about the data is provided in a section below: <a href="#about">Abou
         <th class="desc orderable"> Sol max </th> 
         <th class="desc orderable"> Sol end </th> 
         <th class="desc orderable"> Year </th> 
-        <th class="desc orderable"> Population index </th>
-        </tr>
+        """
+
+    # The measured index is in the plots, and it's not the assumed one in the table of the showers
+    if not block_geometry:
+        shower_table_html += """<th class="desc orderable"> Population index </th>
+        """
+
+    shower_table_html += """</tr>
     </thead>
 <tbody>
     """
@@ -314,9 +363,11 @@ Information about the data is provided in a section below: <a href="#about">Abou
 
         shower_table_html += """<tr scope="row" class="{:s}">""".format(tr_class)
         #               <td>IAU #</td> <td>IAU code</td> <td>Name </td> <td> Sol begin </td> <td> Sol max </td> <td> Sol end </td> <td> Population index </td>
-        shower_table_html += "<td>{:d}</td> <td>{:s}</td> <td>{:s}</td> <td> {:.2f} </td> <td> {:.2f} </td> <td> {:.2f} </td> <td> {:s} </td> <td> {:.2f} </td>".format(
+        shower_table_html += "<td>{:d}</td> <td>{:s}</td> <td>{:s}</td> <td> {:.2f} </td> <td> {:.2f} </td> <td> {:.2f} </td> <td> {:s} </td>".format(
             shower.iau_code_int, shower.name, shower.name_full, shower.lasun_beg, shower.lasun_max, 
-            shower.lasun_end, shower.flux_year, shower.population_index)
+            shower.lasun_end, shower.flux_year)
+        if not block_geometry:
+            shower_table_html += " <td> {:.2f} </td>".format(shower.population_index)
         shower_table_html += "</tr>"
 
     shower_table_html += """
@@ -331,15 +382,8 @@ Information about the data is provided in a section below: <a href="#about">Abou
     ###
 
 
-    # Define the website footer
-    website_footer = """
-<h1 id="about">About</h1>
-<div style="max-width: 800px; margin: 0px auto; text-align: left;">
-    <p>
-        The plots above show near-real time flux estimates computed as part of a collaboration between the NASA Meteoroid Environment Office and the Western University Meteor Physics group for major meteor showers. These data are gathered by video cameras of the Global Meteor Network - the hardware, software and flux methodology background are provided in the references below.
-    </p>
-
-    <p>
+    # Describe the plots
+    plot_description = """    <p>
         The plots show the measured physical meteor flux (left hand axis) while the equivalent Zenithal Hourly Rate (number of meteors an observer would see under ideal skies with the radiant overhead in an hour) is shown on the right axis as a function of solar longitude (J2000). The assumed population index (which is used to convert flux to ZHR) is assumed constant over the duration of the shower is shown in the header. The equivalent flux to a limiting meteor absolute magnitude of +6.5 and the average limiting meteor magnitude for the measurements are shown, where the equivalent meteoroid mass uses the Mass-Magnitude-Velocity relationship of Verniani (1973). Uncertainties reflect Poisson statistics only (95% confidence interval).
     </p>
 
@@ -353,8 +397,34 @@ Information about the data is provided in a section below: <a href="#about">Abou
 
     <p>
     Finally, the fourth inset shows the average meteor angular velocity (in degrees per second) measured in the cameras field center (black crosses) and the theoretical limiting detectable meteor magnitude taking all corrections into account also at the field center.
+    </p>"""
+
+    if block_geometry:
+        plot_description = """    <p>
+        The plots show the measured flux of meteoroids which make meteors brighter than the mean limiting magnitude of the cameras, the equivalent Zenithal Hourly Rate (number of meteors an observer would see under ideal skies with the radiant overhead in an hour) and the population index (how quickly the number of meteors increases toward fainter ones) as a function of solar longitude (J2000). The error bars are 95% confidence intervals.
     </p>
 
+    <p>
+        The flux is computed only from the data of the Global Meteor Network, and it isn't adjusted to any other observations. The ZHR is computed from the flux and the population index. It has been calibrated with published ZHRs of visual observers, because the eye and the cameras don't see the same meteors. A single calibration is used for all showers and years.
+    </p>
+
+    <p>
+        The usual activity of a shower is a model which was fitted to the GMN measurements from all years without outbursts. The population index is measured from all years together, and it's either constant or has one dip.
+    </p>
+
+    <p>
+        When a plot on the front page is clicked, a full plot including additional metadata will open. It also shows the flux extrapolated to a limiting meteor magnitude of +6.5, where the equivalent meteoroid mass uses the Mass-Magnitude-Velocity relationship of Verniani (1973), the number of meteors and cameras, the time-area product (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the radiant, the phase of the Moon and the limiting magnitude of the cameras.
+    </p>"""
+
+    # Define the website footer
+    website_footer = """
+<h1 id="about">About</h1>
+<div style="max-width: 800px; margin: 0px auto; text-align: left;">
+    <p>
+        The plots above show near-real time flux estimates computed as part of a collaboration between the NASA Meteoroid Environment Office and the Western University Meteor Physics group for major meteor showers. These data are gathered by video cameras of the Global Meteor Network - the hardware, software and flux methodology background are provided in the references below.
+    </p>
+
+PLOT_DESCRIPTION
     <p>
         Data are updated once per day on a global basis.
     </p>
@@ -397,7 +467,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
 </center>
 </html>
     """
-    html_code += website_footer
+    html_code += website_footer.replace("PLOT_DESCRIPTION", plot_description)
 
 
     # Save the HTML file
@@ -531,6 +601,9 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
 
     # Load the showers for flux
     flux_showers = FluxShowers(config)
+
+    # Load the usual activity of the annual showers
+    activity_models = loadFluxActivity(config)
 
 
     # Load excluded stations
@@ -904,6 +977,12 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             #   between years
             date_axis = time_extent_flag != "ALL"
 
+            # Compare annual showers to their usual activity. The website only shows the plots, not the values.
+            plot_options = {
+                "activity_model": activity_models.get(shower_code) if shower.flux_year == "annual" else None,
+                "show_values": not generate_website
+                }
+
             # Save the batch flux plot (only flux)
             plotBatchFlux(
                 fbr, 
@@ -915,7 +994,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 xlim_shower_limits=True,
                 sol_marker=sol_ref,
                 publication_quality=publication_quality,
-                date_axis=date_axis
+                date_axis=date_axis,
+                **plot_options
             )
 
             # Save the batch flux plot (full metadata)
@@ -929,7 +1009,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 xlim_shower_limits=True,
                 sol_marker=None,
                 publication_quality=publication_quality,
-                date_axis=date_axis
+                date_axis=date_axis,
+                **plot_options
             )
 
             # Save the results to a CSV file
@@ -949,11 +1030,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
 
         print("Generating website...")
 
-        # Load the flux activity file
-        shower_models = loadFluxActivity(config)
-
         # Compute the current peak ZHR
-        peak_zhr = computeCurrentPeakZHR(shower_models, sporadic_zhr=config.background_sporadic_zhr)
+        peak_zhr = computeCurrentPeakZHR(activity_models, sporadic_zhr=config.background_sporadic_zhr)
         
         # Set the ZHR dial
         dial_svg_str = generateZHRDialSVG(config.flux_dial_template_svg, peak_zhr, 
@@ -962,7 +1040,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
         try:
             # Make a plot of the ZHR across the year
             plotYearlyZHR(config, os.path.join(output_dir, config.yearly_zhr_plot_name), 
-                          sporadic_zhr=config.background_sporadic_zhr)
+                          sporadic_zhr=config.background_sporadic_zhr, measured_zhr=loadMeasuredZHR(csv_dir))
         
         except:
             # Log the error
@@ -971,7 +1049,7 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
 
         # Generate the website
         generateWebsite(index_dir, flux_showers, ref_dt, results_all_years, results_ref_year, 
-            website_plot_url, dial_svg_str, config.yearly_zhr_plot_name)
+            website_plot_url, dial_svg_str, config.yearly_zhr_plot_name, block_geometry=block_geometry)
         
 
         print("   ... done!")

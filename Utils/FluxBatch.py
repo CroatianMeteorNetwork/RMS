@@ -31,6 +31,7 @@ from Utils.Flux import BLOCK_GEOMETRY, INDEX_CURVATURE, INDEX_REFERENCE_MAG, VIS
     calculatePopulationIndex, calculateMassIndex, computeFlux, cumulativeFluxRatio, detectClouds, fluxParser, \
     calculateFixedBins, calculateZHR, calculateVisualZHR, describeVisualZHR, massVerniani, loadShower, \
     poissonCountBounds, visualMagOffset
+from Utils.FluxFitActivityCurve import MEASURED_COLOR
 from Utils.FluxIndex import CAMERA_SCATTER, CameraCounts, PopulationIndex
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
 from RMS.Misc import formatScientific, mkdirP, setMultiprocessingStartMethod
@@ -2372,13 +2373,20 @@ def _addPanelLegend(ax, side_ax):
         columnspacing=1.2, handletextpad=0.5)
 
 
-def _addTitle(ax, fbr):
+def _addTitle(ax, fbr, show_values=True):
     """ Write the name of the shower, the speed and the used mass and population index above the panel.
 
     Arguments:
         ax: [Axis] Plot axis.
         fbr: [FluxBatchResults]
+
+    Keyword arguments:
+        show_values: [bool] Write the speed and the indices. Only the name if False. True by default.
     """
+
+    if not show_values:
+        ax.set_title(fbr.shower.name_full)
+        return None
 
     # Give the range of the measured index along the activity
     index = [fbr.population_index_mean]
@@ -2493,7 +2501,142 @@ def _observedPeriodLimits(sol_beg, sol_end, margin=0.03):
     return sol_beg%360 - margin, sol_end%360 + margin
 
 
-def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel):
+def computeModelRates(fbr, activity_model, sol):
+    """ Compute the flux and the ZHR which are expected from the usual activity of a shower.
+
+    The model gives the ZHR. The population index of the time is used to compute the flux from it.
+
+    Arguments:
+        fbr: [FluxBatchResults]
+        activity_model: [ShowerActivityModel]
+        sol: [ndarray] Solar longitudes (deg).
+
+    Return:
+        (flux_lm_m, zhr): [tuple of ndarrays] Flux at the mean limiting magnitude of the cameras, and the ZHR.
+    """
+
+    zhr = activity_model.evaluateZHR(sol)
+
+    index = fbr.population_index_mean
+    if fbr.population_index.measured:
+        index = fbr.population_index.evaluate(sol)[0]
+
+    # Compute the flux at +6.5 which gives this ZHR, and the part of it which the cameras see
+    flux = zhr/calculateVisualZHR(1.0, index, fbr.visual_offset)
+
+    return flux*cumulativeFluxRatio(fbr.lm_m_mean, index), zhr
+
+
+def groupNeighbours(fbr, max_groups=150, min_meteors=50):
+    """ Divide the bins into groups of neighbours, so that the error bars don't fill the graph of a whole season.
+
+    Arguments:
+        fbr: [FluxBatchResults]
+
+    Keyword arguments:
+        max_groups: [int] Number of groups which cover the activity period of the shower. 150 by default.
+        min_meteors: [int] Groups with fewer meteors are continued. 50 by default.
+
+    Return:
+        groups: [list of lists] Indices of the bins in every group.
+    """
+
+    step = ((fbr.shower.lasun_end - fbr.shower.lasun_beg)%360)/max_groups
+    beg, end = fbr.comb_sol_bins[:-1], fbr.comb_sol_bin_ends
+
+    groups = [[0]]
+    for i in range(1, len(beg)):
+
+        # Begin a new group if the last one is complete, or if there was no data for a while
+        group = groups[-1]
+        is_complete = (end[i] - beg[group[0]] > step) and (np.sum(fbr.comb_num_meteors[group]) >= min_meteors)
+        if is_complete or (beg[i] - end[group[-1]] > step):
+            groups.append([i])
+        else:
+            group.append(i)
+
+    return groups
+
+
+def averageNeighbours(fbr, groups, rate, rate_limits):
+    """ Average a flux or the ZHR in groups of bins.
+
+    Arguments:
+        fbr: [FluxBatchResults]
+        groups: [list of lists] Indices of the bins in every group.
+        rate: [ndarray] Flux or ZHR in every bin.
+        rate_limits: [tuple] Lower and upper limits of the confidence interval.
+
+    Return:
+        (sol, rate, lower, upper): [tuple of ndarrays] Mean solar longitudes (deg), rates and their limits.
+    """
+
+    # Separate the errors due to the numbers of meteors from those of the cameras
+    scatter = measureCountScatter(fbr.num_meteors, fbr.time_area_product)
+
+    def countErrors(meteors):
+        """ Errors of a number of meteors relative to it, below and above. """
+        meteors = max(meteors, 1)
+        limits = scatter*np.array(poissonCountBounds(meteors/scatter, fbr.ci))/meteors
+        return np.abs(limits - 1)
+
+    count_errors = np.array([countErrors(meteors) for meteors in fbr.comb_num_meteors]).T*rate
+    camera_errors = np.sqrt(np.maximum(np.square([rate - rate_limits[0], rate_limits[1] - rate])
+        - np.square(count_errors), 0))
+
+    # Average everything with the time-area product. More meteors make the first error smaller, but neighbouring bins
+    #   were observed by the same cameras.
+    averages = []
+    for group in groups:
+        weights = fbr.comb_ta_prod[group]
+        sol_mean, rate_mean, below, above = [np.average(values[group], weights=weights) for values in
+            (fbr.comb_sol_tap_weighted, rate, camera_errors[0], camera_errors[1])]
+        errors = np.hypot(countErrors(np.sum(fbr.comb_num_meteors[group]))*rate_mean, (below, above))
+        averages.append((sol_mean, rate_mean, max(rate_mean - errors[0], 0), rate_mean + errors[1]))
+
+    return np.array(averages).T
+
+
+def _plotActivityPanel(ax, fbr, groups, rate, rate_limits, model, title, ylabel):
+    """ Plot a flux or the ZHR for a wide audience: the measurements and the usual activity of the shower.
+
+    Arguments:
+        ax: [Axis] Plot axis.
+        fbr: [FluxBatchResults]
+        groups: [list of lists] Indices of the bins which are shown as one point.
+        rate: [ndarray] Flux or ZHR.
+        rate_limits: [tuple] Lower and upper limits of the confidence interval.
+        model: [tuple] Solar longitudes (deg) and rates of the activity model. None if there is no model, then a
+            smooth curve through the measurements is shown.
+        title: [str] Text above the legend.
+        ylabel: [str] Text for the axis.
+    """
+
+    sol_mean, rate_mean, lower, upper = averageNeighbours(fbr, groups, rate, rate_limits)
+    ax.errorbar(sol_mean%360, rate_mean, yerr=[rate_mean - lower, upper - rate_mean], c=MEASURED_COLOR, marker='o',
+        markersize=4, elinewidth=1, linestyle='none', zorder=4, label="Measured")
+
+    # Use the smooth curve only if nothing is known about the usual activity
+    label = "Usual activity (model)"
+    if model is None:
+        label = "Smooth curve"
+        curve = fbr.smoothCurve(rate)
+        if curve is not None:
+            model = (np.where(np.diff(curve[0]%360, append=curve[0][-1]%360) < 0, np.nan, curve[0]%360), curve[1])
+
+    highest = np.nanmax(rate_mean)
+    if model is not None:
+        ax.plot(*model, color='k', linewidth=1.8, zorder=5, label=label)
+        highest = max(highest, np.nanmax(model[1]))
+
+    # Long error bars of a few meteors would hide the activity
+    ax.set_ylim(0, 1.2*highest)
+    ax.set_ylabel(ylabel)
+    ax.legend(title=title, alignment='left')
+    ax.grid(color='0.9')
+
+
+def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel, model=None, show_values=True):
     """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index.
 
     Arguments:
@@ -2504,6 +2647,10 @@ def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel):
         index_limits: [tuple] Lower and upper limits for the uncertainty of the population index.
         label: [str] Text for the legend.
         ylabel: [str] Text for the axis.
+
+    Keyword arguments:
+        model: [tuple] Solar longitudes (deg) and rates of the activity model. None by default.
+        show_values: [bool] Write the maximum of the smooth curve in the legend. True by default.
     """
 
     sol = fbr.comb_sol_tap_weighted
@@ -2526,7 +2673,9 @@ def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel):
         # Interrupt the curve where the solar longitude starts from zero again
         curve_sol = np.where(np.diff(grid%360, append=grid[-1]%360) < 0, np.nan, grid%360)
         ax.fill_between(curve_sol, smooth - error, smooth + error, color='tab:red', alpha=0.3, linewidth=0, zorder=5)
-        if np.isinf(width[peak]):
+        if not show_values:
+            curve_label = "Smooth curve"
+        elif np.isinf(width[peak]):
             curve_label = "Mean {:.3g} $\\pm$ {:.2g}, no significant change".format(smooth[peak], error[peak])
         else:
             curve_label = "Smooth curve, {:s} {:.3g} at {:.2f}$^\\circ$ ({:.1f} h mean){:s}".format(
@@ -2534,18 +2683,24 @@ def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel):
                 "" if covered else ", maximum may be outside the data")
         ax.plot(curve_sol, smooth, color='tab:red', linewidth=1.8, zorder=6, label=curve_label)
 
+    if model is not None:
+        ax.plot(*model, color='k', linestyle='--', linewidth=1.2, zorder=7, label="Usual activity (model)")
+
     ax.legend()
     ax.set_ylim(bottom=0)
     ax.set_ylabel(ylabel)
     ax.grid(color='0.9')
 
 
-def _plotMeasuredFluxPanel(ax, fbr):
+def _plotMeasuredFluxPanel(ax, fbr, **kwargs):
     """ Plot the flux at the mean limiting magnitude of the cameras, which hardly depends on the population index.
 
     Arguments:
         ax: [Axis] Plot axis.
         fbr: [FluxBatchResults]
+
+    Keyword arguments:
+        kwargs: Options of _plotRatePanel.
     """
 
     _plotRatePanel(ax, fbr, fbr.comb_flux_lm_m,
@@ -2553,43 +2708,54 @@ def _plotMeasuredFluxPanel(ax, fbr):
         (fbr.comb_flux_lm_m_index_lower, fbr.comb_flux_lm_m_index_upper),
         "Flux at the mean LM of the cameras, {:+.2f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$ " \
             + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim_lm_m_mean, 0)),
-        "Flux (meteoroids / 1000 $\\cdot$ km$^2$ $\\cdot$ h)")
+        "Flux (meteoroids / 1000 $\\cdot$ km$^2$ $\\cdot$ h)", **kwargs)
 
 
-def _plotExtrapolatedFluxPanel(ax, fbr):
+def _plotExtrapolatedFluxPanel(ax, fbr, **kwargs):
     """ Plot the flux at +6.5 magnitude, which strongly depends on the population index.
 
     Arguments:
         ax: [Axis] Plot axis.
         fbr: [FluxBatchResults]
+
+    Keyword arguments:
+        kwargs: Options of _plotRatePanel.
     """
 
     _plotRatePanel(ax, fbr, fbr.comb_flux, (fbr.comb_flux_lower, fbr.comb_flux_upper),
         (fbr.comb_flux_index_lower, fbr.comb_flux_index_upper),
         "Flux extrapolated to +6.5$^{\\mathrm{M}}$ " \
-            + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim, 0)), "Flux at +6.5$^{\\mathrm{M}}$")
+            + r"(${:s}$ g)".format(formatScientific(1000*fbr.mass_lim, 0)), "Flux at +6.5$^{\\mathrm{M}}$", **kwargs)
 
 
-def _plotZHRPanel(ax, fbr):
+def _plotZHRPanel(ax, fbr, **kwargs):
     """ Plot the ZHR computed using the population index at the time of every point.
 
     Arguments:
         ax: [Axis] Plot axis.
         fbr: [FluxBatchResults]
+
+    Keyword arguments:
+        kwargs: Options of _plotRatePanel.
     """
 
     # The scale of the ZHR is not measured by the cameras, so state where it comes from
     _plotRatePanel(ax, fbr, fbr.comb_zhr, (fbr.comb_zhr_lower, fbr.comb_zhr_upper),
         (fbr.comb_zhr_index_lower, fbr.comb_zhr_index_upper),
-        "ZHR from the flux, {:s}".format(describeVisualZHR(fbr.visual_offset)), "ZHR")
+        "ZHR from the flux, {:s}".format(describeVisualZHR(fbr.visual_offset)), "ZHR", **kwargs)
 
 
-def _plotIndexPanel(ax, fbr):
+def _plotIndexPanel(ax, fbr, simple=False, model=None):
     """ Plot the measured population index and the curve used for the fluxes and the ZHR.
 
     Arguments:
         ax: [Axis] Plot axis.
         fbr: [FluxBatchResults]
+
+    Keyword arguments:
+        simple: [bool] Leave out the details which are only needed to check the measurement. False by default.
+        model: [tuple] Solar longitudes (deg) and fluxes of the activity model, of which the maximum is marked. By
+            default, the maximum of the smooth curve is marked.
     """
 
     index = fbr.population_index
@@ -2597,33 +2763,48 @@ def _plotIndexPanel(ax, fbr):
 
     # The level of a single year and part of the world isn't reliable, so remove its deviation from the common level
     label = "Measured"
-    if len(index.values):
+    if len(index.values) and not simple:
         scales = np.exp(-index.deviations)
         label += ", regions scaled by {:.2f} to {:.2f} to the same level".format(np.min(scales), np.max(scales))
 
+    index_sol, log_index, errors = index.sol, index.values - index.deviations, index.errors
+    if simple:
+
+        # Average the measurements in 40 steps, because there are many of them if all years are used
+        steps = np.floor((index_sol - np.min(index_sol, initial=0))/((fbr.shower.lasun_end
+            - fbr.shower.lasun_beg)%360/40))
+        weights = 1/errors**2
+        index_sol, log_index, errors = np.reshape([(np.average(index_sol[steps == i], weights=weights[steps == i]),
+            np.average(log_index[steps == i], weights=weights[steps == i]), np.sum(weights[steps == i])**-0.5)
+            for i in np.unique(steps)], (-1, 3)).T
+
     # Plot the measurements, with bars showing the solar longitudes from which the cameras were taken
-    values, lower, upper = [index.table_index*np.exp(index.values - index.deviations + k*sigma*index.errors)
-        for k in (0, -1, 1)]
-    ax.errorbar(index.sol%360, values, yerr=[values - lower, upper - values],
-        xerr=np.maximum([index.sol - index.beg, index.end - index.sol], 0), c='0.5', marker='o', markersize=4,
-        linestyle='none', linewidth=1, zorder=2, label=label)
+    values, lower, upper = [index.table_index*np.exp(log_index + k*sigma*errors) for k in (0, -1, 1)]
+    ax.errorbar(index_sol%360, values, yerr=[values - lower, upper - values],
+        xerr=None if simple else np.maximum([index.sol - index.beg, index.end - index.sol], 0),
+        c=MEASURED_COLOR if simple else '0.5', marker='o', markersize=4, linestyle='none', linewidth=1, zorder=2,
+        label=label)
 
     # Plot the curve between the first and the last bin
     sol = np.linspace(fbr.comb_sol_bins[0], fbr.comb_sol_bin_ends[-1], 500)
     curve, curve_lower, curve_upper = index.evaluate(sol, sigma=sigma)
-    ax.fill_between(sol%360, curve_lower, curve_upper, color='tab:blue', alpha=0.25, linewidth=0, zorder=1)
-    ax.plot(sol%360, curve, color='tab:blue', zorder=3,
-        label="Used, from all years" if index.reference is not None else "Used")
-    ax.axhline(index.table_index, color='k', linestyle='--', linewidth=1, label="Shower table")
+    curve_color, curve_label = 'tab:blue', "Used, from all years" if index.reference is not None else "Used"
+    if simple:
+        curve_color, curve_label = 'k', "Model with {:.0f}% limits".format(100*fbr.ci)
+    ax.fill_between(sol%360, curve_lower, curve_upper, color=curve_color, alpha=0.15 if simple else 0.25, linewidth=0,
+        zorder=1)
+    ax.plot(sol%360, curve, color=curve_color, linewidth=1.8 if simple else 1.5, zorder=3, label=curve_label)
+    if not simple:
+        ax.axhline(index.table_index, color='k', linestyle='--', linewidth=1, label="Shower table")
 
     # Mark the maximum of the activity to compare it with a change of the index, if it was observed
-    activity = fbr.smoothCurve(fbr.comb_flux_lm_m)
+    activity = fbr.smoothCurve(fbr.comb_flux_lm_m) if model is None else model
     if activity is not None:
-        activity_sol, smooth, error, _ = activity
-        peak, covered = findSmoothPeak(smooth, error)
+        activity_sol, smooth = activity[:2]
+        peak, covered = (np.nanargmax(smooth), True) if model is not None else findSmoothPeak(smooth, activity[2])
         if covered:
             ax.axvline(activity_sol[peak]%360, color='tab:purple', linewidth=1.5, zorder=1,
-                label="Activity maximum, flux above 90% shaded")
+                label="Activity maximum" if simple else "Activity maximum, flux above 90% shaded")
 
             # Leave out the shading if it would go across 0 deg
             beg, end = activity_sol[list(findMaximumPeriod(smooth, peak))]%360
@@ -2631,7 +2812,8 @@ def _plotIndexPanel(ax, fbr):
                 ax.axvspan(beg, end, color='tab:purple', alpha=0.15, linewidth=0, zorder=0)
 
     # Show the full range of the curve and of the measurements, but not of those from a few meteors or of the error bars
-    shown = np.concatenate((values[index.errors < 0.3], curve_lower, curve_upper, [index.table_index]))
+    shown = np.concatenate((values[errors < 0.3], curve_lower, curve_upper,
+        [] if simple else [index.table_index]))
     lowest, highest = np.min(shown), np.max(shown)
     margin = 0.1*(highest - lowest)
     ax.set_ylim(max(lowest - margin, 1.0), highest + margin)
@@ -2641,6 +2823,8 @@ def _plotIndexPanel(ax, fbr):
     # Show the corresponding mass indices on the right side
     mass_ax = ax.twinx()
     _addPanelLegend(ax, mass_ax)
+    if simple:
+        mass_ax.get_legend().get_frame().set_alpha(1)
     mass_ax.set_ylim(ax.get_ylim())
     mass_index = np.arange(1.0, 4.0, 0.1)
     positions = np.array([calculatePopulationIndex(s) for s in mass_index])
@@ -2809,7 +2993,8 @@ def _plotLimitPanel(ax, fbr):
 
 
 def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_single=False, show_plot=True,
-    xlim_shower_limits=False, sol_marker=None, publication_quality=False, date_axis=True):
+    xlim_shower_limits=False, sol_marker=None, publication_quality=False, date_axis=True, activity_model=None,
+    show_values=True):
     """ Make a plot showing the batch flux results. 
 
     The overview consists of the flux, the coverage, the position of the radiant and the limiting magnitude. The
@@ -2833,6 +3018,10 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
             and only keeping the flux and TAP subplots, not the individual parameters. False by default.
         date_axis: [bool] Add a UTC date axis on top of the flux plot. It is only added if all data is from
             a single year. True by default.
+        activity_model: [ShowerActivityModel] Usual activity of the shower, which is shown together with the
+            measurements of the per-block geometry. None by default.
+        show_values: [bool] Write the maxima, the speed and the indices in the graphs of the per-block geometry. True
+            by default.
     """
 
 
@@ -2846,7 +3035,7 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
     if block_geometry:
         panels = [('flux', 2.4), ('zhr', 2.4)]
 
-        if fbr.population_index.measured and not only_flux:
+        if fbr.population_index.measured:
             panels.append(('index', 1.5))
 
         # The fluxes of single stations are only available for +6.5
@@ -2862,7 +3051,14 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
 
     # Every unit of height takes 1.6 inches
     heights = [height for _, height in panels]
-    fig, axes = plt.subplots(nrows=len(panels), figsize=(15, max(5, 1.6*sum(heights))), sharex=True, squeeze=False,
+    figsize = (15, max(5, 1.6*sum(heights)))
+
+    # The simple graph is smaller, so its text can be read on a page
+    simple = block_geometry and only_flux and not compute_single
+    if simple:
+        figsize = (12, 1.35*sum(heights))
+
+    fig, axes = plt.subplots(nrows=len(panels), figsize=figsize, sharex=True, squeeze=False,
         gridspec_kw={'height_ratios': heights})
     axes = axes[:, 0]
     ax = {name: axis for (name, _), axis in zip(panels, axes)}
@@ -2915,10 +3111,35 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
     # If data was able to be combined, plot the weighted flux
     if len(fbr.comb_sol):
 
-        if block_geometry:
-            _plotMeasuredFluxPanel(ax['flux'], fbr)
+        # Compute the usual activity for the shown time
+        flux_model, zhr_model = None, None
+        if block_geometry and (activity_model is not None):
+            sol_beg, sol_end = fbr.comb_sol_bins[0], fbr.comb_sol_bin_ends[-1]
+            if xlim_shower_limits:
+                sol_beg, sol_end = fbr.shower.lasun_beg, fbr.shower.lasun_end
+            model_sol = sol_beg + np.linspace(0, (sol_end - sol_beg)%360, 1000)
+            flux_model, zhr_model = [(np.where(model_sol%360 < sol_beg%360, np.nan, model_sol%360), rate)
+                for rate in computeModelRates(fbr, activity_model, model_sol)]
+
+        if simple:
+            groups = groupNeighbours(fbr)
+            _plotActivityPanel(ax['flux'], fbr, groups, fbr.comb_flux_lm_m,
+                (fbr.comb_flux_lm_m_lower, fbr.comb_flux_lm_m_upper), flux_model, "Flux, as measured by GMN",
+                "Flux to {:+.1f}".format(fbr.lm_m_mean) + "$^{\\mathrm{M}}$\n(meteoroids / 1000 km$^2$ h)")
+            _plotActivityPanel(ax['zhr'], fbr, groups, fbr.comb_zhr, (fbr.comb_zhr_lower, fbr.comb_zhr_upper),
+                zhr_model, "ZHR, calibrated with visual observations", "ZHR")
+            if 'index' in ax:
+                _plotIndexPanel(ax['index'], fbr, simple=True, model=flux_model)
+
+        elif block_geometry:
+            _plotMeasuredFluxPanel(ax['flux'], fbr, model=flux_model, show_values=show_values)
+            _plotZHRPanel(ax['zhr'], fbr, model=zhr_model, show_values=show_values)
+            if 'index' in ax:
+                _plotIndexPanel(ax['index'], fbr)
+            if 'flux_6_5' in ax:
+                _plotExtrapolatedFluxPanel(ax['flux_6_5'], fbr, show_values=show_values)
             if not publication_quality:
-                _addTitle(ax['flux'], fbr)
+                _addTitle(ax['flux'], fbr, show_values=show_values)
 
         # Both fluxes and the ZHR are proportional if they are computed with a constant index
         else:
@@ -2927,12 +3148,12 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
 
         # Plot the marker
         if (sol_marker is not None) and not publication_quality:
-            ax['flux'].axvline(x=sol_marker, color='r', linewidth=1)
+            for name in (ax if simple else ['flux']):
+                ax[name].axvline(x=sol_marker, color='r', linewidth=1)
 
         # Plot the remaining panels of the overview
-        for name, plotPanel in [('zhr', _plotZHRPanel), ('index', _plotIndexPanel),
-            ('flux_6_5', _plotExtrapolatedFluxPanel), ('coverage', _plotCoveragePanel),
-            ('geometry', _plotGeometryPanel), ('limit', _plotLimitPanel)]:
+        for name, plotPanel in [('coverage', _plotCoveragePanel), ('geometry', _plotGeometryPanel),
+            ('limit', _plotLimitPanel)]:
 
             if name in ax:
                 plotPanel(ax[name], fbr)
