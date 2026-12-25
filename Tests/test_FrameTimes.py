@@ -712,7 +712,7 @@ def makePlateTool(skyfit2, handle, config, deinterlace_order):
     pt = types.SimpleNamespace(img_handle=handle, config=config, platepar=pp, pick_list=pick_list,
                                meas_ground_points=False, mag_band_string="V", exposure_ratio=1.0,
                                dir_path=str(handle.dir_path), img=types.SimpleNamespace(data=np.zeros((64, 48))),
-                               computeIntensitySum=lambda: None)
+                               computeIntensitySum=lambda: None, save_photometry_pixels=False)
 
     # The methods of PlateTool which the savers call
     for name in ['computeExposureRatioCorrection', 'getRollingShutterCorrectedFrameNo', 'perFrameTimes',

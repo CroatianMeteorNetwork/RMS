@@ -242,6 +242,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
         pt.no_background_subtraction = False
         pt.peripheral_background_subtraction = False
         pt.saturation_threshold = 250.0
+        pt.save_photometry_pixels = False
         pt.getCurrentPick = lambda p=pick: p
         pt.computeIntensitySum()
         snrs_video.append(pick['snr'])
@@ -268,6 +269,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
     pt_ff.no_background_subtraction = False
     pt_ff.peripheral_background_subtraction = False
     pt_ff.saturation_threshold = 250.0
+    pt_ff.save_photometry_pixels = False
     pt_ff.getCurrentPick = lambda: pick_ff
     pt_ff.computeIntensitySum()
 
@@ -301,6 +303,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
         pt_p.no_background_subtraction = False
         pt_p.peripheral_background_subtraction = True
         pt_p.saturation_threshold = 250.0
+        pt_p.save_photometry_pixels = False
         pt_p.getCurrentPick = lambda p=pick_p: p
         pt_p.computeIntensitySum()
         snrs_periph.append(pick_p['snr'])
@@ -335,6 +338,7 @@ def testSkyFit2SaveECSVMetadataAndErrors(skyfit2, tmp_path):
     pt.dir_path = str(tmp_path)
     pt.meas_ground_points = False
     pt.exposure_ratio = 1.0
+    pt.save_photometry_pixels = False
     pt.perFrameTimes = lambda: False
 
     # The photometry of the shown frame is measured before saving, here the picks have it already
@@ -429,6 +433,7 @@ def testSpatiallyVaryingNoiseScalesToLocalCorner(skyfit2):
         pt.no_background_subtraction = False
         pt.peripheral_background_subtraction = False
         pt.saturation_threshold = 250.0
+        pt.save_photometry_pixels = False
         pt.getCurrentPick = lambda p=pick: p
         pt.computeIntensitySum()
         skyfit_snrs.append(pick['snr'])
