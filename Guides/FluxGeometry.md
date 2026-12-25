@@ -610,8 +610,8 @@ for the flux at the limiting magnitude of the cameras. The flux at +6.5 is uncer
 showers, and about 2 for the Ursids and Leonids, because of the index.
 
 - **Showers which are the same every year.** The maxima of the Perseids, Southern delta Aquariids, Geminids, eta
-  Aquariids, Lyrids and Leonids differ by 8 to 13% between the years (standard deviation, without outbursts). The
-  errors of the curves alone make 6 to 11%. This is also a limit for all errors which change from year to year, for
+  Aquariids, Lyrids and Leonids differ by 8 to 17% between the years (standard deviation, without outbursts). The
+  errors of the curves alone make 7 to 10%. This is also a limit for all errors which change from year to year, for
   example with the Moon, the weather, or the cameras in use.
 - **Quadrantids.** Their maximum really changes from year to year, by up to a factor of four.
 - **Orionids.** They have been weaker since 2024, with about 60% of the earlier maxima. The other showers don't show
