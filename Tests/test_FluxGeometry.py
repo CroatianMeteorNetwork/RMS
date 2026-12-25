@@ -1381,6 +1381,25 @@ def test_grey_masks(monkeypatch):
         assert 0.3 < results[255, 0]/results[255, 255] < 0.7
 
 
+def test_picture_as_mask():
+    """ The detector uses the whole image if a picture of the sky was saved as the mask. Only black pixels are masked. """
+
+    # Sky glow which gets brighter towards the horizon, below it there is a black border
+    picture = np.repeat(np.linspace(40, 200, 720).astype(np.uint8)[:, None], 1280, axis=1)
+    assert Flux.visiblePixels(picture).all()
+    picture[700:] = 0
+    np.testing.assert_array_equal(Flux.visiblePixels(picture), picture > 0)
+
+    # The soft edges of a painted mask aren't a picture
+    mask_img = np.full((720, 1280), 255, dtype=np.uint8)
+    mask_img[300:] = 0
+    mask_img[280:320] = np.linspace(255, 0, 40).astype(np.uint8)[:, None]
+    np.testing.assert_array_equal(Flux.visiblePixels(mask_img), mask_img > 127)
+
+    # Nothing is visible if everything is masked
+    assert not Flux.visiblePixels(np.zeros((720, 1280), dtype=np.uint8)).any()
+
+
 def test_agreement_of_areas():
     """ The sensitivity and the direction of the blocks are compared as well. """
 

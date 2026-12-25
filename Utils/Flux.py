@@ -1742,6 +1742,28 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
 
 
 
+def visiblePixels(mask_img):
+    """ Find the part of the image in which the detector looks for meteors.
+
+    Arguments:
+        mask_img: [2D ndarray] Image of the mask.
+
+    Return:
+        [2D ndarray] True for the pixels which aren't masked.
+    """
+
+    # Masked areas are black (0) and unmasked areas white (255), but some masks were painted with a dark or a light
+    #   grey, e.g. 15 or 254
+    visible = mask_img > 127
+
+    # A few stations have a picture of the sky instead of a mask. The detector only leaves out the pixels which are
+    #   exactly black, so it uses the whole picture.
+    if np.mean((mask_img > 30) & (mask_img < 225)) > 0.5:
+        visible = mask_img > 0
+
+    return visible
+
+
 def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config, mask=None, show_plot=True):
     """ Predicts the number of stars that should be in the FOV, considering limiting magnitude,
         FOV and mask, and returns a dictionary mapping FF files to the number of predicted stars
@@ -1770,6 +1792,8 @@ def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config
             mask = MaskStructure(None)
             mask.resetEmpty(recalibrated_platepars[ff_files[0]].X_res, \
                 recalibrated_platepars[ff_files[0]].Y_res)
+
+        visible = visiblePixels(mask.img)
 
 
         # Go through all FF files and compute the number of predicted stars
@@ -1848,9 +1872,9 @@ def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config
             mag_filtered = mag[bounds]
 
 
-            # Filter stars with mask. Some masks have a light grey instead of white
+            # Filter stars with mask
             mask_filter = np.take(
-                mask.img > 127,
+                visible,
                 np.ravel_multi_index(
                     np.floor(np.array([y_filtered, x_filtered])).astype(int), (platepar.Y_res, platepar.X_res)
                 ),
@@ -1890,6 +1914,8 @@ def collectingArea(platepar, mask=None, side_points=20, ht_min=60, ht_max=130, d
     if mask is None:
         mask = MaskStructure(None)
         mask.resetEmpty(platepar.X_res, platepar.Y_res)
+
+    visible = visiblePixels(mask.img)
 
     # Compute the number of samples for every image axis
     longer_side_points = side_points
@@ -1950,15 +1976,14 @@ def collectingArea(platepar, mask=None, side_points=20, ht_min=60, ht_max=130, d
                 ### Apply sensitivity corrections to the area ###
 
                 # Get the relevant mask segment
-                mask_segment = mask.img[y0:ye, x0:xe]
+                mask_segment = visible[y0:ye, x0:xe]
 
                 # If the mask segment is empty, skip this segment
                 if mask_segment.size == 0:
                     continue
 
-                # Compute ratio of masked portion of the segment. Masked areas are black (0) and unmasked areas white
-                #   (255), but some masks were painted with a dark or a light grey, e.g. 15 or 254
-                unmasked_ratio = np.count_nonzero(mask_segment > 127)/mask_segment.size
+                # Compute ratio of masked portion of the segment
+                unmasked_ratio = np.count_nonzero(mask_segment)/mask_segment.size
 
                 # Compute the pointing direction and the vignetting and extinction loss for the mean location
 
