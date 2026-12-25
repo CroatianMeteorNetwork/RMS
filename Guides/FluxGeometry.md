@@ -55,9 +55,9 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
   index and a code for the settings of the limiting magnitude, so tables computed with other settings aren't used.
   Delete these folders if masks, calibration or the selection change.
 - FluxAuto uses the short bins of FluxBatch, 0.5 to 12 hours with at least 50 meteors, instead of the longer ones in the
-  shower table. The smooth curve averages the noise, and long bins would only flatten narrow maxima. Bins given with
-  `--binning` are used unchanged. The curve always goes through bins of its own, which are even shorter (at least 15
-  minutes and 20 meteors, `CURVE_BINS`), so it doesn't depend on the bins in the graph.
+  shower table, which would flatten narrow maxima. Bins given with `--binning` are used unchanged. The maximum in the
+  header of the table comes from bins of its own, which are even shorter (at least 15 minutes and 20 meteors,
+  `CURVE_BINS`), so it doesn't depend on the bins in the graph.
 - The collecting areas stored with the nights are compared at one height with the present mask and platepar. If they
   don't agree within 2%, they are computed again, and the stored file stays as it is. Before June 2022 the stored areas
   covered only a part of the image if there was no mask. This check also works in the usual calculation, but that one
@@ -528,23 +528,27 @@ From top to bottom:
 6. Elevation and distance of the radiant, and the illuminated part of the Moon.
 7. Angular speed and limiting magnitude.
 
-- **Red curve.** Smooth activity (`smoothActivity`). At every position a straight line is fitted to the points around
-  it. The whole season has one width of this smoothing, the one with the smallest expected error of the curve. This
-  error follows from the differences between the points and the curve and from the known errors of the points (Mallows
-  1973, Technometrics 15, 661). The penalty for narrow widths is 1.4 times larger than in this method, so that the curve
-  doesn't follow the noise (Kim & Gu 2004, J. R. Stat. Soc. B 66, 337). Another width is only used where it's clearly
-  better, for example during an outburst. The points within half a degree decide on this, but at least 15. An error
-  which is the same for the whole season doesn't influence the width, because it only scales the curve. The width is 1.1
-  hours in the Perseid outburst of 2021, 7 to 14 hours for the Geminids and 44 to 69 hours in most seasons of the
-  Orionids, eta Aquariids and Southern delta Aquariids. Short gaps are bridged by straight lines, and there's
-  no curve in long ones. The peak is given in the legend and in the header of the table. Use this peak. The highest
-  single point is nearly always too high. If another part of the curve is higher but much more uncertain, because
-  only a few cameras observed, it isn't taken as the peak. If the curve doesn't fall by more than its error on both
-  sides, the legend and the table say that the maximum may be outside the data.
-- **Mean instead of a curve.** One or two nights often can't tell if the activity has changed, because the cameras see
-  the radiant at another elevation and through other clouds every hour. The curve is only drawn if it describes the
-  points better than a constant rate by 2 ln(B) > 6. Otherwise the graph and the table give the mean of the points and
-  its error.
+- **Only measured points.** The graphs show the points with their error bars and no curve fitted to them, because a
+  curve looks more certain than the data are, above all where there are few points.
+- **Maximum.** The header of the table gives the maximum of a smooth curve through the points, and the graph of the
+  index marks its time (`smoothActivity`). Use this maximum. The highest single point is nearly always too high. At
+  every position a straight line is fitted to the points around it. The whole season has one width of this smoothing,
+  the one with the smallest expected error of the curve. This error follows from the differences between the points and
+  the curve and from the known errors of the points (Mallows 1973, Technometrics 15, 661). The penalty for narrow widths
+  is 1.4 times larger than in this method, so that the curve doesn't follow the noise (Kim & Gu 2004, J. R. Stat. Soc. B
+  66, 337).
+  - A narrower width is only used where the improvement is larger than 3 standard deviations, after accounting for the
+    search along the whole season, for example during an outburst. So a single high point doesn't become the maximum.
+    The points within half a degree decide on this, but at least 15. An error which is the same for the whole season
+    doesn't influence the width, because it only scales the curve.
+  - The width is 1.8 hours in the Perseid outburst of 2021, 7 to 14 hours for the Geminids and 44 to 69 hours in most
+    seasons of the Orionids, eta Aquariids and Southern delta Aquariids.
+  - If another part of the curve is higher but much more uncertain, because only a few cameras observed, it isn't taken
+    as the maximum. If the curve doesn't fall by more than its error on both sides, the table says that the maximum may
+    be outside the data.
+- **Mean instead of a maximum.** One or two nights often can't tell if the activity has changed, because the cameras see
+  the radiant at another elevation and through other clouds every hour. The curve is only used if it describes the
+  points better than a constant rate by 2 ln(B) > 6. Otherwise the table gives the mean of the points and its error.
 - **Error bars.** They have three parts:
   - The same meteor is often recorded by several cameras, and each of them counts it. This doesn't bias the flux, but
     the numbers scatter more than independent counts. The variance is measured from the differences between successive
@@ -560,9 +564,8 @@ From top to bottom:
 
   The smooth curve takes all these errors into account. Otherwise it would follow them. They describe the scatter of the
   points around broad smooth curves best (maximum likelihood, 24 seasons of 11 showers without the factors). With the
-  factors, 61 seasons give smaller errors: 14% for a camera, 4% for a country and
-  4% for about an hour. The larger ones are kept, because the curves would follow more false variations
-  otherwise.
+  factors, 61 seasons give smaller errors: 14% for a camera, 4% for a country and 4% for about an hour. The larger ones
+  are kept, because the curves would follow more false variations otherwise.
 - **Blue bars.** Uncertainty of the population index. It's common to all points and moves them together.
 
 The CSV table has the usual columns, followed by the end of the bin, the number of cameras, the mean LM of the field,
@@ -599,23 +602,27 @@ night. It's 5 to 9 in the evening and up to 19 on autumn mornings.
 
 ## Results
 
-![ZHR of nine showers from 2019 to 2026](media/flux_seasons.png)
+![ZHR of nine showers from 2020 to 2026](media/flux_seasons.png)
 
-*Smooth activity curves of nine showers in every year from 2019 to 2026. The ZHRs contain the calibration described
-above, the fluxes don't.*
+*Measured ZHRs of nine showers in every year from 2020 to 2026, with standard errors. Below each shower: the ZHR at the
+maximum of every year. For this, the mean activity profile of all years was scaled to all points of the year which are
+above half of the maximum, without outbursts. The line is the mean. The ZHRs contain the calibration described above,
+the fluxes don't.*
 
-These 70 seasons contain 1.5 million meteors, which were recorded in 120,000 clear station nights (counted separately
-for every shower) with about half of the cameras, chosen at random in every country. The scale is uncertain by about 15%
-for the flux at the limiting magnitude of the cameras. The flux at +6.5 is uncertain by a factor of 1.6 to 1.9 for most
-showers, and about 2 for the Ursids and Leonids, because of the index.
+These seasons contain 1.5 million meteors, which were recorded in 120,000 clear station nights (counted separately for
+every shower) with about half of the cameras, chosen at random in every country. The year 2019 isn't shown, because the
+network was too small. The scale is uncertain by about 15% for the flux at the limiting magnitude of the cameras. The
+flux at +6.5 is uncertain by a factor of 1.6 to 1.9 for most showers, and about 2 for the Ursids and Leonids, because of
+the index.
 
-- **Showers which are the same every year.** The maxima of the Perseids, Southern delta Aquariids, Geminids, eta
-  Aquariids, Lyrids and Leonids differ by 8 to 17% between the years (standard deviation, without outbursts). The
-  errors of the curves alone make 7 to 10%. This is also a limit for all errors which change from year to year, for
-  example with the Moon, the weather, or the cameras in use.
+- **Showers which are the same every year.** The maxima of the Geminids differ by only 3% between the years (standard
+  deviation), those of the Perseids by 8%, and those of the Leonids, Southern delta Aquariids and Lyrids by 9 to 11%.
+  The known errors alone make 5 to 6%.
+- **Eta Aquariids.** They have become weaker since 2021, from a ZHR of 48 to 31.
 - **Quadrantids.** Their maximum really changes from year to year, by up to a factor of four.
-- **Orionids.** They have been weaker since 2024, with about 60% of the earlier maxima. The other showers don't show
-  such a change, so it's not caused by the cameras.
+- **Orionids.** They have been weaker since 2024, with about 60% of the earlier maxima.
+- **2026.** The Lyrids, eta Aquariids, Southern delta Aquariids and Perseids were 13 to 32% weaker than in the other
+  years. The cameras aren't the reason, see [Changes from year to year](#checks).
 - **Perseids 2021.** The highest and narrowest peak in the graph is the outburst one and a half days after the yearly
   maximum. The other years are alike, except for 2026 with a short peak about ten hours before the usual maximum.
 - **Leonids 2025 and 2026.** In both years there was a short peak on 15 November (solar longitudes of 232.8° to 233.0°
@@ -698,21 +705,35 @@ the Quadrantids and 1.27 ± 0.08 for the Perseids, in agreement with the 1.46, 1
 
 **Smooth curve.** The seasons were simulated 20 times each, with their real observing times and errors and with the
 usual activity as the true one. The curves differ from the true ones by 10% on average, as expected from their errors
-(1.02 times). Their maxima come out 5% too low on average because of the smoothing, and scatter by 8%. The highest
-single points would be 26% too high. The narrow maxima come out too low by 6% for the Perseid outburst of 2021 and by 4
-to 13% for the Quadrantids. Near an outburst the smoothing is narrow, so the curve follows some false variations there.
-With the long bins of the shower table the outburst would be 34% too low, and the Quadrantids of 2020 even half. That's
-why FluxAuto doesn't use these bins.
+(1.03 times). Their maxima come out 5% too low on average because of the smoothing, and scatter by 7%. The highest
+single points would be 26% too high. The narrow maxima come out too low by 10% for the Perseid outburst of 2021 and by 4
+to 13% for the Quadrantids. In seasons without an outburst the curve has 1.1 maxima instead of one. With the long bins
+of the shower table the Quadrantids of 2020 would be too low by half. That's why FluxAuto doesn't use these bins.
 
 The bins of the curve were tested in the same way. Compared to the bins of the graph, they change the maxima of the
 major showers without an outburst by less than their errors. But the maximum of the Leonid outburst of 2026, which
-lasted for two hours, comes out only 4% too low instead of 24%. That of the September epsilon Perseids of 2026 has an
-error of 22% instead of 51%. They were above half of their maximum for only an hour, and such an outburst is still
-flattened, in this case by 37% instead of 47%.
+lasted for two hours, comes out only 4% too low instead of 24%. An outburst like that of the September epsilon Perseids
+of 2026, which was above half of its maximum for only an hour, is still flattened by 37%.
 
 If the activity changes faster than the curve can follow, a point can be far from the curve although its value is well
 known. The error of the curve follows from these differences, but they count only up to three times the known error of
 the point.
+
+**Changes from year to year.** Three tests show how far the maxima of different years can be compared:
+
+- **Moon.** In 42 seasons without outbursts, the logarithm of the maximum changes by −1.12 ± 0.17 times the loss which
+  the Moon should cause if this isn't corrected, and by −0.12 ± 0.17 times this loss after the correction. So the
+  correction removes the whole effect. The scatter between the years falls from 8 to 3% for the Geminids and from 13 to
+  8% for the Perseids.
+- **Cameras.** The sensitivity of the network would also change the number of sporadic meteors. Every camera was
+  compared with itself in other years, for the same season and the same hours. From 2023 to 2026 (8,300 clear nights of
+  331 cameras) the numbers of single years differ by 2% or less. In April to August 2026, when four showers were weaker,
+  they were 2 ± 2% higher than in the other years. Before November 2022 the test doesn't work, because the false
+  detections weren't removed yet.
+- **Time of the day.** The points of all years were compared with the mean profile in blocks of three hours of universal
+  time. Only 0 to 3% of a daily variation is left for the Geminids, Lyrids, Southern delta Aquariids, Perseids, Orionids
+  and eta Aquariids, and 6 ± 2% for the Leonids. The Ursids (10 ± 6%) and Quadrantids (13 ± 7%) are too short for this
+  test. So the graphs don't need a filter which removes daily variations.
 
 **Meteors of other sources.** Meteors are assigned to a shower by their direction and angular speed at a single site.
 According to the GMN trajectories of 7,000 station nights, at least 96% of the members are recognized (89% for the
@@ -750,8 +771,8 @@ times.
 2. **Faint meteors.** The flux at +6.5 assumes that the index stays the same between +1.5 and +6.5. The cameras with
    limits between +1.5 and +2.7 don't settle it: they give a fall of 0.07 ± 0.05 per magnitude in $\ln r$. Radar
    measurements around +7 which exclude sporadic meteors (Kipreos et al. 2025) give mass indices which are lower than
-   those here by 0.07 ± 0.08. If the index falls evenly between the two, the flux at +6.5 is 10 to 50% too high,
-   depending on the shower. The flux at the limit of the cameras isn't affected.
+   those here by 0.07 ± 0.08. If the index falls evenly between the two, the flux at +6.5 is too high by 7% for the
+   Orionids and by up to 67% for the Southern delta Aquariids. The flux at the limit of the cameras isn't affected.
 3. **Perseids.** The 15% between the single cameras and the count of whole regions are not explained. Long-lasting
    Perseids are easier to record than the formula says, but this isn't seen for the Geminids, so it's not in the
    formula.

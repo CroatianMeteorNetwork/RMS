@@ -976,8 +976,6 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
                 measure_index=(forced_mass_index is None),
                 index_reference=(index_all_years.get(shower_code) if time_extent_flag == "REF" else None),
                 camera_table=camera_table,
-                diurnal_correction=fb_bin_params.diurnal_correction,
-                diurnal_bandwidth=fb_bin_params.diurnal_bandwidth,
                 )
 
 

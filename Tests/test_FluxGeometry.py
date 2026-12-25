@@ -129,15 +129,6 @@ def test_no_block_area():
     assert np.isnan(result[-1])
 
 
-def test_diurnal_preserves_input_longitudes():
-    """ Wrapping at the equinox for a plot must leave the observations unchanged. """
-
-    sol = np.linspace(355, 365, 100)%360
-    original = sol.copy()
-    FluxBatch.stftNotchFilter(sol, np.ones(len(sol)))
-    np.testing.assert_array_equal(sol, original)
-
-
 def test_compact_batch():
     """ Compact station slices must give the same diagnostics as padded arrays, including missing data. """
 
@@ -150,8 +141,8 @@ def test_compact_batch():
         np.testing.assert_allclose(got, expected)
 
 
-def test_batch_reference_and_filter(monkeypatch, tmp_path):
-    """ Pool reference magnitudes by exposure, keep the measured quantities when filtering and save one table. """
+def test_batch_reference(monkeypatch, tmp_path):
+    """ Pool reference magnitudes by exposure and save one table. """
 
     grid = np.arange(5)*0.01
     rows = []
@@ -165,30 +156,24 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2., 2.]))
-    monkeypatch.setattr(FluxBatch, 'stftNotchFilter', lambda x, y, **k: y + 42)
-    outputs = [FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0,
-        min_tap=1, min_bin_duration=0., diurnal_correction=enabled, block_geometry=True,
-        measure_index=False, metadata_dir=str(tmp_path)) for enabled in (False, True)]
-    # The plot option must leave rates and confidence intervals unchanged.
-    raw, filtered = outputs
-    for key in ('comb_flux', 'comb_ta_prod', 'comb_flux_lower', 'comb_flux_upper', 'comb_zhr'):
-        np.testing.assert_array_equal(getattr(filtered, key), getattr(raw, key))
+    result = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=1,
+        min_bin_duration=0., block_geometry=True, measure_index=False, metadata_dir=str(tmp_path))
 
     # The camera with the brighter limit misses more meteors than for a power law. The low radiant makes the limits
     #   brighter.
     loss = Flux.entryAngleLoss(45., Flux.FluxConfig())
     bright = np.exp(-0.5*Flux.INDEX_CURVATURE*(0.5 + loss)**2)
-    np.testing.assert_allclose(filtered.comb_flux, np.arange(4)*2/(bright + 3))
-    np.testing.assert_allclose(filtered.comb_ta_prod, (bright + 3)*1e9)
-    np.testing.assert_allclose(filtered.comb_reference_mag, (bright + 9)/(bright + 3))
-    np.testing.assert_allclose(filtered.comb_flux_lm_m, raw.comb_flux*2.**(raw.lm_m_mean - 6.5))
-    np.testing.assert_array_equal(filtered.comb_num_cameras, 1)
-    assert filtered.comb_flux_upper[0] > 0
+    np.testing.assert_allclose(result.comb_flux, np.arange(4)*2/(bright + 3))
+    np.testing.assert_allclose(result.comb_ta_prod, (bright + 3)*1e9)
+    np.testing.assert_allclose(result.comb_reference_mag, (bright + 9)/(bright + 3))
+    np.testing.assert_allclose(result.comb_flux_lm_m, result.comb_flux*2.**(result.lm_m_mean - 6.5))
+    np.testing.assert_array_equal(result.comb_num_cameras, 1)
+    assert result.comb_flux_upper[0] > 0
 
     # An index given by the user has no uncertainty
-    np.testing.assert_array_equal(raw.comb_index_upper, raw.comb_index)
-    np.testing.assert_allclose(raw.comb_flux_index_upper, raw.comb_flux)
-    assert raw.population_index.fixed
+    np.testing.assert_array_equal(result.comb_index_upper, result.comb_index)
+    np.testing.assert_allclose(result.comb_flux_index_upper, result.comb_flux)
+    assert result.population_index.fixed
 
     # One camera can't measure the index. The value of the shower table has an uncertainty, which changes the flux at
     #   +6.5 by r**(6.5 - 3 + loss). The limits stay in the range where the ZHR is defined.
@@ -205,13 +190,13 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     assert np.all(table.comb_zhr_index_upper[measured] > table.comb_zhr[measured])
 
     # All quantities of the per-block model are in the same table, with one row per bin and the closing edge
-    filtered.shower = SimpleNamespace(name='PER', name_full='Perseids')
-    FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'test')
+    result.shower = SimpleNamespace(name='PER', name_full='Perseids')
+    FluxBatch.saveBatchFluxCSV(result, str(tmp_path), 'test')
     lines = open(str(tmp_path/'test.csv')).read().splitlines()
     names = [name.strip(' #') for name in [l for l in lines if 'Sol bin start' in l][0].split(',')]
     rows = [l.split(',') for l in lines if not l.startswith('#')]
     assert {len(row) for row in rows} == {len(names)}
-    assert [float(row[names.index('Mean LM of the field')]) for row in rows[:-1]] == [round(raw.lm_m_mean, 2)]*4
+    assert [float(row[names.index('Mean LM of the field')]) for row in rows[:-1]] == [round(result.lm_m_mean, 2)]*4
     assert [float(row[names.index('Population index')]) for row in rows[:-1]] == [2.]*4
     assert not any(rows[-1][1:])
     assert not (tmp_path/'test_reference.csv').exists()
@@ -220,16 +205,16 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     sol = np.linspace(139, 141, 201)
     curve = np.exp(-(sol - 140)**2)
     for beg, covered in [(0, True), (100, False)]:
-        filtered.smoothCurve = lambda rate: (sol[beg:], curve[beg:], 0.1*curve[beg:], curve[beg:])
-        FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'peak')
+        result.smoothCurve = lambda rate: (sol[beg:], curve[beg:], 0.1*curve[beg:], curve[beg:])
+        FluxBatch.saveBatchFluxCSV(result, str(tmp_path), 'peak')
         peaks = [l for l in open(str(tmp_path/'peak.csv')) if l.startswith('# Smooth peak')]
         assert len(peaks) == 2
         assert all(' = 1.000 +/- 0.100 at 140.00 deg' in l for l in peaks)
         assert all(('maximum may be outside the data' in l) != covered for l in peaks)
 
     # Without a change the table gives the mean
-    filtered.smoothCurve = lambda rate: (sol, 0*sol + 0.7, 0*sol + 0.1, 0*sol + np.inf)
-    FluxBatch.saveBatchFluxCSV(filtered, str(tmp_path), 'mean')
+    result.smoothCurve = lambda rate: (sol, 0*sol + 0.7, 0*sol + 0.1, 0*sol + np.inf)
+    FluxBatch.saveBatchFluxCSV(result, str(tmp_path), 'mean')
     means = [l.strip() for l in open(str(tmp_path/'mean.csv')) if l.startswith(('# Smooth peak', '# Mean'))]
     assert len(means) == 2
     assert all(l.startswith('# Mean') for l in means)
@@ -242,7 +227,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     # The activity fit reads the index and the ZHR of every bin from the same table
     table = loadFluxCSV(str(tmp_path/'test.csv'))
     assert table.meta['Geometry'] == Flux.BLOCK_GEOMETRY
-    zhr = Flux.calculateVisualZHR(raw.comb_flux, 2., raw.visual_offset)
+    zhr = Flux.calculateVisualZHR(result.comb_flux, 2., result.visual_offset)
     np.testing.assert_allclose(np.array(table['ZHR'][:4], float), zhr, atol=1e-3)
     np.testing.assert_allclose(np.array(table['Population index'][:4], float), 2.)
 
@@ -402,36 +387,29 @@ def test_smallest_exposure(monkeypatch, tmp_path):
     assert np.all(results[1].comb_min_tap > results[0].comb_min_tap)
 
 
-def test_curve_across_the_equinox():
-    """ The smooth curve is interrupted where the solar longitude starts from zero again. """
+def test_only_points_in_the_graphs():
+    """ The graphs show the measured points with their error bars, and no curve which was fitted to them. """
 
-    fig, ax = FluxBatch.plt.subplots()
     sol = np.arange(358., 362., 0.05)
     rate, ones = 2 + np.exp(-(sol - 360)**2), np.ones(len(sol))
-    fbr = SimpleNamespace(comb_sol_tap_weighted=sol,
-        smoothCurve=lambda values: FluxBatch.smoothActivity(sol, values, ones, 400*ones))
-    FluxBatch._plotRatePanel(ax, fbr, rate, (rate - 0.1, rate + 0.1), (rate - 0.2, rate + 0.2), 'Rate', 'Rate')
+    fbr = SimpleNamespace(comb_sol_tap_weighted=sol, comb_ta_prod=1e10*ones, comb_num_meteors=100*ones,
+        num_meteors=100*ones, time_area_product=1e10*ones, ci=0.95,
+        smoothCurve=lambda values: pytest.fail("A curve was fitted for the graph"))
 
-    # There's one gap in the longest line, and no step back to zero
-    line = max((x.get_xdata() for x in ax.lines), key=len)
-    assert np.isnan(line).sum() == 1
-    assert np.nanmax(np.abs(np.diff(line))) < 1
+    # Overview graph. The points on both sides of the equinox aren't joined
+    fig, ax = FluxBatch.plt.subplots()
+    FluxBatch._plotRatePanel(ax, fbr, rate, (rate - 0.1, rate + 0.1), (rate - 0.2, rate + 0.2), 'Rate', 'Rate')
+    assert [line.get_linestyle() for line in ax.lines] == ['None']
+    np.testing.assert_allclose(ax.lines[0].get_xdata(), sol%360)
+    np.testing.assert_allclose(ax.lines[0].get_ydata(), rate)
     FluxBatch.plt.close(fig)
 
-
-@pytest.mark.parametrize("beg, covered", [(138., True), (140., False)])
-def test_highest_value_in_the_graph(beg, covered):
-    """ The legend says if the maximum of the activity may be outside of the observed period. """
-
+    # Simple graph of a shower without a model of the usual activity
     fig, ax = FluxBatch.plt.subplots()
-    sol = np.arange(beg, 142., 0.05)
-    rate, ones = 2 + np.exp(-(sol - 140)**2), np.ones(len(sol))
-    fbr = SimpleNamespace(comb_sol_tap_weighted=sol,
-        smoothCurve=lambda values: FluxBatch.smoothActivity(sol, values, 1e3*ones, 1e6*ones))
-    FluxBatch._plotRatePanel(ax, fbr, rate, (rate - 0.1, rate + 0.1), (rate - 0.2, rate + 0.2), 'Rate', 'Rate')
-    label = [line.get_label() for line in ax.lines if 'Smooth curve' in str(line.get_label())][0]
-    assert ('Smooth curve, peak' in label) == covered
-    assert ('maximum may be outside the data' in label) != covered
+    ax.set_xlim(0, 360)
+    FluxBatch._plotActivityPanel(ax, fbr, [[i] for i in range(len(sol))], rate, (rate - 0.1, rate + 0.1), None, 'Rate',
+        'Rate')
+    assert [line.get_linestyle() for line in ax.lines] == ['None']
     FluxBatch.plt.close(fig)
 
 
@@ -463,20 +441,6 @@ def test_correction_in_the_zhr_graph():
         smoothCurve=lambda values: None)
     FluxBatch._plotZHRPanel(ax, fbr)
     assert any('1.5 mag fainter for the eye' in text.get_text() for text in ax.get_legend().get_texts())
-    FluxBatch.plt.close(fig)
-
-
-def test_mean_in_the_graph():
-    """ The legend gives the mean if the activity didn't change. """
-
-    fig, ax = FluxBatch.plt.subplots()
-    sol = np.arange(140., 141., 0.05)
-    rate, ones = np.full(len(sol), 2.), np.ones(len(sol))
-    fbr = SimpleNamespace(comb_sol_tap_weighted=sol,
-        smoothCurve=lambda values: FluxBatch.smoothActivity(sol, values, 1e3*ones, 1e6*ones))
-    FluxBatch._plotRatePanel(ax, fbr, rate, (rate - 0.1, rate + 0.1), (rate - 0.2, rate + 0.2), 'Rate', 'Rate')
-    assert any(str(line.get_label()).startswith('Mean 2 $\\pm$ 0.0') for line in ax.lines)
-    assert not any('Smooth curve' in str(line.get_label()) for line in ax.lines)
     FluxBatch.plt.close(fig)
 
 
@@ -750,20 +714,28 @@ def test_constant_rate():
     assert FluxBatch.testConstantRate(0*ones, ones, ones, no_errors, 0*ones, 2) == (0, 0, 0)
 
 
-def test_smoothing_penalty(monkeypatch):
-    """ A stronger penalty for narrow widths leaves fewer false maxima in a broad activity. """
+def test_smooth_activity_noise():
+    """ The noise of a broad activity doesn't make additional maxima. """
 
     sol = np.arange(200., 210., 0.08)
     truth = np.exp(-0.5*((sol - 205)/3)**2)
-    maxima = {}
-    for penalty in (2., FluxBatch.SMOOTHING_PENALTY):
-        monkeypatch.setattr(FluxBatch, 'SMOOTHING_PENALTY', penalty)
-        maxima[penalty] = 0
-        for seed in range(15):
-            meteors = np.random.default_rng(seed).poisson(60*truth)
-            smooth = FluxBatch.smoothActivity(sol, meteors/60, 60*np.ones(len(sol)), meteors)[1]
-            maxima[penalty] += np.sum(np.diff(np.sign(np.diff(smooth))) < 0)
-    assert 15 <= maxima[2.8] < maxima[2.]
+    maxima = 0
+    for seed in range(20):
+        meteors = np.random.default_rng(seed).poisson(60*truth)
+        smooth = FluxBatch.smoothActivity(sol, meteors/60, 60*np.ones(len(sol)), meteors)[1]
+        maxima += np.sum(np.diff(np.sign(np.diff(smooth))) < 0)
+    assert 20 <= maxima <= 22
+
+
+def test_smooth_activity_high_points():
+    """ One point which is too high by seven times its error isn't taken for a peak, but three of them in a row are. """
+
+    sol = np.arange(200., 210., 0.08)
+    for points, peak in ((1, False), (3, True)):
+        meteors = 100*np.exp(-0.5*((sol - 205)/3)**2)
+        meteors[40:40 + points] += 7*np.sqrt(meteors[40:40 + points])
+        width = FluxBatch.smoothActivity(sol, meteors/100, 100*np.ones(len(sol)), meteors)[3]
+        assert (width.min() < 0.3*width.max()) == peak
 
 
 def test_smooth_activity_few_meteors(monkeypatch):
@@ -917,18 +889,15 @@ def test_smooth_activity_few_points():
     activity = 0.3 + np.exp(-0.5*((sol - 46.5)/3)**2)
 
     # Count the seasons in which the curve has more than one maximum
-    false_maxima = {1: 0, 15: 0}
+    false_maxima = 0
     for seed in range(30):
         meteors = np.random.default_rng(seed).poisson(50, len(sol)).astype(float)
-        for min_points in false_maxima:
-            smooth = FluxBatch.smoothActivity(sol, meteors*activity/50, 50/activity, meteors,
-                min_points=min_points)[1]
-            rising = np.sign(np.diff(smooth))
-            rising = rising[rising != 0]
-            false_maxima[min_points] += np.sum(np.diff(rising) < 0) > 1
+        smooth = FluxBatch.smoothActivity(sol, meteors*activity/50, 50/activity, meteors)[1]
+        rising = np.sign(np.diff(smooth))
+        rising = rising[rising != 0]
+        false_maxima += np.sum(np.diff(rising) < 0) > 1
 
-    assert false_maxima[15] < 0.75*false_maxima[1]
-    assert false_maxima[15] < 10
+    assert false_maxima <= 3
 
 
 def test_smooth_activity_low_radiant():

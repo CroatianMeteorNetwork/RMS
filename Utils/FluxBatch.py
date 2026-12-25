@@ -16,8 +16,6 @@ import multiprocessing
 import ephem
 import numpy as np
 import scipy
-import scipy.interpolate
-import scipy.signal
 import scipy.stats
 import matplotlib.pyplot as plt
 from cycler import cycler
@@ -70,7 +68,7 @@ SMOOTHING_PENALTY = 2.8
 #   per bin, the maximum of an outburst which lasted for an hour was in a single bin and its error was twice as large.
 CURVE_BINS = {'min_meteors': 20, 'min_tap': 1, 'min_bin_duration': 0.25, 'max_bin_duration': 12}
 
-# The activity is only drawn as a curve if the points clearly aren't constant, otherwise as their mean. This is the
+# The smooth curve follows the points only if they clearly aren't constant, otherwise it's their mean. This is the
 #   smallest value of 2*ln(B), where B says how much more probable the points are with a curve than with a constant.
 MIN_EVIDENCE = 6.0
 
@@ -113,8 +111,7 @@ class StationPlotParams:
 
 
 class FluxBatchBinningParams(object):
-    def __init__(self, min_meteors=None, min_tap=None, min_bin_duration=None, max_bin_duration=None, 
-                 diurnal_correction=None, diurnal_bandwidth=None):
+    def __init__(self, min_meteors=None, min_tap=None, min_bin_duration=None, max_bin_duration=None):
         """ Container for fluxBatch binning parameters. """
 
         if min_meteors is None:
@@ -137,17 +134,6 @@ class FluxBatchBinningParams(object):
         else:
             self.max_bin_duration = max_bin_duration
 
-        if diurnal_correction is None:
-            self.diurnal_correction = False
-        else:
-            self.diurnal_correction = diurnal_correction
-
-        if diurnal_bandwidth is None:
-            self.diurnal_bandwidth = 0.1
-
-        else:
-            self.diurnal_bandwidth = diurnal_bandwidth
-
 
 
 class FluxBatchResults(object):
@@ -157,14 +143,11 @@ class FluxBatchResults(object):
         # Input parameters used to compute the flux
         ref_ht, atomic_bin_duration, ci, min_meteors, min_tap, min_bin_duration, max_bin_duration, 
         compute_single,
-        # Diurnal correction parameters
-        diurnal_correction, diurnal_bandwidth,
         # Solar longitude bins
         sol_bins, bin_datetime_yearly, comb_sol, comb_sol_tap_weighted, comb_sol_bins, 
         # Per fixed bin numers and TAP
         num_meteors, time_area_product,
         # Flux data products
-        comb_flux_nodiurnal,
         comb_flux, comb_flux_lower, comb_flux_upper, 
         comb_flux_lm_m, comb_flux_lm_m_lower, comb_flux_lm_m_upper, 
         comb_zhr, comb_zhr_lower, comb_zhr_upper,
@@ -191,10 +174,6 @@ class FluxBatchResults(object):
         self.max_bin_duration = max_bin_duration
         self.compute_single = compute_single
 
-        # Diurnal correction parameters
-        self.diurnal_correction = diurnal_correction
-        self.diurnal_bandwidth = diurnal_bandwidth
-
         # Solar longitude bins
         self.sol_bins = sol_bins
         self.bin_datetime_yearly = bin_datetime_yearly
@@ -207,7 +186,6 @@ class FluxBatchResults(object):
         self.time_area_product = time_area_product
         
         # Flux data products
-        self.comb_flux_nodiurnal = comb_flux_nodiurnal
         self.comb_flux = comb_flux
         self.comb_flux_lower = comb_flux_lower
         self.comb_flux_upper = comb_flux_upper
@@ -273,7 +251,6 @@ class FluxBatchResults(object):
         # Solar longitude bins
         self.sol_bins, self.bin_datetime_yearly, self.comb_sol, self.comb_sol_bins, 
         # Flux data products
-        self.comb_flux_nodiurnal,
         self.comb_flux, self.comb_flux_lower, self.comb_flux_upper, 
         self.comb_flux_lm_m, self.comb_flux_lm_m_lower, self.comb_flux_lm_m_upper, 
         self.comb_zhr, self.comb_zhr_lower, self.comb_zhr_upper,
@@ -1701,14 +1678,18 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
         nearby = np.maximum(1 - (distance/np.hypot(reach, 3*widths[i]))**2, 0)
         total[i] = total[i - 1] + (scores[i] - scores[i - 1])@nearby
 
-    # Use it only if it's better than the best width for the whole season by more than the penalty for one additional
-    #   parameter of the curve. Otherwise the noise of a few points would make steps in the quiet parts
+    # Compare it with the best width for the whole season, in units of the variance of a single point
     season = np.argmin(np.sum(scores, axis=1))
+    local = np.argmin(total, axis=0)
     nearby = np.maximum(1 - (distance/np.hypot(reach, 3*widths[season]))**2, 0)
     point_variance = exposure*(variance + curves[season]**2*np.diag(relative_error))
-    penalty = SMOOTHING_PENALTY*(point_variance@nearby)/nearby.sum(axis=0)
-    best = np.where(total[season] - total.min(axis=0) > penalty, np.argmin(total, axis=0), season)
-    log_width = np.log(widths)[best]
+    improvement = (total[season] - total.min(axis=0))*nearby.sum(axis=0)/(point_variance@nearby)
+
+    # A wider one only has to outweigh the penalty for one additional parameter of the curve. A narrower one makes a peak
+    #   out of a few points, and the noise can do this anywhere in the season. So ask for more than 3 sigma, where the
+    #   second term accounts for the search along all points
+    needed = np.where(local < season, 9 + 2*np.log(len(sol)), SMOOTHING_PENALTY)
+    log_width = np.log(widths)[np.where(improvement > needed, local, season)]
 
     # Let the width change smoothly along the curve
     grid = np.arange(sol.min(), sol.max() + 0.01, 0.01)
@@ -1886,7 +1867,7 @@ def fluxBatch(
         ref_ht=-1, atomic_bin_duration=5, ci=0.95, 
         min_meteors=50, min_tap=2, min_bin_duration=0.5, max_bin_duration=12, 
         compute_single=False, metadata_dir=None, cpu_cores=1,
-        diurnal_correction=False, diurnal_bandwidth=0.05, cache_path=None, block_geometry=False,
+        cache_path=None, block_geometry=False,
         measure_index=True, index_reference=None, camera_table=None):
     """ Compute flux by combining flux measurements from multiple stations.
     
@@ -1925,9 +1906,6 @@ def fluxBatch(
             single year is less reliable, so this one is used instead if given.
         camera_table: [CameraTable] Recorded and expected numbers of meteors of all cameras, used for the factors of the
             cameras. It requires the per-block geometry. No factors are used if it's None.
-        diurnal_correction: [bool] Overlay a filtered curve on the plot. Measurements stay unfiltered.
-        diurnal_bandwidth: [float] Half-width of the plot notch in cycles per degree.
-            0.05 by default.
 
     Returns:
         fbr: [FluxBatchResults] Computed flux and diagnostics, or None without observing intervals.
@@ -2120,9 +2098,6 @@ def fluxBatch(
         print("Variance of the numbers of meteors relative to independent counts = {:.1f}".format(count_scatter))
 
 
-    # Retain the original CSV column. The optional filter belongs only to the plot.
-    comb_flux_nodiurnal = comb_flux.copy()
-
     # Compute the weighted mean initial velocity
     summary_v_init = np.sum(
         comb_v_init[~np.isnan(comb_v_init)]*comb_ta_prod[~np.isnan(comb_v_init)]) \
@@ -2187,14 +2162,11 @@ def fluxBatch(
         # Input parameters used to compute the flux
         ref_ht, atomic_bin_duration, ci, min_meteors, min_tap, min_bin_duration, max_bin_duration, 
         compute_single,
-        # Diurnal correction parameters
-        diurnal_correction, diurnal_bandwidth,
         # Solar longitude bins
         sol_bins, bin_datetime_yearly, comb_sol, comb_sol_tap_weighted, comb_sol_bins, 
         # Per fixed bin numers and TAP
         num_meteors, time_area_product,
         # Flux data products
-        comb_flux_nodiurnal, # before diurnal correction, if applied
         comb_flux, comb_flux_lower, comb_flux_upper, 
         comb_flux_lm_m, comb_flux_lm_m_lower, comb_flux_lm_m_upper, 
         comb_zhr, comb_zhr_lower, comb_zhr_upper,
@@ -2591,11 +2563,6 @@ def _plotFluxPanel(ax, fbr, publication_quality=False):
         capsize=3,
     )
 
-    # Display the harmonic filter separately. Its values are not Poisson measurements.
-    if fbr.diurnal_correction:
-        filtered = stftNotchFilter(fbr.comb_sol_tap_weighted, fbr.comb_flux, bandwidth=fbr.diurnal_bandwidth)
-        ax.plot(sol, filtered, color='tab:blue', label="Filtered +6.5 (display only)")
-
     # Plot the flux to the meteor LM
     ax.errorbar(
         sol,
@@ -2770,8 +2737,8 @@ def _plotActivityPanel(ax, fbr, groups, rate, rate_limits, model, title, ylabel)
         groups: [list of lists] Indices of the bins which are shown as one point.
         rate: [ndarray] Flux or ZHR.
         rate_limits: [tuple] Lower and upper limits of the confidence interval.
-        model: [tuple] Solar longitudes (deg) and rates of the activity model. None if there is no model, then a
-            smooth curve through the measurements is shown.
+        model: [tuple] Solar longitudes (deg) and rates of the activity model. None if there is no model, then only the
+            measurements are shown.
         title: [str] Text above the legend.
         ylabel: [str] Text for the axis.
     """
@@ -2780,17 +2747,9 @@ def _plotActivityPanel(ax, fbr, groups, rate, rate_limits, model, title, ylabel)
     ax.errorbar(sol_mean%360, rate_mean, yerr=[rate_mean - lower, upper - rate_mean], c=MEASURED_COLOR, marker='o',
         markersize=4, elinewidth=1, linestyle='none', zorder=4, label="Measured")
 
-    # Use the smooth curve only if nothing is known about the usual activity
-    label = "Usual activity (model)"
-    if model is None:
-        label = "Smooth curve"
-        curve = fbr.smoothCurve(rate)
-        if curve is not None:
-            model = (np.where(np.diff(curve[0]%360, append=curve[0][-1]%360) < 0, np.nan, curve[0]%360), curve[1])
-
     highest = np.nanmax(rate_mean)
     if model is not None:
-        ax.plot(*model, color='k', linewidth=1.8, zorder=5, label=label)
+        ax.plot(*model, color='k', linewidth=1.8, zorder=5, label="Usual activity (model)")
         highest = max(highest, np.nanmax(model[1]))
 
     # Long error bars of a few meteors would hide the activity
@@ -2800,8 +2759,9 @@ def _plotActivityPanel(ax, fbr, groups, rate, rate_limits, model, title, ylabel)
     ax.grid(color='0.9')
 
 
-def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel, model=None, show_values=True):
-    """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index.
+def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel, model=None):
+    """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index. Only the
+        measured points are shown, because a curve fitted to them looks more certain than it is.
 
     Arguments:
         ax: [Axis] Plot axis.
@@ -2814,7 +2774,6 @@ def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel, mode
 
     Keyword arguments:
         model: [tuple] Solar longitudes (deg) and rates of the activity model. None by default.
-        show_values: [bool] Write the maximum of the smooth curve in the legend. True by default.
     """
 
     sol = fbr.comb_sol_tap_weighted
@@ -2822,30 +2781,11 @@ def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel, mode
     # The uncertainty of the index is common to all points, so it's shown separately from the error bars
     ax.vlines(sol%360, *index_limits, color='tab:blue', alpha=0.25, linewidth=5, zorder=2,
         label="Uncertainty of the population index")
-    curve = fbr.smoothCurve(rate)
 
-    # Keep the single points in the background if there's a curve
-    ax.errorbar(sol%360, rate, yerr=[rate - rate_limits[0], rate_limits[1] - rate], c='0.45' if curve else 'k',
-        marker='o', markersize=3 if curve else 6, elinewidth=0.8 if curve else 1.5, linestyle='none', zorder=4,
-        capsize=0 if curve else 3, label=label)
-
-    # Smooth curve with its statistical error
-    if curve:
-        grid, smooth, error, width = curve
-        peak, covered = findSmoothPeak(smooth, error)
-
-        # Interrupt the curve where the solar longitude starts from zero again
-        curve_sol = np.where(np.diff(grid%360, append=grid[-1]%360) < 0, np.nan, grid%360)
-        ax.fill_between(curve_sol, smooth - error, smooth + error, color='tab:red', alpha=0.3, linewidth=0, zorder=5)
-        if not show_values:
-            curve_label = "Smooth curve"
-        elif np.isinf(width[peak]):
-            curve_label = "Mean {:.3g} $\\pm$ {:.2g}, no significant change".format(smooth[peak], error[peak])
-        else:
-            curve_label = "Smooth curve, {:s} {:.3g} at {:.2f}$^\\circ$ ({:.1f} h mean){:s}".format(
-                "peak" if covered else "highest", smooth[peak], grid[peak]%360, 2.355*24.35*width[peak],
-                "" if covered else ", maximum may be outside the data")
-        ax.plot(curve_sol, smooth, color='tab:red', linewidth=1.8, zorder=6, label=curve_label)
+    # Use smaller markers if there are many points
+    ax.errorbar(sol%360, rate, yerr=[rate - rate_limits[0], rate_limits[1] - rate], c='k', marker='o',
+        markersize=6 if len(sol) < 50 else 3.5, elinewidth=1.5 if len(sol) < 50 else 0.8, linestyle='none', zorder=4,
+        label=label)
 
     if model is not None:
         ax.plot(*model, color='k', linestyle='--', linewidth=1.2, zorder=7, label="Usual activity (model)")
@@ -3184,8 +3124,7 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
             a single year. True by default.
         activity_model: [ShowerActivityModel] Usual activity of the shower, which is shown together with the
             measurements of the per-block geometry. None by default.
-        show_values: [bool] Write the maxima, the speed and the indices in the graphs of the per-block geometry. True
-            by default.
+        show_values: [bool] Write the speed and the indices in the title of the per-block geometry. True by default.
     """
 
 
@@ -3296,12 +3235,12 @@ def plotBatchFlux(fbr, dir_path, output_filename, only_flux=False, compute_singl
                 _plotIndexPanel(ax['index'], fbr, simple=True, model=flux_model)
 
         elif block_geometry:
-            _plotMeasuredFluxPanel(ax['flux'], fbr, model=flux_model, show_values=show_values)
-            _plotZHRPanel(ax['zhr'], fbr, model=zhr_model, show_values=show_values)
+            _plotMeasuredFluxPanel(ax['flux'], fbr, model=flux_model)
+            _plotZHRPanel(ax['zhr'], fbr, model=zhr_model)
             if 'index' in ax:
                 _plotIndexPanel(ax['index'], fbr)
             if 'flux_6_5' in ax:
-                _plotExtrapolatedFluxPanel(ax['flux_6_5'], fbr, show_values=show_values)
+                _plotExtrapolatedFluxPanel(ax['flux_6_5'], fbr)
             if not publication_quality:
                 _addTitle(ax['flux'], fbr, show_values=show_values)
 
@@ -3445,13 +3384,11 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
             fout.write("# Min TAP          = {:.2f} x 1000 km^2 h\n".format(fbr.min_tap))
             fout.write("# Min bin duration = {:.2f} h\n".format(fbr.min_bin_duration))
             fout.write("# Max bin duration = {:.2f} h\n".format(fbr.max_bin_duration))
-            fout.write("# Diurnal correction = False\n")
             if block_geometry:
                 fout.write("# Geometry = {:s}\n".format(BLOCK_GEOMETRY))
-            fout.write("# Diurnal bandwidth   = {:.2f} cycles/deg\n".format(fbr.diurnal_bandwidth))
             fout.write(
                 "# Sol bin start (deg), Mean Sol (deg), TAP-weighted Sol (deg), "
-                "Flux@+6.5M no diurnal corr, Flux@+6.5M (met / 1000 km^2 h), Flux CI low, Flux CI high, "
+                "Flux@+6.5M (met / 1000 km^2 h), Flux CI low, Flux CI high, "
                 "Flux@+{:.2f}M (met / 1000 km^2 h), Flux CI low, Flux CI high, ZHR, ZHR CI low, "
                 "ZHR CI high, Meteor Count, Time-area product (corrected to +6.5M) (1000 km^2 h), "
                 "Meteor LM, Radiant elev (deg), Radiat dist (deg), Ang vel (deg/s)".format(fbr.lm_m_mean)
@@ -3461,7 +3398,6 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                 _sol_bin_start,
                 _mean_sol,
                 _tap_weighted_sol,
-                _flux_nodiurnal,
                 _flux,
                 _flux_lower,
                 _flux_upper,
@@ -3481,7 +3417,6 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     fbr.comb_sol_bins,
                     fbr.comb_sol,
                     fbr.comb_sol_tap_weighted,
-                    fbr.comb_flux_nodiurnal,
                     fbr.comb_flux,
                     fbr.comb_flux_lower,
                     fbr.comb_flux_upper,
@@ -3500,12 +3435,11 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     )):
 
                 fout.write(
-                    ("{:.8f},{:.8f},{:.8f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},"
+                    ("{:.8f},{:.8f},{:.8f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},"
                     "{:d},{:.3f},{:.2f},{:.2f},{:.2f},{:.2f}").format(
                     _sol_bin_start,
                     _mean_sol,
                     _tap_weighted_sol,
-                    _flux_nodiurnal,
                     _flux,
                     _flux_lower,
                     _flux_upper,
@@ -3524,182 +3458,9 @@ def saveBatchFluxCSV(fbr, dir_path, output_filename):
                     ) + "".join("," + fmt.format(values[i]) for fmt, _, values in extra_columns) + "\n")
 
             # The final edge has a longitude, and all other fields are empty.
-            fout.write("{:.8f}".format(fbr.comb_sol_bins[-1]) + ","*(18 + len(extra_columns)) + "\n")
+            fout.write("{:.8f}".format(fbr.comb_sol_bins[-1]) + ","*(17 + len(extra_columns)) + "\n")
 
         return data_out_path
-
-
-def stftNotchFilter(
-    sol_lon, flux, harmonics=[1, 2, 3], bandwidth=0.1, base_freq=365.25/360
-    ):
-    """ Apply STFT-based harmonic notch filtering to the display curve.
-
-    Arguments:
-        sol_lon: [ndarray] 1D array of solar longitude in degrees.
-        flux: [ndarray] Flux array (same length as time).
-
-    Keyword arguments:
-        harmonics: [list] List of harmonic multipliers (e.g. [1, 2, 3]).
-        bandwidth: [float] Notch width around each harmonic frequency.
-        base_freq: [float] Base frequency to multiply harmonics (default: 365.25/360).
-
-    Return:
-        flux_filtered: [ndarray] Filtered flux array (same length as time).
-
-    """
-
-    # Wrap longitudes on a copy so the filter cannot change the published coordinates.
-    sol_lon = np.array(sol_lon, dtype=float, copy=True)
-    if (len(sol_lon) < 2 or not np.all(np.isfinite(sol_lon)) or not np.all(np.isfinite(flux))
-            or len(np.unique(sol_lon)) < 2):
-        return flux.copy()
-
-    # Create uniform samples in solar longitude (keep in mind that sol is periodic and wraps around)
-    min_sol = np.min(sol_lon)
-    max_sol = np.max(sol_lon)
-    if (max_sol - min_sol) > 180:
-
-        # If the range is larger than 180 degrees, we need to wrap around
-        sol_lon[sol_lon < 180] += 360
-        min_sol = np.min(sol_lon)
-        max_sol = np.max(sol_lon)
-
-    # Create a uniform grid of solar longitude values (sample with double the number of original points for 
-    # better interpolation)
-    sol_lon_uniform = np.linspace(min_sol, max_sol, 2*len(sol_lon))
-
-    # Interpolate the flux data to the uniform solar longitude grid
-    flux_uniform = scipy.interpolate.interp1d(sol_lon, flux, kind='linear')(sol_lon_uniform)
-
-    # Remove NaN values from the interpolated flux data
-    mask = ~np.isnan(flux_uniform)
-    sol_lon_uniform = sol_lon_uniform[mask]
-    flux_uniform = flux_uniform[mask]
-
-    # After interpolation, if there are no valid points, skip filtering
-    if len(sol_lon_uniform) == 0:
-        return flux.copy()
-
-    # Define the sampling frequency based on the time array
-    fs = 1/np.median(np.diff(sol_lon_uniform))
-
-
-    # Scale the minimum npreseg based on the number of samples in the uniform grid
-    # This ensures that the STFT window size is appropriate for the data length
-    # and the desired frequency resolution.
-    # Round to the nearest power of 2 for better performance in STFT (celing to the next power of 2)
-
-    # Choose nperseg / noverlap based on the size of sol_lon_uniform
-    if len(sol_lon_uniform) < 32:
-        
-        # Too few points -> use the entire length as the window
-        nperseg = len(sol_lon_uniform)
-        noverlap = int(0.75*nperseg)
-
-    else:
-        # Enough points to choose a power-of-2 window (>= 32)
-        raw_exp = np.log2(len(sol_lon_uniform)/10.0) + 1.0  # numpy.float64
-        raw_exp = np.ceil(raw_exp)                          # still numpy.float64
-        exp_i = int(raw_exp)                                # Python int
-        min_perseg = max(2**exp_i, 32)                      # Python int >= 32
-        nperseg = min(min_perseg, len(sol_lon_uniform))
-        noverlap = int(0.75*nperseg)
-
-    # Calculate the STFT of the flux data
-    f_stft, t_stft, Zxx = scipy.signal.stft(
-        flux_uniform,
-        fs=fs, nperseg=nperseg, noverlap=noverlap, boundary='zeros'
-        )
-
-    # Calculate the frequencies for the harmonics
-    notch_mask = np.zeros_like(f_stft, dtype=bool)
-    for h in harmonics:
-        f_h = h*base_freq
-        notch_mask |= (f_stft >= f_h - bandwidth) & (f_stft <= f_h + bandwidth)
-
-    # Calculate the magnitude of the STFT
-    Zxx_mag = np.abs(Zxx)
-
-    # For each frequency bin in your notch_mask, compute the local background
-    Zxx_filtered = Zxx.copy()
-    attenuation_factor = np.ones_like(Zxx_mag)
-
-    for i, freq in enumerate(f_stft):
-        if not notch_mask[i]:
-            continue
-
-        # Define a small "window" of bins around i (exclude i itself)
-        start_lo = max(i - 10, 0)
-        end_lo = max(i - 2, 0)
-        start_hi = min(i + 3, len(f_stft))
-        end_hi = min(i + 10, len(f_stft))
-        window = np.r_[start_lo:end_lo, start_hi:end_hi]
-
-        # If window is empty, skip attenuation for this bin
-        if window.size == 0:
-            continue
-
-        # Compute the local background magnitude
-        local_background = np.percentile(Zxx_mag[window, :], 25, axis=0)
-        
-        # Compute gain: bring magnitude toward the background level
-        ratio = local_background / (Zxx_mag[i, :] + 1e-10)
-        ratio = np.clip(ratio, 0.01, 1.0)  # Prevent amplification
-        attenuation_factor[i, :] = ratio
-
-
-    # Apply the notch filter in the frequency domain by using the attenuation factor
-    Zxx_filtered *= attenuation_factor
-
-    # Reconstruct the filtered signal using the inverse STFT
-    _, flux_filtered_uniform = scipy.signal.istft(
-                                            Zxx_filtered, 
-                                            fs=fs, nperseg=nperseg, noverlap=noverlap, input_onesided=True
-                                            )
-    
-    # Ensure output length matches the uniform grid
-    flux_filtered_uniform = flux_filtered_uniform[:len(sol_lon_uniform)]
-    
-    # Resample the filtered flux data to the original solar longitude grid
-    flux_filtered = scipy.interpolate.interp1d(sol_lon_uniform, flux_filtered_uniform, kind='linear')(sol_lon)
-
-    # # Plot the original and interpolated data
-    # plt.scatter(sol_lon, flux, label='Original Data', alpha=0.5)
-    # plt.plot(sol_lon_uniform, flux_uniform, label='Interpolated Data', linewidth=2)
-
-    # # Plot the filtered data
-    # plt.scatter(sol_lon, flux_filtered, label='Filtered Data', alpha=0.5)
-    # plt.plot(sol_lon_uniform, flux_filtered_uniform, label='Filtered Data', linewidth=2)
-    # plt.xlabel("Solar Longitude (deg)")
-    # plt.ylabel("Flux @+6.5M")
-    # plt.show()
-
-    # # Frequency spectrum plot of original vs filtered signal
-    # fs_plot = 1 / np.median(np.diff(sol_lon))  # Effective sampling rate for the original grid
-    # n = 2**int(np.ceil(np.log2(len(flux))))    # Zero-padded length for higher frequency resolution
-
-    # fft_orig = np.abs(np.fft.fft(flux, n=n))
-    # fft_filt = np.abs(np.fft.fft(flux_filtered, n=n))
-    # freqs = np.fft.fftfreq(n, d=1/fs_plot)
-
-    # # Plot only the positive frequencies
-    # mask = freqs > 0
-    # plt.figure(figsize=(10, 5))
-    # plt.plot(freqs[mask], fft_orig[mask], label='Original Flux', alpha=0.7)
-    # plt.plot(freqs[mask], fft_filt[mask], label='Filtered Flux', alpha=0.7)
-    # plt.xlabel('Frequency (1/deg)')
-    # plt.ylabel('Magnitude')
-    # plt.title('Frequency Spectrum: Original vs Filtered')
-    # plt.legend()
-    # plt.grid(True)
-    # plt.tight_layout()
-    # plt.show()
-
-    return flux_filtered
-
-
-
-
 
 
 if __name__ == "__main__":

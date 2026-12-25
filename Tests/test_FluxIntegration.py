@@ -292,11 +292,10 @@ def test_batch_csv_longitudes_and_final_edge(tmp_path):
 
     data = SimpleNamespace(shower=SimpleNamespace(name='oBla2026'), population_index_mean=2.5,
         mass_lim=5.97e-6, lm_m_mean=5.27, mass_lim_lm_m_mean=2.11e-5, ci=0.95, min_meteors=10,
-        min_tap=15., min_bin_duration=2., max_bin_duration=24., diurnal_correction=False,
-        diurnal_bandwidth=0.1, comb_sol_bins=[264.00632961, 264.44439510], comb_sol=[264.22536235],
-        comb_sol_tap_weighted=[264.30741292], comb_num_meteors=[10], comb_ta_prod=[356.764e9])
+        min_tap=15., min_bin_duration=2., max_bin_duration=24., comb_sol_bins=[264.00632961, 264.44439510],
+        comb_sol=[264.22536235], comb_sol_tap_weighted=[264.30741292], comb_num_meteors=[10], comb_ta_prod=[356.764e9])
     # Supply the remaining columns in the historical order.
-    for field in ('flux_nodiurnal', 'flux', 'flux_lower', 'flux_upper', 'flux_lm_m', 'flux_lm_m_lower',
+    for field in ('flux', 'flux_lower', 'flux_upper', 'flux_lm_m', 'flux_lm_m_lower',
                   'flux_lm_m_upper', 'zhr', 'zhr_lower', 'zhr_upper', 'lm_m', 'rad_elev', 'rad_dist',
                   'ang_vel'):
         setattr(data, 'comb_' + field, [1.])
@@ -306,8 +305,8 @@ def test_batch_csv_longitudes_and_final_edge(tmp_path):
     assert float(row[header.index('Mean Sol (deg)')]) == data.comb_sol[0]
     assert float(row[header.index('TAP-weighted Sol (deg)')]) == data.comb_sol_tap_weighted[0]
     assert len(header) == len(row) == len(edge)
-    assert 'km^2 h' in header[14]
-    assert float(row[14]) == pytest.approx(356.764)
+    assert 'km^2 h' in header[13]
+    assert float(row[13]) == pytest.approx(356.764)
     assert float(edge[0]) == data.comb_sol_bins[-1]
     assert not any(edge[1:])
 
