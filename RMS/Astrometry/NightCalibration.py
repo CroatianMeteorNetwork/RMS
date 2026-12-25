@@ -1192,6 +1192,10 @@ REFIT_MIN_NIGHTS = 4
 REFIT_HOLDOUT = (4, 1)
 REFIT_MAX_CHUNKS = 400
 
+# The refit starts only with at least this many hours left until the next recording, which waits for it. The refit
+#   took an hour on a Raspberry Pi 4 (20 to 25 minutes on a PC)
+REFIT_MIN_FREE_HOURS = 3.0
+
 # The refit replaces the platepar only if the worst zone or corner of the held-out nights gets better by at least
 #   this many standard errors of its mean residual (besides the quality control of the joint fit). A share of the
 #   width of the stars was tried first: 0.1 FWHM is 50" on the 1280x720 cameras of the network, more than the mean
@@ -1229,6 +1233,28 @@ def _worstZones(before, after, min_stars):
     worst_after = max(np.hypot(a[0], a[1]) for _, a in pairs)
 
     return worst_before, n_before, worst_after
+
+
+def _hoursToRecording(config, now):
+    """ Hours left until the next recording of the night starts.
+
+    Arguments:
+        config: [Config] Configuration.
+        now: [datetime] The time now (UTC).
+
+    Return:
+        [float] Hours until the start of the recording, 0 if it is night now.
+    """
+
+    from RMS.CaptureDuration import captureDuration
+
+    # The start is True during the night, when the recording should already be running
+    now = now.replace(tzinfo=None)
+    start_time, _ = captureDuration(config.latitude, config.longitude, config.elevation, current_time=now)
+    if isinstance(start_time, bool):
+        return 0.0
+
+    return (start_time - now).total_seconds()/3600.0
 
 
 def refitNights(night_dirs, platepar, config, work_dir, max_nights=None, nproc=1):
@@ -1358,8 +1384,8 @@ def _refitDistortion(selected, platepar, config, mask_img, nproc):
 def periodicRefit(config, nproc=None, now=None):
     """ The periodic refit of the lens distortion of a classic camera on its recent nights (see refitNights):
         every auto_calibration_refit_days days, on the newest auto_calibration_refit_nights archived nights with
-        enough clear sky. The state (the time of the last refit and its outcome) is kept in the config directory,
-        the report next to it.
+        enough clear sky. It is postponed if the next recording starts soon (REFIT_MIN_FREE_HOURS). The state (the
+        time of the last refit and its outcome) is kept in the config directory, the report next to it.
 
     Arguments:
         config: [Config] Configuration.
@@ -1394,6 +1420,13 @@ def periodicRefit(config, nproc=None, now=None):
         last = datetime.datetime.strptime(last, '%Y-%m-%d %H:%M:%S').replace(tzinfo=datetime.timezone.utc)
         if now - last < datetime.timedelta(days=config.auto_calibration_refit_days):
             return None
+
+    # Not if the next recording would have to wait for the refit, which then comes after a later night
+    hours_left = _hoursToRecording(config, now)
+    if hours_left < REFIT_MIN_FREE_HOURS:
+        log.info("Automatic calibration, periodic refit: postponed, {:.1f} h until the next recording (needs "
+                 "{:.1f} h)".format(hours_left, REFIT_MIN_FREE_HOURS))
+        return None
 
     # The platepar of the camera
     platepar_path = installPath(config)

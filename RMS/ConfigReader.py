@@ -653,9 +653,9 @@ class Config:
 
         # Automatic calibration (see RMS.Astrometry.AutoCalibration): fit and install a platepar from the stars,
         #   minutes between the checks whether a clearly better platepar can be fitted, fit the vignetting also when
-        #   a platepar exists, and only save the fitted platepars as candidates without installing them. The
-        #   default config file turns it on; a config file without the option keeps it off
-        self.auto_calibration = False
+        #   a platepar exists, and only save the fitted platepars as candidates without installing them. It is
+        #   also on if the option is missing from the config file, so existing stations use it after an update
+        self.auto_calibration = True
         self.auto_calibration_interval = 30.0
         self.auto_calibration_fit_vignetting = False
         self.auto_calibration_dry_run = False

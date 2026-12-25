@@ -149,7 +149,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, 'candidateIsBetter', lambda cand, cur: (cand.value > cur.value,
                                                                     'value {:.1f}'.format(cand.value)))
     monkeypatch.setattr(ac, 'clearChunks', lambda chunks, *args, **kwargs: list(chunks))
-    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd: None)
+    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd, lim_mag=None: None)
     monkeypatch.setattr(nc, '_quietJointFit', _jointFit)
     monkeypatch.setattr(nc, '_mask', lambda config, night_dir: None)
     monkeypatch.setattr(nc, 'writeChunks', lambda *args, **kwargs: None)
@@ -480,12 +480,14 @@ def test_night_calibration_process_starts_and_stops(tmp_path):
     night_dir = str(tmp_path/"night")
     os.makedirs(night_dir)
 
-    # Off by default: nothing starts
+    # Turned off: nothing starts
+    config.auto_calibration = False
     sc.startNightCalibration(config, night_dir)
     assert night_dir not in sc.NIGHT_CALIBRATIONS
 
-    # On, without a platepar: it runs until it is stopped
-    config.auto_calibration = True
+    # On (the default), without a platepar: it runs until it is stopped
+    config.auto_calibration = cr.Config().auto_calibration
+    assert config.auto_calibration
     sc.startNightCalibration(config, night_dir)
     calibration = sc.NIGHT_CALIBRATIONS[night_dir]
     time.sleep(1)
@@ -833,7 +835,7 @@ def refit(tmp_path, monkeypatch):
     import RMS.Astrometry.JointDistortionFit as jdf
     monkeypatch.setattr(jdf, 'transferPointing', lambda platepar, pointing, **kwargs: (platepar, 0.0))
     monkeypatch.setattr(jdf, 'formatReport', lambda report: '')
-    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd: None)
+    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd, lim_mag=None: None)
     _vignettingStandIn(monkeypatch, plan)
 
     return config, plan
@@ -845,7 +847,7 @@ def test_refit_on_the_newest_clear_nights(refit):
 
     config, plan = refit
     plan['hours']['{:s}_20261120_000000_000000'.format(config.stationID)] = 0.5
-    now = datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime(2026, 11, 21, 9, tzinfo=datetime.timezone.utc)
 
     action = nc.periodicRefit(config, nproc=1, now=now)
     assert action.startswith('installed the refit')
@@ -874,7 +876,7 @@ def test_refit_not_installed_unless_clearly_better(refit):
         errors, isn't installed; nor without enough nights of clear sky. """
 
     config, plan = refit
-    now = datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime(2026, 11, 21, 9, tzinfo=datetime.timezone.utc)
 
     plan['qc_ok'] = False
     assert 'quality control' in nc.periodicRefit(config, nproc=1, now=now)
@@ -888,6 +890,27 @@ def test_refit_not_installed_unless_clearly_better(refit):
     # Too few clear nights
     plan['hours'] = {name: 0.5 for name in os.listdir(os.path.join(config.data_dir, config.archived_dir))}
     assert 'only 0 nights' in nc.periodicRefit(config, nproc=1, now=now + datetime.timedelta(days=16))
+
+
+def test_refit_postponed_before_the_next_recording(refit):
+    """ The next recording waits for the refit, so it isn't started shortly before the recording or during the night,
+        and comes after a later night. """
+
+    config, plan = refit
+    day = datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc)
+
+    # At the longitude 0 on the equator the recording starts at about 18 UTC
+    assert 7.5 < nc._hoursToRecording(config, day + datetime.timedelta(hours=10)) < 8.5
+    assert nc._hoursToRecording(config, day + datetime.timedelta(hours=23)) == 0
+
+    # Two hours before the recording and at night: postponed, and not counted as a refit
+    for hour in (16, 23):
+        assert nc.periodicRefit(config, nproc=1, now=day + datetime.timedelta(hours=hour)) is None
+        assert not os.path.isfile(os.path.join(config.config_file_path, nc.REFIT_STATE_NAME))
+    assert not plan['calls']
+
+    # The next morning there is enough time
+    assert nc.periodicRefit(config, nproc=1, now=day + datetime.timedelta(hours=33)).startswith('installed')
 
 
 def test_refit_off(refit):
@@ -1002,7 +1025,7 @@ def test_vignetting_refitted_in_the_periodic_refit(refit):
     config, plan = refit
     config.auto_calibration_fit_vignetting = True
     plan['vig_kept'] = True
-    now = datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime(2026, 11, 21, 9, tzinfo=datetime.timezone.utc)
 
     # The distortion not clearly better: the camera's platepar with the refitted vignetting
     plan['after'] = 20.0

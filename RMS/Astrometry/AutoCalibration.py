@@ -3,12 +3,14 @@ stars across the whole image.
 
 A platepar is judged on chunks of frames recorded under a clear sky. Each chunk is recalibrated with the platepar
 as in the processing (only the pointing is refitted), then the detected stars are matched to the catalog. The
-share of the detected stars which are matched and their distance from the catalog positions are measured in zones
-of the image: rings of the distance from the centre (as a share of the distance to the corners), and the four sides
-of the outer frame of the image. A platepar which only fits a part of the image (e.g. the distortion is wrong near
-the edges) matches the stars there poorly, even if the matched stars elsewhere fit well, which the overall match
+share of the detected stars which are matched (to a deeper catalog than the one of the fits, as the camera can
+see fainter stars) and the distance of the stars from their catalog positions are measured in zones of the image:
+rings of the distance from the centre (as a share of the distance to the corners), and the four sides of the
+outer frame of the image. A platepar which only fits a part of the image (e.g. the distortion is wrong near the
+edges) matches the stars there poorly, even if the matched stars elsewhere fit well, which the overall match
 statistics of the recalibration don't show. The photometric offset is fitted on the matched stars of every chunk,
-and its residuals are measured in the same zones (e.g. a wrong vignetting coefficient makes the edges too bright).
+and its residuals are measured in the same zones (e.g. a wrong vignetting coefficient makes the edges too
+bright).
 
 A platepar is fitted from scratch (see AutoPlatepar) independently on several sections (chunks spread in time),
 which have to agree with each other apart from the pointing, and the photometry (with the vignetting coefficient
@@ -72,6 +74,13 @@ MASK_EDGE_MIN_PX = 3.0
 
 # A detected star is matched if a catalog star is within this many FWHMs of it (at least 1 px)
 MATCH_RADIUS_FWHM = 1.0
+
+# The share of the detected stars which are matched is measured with a catalog this much deeper (mag) than the limit
+#   of the config. The centre of the image sees fainter stars than the edges (vignetting), so with a limit brighter
+#   than the faintest detected stars more stars of the centre than of the edges are missing in the catalog, and a
+#   good platepar fails there. A 1280x720 camera with the limit at mag 4.0 matched 0.51 of the stars in its centre
+#   and 0.79 in the median zone, with a catalog 1 mag deeper 0.99 or more in all of them
+SHARE_EXTRA_MAG = 1.5
 
 # Columns of the stars of a chunk (CALSTARS)
 STAR_Y, STAR_X, STAR_INTENSITY, STAR_AMPLITUDE, STAR_FWHM, STAR_BACKGROUND, STAR_SNR, STAR_SATURATED = range(8)
@@ -491,7 +500,8 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
         ff_frames: [int] Number of frames of a chunk. 256 by default.
         recalibrate: [bool] Recalibrate the platepar on every chunk first, as in the processing. True by
             default.
-        lim_mag: [float] Limiting magnitude of the catalog stars, config.catalog_mag_limit if None.
+        lim_mag: [float] Limiting magnitude of the catalog stars, config.catalog_mag_limit if None. The share of
+            the matched stars is measured with a catalog which is deeper by SHARE_EXTRA_MAG.
         fit_vignetting: [bool] Fit the vignetting coefficient in the photometry of every chunk, otherwise the
             coefficient of the platepar is used. False by default.
         mask: [ndarray] Mask image (0 is masked), None if there is none. The detections next to the mask are not
@@ -538,8 +548,13 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
         return usable_px[np.clip(stars[:, STAR_Y].astype(int), 0, h - 1), np.clip(stars[:, STAR_X].astype(int), 0,
                                                                                   w - 1)]
 
+    # The deeper catalog of the share of the matched stars (see SHARE_EXTRA_MAG)
+    share_lim_mag = lim_mag + SHARE_EXTRA_MAG
+    share_catalog_stars = _loadCatalog(config, chunks[0][1], lim_mag=share_lim_mag) if len(chunks) else None
+
     # Positions, matches, distances (FWHM) and photometric residuals of the stars of all chunks, and the
-    #   photometry of every chunk
+    #   photometry of every chunk. A star which is only in the deeper catalog counts as matched in the share, its
+    #   distance and photometry are not used
     xs, ys, matched, dists, mag_residuals = [], [], [], [], []
     mag_levs, mag_lev_stddevs = [], []
     for name, jd, stars in chunks:
@@ -558,11 +573,18 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
         dist, cat_ra, cat_dec, cat_mag = matchChunk(pp, jd, stars, catalog_stars, lim_mag, match_radius)
         is_matched = dist <= match_radius
 
-        # The stars of the chunk, whether they are matched, and their distance from the catalog (FWHM)
+        # The faint stars, which are only in the deeper catalog
+        in_catalog = is_matched
+        if share_catalog_stars is not None:
+            share_dist, _, _, _ = matchChunk(pp, jd, stars, share_catalog_stars, share_lim_mag, match_radius)
+            in_catalog = is_matched | (share_dist <= match_radius)
+
+        # The stars of the chunk, whether they are matched, and their distance from the catalog (FWHM), which is
+        #   not a number for the faint stars
         xs.append(stars[:, STAR_X])
         ys.append(stars[:, STAR_Y])
-        matched.append(is_matched)
-        dists.append(dist/fwhm)
+        matched.append(in_catalog)
+        dists.append(np.where(is_matched, dist/fwhm, np.nan))
 
         # Photometry on the matched, not saturated stars
         residual = np.full(len(stars), np.nan)
@@ -613,8 +635,8 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
     score.n_stars = len(xs)
     score.n_matched = int(np.sum(matched))
     score.share = float(np.mean(matched))
-    if np.any(matched):
-        score.dist = float(np.median(dists[matched]))
+    if np.any(np.isfinite(dists)):
+        score.dist = float(np.nanmedian(dists))
 
     # Per zone
     membership = zoneMembership(xs, ys, platepar.X_res, platepar.Y_res)
@@ -625,8 +647,8 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
 
         # Share of the stars of the zone which are matched, and the distance of the matched ones
         score.zone_share[i] = float(np.mean(matched[in_zone]))
-        if np.any(matched[in_zone]):
-            score.zone_dist[i] = float(np.median(dists[in_zone & matched]))
+        if np.any(np.isfinite(dists[in_zone])):
+            score.zone_dist[i] = float(np.nanmedian(dists[in_zone]))
 
         # Median photometric residual of the stars of the zone
         zone_residuals = mag_residuals[in_zone & np.isfinite(mag_residuals)]
@@ -645,7 +667,7 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
 MIN_RECALIBRATED_SHARE = 0.9
 
 # The match share of the worst zone relative to the median zone (a platepar which is wrong in a part of the image
-#   matches the stars there poorly, while stars which are not in the catalog lower all zones alike)
+#   matches the stars there poorly, while false detections lower all zones alike)
 MIN_WORST_ZONE_RATIO = 0.8
 
 # Maximum median distance of the matched stars from the catalog (FWHM)
@@ -2596,12 +2618,15 @@ def _removeFile(path):
         log.warning("Automatic calibration: {:s} can't be removed: {:s}".format(path, repr(e)))
 
 
-def _loadCatalog(config, jd):
-    """ The catalog stars down to the limiting magnitude of the config, with the proper motion at the given time.
+def _loadCatalog(config, jd, lim_mag=None):
+    """ The catalog stars down to a limiting magnitude, with the proper motion at the given time.
 
     Arguments:
         config: [Config] Configuration.
         jd: [float] Julian date.
+
+    Keyword arguments:
+        lim_mag: [float] Limiting magnitude. None by default, in which case the limit of the config is used.
 
     Return:
         [ndarray] Catalog stars (ra, dec, mag).
@@ -2609,7 +2634,7 @@ def _loadCatalog(config, jd):
 
     from RMS.Astrometry.AutoPlatepar import loadCatalogStars
 
-    return loadCatalogStars(config, config.catalog_mag_limit, jd=jd)
+    return loadCatalogStars(config, config.catalog_mag_limit if lim_mag is None else lim_mag, jd=jd)
 
 
 def _saveFileResult(results_dir, result):

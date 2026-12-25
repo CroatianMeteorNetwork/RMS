@@ -1104,7 +1104,7 @@ def test_quality_control_judges_only_the_astrometry(nights, fit_held_chunks, mon
     score.mag_lev_stddev = np.full(10, 0.4)
     monkeypatch.setattr(ac, 'clearChunks', lambda chunks, *args, **kwargs: chunks)
     monkeypatch.setattr(ac, 'scorePlatepar', lambda *args, **kwargs: score)
-    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd: None)
+    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd, lim_mag=None: None)
 
     chunks = [('FF', 0.0, np.zeros((3, 8)), 256)]*10
     qc = qualityControl(fitted, start, report, config, dict(QC_DEFAULTS, **SMALL_QC),
