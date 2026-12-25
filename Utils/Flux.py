@@ -73,7 +73,7 @@ FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 # Version of the per-block geometry. It names the folders and is written in the tables of the flux products
 #   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
-BLOCK_GEOMETRY = 'block-v5'
+BLOCK_GEOMETRY = 'block-v6'
 
 # Elevations of the Moon (deg) between which its light in the sky grows from nothing to its full strength, and elevation
 #   of the Sun (deg) at which the twilight is as bright as the dark sky. Both are measured with the background level of
@@ -87,7 +87,7 @@ TWILIGHT_SUN_ELEVATION = -14
 #   without strong moonlight. Its uncertainty is 0.1 mag, i.e. 7% in the ZHR. The ZHRs of the single showers agree with
 #   the visual ones within 20%. The fluxes don't depend on it. The data and the fit are described in
 #   Guides/FluxGeometry.md.
-VISUAL_MAG_OFFSET = 1.9
+VISUAL_MAG_OFFSET = 1.95
 VISUAL_REFERENCE_SPEED = 50.0
 
 # Population indices for which the ZHR can be computed from a flux
@@ -107,10 +107,11 @@ VISUAL_EXTINCTION = 0.2
 VISUAL_PERCEPTION = (0.0037, 0.0019, 0.00271, 0.0009)
 
 # The magnitudes of shower meteors don't follow a single power law. The population index is given for +1.5, where most
-#   cameras have their limit, and ln(r) increases by this much per magnitude toward brighter meteors. Fainter meteors
+#   cameras have their limit, and ln(r) increases by this much per magnitude toward brighter meteors. The value (0.12 +-
+#   0.03) comes from the numbers of meteors recorded by cameras with different limits at the same time. Fainter meteors
 #   are assumed to follow a power law with the same index as at +1.5. See Guides/FluxGeometry.md.
 INDEX_REFERENCE_MAG = 1.5
-INDEX_CURVATURE = 0.16
+INDEX_CURVATURE = 0.12
 
 # Visual rate for a flux of 1 meteor / 1000 km^2 h at +6.5, tabulated at the first use: ln(r) and ln(rate) for every
 #   pair of the visual magnitude offset and the curvature of the magnitude distribution
@@ -153,7 +154,8 @@ class FluxConfig(object):
         #   sites. They are not adjusted to any published rates.
 
         # Difference between the limiting magnitude and the photometric zero point, for a meteor at 100 km which
-        #   leaves no trail during a frame. The faintest detected meteors have a sum of about 720 levels per frame.
+        #   leaves no trail during a frame. The faintest detected meteors have a sum of about 720 levels per frame. The
+        #   focal length of the lens makes no difference if the zero point is the same.
         self.meteor_limit_offset = -7.15
 
         # Loss (mag) per unit of min_patch_intensity_multiplier, which rejects faint meteors by their peak
@@ -162,12 +164,6 @@ class FluxConfig(object):
         #   multiplier itself is read from the configuration of the station.
         self.brightness_cut_loss = 0.124
         self.min_patch_intensity_multiplier = 0.0
-
-        # Loss (mag) per factor of 10 in the plate scale, relative to a 4 mm lens (px/deg). There are no
-        #   measurements for longer lenses than scale_max, so they get the same loss.
-        self.scale_loss = 0.87
-        self.scale_reference = 15.6
-        self.scale_max = 50.0
 
         # Loss (mag) per factor of 10 in the distance, on top of the inverse square law
         self.distance_loss = 0.65
@@ -179,9 +175,10 @@ class FluxConfig(object):
 
         # A meteoroid which enters the atmosphere at a low angle produces a longer and fainter meteor. This is the loss
         #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors is
-        #   thus 1 + entry_angle_loss*log10(r). The value was measured with 1.5 million meteors of nine showers. It
-        #   agrees with 1.53 from photographic meteors (Bellot Rubio 1995, A&A 301, 602).
-        self.entry_angle_loss = 1.56
+        #   thus 1 + entry_angle_loss*log10(r), where r is the index at the limiting magnitude of the camera. The value
+        #   was measured with 1.5 million meteors of nine showers (1.40 +/- 0.05). Photographic meteors gave 1.53
+        #   (Bellot Rubio 1995, A&A 301, 602).
+        self.entry_angle_loss = 1.4
 
         # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
         #   the number under the bright sky. It was measured with cameras which observed at the same time under skies
@@ -223,9 +220,9 @@ class FluxConfig(object):
             [dict] Names and values of the settings.
         """
 
-        names = ('meteor_limit_offset', 'brightness_cut_loss', 'min_patch_intensity_multiplier', 'scale_loss',
-            'scale_reference', 'scale_max', 'distance_loss', 'trail_loss_start', 'trail_loss_share',
-            'entry_angle_loss', 'moonlight_loss', 'moonlight_scale', 'twilight_loss', 'twilight_scale')
+        names = ('meteor_limit_offset', 'brightness_cut_loss', 'min_patch_intensity_multiplier', 'distance_loss',
+            'trail_loss_start', 'trail_loss_share', 'entry_angle_loss', 'moonlight_loss', 'moonlight_scale',
+            'twilight_loss', 'twilight_scale')
         return {name: float(getattr(self, name)) for name in names}
 
 
@@ -653,8 +650,8 @@ def visualMagOffset(v_init):
     """ Compute how much fainter visual observers see the meteors of a shower than the cameras.
 
     The visual ZHRs show that the difference is larger for fast showers. It's described well if the brightness seen by
-    the eye, relative to the cameras, is inversely proportional to the speed. The reason isn't known. The air emits
-    more near infrared light in fast meteors, and the eye may spread the light over a longer trail.
+    the eye, relative to the cameras, is inversely proportional to the speed. Observers are known to estimate moving
+    lights too faint (Davis 1963, MNRAS 126, 445). The near infrared light of fast meteors only explains a small part.
 
     Arguments:
         v_init: [float] Apparent speed of the shower in metres per second.
@@ -2300,7 +2297,7 @@ def stellarLMModel(p0):
     return lm_s
 
 
-def meteorLMModel(p0, scale, flux_config):
+def meteorLMModel(p0, flux_config):
     """ Limiting magnitude of the meteor detector for a meteor at 100 km which leaves no trail during a frame.
 
     The stellar limiting magnitude is judged on averages of 256 frames, which have much less noise than the few
@@ -2309,7 +2306,6 @@ def meteorLMModel(p0, scale, flux_config):
 
     Arguments:
         p0: [float] Photometric zeropoint.
-        scale: [float] Plate scale in px/deg.
         flux_config: [FluxConfig]
 
     Return:
@@ -2320,9 +2316,6 @@ def meteorLMModel(p0, scale, flux_config):
 
     # Some detector settings reject the faintest meteors by their peak brightness
     lm -= flux_config.brightness_cut_loss*flux_config.min_patch_intensity_multiplier
-
-    # Longer lenses gain less than their zero point promises
-    lm -= flux_config.scale_loss*np.log10(min(scale, flux_config.scale_max)/flux_config.scale_reference)
 
     return lm
 
@@ -2987,7 +2980,7 @@ def computeFluxCorrectionsOnBins(
             # The per-block geometry uses the measured limit of the meteor detector instead of the one for stars
             lm_detector = lm_s
             if flux_config.block_geometry:
-                lm_detector = meteorLMModel(mag_lev_bin, platepar.F_scale, flux_config)
+                lm_detector = meteorLMModel(mag_lev_bin, flux_config)
 
 
 

@@ -50,7 +50,7 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
 - FluxAuto measures the population index with all years together and uses it for every single year. Together with
   `--shower`, the options `--popindex` or `--massindex` replace the measurement by a fixed value without an uncertainty.
   FluxBatch measures the index from the nights it's given, or uses the mass index if there's one in the batch file.
-- The tables of the stations are kept separate from those of the usual calculation, in `<station>/<night>/block-v5_s=…`
+- The tables of the stations are kept separate from those of the usual calculation, in `<station>/<night>/block-v6_s=…`
   in the folder given with `--metadir`, or in the folder of the night without this option. The names contain the mass
   index and a code for the settings of the limiting magnitude, so tables computed with other settings aren't used.
   Delete these folders if masks, calibration or the selection change.
@@ -64,7 +64,7 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
   them or use a new folder for `--metadir`.
 - Pixels of the mask above 127 count as open sky. Some masks were painted with a dark grey instead of black, or with a
   light grey instead of white.
-- Without explicit output folders the products of FluxAuto go to `block-v5` in the data directory. Explicit folders are
+- Without explicit output folders the products of FluxAuto go to `block-v6` in the data directory. Explicit folders are
   used as given, so don't share them with the usual products.
 
 ## Exposure of a camera
@@ -108,7 +108,7 @@ The share of recorded meteors rises from 0 to 93% within about 1.5 mag. The magn
 is
 
 $$
-m = p_0 - 7.15 - 0.124\,k - 0.87 \log_{10}\frac{P}{15.6} - 5.65 \log_{10}\frac{R}{100\,\mathrm{km}}
+m = p_0 - 7.15 - 0.124\,k - 5.65 \log_{10}\frac{R}{100\,\mathrm{km}}
 - 0.5 \max\left(0,\; 2.5 \log_{10}\frac{T}{2.5}\right) - V - X ,
 $$
 
@@ -116,7 +116,6 @@ $$
 |---|---|
 | $p_0$ | photometric zero point |
 | $k$ | `min_patch_intensity_multiplier`, which rejects faint meteors by their peak brightness (0 with the machine learning filter, 2.5 was the default between March 2020 and November 2022) |
-| $P$ | plate scale in px/deg, at most 50 |
 | $R$ | distance. 5 of the 5.65 is the inverse square law |
 | $T$ | trail during one frame in units of the star width (FWHM) |
 | $V, X$ | vignetting and extinction |
@@ -129,7 +128,8 @@ same number of meteors as the measured, gradual one within 2%.
 - The limit follows the photometric zero point one to one. The detector needs a fixed brightness on the image, about 720
   levels in one frame under a dark sky.
 - Only half of the drop in the surface brightness of a long trail is lost, because a longer trail is easier to find.
-- Long lenses gain less than their zero point promises.
+- The focal length of the lens makes no difference if the zero point is the same. Cameras with 6 mm lenses have the same
+  limit as those with 4 mm lenses within 0.1 mag.
 - Single cameras scatter by 0.37 mag around the formula. That averages out in the network.
 
 ### Entry angle
@@ -139,36 +139,43 @@ which enters at a low angle spreads its light over a longer path, so the same me
 limiting magnitude $m$ of every block is therefore lowered by
 
 $$
-1.56 \, \log_{10} \frac{1}{\sin h} ,
+1.4 \, \log_{10} \frac{1}{\sin h} ,
 $$
 
-which is 0.47 mag at an elevation of 30° (`entryAngleLoss`). The number of meteors thus falls as $\sin^{\gamma} h$ with
+which is 0.42 mag at an elevation of 30° (`entryAngleLoss`). The number of meteors thus falls as $\sin^{\gamma} h$ with
 the zenith exponent
 
 $$
-\gamma = 1 + 1.56 \, \log_{10} r .
+\gamma = 1 + 1.4 \, \log_{10} r .
 $$
 
+Here $r$ is the index at the limiting magnitude of the camera. It's larger for cameras with a bright limit, see
+[Magnitude distribution](#magnitude-distribution), and so is the exponent.
+
 - **Measurement.** The rates of single cameras while the radiant rises and sets, compared with all others at the time
-  (73 seasons of nine showers, 1.5 million meteors). The exponents of the single showers follow this law, with one
-  number for all of them, 1.56 ± 0.04. It fits much better than the same exponent for all showers ($-2 \ln L$ is 230
-  lower). With a free exponent for every shower it's lower by another 32, but these exponents differ from the law by
-  only 0.05 on average. An error of 0.1 is used.
-- **Other measurements.** Photographic meteors gave 1.53 instead of 1.56 (Bellot Rubio 1995, A&A 301, 602). The light
+  (70 seasons of nine showers, 1.5 million meteors). One number is enough for all showers, 1.40 ± 0.05. The fit is much
+  better than the one with the same exponent for all showers ($-2 \ln L$ is 1550 lower). It's even better than a fit
+  with a free exponent for every shower (1000 lower), because the exponent also depends on the limit of the camera.
+- **The dependence on the limit.** For cameras with a limit around 0 the exponent is 0.19 ± 0.03 higher than for those
+  with a limit around +2. The change of the index alone gives 0.12 ± 0.03. This is a third measurement of the change of
+  the index, besides the two below.
+- **Other measurements.** Photographic meteors gave 1.53 instead of 1.40 (Bellot Rubio 1995, A&A 301, 602). The light
   curves of 25,000 shower meteors of the GMN confirm the cause: meteors with the same peak last longer when they enter
   at a low angle, which corresponds to 1.1 to 1.4.
 
-| Shower | $r$ | Measured exponent | $1 + 1.56 \log_{10} r$ |
-|---|---|---|---|
-| LEO | 1.57 | 1.22 ± 0.07 | 1.31 |
-| PER | 1.59 | 1.33 ± 0.06 | 1.31 |
-| LYR | 1.78 | 1.35 ± 0.08 | 1.39 |
-| GEM | 1.85 | 1.41 ± 0.03 | 1.42 |
-| ORI | 1.91 | 1.42 ± 0.06 | 1.44 |
-| QUA | 1.92 | 1.50 ± 0.07 | 1.44 |
-| ETA | 1.96 | 1.51 ± 0.05 | 1.46 |
-| SDA | 2.11 | 1.52 ± 0.07 | 1.51 |
-| URS | 2.15 | 1.55 ± 0.15 | 1.52 |
+| Shower | Mean limit | $r$ at this limit | Measured exponent | $1 + 1.4 \log_{10} r$ |
+|---|---|---|---|---|
+| LEO | +0.9 | 1.75 | 1.24 ± 0.03 | 1.34 |
+| PER | +0.8 | 1.75 | 1.34 ± 0.02 | 1.34 |
+| LYR | +1.1 | 1.93 | 1.37 ± 0.03 | 1.40 |
+| QUA | +1.3 | 2.05 | 1.51 ± 0.05 | 1.44 |
+| ORI | +0.9 | 2.09 | 1.43 ± 0.03 | 1.45 |
+| GEM | +1.5 | 2.12 | 1.48 ± 0.02 | 1.46 |
+| ETA | +0.8 | 2.13 | 1.50 ± 0.02 | 1.46 |
+| SDA | +1.3 | 2.16 | 1.52 ± 0.02 | 1.47 |
+| URS | +1.3 | 2.16 | 1.54 ± 0.06 | 1.47 |
+
+The exponents differ from the law by 0.05 on average. An error of 0.1 is used.
 
 Before, 1.5 was used for all showers (Molau & Barentsen 2013). This made the Perseids up to 20% too strong while the
 radiant was low.
@@ -280,7 +287,7 @@ cameras do, relative to the stars. This was tested with 150,000 pairs of light c
 |---|---|---|---|---|---|---|---|---|
 | Recorded relative to expected meteors | 1.19 | 1.20 | 1.13 | 1.03 | 0.95 | 0.75 | 0.64 | 0.52 |
 
-The largest group are 32 cameras in one Korean city. They measure the same meteors 0.8 mag fainter than the other
+The largest group are 39 cameras in one Korean city. They measure the same meteors 0.8 mag fainter than the other
 cameras in the country and record half of the expected number, in all showers and years.
 
 ## Population index
@@ -327,9 +334,9 @@ The index changes in three of the nine showers:
 
 | Shower | Index outside the dip | Lowest index | Solar longitude | Odds for a change |
 |---|---|---|---|---|
-| GEM | 2.21 | 1.66 ± 0.05 | 262.6° ± 0.1° | more than 1000 to 1 |
-| LEO | 1.80 | 1.36 ± 0.05 | 237.0° ± 0.2° | more than 1000 to 1 |
-| ETA | 2.05 | 1.82 ± 0.08 | 43.9° ± 4.4° | 1200 to 1 |
+| GEM | 2.12 | 1.62 ± 0.05 | 262.6° ± 0.1° | more than 1000 to 1 |
+| LEO | 1.73 | 1.34 ± 0.05 | 237.0° ± 0.2° | more than 1000 to 1 |
+| ETA | 1.96 | 1.75 ± 0.06 | 42.8° ± 6.1° | more than 1000 to 1 |
 
 The odds say how much more probable the measurements are with a dip than with a constant index. Odds of 3 to 1 are weak
 evidence and those above 20 to 1 are strong. They stay the same if the estimated share of meteors which are aligned with
@@ -337,7 +344,7 @@ the radiant by chance is taken out (see [Checks](#checks)). The errors don't con
 whole shower.
 
 - **Geminids.** The dip is certain. The cameras in Europe, the Americas and Asia show it at the same time (262.6°) and
-  with the same lowest index within the errors (1.73 ± 0.08, 1.57 ± 0.08 and 1.62 ± 0.15). It comes half a day after
+  with the same lowest index within the errors (1.68 ± 0.08, 1.56 ± 0.08 and 1.59 ± 0.13). It comes half a day after
   the maximum of the activity.
 - **Leonids.** The dip is certain as well. It follows the maximum by about one day, in Europe and in the Americas.
 - **eta Aquariids.** The index is a little lower until the maximum than after it. The time of the change isn't well
@@ -350,45 +357,52 @@ The index of the nine showers:
 
 | Shower | Measured index (±1σ) | Shower table | From the brightness of the meteors at +1.5 |
 |---|---|---|---|
-| QUA | 1.92 (1.77–2.08) | 2.10 | 2.06 |
-| LYR | 1.78 (1.64–1.92) | 2.10 | 2.23 |
-| ETA | 1.96 (1.82–2.12) | 2.10 | 1.98 |
-| SDA | 2.11 (1.96–2.28) | 2.30 | 2.24 |
-| PER | 1.59 (1.47–1.72) | 2.00 | 1.83 |
-| ORI | 1.91 (1.77–2.06) | 2.20 | 1.94 |
-| LEO | 1.57 (1.45–1.70) | 2.90 | 1.40 |
-| GEM | 1.99 (1.84–2.15) | 1.90 | 1.99 |
-| URS | 2.15 (1.97–2.34) | 1.70 | 2.25 |
+| QUA | 1.86 (1.72–2.02) | 2.10 | 2.06 |
+| LYR | 1.76 (1.62–1.90) | 2.10 | 2.23 |
+| ETA | 1.87 (1.73–2.02) | 2.10 | 1.98 |
+| SDA | 2.02 (1.87–2.18) | 2.30 | 2.24 |
+| PER | 1.57 (1.46–1.70) | 2.00 | 1.83 |
+| ORI | 1.89 (1.75–2.04) | 2.20 | 1.94 |
+| LEO | 1.55 (1.43–1.67) | 2.90 | 1.40 |
+| GEM | 1.93 (1.79–2.08) | 1.90 | 1.99 |
+| URS | 2.07 (1.90–2.25) | 1.70 | 2.25 |
 
 The last column is an independent check. It comes from the measured magnitudes of 1.8 million meteors. The smaller
 showers follow when all years have been computed for them.
 
 ## Magnitude distribution
 
-The index isn't the same for all magnitudes. For the Geminids it's about 1.9 at the limit of the cameras, 2.4 at
-magnitude 0 and more than 3 at −2, so there are fewer bright meteors than a power law predicts. $\ln r$ grows by about
-0.16 per magnitude toward bright meteors for nearly all showers. There are two independent measurements, and the first
-one is much more precise:
+The index isn't the same for all magnitudes. For the Geminids it's about 1.9 at the limit of the cameras, 2.3 at
+magnitude 0 and 2.9 at −2, so there are fewer bright meteors than a power law predicts. $\ln r$ grows by 0.12 ± 0.03 per
+magnitude toward bright meteors. There are two independent measurements:
 
-- The magnitudes of the meteors, corrected for saturation. Different selections gave values between 0.12 and 0.18.
-  Sporadic meteors don't show it (0.01 ± 0.02), so it isn't caused by the cameras.
-- The numbers of meteors of cameras which observed at the same time, without any magnitudes. They give 0.15 ± 0.06 for
-  limits brighter than +1.5 if the sensitivity of short and long lenses is left free. Otherwise they give 0.05 ± 0.07.
+- **The numbers of meteors** of cameras which observed at the same time, without any magnitudes. A million meteors of
+  nine showers give 0.11 ± 0.03. Cameras with a limit of −0.5 record 31 ± 5% fewer meteors than they would with a
+  constant index, and cameras with a limit of −1.0 39 ± 6% fewer. High and low radiants and old and new observations
+  give the same result. For limits fainter than +1.5 the change is 0.07 ± 0.05, which isn't significant.
+- **The magnitudes** of 1.8 million meteors, corrected for saturation. They give 0.18 ± 0.01 for meteors which are 0.75
+  to 1.5 mag brighter than the limit of the camera, and 0.10 ± 0.02 for meteors which are 2 to 3 mag brighter. A part of
+  it isn't real, because sporadic meteors close to the limit show 0.09 ± 0.02 as well. They show nothing farther from
+  the limit. The showers are about 0.1 above the sporadic meteors everywhere.
+
+The slow showers don't fit into this picture completely. The numbers of meteors give 0.04 ± 0.03 for the Geminids,
+Ursids, Quadrantids and Southern delta Aquariids together and 0.14 ± 0.03 for the fast showers, but the magnitudes of
+the Geminids give 0.15. A different loss for long trails doesn't explain it. The reason isn't known.
 
 The number of meteors brighter than $M$ is thus
 
 $$
-F(M) = F(6.5) \, r^{\,M - 6.5} \exp\left(-0.08 \, \max(0,\; 1.5 - M)^2\right) ,
+F(M) = F(6.5) \, r^{\,M - 6.5} \exp\left(-0.06 \, \max(0,\; 1.5 - M)^2\right) ,
 $$
 
 which is `cumulativeFluxRatio` in the code. It's used in three places:
 
 - In the exposures. Without it, the index and the flux at +6.5 of showers which were observed with bright limits come
-  out too high, for example by 8% and by a factor of 1.5 for the Perseids. The flux at the limit of the cameras changes
+  out too high, for example by 10% and by a factor of 1.6 for the Perseids. The flux at the limit of the cameras changes
   by a few percent only.
 - In the flux at the limit of the cameras.
 - In the ZHR, because visual observers mostly see meteors which are bright for the cameras. At the same flux at +6.5 the
-  ZHR is 20 to 50% lower than with a power law.
+  ZHR is 16 to 45% lower than with a power law.
 
 For meteors fainter than +1.5 a power law is assumed. This can't be tested well with these cameras, see [What remains
 open](#what-remains-open).
@@ -406,11 +420,11 @@ The ZHR needs one more number, which the cameras can't measure: how much fainter
 This number is
 
 $$
-m_{eye} - m_{camera} = 1.9 + 2.5 \log_{10} \frac{v}{50~\mathrm{km/s}} ,
+m_{eye} - m_{camera} = 1.95 + 2.5 \log_{10} \frac{v}{50~\mathrm{km/s}} ,
 $$
 
-where $v$ is the apparent speed of the shower (`visualMagOffset`). It's 1.5 mag for the Geminids, 2.1 mag for the
-Perseids and 2.2 mag for the Orionids. **0.3 mag more make the ZHR 20 to 25% lower.** The fluxes don't depend on it.
+where $v$ is the apparent speed of the shower (`visualMagOffset`). It's 1.6 mag for the Geminids, 2.2 mag for the
+Perseids and 2.3 mag for the Orionids. **0.3 mag more make the ZHR 20 to 25% lower.** The fluxes don't depend on it.
 Every graph with a ZHR and the header of the table give the number which was used.
 
 ## Calibration of the ZHR
@@ -437,23 +451,23 @@ strong moonlight.*
 
 | Shower | Speed (km/s) | Visual data | Difference which fits best (mag) | Formula | ZHR / visual ZHR |
 |---|---|---|---|---|---|
-| Ursids | 35 | 2025 (Miskotte) | 1.0 ± 0.3 | 1.5 | 0.61 ± 0.16 |
-| Geminids | 36 | 2020, 2025 (IMO, Miskotte) | 1.5 ± 0.2 | 1.5 | 0.96 ± 0.13 |
-| Southern delta Aquariids | 42 | 2025 (Miskotte) | 2.0 ± 0.3 | 1.7 | 1.27 ± 0.31 |
-| Quadrantids | 42 | 2020, 2022, 2025 (IMO, Miskotte) | 1.7 ± 0.2 | 1.7 | 0.97 ± 0.12 |
-| Lyrids | 48 | 2022, 2025 (IMO) | 1.9 ± 0.2 | 1.9 | 1.05 ± 0.20 |
-| Perseids | 60 | 2020, 2021 (IMO, Miskotte) | 2.1 ± 0.2 | 2.1 | 0.98 ± 0.15 |
-| Orionids | 67 | 2020 (IMO) | 2.1 ± 0.3 | 2.2 | 0.93 ± 0.21 |
-| eta Aquariids | 67 | 2021, 2025 (IMO) | 2.1 ± 0.2 | 2.2 | 0.94 ± 0.17 |
+| Ursids | 35 | 2025 (Miskotte) | 0.9 ± 0.3 | 1.6 | 0.57 ± 0.15 |
+| Geminids | 36 | 2020, 2025 (IMO, Miskotte) | 1.6 ± 0.2 | 1.6 | 1.00 ± 0.13 |
+| Southern delta Aquariids | 42 | 2025 (Miskotte) | 2.0 ± 0.3 | 1.8 | 1.24 ± 0.30 |
+| Quadrantids | 42 | 2020, 2022, 2025 (IMO, Miskotte) | 1.8 ± 0.2 | 1.8 | 0.99 ± 0.12 |
+| Lyrids | 48 | 2022, 2025 (IMO) | 2.0 ± 0.3 | 1.9 | 1.08 ± 0.20 |
+| Perseids | 60 | 2020, 2021 (IMO, Miskotte) | 2.3 ± 0.2 | 2.2 | 1.10 ± 0.17 |
+| Orionids | 67 | 2020 (IMO) | 2.3 ± 0.3 | 2.3 | 1.00 ± 0.23 |
+| eta Aquariids | 67 | 2021, 2025 (IMO) | 2.3 ± 0.2 | 2.3 | 0.99 ± 0.18 |
 
-- The constant is 1.85 ± 0.08 mag, and the rounded value of 1.9 is used. It stays between 1.83 and 1.89 mag if any
-  single shower is left out, and it's 1.86 mag with the profiles observed in moonlight.
-- **The difference grows with the speed.** If the factor in front of the logarithm is free, it's 2.8 ± 0.7. The value
+- The constant is 1.95 ± 0.08 mag. It stays between 1.93 and 2.00 mag if any single shower is left out, and it's 1.97
+  mag with the profiles observed in moonlight.
+- **The difference grows with the speed.** If the factor in front of the logarithm is free, it's 3.1 ± 0.8. The value
   2.5 was chosen, because it means that the brightness for the eye relative to the camera is inversely proportional to
   the speed. A constant difference is clearly worse (the AICc is higher by 11): the Orionids, eta Aquariids and Perseids
-  would be 20 to 35% too high and the Geminids 20% too low. If the speeds are exchanged at random between the showers,
+  would be about 30% too high and the Geminids 20% too low. If the speeds are exchanged at random between the showers,
   0.1% of the permutations give such a strong trend.
-- The ZHRs of the eight showers agree with the visual ones within 20% (RMS), and within 10% without the Ursids, which
+- The ZHRs of the eight showers agree with the visual ones within 22% (RMS), and within 9% without the Ursids, which
   were compared during a short outburst only.
 - Showers slower than 35 km/s weren't available, so the ZHRs of the Northern Taurids, kappa Cygnids and Andromedids are
   extrapolated.
@@ -465,13 +479,13 @@ band is ±0.2 mag around the formula. The squares are single sessions in which t
 recorded with image intensifiers (Molau 1995, Shigeno & Toda 2008).*
 
 **What the number contains.** It's an empirical calibration of the ZHR and not only a difference of colours. These
-causes are known or possible, but only the first three have a known size:
+causes are known or possible:
 
 - Meteors are red. The colour of the glowing gas (4000 to 5500 K, compared with stars) makes them 0.3 to 0.8 mag
   brighter for a camera without a filter than for the eye.
 - The same meteors were 0.5 to 1.2 mag fainter for visual observers than for video cameras with image intensifiers
   (Molau 1995; Shigeno & Toda 2008).
-- Visual ZHRs are computed with a zenith exponent of 1.0 and ours with 1.3 to 1.5. This is worth 0.14 mag.
+- Visual ZHRs are computed with a zenith exponent of 1.0 and ours with 1.3 to 1.5. This is worth 0.15 mag.
 - The perception probabilities of visual observers, and any error of the scale of our fluxes (15% correspond to 0.2
   mag), end up in the same number.
 - The speed: the emission of the air grows with it. Part of this light is in the near infrared, which the cameras see
@@ -481,8 +495,11 @@ causes are known or possible, but only the first three have a known size:
   of the glowing gas. The line alone isn't enough, but all lines and bands of oxygen and nitrogen in the red and near
   infrared together may be, because some small fast meteors show only lines of the air (Vojáček et al. 2015). This
   hasn't been measured for meteors of magnitude +1.5.
-- The speed again: the eye may see fast meteors fainter, because it spreads their light over a longer trail. The few
-  direct comparisons don't show this, with 0.5 and 0.7 mag for Perseids and 1.0 mag for Geminids.
+- The speed again: observers estimate moving lights too faint. Davis (1963) compared the estimates of an observer with a
+  photometer. Meteors were estimated 0.9 ± 0.1 mag too faint, 0.6 mag of it because of their motion and 0.3 mag because
+  the observer averages over the light curve. This is the most likely reason for the change with the speed. The few
+  direct comparisons of observers with cameras don't show it, with 0.5 and 0.7 mag for Perseids and 1.0 mag for
+  Geminids.
 
 **What it means.** The level of these ZHRs isn't independent of the visual observations any more, so it can't be used to
 check them. The shape of the profiles, their times and the ratios between years are independent, and so are all fluxes.
@@ -492,8 +509,8 @@ check them. The shape of the profiles, their times and the ratios between years 
 (eta Aquariids) and 10/2025 (Perseids); Rendtel 2022, WGN 50:26 (Orionids 2020); IMO Meteor Shower Calendar 2027 (eta
 Aquariids 2020 and 2021); Vida et al. 2022, MNRAS 515:2322 (Perseids and Geminids 2021); Abe et al. 2026,
 arXiv:2611.30331 (Geminids 2025); Miskotte in eMetN (Geminids 2020, Perseids 2021, Quadrantids, Southern delta Aquariids
-and Ursids 2025). Comparisons and spectra: Molau 1995, WGN 23:225; Shigeno & Toda 2008, WGN 36:79; Vojáček et al. 2015,
-A&A 580, A67; Vojáček et al. 2022, A&A 668, A102.
+and Ursids 2025). Comparisons and spectra: Davis 1963, MNRAS 126:445; Molau 1995, WGN 23:225; Shigeno & Toda 2008, WGN
+36:79; Vojáček et al. 2015, A&A 580, A67; Vojáček et al. 2022, A&A 668, A102.
 
 ## Overview graph and table
 
@@ -541,7 +558,7 @@ From top to bottom:
 
   The smooth curve takes all these errors into account. Otherwise it would follow them. They describe the scatter of the
   points around broad smooth curves best (maximum likelihood, 24 seasons of 11 showers without the factors). With the
-  factors, 61 seasons give smaller errors: 16% for a camera, 3% for a country and
+  factors, 61 seasons give smaller errors: 14% for a camera, 4% for a country and
   4% for about an hour. The larger ones are kept, because the curves would follow more false variations
   otherwise.
 - **Blue bars.** Uncertainty of the population index. It's common to all points and moves them together.
@@ -570,7 +587,7 @@ where $\lambda$ is the solar longitude (`showerActivity`). Far from the maximum,
 Jenniskens (1994, A&A 287, 990). The maximum is round, because the measured ones are: the pointed maximum of the double
 exponential is excluded by the 70 seasons used here ($-2 \ln L$ is 250 higher). The components were fitted to the ZHRs
 of all seasons of a shower together, and every season could be higher or lower as a whole. Known short outbursts were
-left out. Most of the earlier curves were too high, for example 55 instead of 14 for the Orionids and 132 instead of 65
+left out. Most of the earlier curves were too high, for example 55 instead of 16 for the Orionids and 134 instead of 74
 for the Perseids. The dial shows the highest sum of all showers in the next 24 hours.
 
 **Sporadic meteors.** The yearly graph and the dial add a ZHR of 10 for them (`background_sporadic_zhr`), instead of 25
@@ -591,7 +608,7 @@ for the flux at the limiting magnitude of the cameras. The flux at +6.5 is uncer
 showers, and about 2 for the Ursids and Leonids, because of the index.
 
 - **Showers which are the same every year.** The maxima of the Perseids, Southern delta Aquariids, Geminids, eta
-  Aquariids, Lyrids and Leonids differ by 9 to 12% between the years (standard deviation, without outbursts). The
+  Aquariids, Lyrids and Leonids differ by 8 to 13% between the years (standard deviation, without outbursts). The
   errors of the curves alone make 6 to 11%. This is also a limit for all errors which change from year to year, for
   example with the Moon, the weather, or the cameras in use.
 - **Quadrantids.** Their maximum really changes from year to year, by up to a factor of four.
@@ -613,6 +630,12 @@ limiting magnitude for each night. For twelve region-nights in 2023, 2025 and 20
 scatter of 0.24 mag. Single cameras agree with this count within about 10% for the Geminids and are about 15% lower for
 the Perseids.
 
+**Positions of the meteors in the field.** If the limit was wrong for distant, low or fast meteors, their share would
+differ from the expected one. For 37,283 meteors of 1,185 clear nights chosen at random, the recorded and the expected
+numbers agree within 6% for all elevations, distances from 90 to 300 km and angular speeds up to 35° per second. Only
+the loss due to vignetting and extinction is about 20% smaller than assumed: 10% more meteors than expected are recorded
+where the loss is 1 mag, and 6% fewer where there is none. This cancels out in the flux.
+
 **Settings of the detector.** Cameras with different brightness cuts which observe at the same time have to give the
 same flux. The remaining differences for the Geminids, Perseids and Quadrantids are between −0.10 and +0.09 mag, with
 errors of 0.04 to 0.08 mag.
@@ -623,17 +646,18 @@ Mediterranean and in North America recorded about 20% more than expected (0.35 �
 Quadrantids are too few to tell (errors of 0.12 to 0.20 mag).
 
 **Change of the Geminid index.** If the index is higher before the maximum, faint Geminids must be active for longer
-than bright ones. The measured index predicts a width at 61% of the maximum of 27 to 29 hours for meteors brighter than
-−1.3 and of 42 to 48 hours for those brighter than +6, where the error is about 4 hours. Twenty years of radar
+than bright ones. The measured index predicts a width at 61% of the maximum of 25 to 30 hours for meteors brighter than
+−1.3 and of 38 to 45 hours for those brighter than +6, where the error is about 3 hours. Twenty years of radar
 observations gave 31 and 62 hours (McIntosh & Simek 1980, BAC 31, 39). With a constant index the width would be 32 to 38
 hours for all of them. The mean profile of the Canadian radar CMOR at +6.5 (Moorhead, Campbell-Brown & Brown 2024, NASA
-MEO report 13) is wider than ours as well: where it has risen to half of its maximum, $\ln r$ has to be higher by 0.14
-than at the maximum, and 0.15 to 0.20 was measured. The radar profiles of the Quadrantids, Perseids, eta Aquariids and
-Lyrids aren't wider than ours at the limiting magnitude of the cameras, so they don't support a dip near the maximum.
+MEO report 13) is wider than ours as well: where it has risen to half of its maximum, $\ln r$ has to be higher by 0.16
+to 0.21 than at the maximum, and 0.16 to 0.20 was measured. The radar profiles of the Quadrantids, Perseids, eta
+Aquariids and Lyrids aren't wider than ours at the limiting magnitude of the cameras, so they don't support a dip near
+the maximum.
 
 **Zenith exponent.** Cameras which observed at the same time with different elevations of the radiant were compared
 before the [law for the entry angle](#entry-angle) was found. They gave 1.42 ± 0.04 for the Geminids, 1.39 ± 0.09 for
-the Quadrantids and 1.27 ± 0.08 for the Perseids, in agreement with the 1.42, 1.44 and 1.31 of the law.
+the Quadrantids and 1.27 ± 0.08 for the Perseids, in agreement with the 1.46, 1.44 and 1.34 of the law.
 
 **Smooth curve.** The seasons were simulated 20 times each, with their real observing times and errors and with the
 usual activity as the true one. The curves differ from the true ones by 10% on average, as expected from their errors
@@ -646,10 +670,10 @@ why FluxAuto doesn't use these bins.
 **Meteors of other sources.** Meteors are assigned to a shower by their direction and angular speed at a single site.
 According to the GMN trajectories of 7,000 station nights, at least 96% of the members are recognized (89% for the
 Northern Taurids and 95% for the kappa Cygnids). Around the maximum, 1 to 5% of the meteors assigned to a major shower
-just happen to be aligned with its radiant. For the
-Northern Taurids, kappa Cygnids and sigma Hydrids it's 11 to 20%. They aren't subtracted. They are equally frequent at
-all elevations of the radiant. Their share is larger in the wings, up to a third for the Quadrantids. Sporadic meteors
-have a higher index (2.6), so the measured index is somewhat too high there.
+just happen to be aligned with its radiant. For the Northern Taurids, kappa Cygnids and sigma Hydrids it's 11 to 20%.
+They aren't subtracted. They are equally frequent at all elevations of the radiant. Their share is larger in the wings,
+up to a third for the Quadrantids. Sporadic meteors have a higher index (2.6), so the measured index is somewhat too
+high there.
 
 **Code.** The tables of 24 station nights with all settings agree with an independent calculation. Without the option
 all numbers of the usual calculation are identical to those before (40 station nights), except for nights which end with
@@ -667,12 +691,11 @@ times.
    measured directly, above all its change with the speed: with cameras with and without a V filter side by side, with
    spectra of meteors around magnitude +1.5 which reach the near infrared, or with meteors estimated by visual observers
    in the field of a camera.
-2. **Faint meteors.** The flux at +6.5 assumes that the index stays the same between +1.5 and +6.5. If it kept falling
-   by 0.1 per magnitude in $\ln r$, the flux at +6.5 would be 3.5 times lower. The cameras with limits between +1.5 and
-   +2.7 don't settle it: they give a change of +0.02 ± 0.03 per magnitude, but −0.10 ± 0.04 if the sensitivity of short
-   and long lenses is left free. Radars found the same index for Geminids around +8 (mass indices between 1.65 and 1.75,
-   for example Jones & Morton 1982 and Blaauw et al. 2011, against 1.67 to 1.72 here), so the assumption is good for
-   them. For the other showers it needs more sensitive cameras.
+2. **Faint meteors.** The flux at +6.5 assumes that the index stays the same between +1.5 and +6.5. The cameras with
+   limits between +1.5 and +2.7 don't settle it: they give a fall of 0.07 ± 0.05 per magnitude in $\ln r$. Radar
+   measurements around +7 which exclude sporadic meteors (Kipreos et al. 2025) give mass indices which are lower than
+   those here by 0.07 ± 0.08. If the index falls evenly between the two, the flux at +6.5 is 10 to 50% too high,
+   depending on the shower. The flux at the limit of the cameras isn't affected.
 3. **Perseids.** The 15% between the single cameras and the count of whole regions are not explained. Long-lasting
    Perseids are easier to record than the formula says, but this isn't seen for the Geminids, so it's not in the
    formula.
@@ -684,8 +707,8 @@ times.
    cameras without the cut, although the software of that time used 1.0. This makes the exposure 8% too large for 4% of
    the nights, most of them in 2019.
 6. **Very short and long lenses.** Nearly all of the meteors used for the limit were seen by cameras with 15 to 36
-   px/deg at 25 frames per second. Cameras above 50 px/deg appear to be more sensitive than the formula says. They
-   record about 3% of the meteors.
+   px/deg at 25 frames per second. The formula also fits the numbers of meteors of cameras with longer lenses, but these
+   cameras record only about 3% of the meteors.
 7. **Magnitudes of single cameras.** Some cameras measure the same meteors up to 1 mag fainter than others, relative to
    the stars. The factors correct the numbers of meteors, but not these magnitudes. Bright images explain a part of it.
    Settings of the cameras like the noise reduction may be another reason, because they treat a moving meteor

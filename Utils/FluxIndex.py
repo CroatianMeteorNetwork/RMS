@@ -37,8 +37,9 @@ TABLE_INDEX_ERROR = 0.3
 #   reduce it, but more seasons do.
 SEASON_SCATTER = 0.11
 
-# Uncertainty of ln(r) common to all years. It comes from the relations between the limiting magnitudes and the
-#   photometric zero points (0.04) and the lenses (0.05), and from the number of missing bright meteors (0.02).
+# Uncertainty of ln(r) common to all years. It comes from the relation between the limiting magnitudes and the
+#   photometric zero points (0.04), from differences between the lenses (0.04), and from the number of missing bright
+#   meteors (0.03).
 SYSTEMATIC_ERROR = 0.07
 
 # Every camera records more or fewer meteors than expected by about this factor (as ln), always in the same direction.

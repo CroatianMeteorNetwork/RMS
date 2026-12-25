@@ -57,7 +57,7 @@ ASIA_PACIFIC = 'AQ AU CK CN HK ID IN JP KR KZ MN MY NZ PH SG TH TJ TW UZ VN'.spl
 #   limiting magnitudes, radiant elevations, radiant distances, angular speeds, speeds, reference magnitudes
 RADIANT_ELEVATION_COLUMN = 6
 
-# Error of the zenith exponent, which is 1 + 1.56*log10(r) (see FluxConfig.entry_angle_loss). The exponents measured for
+# Error of the zenith exponent, which is 1 + 1.4*log10(r) (see FluxConfig.entry_angle_loss). The exponents measured for
 #   nine single showers differ from this by 0.05 on average, which is not more than their errors.
 ZENITH_EXPONENT_ERROR = 0.1
 
@@ -468,6 +468,22 @@ def collectCameraCounts(stations, sol_bins):
     return CameraCounts(*[column[used] for column in counts])
 
 
+def calculateZenithLimit(row):
+    """ Compute the limiting magnitudes of a station for the magnitudes which the meteors would have at the zenith. The
+        lower the radiant, the fainter are the meteors, so only those which are brighter at the zenith are recorded.
+
+    Arguments:
+        row: [tuple] Table of the station with the reference magnitude as the last column.
+
+    Return:
+        [ndarray] Limiting magnitudes. NaN if the station didn't observe or if the radiant was below the horizon.
+    """
+
+    elevation = np.asarray(row[RADIANT_ELEVATION_COLUMN], dtype=float)
+
+    return np.asarray(row[-1], dtype=float) - entryAngleLoss(elevation, FluxConfig())
+
+
 def applyIndexCurvature(stations):
     """ Take into account in the station exposures that there are fewer bright meteors than a power law predicts.
 
@@ -482,11 +498,13 @@ def applyIndexCurvature(stations):
     """
 
     result = []
-    for station, (edges, times, meteors, area, *others) in stations:
+    for station, row in stations:
 
         # Only the difference to the power law remains for an index of 1. It doesn't depend on the index.
-        reference_mag = np.asarray(others[-1], dtype=float)
-        factor = cumulativeFluxRatio(np.where(np.isfinite(reference_mag), reference_mag, 6.5), 1.0)
+        limit = calculateZenithLimit(row)
+        factor = cumulativeFluxRatio(np.where(np.isfinite(limit), limit, 6.5), 1.0)
+
+        edges, times, meteors, area, *others = row
         result.append((station, (edges, times, meteors, np.asarray(area, dtype=float)*factor, *others)))
 
     return result
@@ -507,15 +525,11 @@ def applyPopulationIndex(stations, sol_bins, population_index):
     sol_bins = np.asarray(sol_bins)
     log_index = population_index.logIndex(np.degrees(sol_bins[1:] + sol_bins[:-1])/2)[0]
 
-    flux_config = FluxConfig()
-
     result = []
     for station, row in stations:
 
-        # The reference magnitude is defined so that the exposure changes as (r/r0)**(M - 6.5) for a radiant at the
-        #   zenith. The lower the radiant, the fainter are the meteors.
-        offset = np.asarray(row[-1], dtype=float) - 6.5
-        offset = offset - entryAngleLoss(np.asarray(row[RADIANT_ELEVATION_COLUMN], dtype=float), flux_config)
+        # The reference magnitude is defined so that the exposure changes as (r/r0)**(M - 6.5)
+        offset = calculateZenithLimit(row) - 6.5
         factor = np.exp(log_index[_fixedBinSlice(sol_bins, row[0])]*np.where(np.isfinite(offset), offset, 0))
 
         edges, times, meteors, area, *others = row
@@ -1414,13 +1428,11 @@ def computeFluxPerStation(file_entry, metadata_dir, shower_code, mass_index, ref
             )
         ]
 
-        # The reference magnitude and the loss at low entry angles are needed to change the population index later
+        # The limiting magnitudes are needed to change the population index later
         if block_geometry:
-            reference_mag = _interpolateColumn(sol_data, bin_information, -1)
-            loss = entryAngleLoss(_interpolateColumn(sol_data, bin_information, RADIANT_ELEVATION_COLUMN),
-                FluxConfig())
-            for entry, *values in zip(interval_flux, reference_mag, loss):
-                entry += values
+            zenith_limits = (*bin_information[:-1], calculateZenithLimit(bin_information))
+            for entry, limit in zip(interval_flux, _interpolateColumn(sol_data, zenith_limits, -1)):
+                entry.append(limit)
 
         single_station_flux += interval_flux
 
@@ -1995,9 +2007,8 @@ def fluxBatch(
         # The fluxes of single stations were computed for a power law with the index in the shower table
         indices = population_index.evaluate([entry[1] for entry in single_station_flux])[0]
         for entry, index in zip(single_station_flux, indices):
-            _, _, flux, flux_lower, flux_upper, _, mag, loss = entry
-            ratio = cumulativeFluxRatio(mag, table_index, curvature=0)/cumulativeFluxRatio(mag, index)
-            ratio *= (index/table_index)**loss
+            _, _, flux, flux_lower, flux_upper, _, limit = entry
+            ratio = cumulativeFluxRatio(limit, table_index, curvature=0)/cumulativeFluxRatio(limit, index)
             entry[2:6] = flux*ratio, flux_lower*ratio, flux_upper*ratio, index
 
     # Combine station measurements on the common grid before applying the adaptive bin rules.
@@ -2196,14 +2207,16 @@ def fluxBatch(
         # Difference between the visual and the camera magnitudes, used for the ZHR
         flux_batch_results.visual_offset = visual_offset
 
-        # Magnitude for which the flux of a bin hardly depends on the population index
+        # Mean limiting magnitude of the cameras over the field
         flux_batch_results.comb_reference_mag = reference[0]
 
         # Compute how the fluxes and the ZHR would change within the limits of the population index. The number of
-        #   meteors stays the same, while the exposure at +6.5 changes.
+        #   meteors stays the same, while the exposure at +6.5 changes. The index has the least influence on the flux
+        #   at the limiting magnitude for the zenith.
         limits = [(comb_flux, comb_flux_lm_m, comb_zhr)]
+        zenith_limit = reference[0] - entryAngleLoss(comb_rad_elev, FluxConfig())
         for index_limit in (comb_index_lower, comb_index_upper):
-            flux_limit = comb_flux*(index_limit/comb_index)**(6.5 - reference[0])
+            flux_limit = comb_flux*(index_limit/comb_index)**(6.5 - zenith_limit)
             limits.append((flux_limit, flux_limit*cumulativeFluxRatio(lm_m_mean, index_limit),
                 flux_to_zhr(flux_limit, index_limit)))
 

@@ -59,7 +59,8 @@ def test_radiant_elevation():
 
 
 def test_radiant_elevation_measured_index():
-    """ The zenith exponent follows the measured population index, not the one of the shower table. """
+    """ The zenith exponent follows the measured population index at the limit of the camera, not the one of the shower
+        table. """
 
     # A single block at the zenith, observed with the radiant at two elevations
     blocks = (np.array([100]), np.array([0]), np.ones(1), np.zeros(1), np.full(1, np.pi/2), np.ones(1),
@@ -73,8 +74,8 @@ def test_radiant_elevation_measured_index():
     # The elevation has no influence on the reference magnitude and so on the measurement of the index
     assert offset[0] == pytest.approx(offset[1])
 
-    # Refer the exposures to +6.5 magnitude, as it's done for the stations
-    limit = 1.0
+    # Refer the exposures to +6.5 magnitude, as it's done for the stations. The limit is where the index is constant.
+    limit = 3.0
     area = area*table_index**(limit - 6.5)
     edges, ones = np.radians([10., 10.1, 10.2]), np.ones(2)
     station = ('XX0001', (edges, None, ones, area, ones, ones, np.array([30., 60.]), ones, ones, ones, limit + offset))
@@ -84,6 +85,14 @@ def test_radiant_elevation_measured_index():
     [(_, changed)] = FluxBatch.applyPopulationIndex([station], edges, population_index)
     exponent = 1 + cfg.entry_angle_loss*np.log10(measured_index)
     assert changed[3][0]/changed[3][1] == pytest.approx((0.5/np.sin(np.pi/3))**exponent)
+
+    # The low radiant has the same effect as a brighter limit also where the index isn't constant
+    loss = Flux.entryAngleLoss(np.array([30., 60.]), cfg)
+    limits = np.array([0.5, 0.5]) + offset
+    station = ('XX0001', (*station[1][:3], area*table_index**(limits - limit - offset), *station[1][4:-1], limits))
+    [(_, changed)] = FluxBatch.applyPopulationIndex(FluxBatch.applyIndexCurvature([station]), edges, population_index)
+    expected = np.array([0.5, np.sin(np.pi/3)])*Flux.cumulativeFluxRatio(limits - loss, measured_index)
+    assert changed[3][0]/changed[3][1] == pytest.approx(expected[0]/expected[1])
 
 
 @pytest.mark.parametrize("beg, end, counted", [
@@ -165,8 +174,10 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     for key in ('comb_flux', 'comb_ta_prod', 'comb_flux_lower', 'comb_flux_upper', 'comb_zhr'):
         np.testing.assert_array_equal(getattr(filtered, key), getattr(raw, key))
 
-    # The camera with the brighter limit misses more meteors than for a power law
-    bright = np.exp(-0.5*Flux.INDEX_CURVATURE*0.5**2)
+    # The camera with the brighter limit misses more meteors than for a power law. The low radiant makes the limits
+    #   brighter.
+    loss = Flux.entryAngleLoss(45., Flux.FluxConfig())
+    bright = np.exp(-0.5*Flux.INDEX_CURVATURE*(0.5 + loss)**2)
     np.testing.assert_allclose(filtered.comb_flux, np.arange(4)*2/(bright + 3))
     np.testing.assert_allclose(filtered.comb_ta_prod, (bright + 3)*1e9)
     np.testing.assert_allclose(filtered.comb_reference_mag, (bright + 9)/(bright + 3))
@@ -180,7 +191,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     assert raw.population_index.fixed
 
     # One camera can't measure the index. The value of the shower table has an uncertainty, which changes the flux at
-    #   +6.5 by r**(6.5 - 3). The limits stay in the range where the ZHR is defined.
+    #   +6.5 by r**(6.5 - 3 + loss). The limits stay in the range where the ZHR is defined.
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows[1:], [], [2.]))
     table = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=0, min_tap=1,
         min_bin_duration=0., block_geometry=True, metadata_dir=str(tmp_path))
@@ -189,7 +200,7 @@ def test_batch_reference_and_filter(monkeypatch, tmp_path):
     np.testing.assert_allclose(table.comb_index_lower, Flux.VISUAL_INDEX_RANGE[0])
     np.testing.assert_allclose(table.comb_index_upper, 2*np.exp(0.3*1.96), rtol=1e-4)
     np.testing.assert_allclose((table.comb_flux_index_upper/table.comb_flux)[measured],
-        (table.comb_index_upper/2.)[measured]**3.5)
+        (table.comb_index_upper/2.)[measured]**(3.5 + loss))
     assert np.all(table.comb_zhr_index_lower[measured] < table.comb_zhr[measured])
     assert np.all(table.comb_zhr_index_upper[measured] > table.comb_zhr[measured])
 
@@ -284,7 +295,7 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     for i in range(30):
         mag = np.full(n_bins, rng.uniform(-0.5, 2.5))
         area, hours = np.where(observed, 4e9, 0.), np.full(n_bins, 0.0856)
-        expected = flux_6_5*Flux.cumulativeFluxRatio(mag, 1.7)*2.**(6.5 - mag)*(2./1.7)**loss*area*hours/1e9
+        expected = flux_6_5*Flux.cumulativeFluxRatio(mag - loss, 1.7)*2.**(6.5 - mag + loss)*area*hours/1e9
         rows.append(('XX{:04d}'.format(i), (grid, times, rng.poisson(expected), area, hours, mag,
             np.full(n_bins, 45.), np.full(n_bins, 60.), np.full(n_bins, 20.), np.full(n_bins, 6e4), mag)))
 
@@ -295,8 +306,7 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
 
 
     # The flux of a single station at 100 magnitude units of its own, computed for the power law
-    single = [['XX0000', 140.2, flux_6_5*Flux.cumulativeFluxRatio(0.5, 1.7)*2.**6*(2./1.7)**loss, 0., 1e5, 2., 0.5,
-        loss]]
+    single = [['XX0000', 140.2, flux_6_5*Flux.cumulativeFluxRatio(0.5, 1.7)*2.**6, 0., 1e5, 2., 0.5]]
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, single, [2.]*30))
     fbr = FluxBatch.fluxBatch(None, 'PER', Flux.calculateMassIndex(2.), [], min_meteors=200, min_tap=1,
         min_bin_duration=0.5, max_bin_duration=4, block_geometry=True, metadata_dir=str(tmp_path))
@@ -490,15 +500,14 @@ def test_missing_flux_calibration():
 
 
 def test_meteor_limit():
-    """ The limit of the detector follows the zero point. A brightness cut and a longer lens make it brighter. """
+    """ The limit of the detector follows the zero point. A brightness cut makes it brighter. """
 
     limits = []
-    for p0, scale, cut in [(10., 15.6, 0.), (11., 15.6, 0.), (10., 15.6, 1.), (10., 15.6, 2.5), (10., 31.2, 0.),
-            (10., 50., 0.), (10., 90., 0.)]:
+    for p0, cut in [(10., 0.), (11., 0.), (10., 1.), (10., 2.5)]:
         flux_config = Flux.FluxConfig()
         flux_config.min_patch_intensity_multiplier = cut
-        limits.append(Flux.meteorLMModel(p0, scale, flux_config))
-    np.testing.assert_allclose(limits, [2.85, 3.85, 2.726, 2.54, 2.588, 2.41, 2.41], atol=1e-3)
+        limits.append(Flux.meteorLMModel(p0, flux_config))
+    np.testing.assert_allclose(limits, [2.85, 3.85, 2.726, 2.54], atol=1e-3)
 
     # It has to be brighter than the limit for stars, which is judged on averages of many frames
     assert limits[0] < Flux.stellarLMModel(10.) - 2

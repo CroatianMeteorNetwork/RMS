@@ -239,7 +239,7 @@ def test_website_zhr_equation(tmp_path, block_geometry):
         results, "https://example.org", "<svg></svg>", "yearly.png", block_geometry=block_geometry)
     page = (tmp_path/"index.html").read_text()
 
-    equation = "m<sub>eye</sub> = m<sub>camera</sub> + 1.9 + 2.5 log<sub>10</sub>(v / 50 km s<sup>&minus;1</sup>)"
+    equation = "m<sub>eye</sub> = m<sub>camera</sub> + 1.95 + 2.5 log<sub>10</sub>(v / 50 km s<sup>&minus;1</sup>)"
     assert page.count(equation) == (2 if block_geometry else 0)
     assert ("Koschack" in page) == block_geometry
     assert "PLOT_DESCRIPTION" not in page and "REFERENCE_ZHR" not in page

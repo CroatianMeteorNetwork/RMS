@@ -280,7 +280,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
         cameras do, and more so if they are fast:
     </p>
     <p style="text-align: center; font-size: 115%;">
-        m<sub>eye</sub> = m<sub>camera</sub> + {:.1f} + 2.5 log<sub>10</sub>(v / {:.0f} km s<sup>&minus;1</sup>)
+        m<sub>eye</sub> = m<sub>camera</sub> + {:.2f} + 2.5 log<sub>10</sub>(v / {:.0f} km s<sup>&minus;1</sup>)
     </p>
     <p>
         Here, m is the magnitude of the meteors, and v is the speed at which they enter the atmosphere. The
@@ -428,7 +428,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
         The sum goes over the magnitudes of the meteors. &Delta;F is the flux of the meteors in a small range of magnitudes, which follows from the measured flux and the population index, and A is the area in which an observer notices meteors of this brightness (Koschack and Rendtel, 1990). The magnitudes for the eye and for the cameras differ:
     </p>
     <p style="text-align: center; font-size: 115%;">
-        m<sub>eye</sub> = m<sub>camera</sub> + {:.1f} + 2.5 log<sub>10</sub>(v / {:.0f} km s<sup>&minus;1</sup>)
+        m<sub>eye</sub> = m<sub>camera</sub> + {:.2f} + 2.5 log<sub>10</sub>(v / {:.0f} km s<sup>&minus;1</sup>)
     </p>
     <p>
         This correction was found by comparing the GMN fluxes of eight showers between 2020 and 2025 with published ZHRs of visual observers. It is the same for all showers and years, and it doesn't change the flux.
