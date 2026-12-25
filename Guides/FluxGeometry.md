@@ -706,9 +706,10 @@ the Quadrantids and 1.27 ± 0.08 for the Perseids, in agreement with the 1.46, 1
 **Smooth curve.** The seasons were simulated 20 times each, with their real observing times and errors and with the
 usual activity as the true one. The curves differ from the true ones by 10% on average, as expected from their errors
 (1.03 times). Their maxima come out 5% too low on average because of the smoothing, and scatter by 7%. The highest
-single points would be 26% too high. The narrow maxima come out too low by 10% for the Perseid outburst of 2021 and by 4
-to 13% for the Quadrantids. In seasons without an outburst the curve has 1.1 maxima instead of one. With the long bins
-of the shower table the Quadrantids of 2020 would be too low by half. That's why FluxAuto doesn't use these bins.
+point of the graph would be 21% too high, and about 40% for flat maxima like the one of the Orionids. The narrow maxima
+come out too low by 10% for the Perseid outburst of 2021 and by 4 to 13% for the Quadrantids. In seasons without an
+outburst the curve has 1.1 maxima instead of one. With the long bins of the shower table the Quadrantids of 2020 would
+be too low by half. That's why FluxAuto doesn't use these bins.
 
 The bins of the curve were tested in the same way. Compared to the bins of the graph, they change the maxima of the
 major showers without an outburst by less than their errors. But the maximum of the Leonid outburst of 2026, which
