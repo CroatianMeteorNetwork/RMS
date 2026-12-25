@@ -36,7 +36,8 @@ import os
 CALSTARS_VERSION = 2
 
 
-def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, chunk_frames=256):
+def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, chunk_frames=256,
+        examined=None):
     """ Writes the star list into the CAMS CALSTARS format. 
 
     Arguments:
@@ -52,6 +53,8 @@ def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, ch
 
     Keyword arguments:
         chunk_frames: [int] Number of frames in the FF file or frame chunk. Default is 256.
+        examined: [int] Number of FF files on which the star extraction finished, with or without stars.
+            None by default (not written).
 
     Return:
         None
@@ -72,6 +75,11 @@ def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, ch
         star_file.write("Nframes = " + str(chunk_frames) + "\n")
         star_file.write("Nstars  = -1" + "\n")
         star_file.write("Version = {:d}".format(CALSTARS_VERSION) + "\n")
+
+        # Older readers skip a fixed 11 lines and parse the rest of the header as data, so the lines after
+        #   Nstars must have fewer than 4 fields and must not contain "FF"
+        if examined is not None:
+            star_file.write("Nexamined = {:d}".format(examined) + "\n")
 
         # Write all stars in the CALSTARS file
         for star in star_list:
@@ -122,6 +130,52 @@ def writeCALSTARS(star_list, ff_directory, file_name, cam_code, nrows, ncols, ch
 
         # Write the end separator
         star_file.write("##########################################################################\n")
+
+
+
+def isStarlessCALSTARS(file_path, file_name, ff_count):
+    """ Check if a CALSTARS file shows that all FF files of the night were examined and have no stars.
+
+    Extracting the stars again would give the same result. An empty file alone does not show this, as
+    the FF files on which the extraction failed, or whose worker was killed, are not in it either. False is
+    returned for files without the number of examined FF files and for files cut short.
+
+    Arguments:
+        file_path: [str] Path to the directory where the CALSTARS file is located.
+        file_name: [str] Name of the CALSTARS file.
+        ff_count: [int] Number of FF files of the night.
+
+    Return:
+        [bool] True if the file is complete, has no stars, and at least ff_count FF files were examined.
+    """
+
+    calstars_path = os.path.join(file_path, file_name)
+
+    if not os.path.isfile(calstars_path):
+        return False
+
+    with open(calstars_path) as star_file:
+        lines = [line.strip() for line in star_file if line.strip()]
+
+    # The end separator is written last
+    if (not lines) or (not lines[-1].startswith("###")):
+        return False
+
+    examined = None
+    for line in lines:
+        if line.startswith("Nexamined"):
+            try:
+                examined = int(line.split('=')[-1])
+            except ValueError:
+                pass
+            break
+
+    if (examined is None) or (examined < ff_count):
+        return False
+
+    star_list, _ = readCALSTARS(file_path, file_name)
+
+    return not any(len(star_data) for _, star_data in star_list)
 
 
 

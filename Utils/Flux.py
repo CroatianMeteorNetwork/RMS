@@ -2614,13 +2614,17 @@ def collectingArea(platepar, mask=None, side_points=20, ht_min=60, ht_max=130, d
 def sensorCharacterization(config, flux_config, dir_path, meteor_data, default_fwhm=None):
     """Characterize the standard deviation of the background and the FWHM of stars on every image."""
 
-    exists_FF_files = any(FFfile.validFFName(filename) for filename in os.listdir(dir_path))
+    ff_count = sum(1 for filename in os.listdir(dir_path) if FFfile.validFFName(filename))
+    exists_FF_files = ff_count > 0
 
     # Find the CALSTARS file in the given folder that has FWHM information
     found_good_calstars = False
+    calstars_files = []
     for cal_file in os.listdir(dir_path):
 
         if cal_file.startswith("CALSTARS") and cal_file.endswith(".txt") and (not found_good_calstars):
+
+            calstars_files.append(cal_file)
 
             # Load the calstars file
             calstars_data = CALSTARS.readCALSTARS(dir_path, cal_file)
@@ -2668,8 +2672,17 @@ def sensorCharacterization(config, flux_config, dir_path, meteor_data, default_f
                 else:
                     log.info("No stars with good FWHM values detected for file {:s}!".format(ff_name))
 
+    # A cloudy night has no FWHM either, but its stars were looked for already. Extracting them again
+    #   reads every FF file of the night from the disk only to find none. If the extraction did not finish
+    #   on some of the FF files, the night is extracted again
+    starless_night = (len(calstars_files) > 0) and all(
+        CALSTARS.isStarlessCALSTARS(dir_path, cal_file, ff_count) for cal_file in calstars_files)
+
+    if (not found_good_calstars) and starless_night:
+        log.info("All FF files were examined and have no stars, not running the star extraction again")
+
     # If the FWHM information is not present, run the star extraction
-    if not found_good_calstars and exists_FF_files:
+    elif not found_good_calstars and exists_FF_files:
         log.info("No FWHM information found in existing CALSTARS files!")
         log.info("Rerunning star detection...")
 
