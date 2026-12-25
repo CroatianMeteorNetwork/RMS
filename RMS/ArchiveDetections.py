@@ -12,6 +12,7 @@ from RMS.Formats.FFfile import read as readFF
 from RMS.Logger import getLogger
 from RMS.Misc import archiveDir, tarWithProgress
 from RMS.Routines import MaskImage
+from RMS.SlotGate import slotGate
 from Utils.GenerateThumbnails import generateThumbnails, ThumbnailMosaic
 from Utils.GenerateTimelapse import TimelapseWriter, frameMetaPath
 from Utils.StackFFs import stackFFs, FFStacker
@@ -20,6 +21,11 @@ from Utils.LogArchiver import makeLogArchives
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
+
+
+# Longest wait for another station's archive pass to finish (s), after which this one runs anyway. The
+#   gate only spares the disk, so a stuck neighbour must not hold up the archive for hours
+ARCHIVE_GATE_TIMEOUT = 3600
 
 
 def selectFiles(config, dir_path, ff_detected):
@@ -265,9 +271,11 @@ def archiveDetections(captured_path, archived_path, ff_detected, config, extra_f
         log.error("".join(traceback.format_exception(*sys.exc_info())))
 
 
-    # Captured thumbnails, captured stack and the timelapse, from one pass over the FF files
-    captured_mosaic_file, captured_stack_path, timelapse_path = generateCapturedProducts(captured_path,
-        config, mask=mask, make_timelapse=config.timelapse_generate_captured)
+    # Captured thumbnails, captured stack and the timelapse, from one pass over the FF files. Co-located
+    #   stations reach this point within minutes of each other, so the passes take turns on the disk
+    with slotGate("archive", getattr(config, "archive_pass_slots", 1), timeout=ARCHIVE_GATE_TIMEOUT):
+        captured_mosaic_file, captured_stack_path, timelapse_path = generateCapturedProducts(
+            captured_path, config, mask=mask, make_timelapse=config.timelapse_generate_captured)
 
     if captured_mosaic_file is not None:
         file_list.append(captured_mosaic_file)
