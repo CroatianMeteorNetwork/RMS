@@ -124,7 +124,7 @@ def testCandidateDisplayProcessesFfFilesSequentially(monkeypatch, tmp_path):
     monkeypatch.setattr(ExtractStars, 'loadImageCalibration', lambda *args: (None, None, None))
     monkeypatch.setattr(ExtractStars.os, 'listdir', lambda path: ['FF_b.bin', 'FF_a.bin'])
     monkeypatch.setattr(ExtractStars.FFfile, 'validFFName', lambda name: True)
-    monkeypatch.setattr(ExtractStars.CALSTARS, 'writeCALSTARS', lambda *args: None)
+    monkeypatch.setattr(ExtractStars.CALSTARS, 'writeCALSTARS', lambda *args, **kwargs: None)
 
     class UnexpectedPool(object):
         def __init__(self, *args, **kwargs):
@@ -234,7 +234,7 @@ def testPooledJobsCarryOnlyFileNames(monkeypatch, tmp_path):
     monkeypatch.setattr(ExtractStars, 'loadImageCalibration', lambda *args: calibration)
     monkeypatch.setattr(ExtractStars.os, 'listdir', lambda path: ['FF_b.bin', 'FF_a.bin'])
     monkeypatch.setattr(ExtractStars.FFfile, 'validFFName', lambda name: True)
-    monkeypatch.setattr(ExtractStars.CALSTARS, 'writeCALSTARS', lambda *args: None)
+    monkeypatch.setattr(ExtractStars.CALSTARS, 'writeCALSTARS', lambda *args, **kwargs: None)
     monkeypatch.setattr(HotPixels, 'loadHotPixelCoords', lambda *args: 'hot_pixels')
     monkeypatch.setattr(HotPixels, 'applyHotPixels', lambda star_list, *args, **kwargs: star_list)
 

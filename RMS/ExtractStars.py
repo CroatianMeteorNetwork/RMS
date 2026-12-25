@@ -1458,7 +1458,8 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
             hot_pixel_hits=hot_pixel_hits)
 
     # Write detected stars to the CALSTARS file
-    CALSTARS.writeCALSTARS(star_list, ff_dir, calstars_name, config.stationID, config.height, config.width)
+    CALSTARS.writeCALSTARS(star_list, ff_dir, calstars_name, config.stationID, config.height, config.width,
+        examined=len(results))
 
     # Delete QueuedPool backed up files
     if workpool is not None:

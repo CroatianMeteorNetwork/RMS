@@ -382,6 +382,10 @@ def saveDetections(detection_results, ff_dir, config, output_suffix=''):
     # Remove all 'None' results, which were errors
     detection_results = [res for res in detection_results if res is not None]
 
+    # FF files with a result, with or without stars. Those whose job failed or whose worker was killed
+    #   are missing, which tells a failed night from a cloudy one
+    examined = len(set(res[0] for res in detection_results))
+
     # Results restored from detection backups written before the diagnostics were added have three
     # elements
     detection_results = [tuple(res) + ({},) if len(res) == 3 else tuple(res) for res in detection_results]
@@ -489,7 +493,7 @@ def saveDetections(detection_results, ff_dir, config, output_suffix=''):
 
     # Write detected stars to the CALSTARS file
     CALSTARS.writeCALSTARS(star_list, ff_dir, calstars_name, config.stationID, config.height,
-        config.width)
+        config.width, examined=examined)
 
     # Generate FTPdetectinfo file name
     ftpdetectinfo_name = 'FTPdetectinfo_' + os.path.basename(ff_dir) + suffix + '.txt'
