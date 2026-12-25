@@ -45,7 +45,7 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
 - FluxAuto measures the population index with all years together and uses it for every single year. Together with
   `--shower`, the options `--popindex` or `--massindex` replace the measurement by a fixed value without an uncertainty.
   FluxBatch measures the index from the nights it's given, or uses the mass index if there's one in the batch file.
-- The tables of the stations are kept separate from those of the usual calculation, in `<station>/<night>/block-v3_s=…`
+- The tables of the stations are kept separate from those of the usual calculation, in `<station>/<night>/block-v4_s=…`
   in the folder given with `--metadir`, or in the folder of the night without this option. The names contain the mass
   index and a code for the settings of the limiting magnitude, so tables computed with other settings aren't used.
   Delete these folders if masks, calibration or the selection change.
@@ -59,7 +59,7 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
   them or use a new folder for `--metadir`.
 - Pixels of the mask above 127 count as open sky. Some masks were painted with a dark grey instead of black, or with a
   light grey instead of white.
-- Without explicit output folders the products of FluxAuto go to `block-v3` in the data directory. Explicit folders are
+- Without explicit output folders the products of FluxAuto go to `block-v4` in the data directory. Explicit folders are
   used as given, so don't share them with the usual products.
 
 ## Exposure of a camera
@@ -121,8 +121,7 @@ same number of meteors as the measured, gradual one within 2%.
 ### What it means
 
 - The limit follows the photometric zero point one to one. The detector needs a fixed brightness on the image, about 720
-  levels in one frame, and not a fixed ratio to the noise of the sky. Moonlight thus makes no measurable difference as
-  long as the zero point is right.
+  levels in one frame under a dark sky.
 - Only half of the drop in the surface brightness of a long trail is lost, because a longer trail is easier to find.
 - Long lenses gain less than their zero point promises.
 - Single cameras scatter by 0.37 mag around the formula. That averages out in the network.
@@ -134,6 +133,58 @@ meteors of cameras which observed at the same time gave less, and so did two mor
 formula uses the limit from the triangulated meteors for the cameras with a multiplier of 2.5, and the numbers of
 simultaneous cameras for the difference between the settings. The cameras without the cut are thus 0.13 mag less
 sensitive than the triangulated meteors say.
+
+### Moonlight and twilight
+
+A camera records fewer meteors under a bright sky than its limiting magnitude and its field of view promise. The
+collecting area is therefore multiplied by the share of the meteors which is still recorded (`brightSkyEfficiency`),
+
+$$
+e^{-s}, \quad s = \sqrt{\left(0.40\,\frac{M}{M + 5}\right)^2 + \left(0.72\,\frac{T}{T + 8}\right)^2} .
+$$
+
+- $M$ is the brightness of the moonlight in the middle of the field of view, relative to the dark sky. It depends on the
+  phase and the elevation of the Moon, on its distance from the field and on the elevation of the field (Krisciunas &
+  Schaefer 1991, PASP 103, 1033). While the Moon rises from -2° to +6°, the light grows evenly.
+- $T$ is the brightness of the twilight, $2^{h + 14}$ for a Sun at the elevation $h$ in degrees. The twilight is as
+  bright as the dark sky when the Sun is 14° below the horizon, and it doubles with every degree.
+
+The background level in the images of 2400 nights confirms the dependence on the phase and on the distance for the Moon.
+The rule for the rising Moon and the one for the twilight were measured with these images.
+
+| Sky | $M$ or $T$ | Meteors lost |
+|---|---|---|
+| half Moon at 40° elevation, field 90° away | 1.4 | 8% |
+| full Moon at the same place | 15 | 26% |
+| Sun at -16° | 0.25 | 2% |
+| Sun at -14° | 1 | 8% |
+| Sun at -12° | 4 | 21% |
+| Sun at -10° | 16 | 38% |
+
+The loss was measured with the numbers of shower meteors which cameras recorded in the same hour under different skies.
+The activity is the same for all of them. 1.5 million meteors of nine showers between 2019 and 2026 were used, with a
+free activity for every hour and a free sensitivity for every camera and season. Without any formula, $s$ is
+
+| $M$ | 0.27 | 0.73 | 1.5 | 2.9 | 5.4 | 8.9 | 13 | 22 |
+|---|---|---|---|---|---|---|---|---|
+| $s$ | 0.03 | 0.07 | 0.09 | 0.13 | 0.18 | 0.20 | 0.22 | 0.26 |
+| Uncertainty | 0.01 | 0.01 | 0.02 | 0.02 | 0.01 | 0.02 | 0.02 | 0.03 |
+
+| $T$ | 0.21 | 0.50 | 1.0 | 2.0 | 4.0 | 7.6 | 15 |
+|---|---|---|---|---|---|---|---|
+| $s$ | 0.03 | 0.04 | 0.06 | 0.14 | 0.25 | 0.33 | 0.45 |
+| Uncertainty | 0.01 | 0.01 | 0.01 | 0.01 | 0.01 | 0.02 | 0.02 |
+
+- After the correction the cameras under a bright and under a dark sky agree within 2 to 3%, at every brightness.
+- The loss is the same for fast and slow showers, for showers with many and with few faint meteors, and in all years.
+  That's why it is a share of all meteors and not a change of the limiting magnitude.
+- Meteors close to the limit are lost more often, but brighter ones are missing as well. Short and long meteors are lost
+  alike.
+- The photometric zero point drops by up to 0.2 mag in strong moonlight. This is already contained in $p_0$.
+- One test disagrees. The meteors which were recorded from several sites show only 10 to 30% of this loss. Such a meteor
+  is only known when two other cameras recorded it under the same bright sky, so the test misses the meteors which all
+  cameras lose. This may be the reason, but it isn't proven.
+- The correction has to be measured again when the detection of meteors or the test for clouds changes.
 
 ## Population index
 
@@ -399,15 +450,15 @@ the index with its limits, and the limits of the fluxes and the ZHR for this unc
 
 ## Website
 
-`Utils.FluxAuto` writes the page with the current activity (`generateWebsite`). With the per-block geometry, there are three
-graphs for every shower: the flux at the mean limiting magnitude, the ZHR and the population index. The points are the
-measurements, and the black lines are the usual activity of the shower and the index which is used. Neighbouring bins are
-averaged in these graphs until they cover 1/150 of the activity period and contain 50 meteors, because the error bars of a
-whole season would cover everything else. The full graphs and the tables contain every bin. The page states the equation for
-the magnitudes of the eye given above.
+`Utils.FluxAuto` writes the page with the current activity (`generateWebsite`). With the per-block geometry, there are
+three graphs for every shower: the flux at the mean limiting magnitude, the ZHR and the population index. The points are
+the measurements, and the black lines are the usual activity of the shower and the index which is used. Neighbouring
+bins are averaged in these graphs until they cover 1/150 of the activity period and contain 50 meteors, because the
+error bars of a whole season would cover everything else. The full graphs and the tables contain every bin. The page
+states the equation for the magnitudes of the eye given above.
 
-**Usual activity.** The file `share/flux_activity.csv` describes the annual showers without outbursts. The flux and the ZHR
-are the sum of a constant background and of one or two components with the shape
+**Usual activity.** The file `share/flux_activity.csv` describes the annual showers without outbursts. The flux and the
+ZHR are the sum of a constant background and of one or two components with the shape
 
 $$
 \frac{1}{F} = \frac{1}{F_{rise}} + \frac{1}{F_{fall}} , \quad
@@ -416,17 +467,20 @@ $$
 
 where $\lambda$ is the solar longitude (`showerActivity`). Far from the maximum, this is the double exponential of
 Jenniskens (1994, A&A 287, 990). The maximum is round, because the measured ones are: the pointed maximum of the double
-exponential is excluded by the 30 seasons used here ($-2 \ln L$ is 190 higher). The components were fitted to the ZHRs of all
-seasons of a shower together, and every season could be higher or lower as a whole. Most of the earlier curves were too high,
-for example 55 instead of 12 for the Orionids and 132 instead of 63 for the Perseids. The dial shows the highest sum of all
-showers in the next 24 hours.
+exponential is excluded by the 30 seasons used here ($-2 \ln L$ is 190 higher). The components were fitted to the ZHRs
+of all seasons of a shower together, and every season could be higher or lower as a whole. Most of the earlier curves
+were too high, for example 55 instead of 12 for the Orionids and 132 instead of 63 for the Perseids. The dial shows the
+highest sum of all showers in the next 24 hours.
 
 **Sporadic meteors.** The yearly graph and the dial add a ZHR of 10 for them (`background_sporadic_zhr`), instead of 25
-before. It was measured with the trajectories of 2025: the number of sporadic meteors relative to the number of members of a
-shower with a known ZHR, for the same nights and cameras, corresponds to 7 to 14 meteors per hour averaged over the night. It's
-5 to 9 in the evening and up to 19 on autumn mornings.
+before. It was measured with the trajectories of 2025: the number of sporadic meteors relative to the number of members
+of a shower with a known ZHR, for the same nights and cameras, corresponds to 7 to 14 meteors per hour averaged over the
+night. It's 5 to 9 in the evening and up to 19 on autumn mornings.
 
 ## Results
+
+The numbers in this section were computed before the [loss in moonlight and twilight](#moonlight-and-twilight) was
+corrected. The correction raises the seasons with a bright Moon and the eta Aquariids, which are observed at dawn.
 
 Highest values of the smooth curves for 30 seasons, from 660,000 meteors recorded in 45,800 clear station nights
 (counted separately for every shower). For the seasons with an asterisk, the curve doesn't fall by more than its error
@@ -572,7 +626,10 @@ times.
 6. **Very short and long lenses.** Nearly all of the meteors used for the limit were seen by cameras with 15 to 36
    px/deg at 25 frames per second. Cameras above 50 px/deg appear to be more sensitive than the formula says. They
    record about 3% of the meteors.
-7. **Published fluxes.** The published tables were made with the usual calculation. They have to be recomputed from the
+7. **Moonlight and twilight.** The loss under a bright sky is measured, but not explained. Bright meteors are missing as
+   well, which a brighter background alone can't cause. Clouds in a part of the field may be the reason, or the filter
+   for false detections.
+8. **Published fluxes.** The published tables were made with the usual calculation. They have to be recomputed from the
    original nights before fluxes of different years are compared.
 
 ## Changes to the earlier formula
@@ -589,6 +646,7 @@ points:
 | The zenith exponent is raised to the power of $s - 1$ like the other factors, which leaves about 1.1 to 1.3 | It acts on the number of meteors, as it is defined |
 | Meteors counted if their begin and end are inside the limits, about 4% of them outside the area | Counted if their middle is inside |
 | Population index from the shower table | Measured |
+| Same sensitivity under a dark and a bright sky | Meteors lost in moonlight and twilight are corrected |
 | ZHR for a power law, and cameras which see meteors like the eye | Measured distribution and the published difference |
 | Independent counts assumed for the error bars | Measured scatter |
 

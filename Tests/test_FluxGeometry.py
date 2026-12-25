@@ -472,6 +472,103 @@ def test_meteor_limit_losses():
     np.testing.assert_allclose(trail, [0., 0., 0.753], atol=1e-3)
 
 
+def test_moon_brightness():
+    """ The brightness of the moonlit sky depends on the phase, the elevation and the distance of the Moon. """
+
+    # The formulas by hand: 1530 nanolamberts of moonlight and a dark sky of 98 nanolamberts
+    full = Flux.moonBrightness(40., 0., 90., 45.)
+    np.testing.assert_allclose(full, 15.5, rtol=0.01)
+
+    # The half Moon is about ten times fainter, and the sky is brighter close to the Moon
+    np.testing.assert_allclose(full/Flux.moonBrightness(40., 90., 90., 45.), 11.0, rtol=0.05)
+    assert Flux.moonBrightness(40., 0., 30., 45.) > 1.4*full
+
+    # The light grows evenly while the Moon is rising
+    rising = [Flux.moonBrightness(elev, 0., 90., 45.) for elev in np.arange(-3, 8)]
+    assert rising[0] == rising[1] == 0
+    assert np.all(np.diff(rising[1:]) > 0)
+    assert np.diff(rising).max() < 0.3*rising[-1]
+
+
+def test_sky_brightness():
+    """ The Moon and the Sun are taken at the right place, and the twilight doubles with every degree. """
+
+    # A full Moon in the south lights up the southern sky more than the northern sky
+    full_moon = Flux.datetime2JD(datetime.datetime(2021, 12, 19))
+    (north, twilight), (south, _) = [Flux.skyBrightness(full_moon, 45., 15., azim, 45.) for azim in (0., 180.)]
+    np.testing.assert_allclose(north, 20.6, rtol=0.02)
+    assert south > 1.5*north
+    assert twilight < 1e-3
+
+    # The twilight at the new Moon, when the Sun is 18, 14 and 12 degrees below the horizon
+    observer = Flux.ephem.Observer()
+    observer.lat, observer.lon = np.radians(45.), np.radians(15.)
+    observer.pressure = 0
+    for depression, expected in ((18, 1/16), (14, 1), (12, 4)):
+        observer.date = '2021/8/8 12:00'
+        observer.horizon = -np.radians(depression)
+        dusk = observer.next_setting(Flux.ephem.Sun(), use_center=True)
+        moonlight, twilight = Flux.skyBrightness(float(dusk) + 2415020, 45., 15., 0., 45.)
+        np.testing.assert_allclose(twilight, expected, rtol=0.02)
+        assert moonlight == 0
+
+
+def test_bright_sky_efficiency():
+    """ The loss of meteors grows with the brightness of the sky and levels off. """
+
+    flux_config = Flux.FluxConfig()
+    moon, twilight = flux_config.moonlight_scale, flux_config.twilight_scale
+
+    def loss(*sky):
+        """ Logarithm of the lost share. """
+        return -np.log(Flux.brightSkyEfficiency(*sky, flux_config))
+
+    # Half of the loss is reached at the scale
+    np.testing.assert_allclose(loss(0., 0.), 0)
+    np.testing.assert_allclose(loss(moon, 0.), flux_config.moonlight_loss/2)
+    np.testing.assert_allclose(loss(0., twilight), flux_config.twilight_loss/2)
+    np.testing.assert_allclose(loss(1e6, 0.), flux_config.moonlight_loss, rtol=1e-4)
+
+    # Both together are worse than each of them, but not as bad as their sum
+    single = [loss(moon, 0.), loss(0., twilight)]
+    assert max(single) < loss(moon, twilight) < sum(single)
+
+
+def test_bright_sky_exposure(monkeypatch):
+    """ A bin under a bright sky has a smaller exposure than the same bin under a dark sky, at the same limit. """
+
+    # Keep the radiant away from the centre of the field
+    monkeypatch.setattr(Flux, 'raDec2AltAz', lambda *args: (0., 45.))
+    shower = SimpleNamespace(name='PER', computeApparentRadiant=lambda *args, **kwargs: (0., 80., 59000.))
+    platepar = SimpleNamespace(lat=45., lon=15., F_scale=15.6)
+    layers = {100000: {0: [1e9, 90., 45., 1., 141000.]}}
+    start = datetime.datetime(2021, 12, 19)
+    intervals = [(start, start + datetime.timedelta(minutes=5))]
+    calibration = {'frame': SimpleNamespace(mag_lev=10.)}
+    flux_config = Flux.FluxConfig()
+    flux_config.block_geometry = True
+
+    # Compute the same bin under a dark sky and under a bright one
+    limits, exposures, areas, references = [], [], [], []
+    for moonlight in (0., 10.):
+        monkeypatch.setattr(Flux, 'skyBrightness', lambda *args: (moonlight, 0.))
+        result = Flux.computeFluxCorrectionsOnBins([([], ['frame'])], intervals, 1.75, 2., shower, 5., flux_config,
+            SimpleNamespace(fps=25.), layers, 59000., 90., 45., 141000., calibration, calibration, platepar, 0.,
+            {'frame': [2.]}, ref_height=100., verbose=False, fixed_bins=True)
+        areas.append(result[6][0])
+        exposures.append(result[7][0])
+        limits.append(result[14][0])
+        references.append(result[0].reference_mag_data[0])
+
+    # The area and the exposure shrink by the lost share, the limit stays
+    efficiency = Flux.brightSkyEfficiency(10., 0., flux_config)
+    assert exposures[0] > 0
+    np.testing.assert_allclose(exposures[1]/exposures[0], efficiency, rtol=1e-6)
+    np.testing.assert_allclose(areas[1]/areas[0], efficiency, rtol=1e-6)
+    np.testing.assert_allclose(limits[1], limits[0])
+    np.testing.assert_allclose(references[1], references[0])
+
+
 def test_smooth_activity():
     """ The smooth curve keeps a narrow peak, averages the quiet parts and leaves out long gaps. """
 

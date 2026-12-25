@@ -73,7 +73,13 @@ FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 # Version of the per-block geometry. It names the folders and is written in the tables of the flux products
 #   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
-BLOCK_GEOMETRY = 'block-v3'
+BLOCK_GEOMETRY = 'block-v4'
+
+# Elevations of the Moon (deg) between which its light in the sky grows from nothing to its full strength, and elevation
+#   of the Sun (deg) at which the twilight is as bright as the dark sky. Both are measured with the background level of
+#   the images from 2400 nights of the GMN.
+MOON_RISE_ELEVATION = (-2, 6)
+TWILIGHT_SUN_ELEVATION = -14
 
 # How much fainter visual observers see the meteors than the cameras (mag), for meteors with the reference speed (km/s).
 #   It's only needed to convert the flux of the per-block geometry to the ZHR. The ZHR is defined by what visual
@@ -170,6 +176,16 @@ class FluxConfig(object):
         self.trail_loss_start = 2.5
         self.trail_loss_share = 0.5
 
+        # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
+        #   the number under the bright sky. It was measured with cameras which observed at the same time under skies
+        #   of different brightness. The loss grows with the brightness up to these values, and half of it is reached
+        #   when the additional light is as many times brighter than the dark sky as the scale says. The changes of
+        #   the photometric zero point are not included.
+        self.moonlight_loss = 0.40
+        self.moonlight_scale = 5.0
+        self.twilight_loss = 0.72
+        self.twilight_scale = 8.0
+
         # Minimum distance of the end of the meteor to the radiant (deg)
         self.rad_dist_min = 15
 
@@ -201,7 +217,8 @@ class FluxConfig(object):
         """
 
         names = ('meteor_limit_offset', 'brightness_cut_loss', 'min_patch_intensity_multiplier', 'scale_loss',
-            'scale_reference', 'scale_max', 'distance_loss', 'trail_loss_start', 'trail_loss_share')
+            'scale_reference', 'scale_max', 'distance_loss', 'trail_loss_start', 'trail_loss_share',
+            'moonlight_loss', 'moonlight_scale', 'twilight_loss', 'twilight_scale')
         return {name: float(getattr(self, name)) for name in names}
 
 
@@ -2324,6 +2341,94 @@ def meteorLMLoss(distance, trail, flux_config):
     return distance_loss, trail_loss
 
 
+def moonBrightness(moon_elev, phase_angle, distance, elev):
+    """ Compute how much the Moon brightens the sky.
+        Source: Krisciunas & Schaefer (1991, PASP 103, 1033), with an extinction of 0.3 mag per air mass. The images of
+        the GMN confirm how the brightness depends on the phase and on the distance from the Moon.
+
+    Arguments:
+        moon_elev: [float] Elevation of the Moon in degrees.
+        phase_angle: [float] Phase angle of the Moon in degrees, 0 for the full Moon.
+        distance: [float] Angle between the Moon and the observed part of the sky in degrees.
+        elev: [float] Elevation of the observed part of the sky in degrees.
+
+    Return:
+        [float] Brightness of the scattered moonlight, relative to the dark sky.
+    """
+
+    # The light of a rising Moon grows evenly in the images. The published model isn't made for such a low Moon
+    rise_beg, rise_end = MOON_RISE_ELEVATION
+    risen = np.clip((moon_elev - rise_beg)/(rise_end - rise_beg), 0, 1)
+
+    # Paths of the moonlight and of the line of sight through the atmosphere
+    moon_air_mass, air_mass = [1/np.sqrt(1 - 0.96*np.cos(np.radians(max(value, 0)))**2) for value in (moon_elev, elev)]
+
+    # Light of the Moon which gets into the atmosphere
+    moon_mag = 3.84 + 0.026*phase_angle + 4e-9*phase_angle**4 + 0.3*moon_air_mass
+
+    # Scattering by the air and by dust, which is strongest close to the Moon
+    distance = max(distance, 15)
+    scattering = 10**5.36*(1.06 + np.cos(np.radians(distance))**2) + 10**(6.15 - distance/40)
+
+    # Brightness of the moonlight and of the dark sky in nanolamberts
+    moonlight = scattering*10**(-0.4*moon_mag)*(1 - 10**(-0.4*0.3*air_mass))
+    dark_sky = 79*air_mass*10**(-0.4*0.3*(air_mass - 1))
+
+    return risen*moonlight/dark_sky
+
+
+def skyBrightness(jd, lat, lon, azim, elev):
+    """ Compute how much the Moon and the twilight brighten the sky in the field of view.
+
+    Arguments:
+        jd: [float] Julian date.
+        lat: [float] Latitude +N in degrees.
+        lon: [float] Longitude +E in degrees.
+        azim: [float] Azimuth (+E of due N) of the middle of the field of view in degrees.
+        elev: [float] Elevation of the middle of the field of view in degrees.
+
+    Return:
+        (moonlight, twilight): [tuple of floats] Brightness of the additional light, relative to the dark sky.
+    """
+
+    # Compute the positions of the Moon and the Sun without refraction (ephem counts the days from JD 2415020)
+    observer = ephem.Observer()
+    observer.lat, observer.lon = np.radians(lat), np.radians(lon)
+    observer.pressure = 0
+    observer.date = jd - 2415020
+    moon, sun = ephem.Moon(observer), ephem.Sun(observer)
+    moon_elev, sun_elev = np.degrees(moon.alt), np.degrees(sun.alt)
+
+    # Light of the Moon in the middle of the field of view
+    distance = angularSeparationDeg(np.degrees(moon.az), moon_elev, azim, elev)
+    phase_angle = 180 - abs(np.degrees(moon.elong))
+    moonlight = moonBrightness(moon_elev, phase_angle, distance, elev)
+
+    # In the images the twilight gets twice as bright with every degree of the elevation of the Sun
+    twilight = 2**(sun_elev - TWILIGHT_SUN_ELEVATION)
+
+    return moonlight, twilight
+
+
+def brightSkyEfficiency(moonlight, twilight, flux_config):
+    """ Compute which share of the meteors is still detected under a bright sky.
+
+    Arguments:
+        moonlight: [float] Brightness of the moonlight relative to the dark sky, see skyBrightness.
+        twilight: [float] Brightness of the twilight relative to the dark sky.
+        flux_config: [FluxConfig]
+
+    Return:
+        [float] Number of detected meteors relative to the number under a dark sky.
+    """
+
+    moonlight_loss = flux_config.moonlight_loss*moonlight/(moonlight + flux_config.moonlight_scale)
+    twilight_loss = flux_config.twilight_loss*twilight/(twilight + flux_config.twilight_scale)
+
+    # When the Moon shines during the twilight, the larger loss counts most
+    return np.exp(-np.hypot(moonlight_loss, twilight_loss))
+
+
 def _referenceHeight(height):
     """ Map the batch model sentinel to None and validate an explicit layer height in km.
 
@@ -2902,6 +3007,13 @@ def computeFluxCorrectionsOnBins(
             (collection_area, sensitivity_corr_avg, range_corr_avg, radiant_elev_corr_avg,
                 ang_vel_corr_avg, total_corr_avg) = area_result[:6]
             reference_mag = lm_detector + area_result[6] if geometry else np.nan
+
+            # A part of the meteors is lost when the Moon or the twilight light up the sky, as if the area was smaller
+            if flux_config.block_geometry:
+                moonlight, twilight = skyBrightness(jd_mean, platepar.lat, platepar.lon, azim_mid, elev_mid)
+                efficiency = brightSkyEfficiency(moonlight, twilight, flux_config)
+                collection_area *= efficiency
+                total_corr_avg *= efficiency
 
             if verbose:
                 log.info("Effective collection area: {:.2f} km^2".format(collection_area/1e6))
