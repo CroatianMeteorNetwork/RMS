@@ -2,11 +2,14 @@
 
 import datetime
 import os
+import re
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from Utils import FluxAuto, FluxBatch, FluxFitActivityCurve
+from Utils.Flux import BLOCK_GEOMETRY
 
 
 def makeNight(tmp_path):
@@ -162,3 +165,70 @@ def test_activity_model_rates(tmp_path):
     model = FluxFitActivityCurve.loadFluxActivity(config)["GEM"]
     assert (model.base_fit.background_zhr, model.base_fit.peak_zhr) == (0.9, 150.0)
     assert [fit.peak_zhr for fit in model.additional_fits] == [20.0]
+
+
+def test_activity_shape():
+    """ The activity has a round maximum with the given rate, and changes exponentially far away from it. """
+
+    activity = lambda sol: FluxFitActivityCurve.showerActivity(sol, 359., 2., 20., 0.4, 1.6)
+
+    # The maximum is at the given solar longitude, also if the activity continues beyond 360 deg
+    sol = np.arange(355, 365, 0.001)
+    assert abs(sol[np.argmax(activity(sol%360))] - 359) < 0.002
+    assert activity(359.) == pytest.approx(22)
+
+    # One degree changes the rate by a factor of 10^Bp before and 10^Bm after the maximum
+    assert np.log10((activity(350.) - 2)/(activity(349.) - 2)) == pytest.approx(0.4, abs=0.001)
+    assert np.log10((activity(6.) - 2)/(activity(7.) - 2)) == pytest.approx(1.6, abs=0.001)
+
+
+def test_measured_zhr(tmp_path):
+    """ Only results of all years with the per-block geometry are shown together with the activity model. """
+
+    def writeTable(name, geometry):
+        """ Write a table with one bin. The last row has only the end of the bin. """
+        (tmp_path/name).write_text("# Shower = GEM\n# CI int. = 95.0 %\n# Geometry = {:s}\n"
+            "# Sol bin start (deg), TAP-weighted Sol (deg), ZHR, ZHR CI low, ZHR CI high\n"
+            "261.9,262.0,100.0,80.4,119.6\n262.1,,,,\n".format(geometry))
+
+    writeTable("flux_GEM_sol=256.00-266.00_year_2025.csv", BLOCK_GEOMETRY)
+    writeTable("flux_GEM_sol=256.00-267.00_all_years.csv", "original")
+    assert FluxFitActivityCurve.loadMeasuredZHR(str(tmp_path)) == {}
+
+    # The confidence interval is converted to a standard error
+    writeTable("flux_GEM_sol=256.00-266.00_all_years.csv", BLOCK_GEOMETRY)
+    (sol, zhr, error), = FluxFitActivityCurve.loadMeasuredZHR(str(tmp_path)).values()
+    assert (list(sol), list(zhr)) == ([262.], [100.])
+    assert error == pytest.approx([10], abs=0.01)
+
+
+def test_dial_background():
+    """ The grey arc of the dial ends at the rate of the sporadic meteors. """
+
+    template = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "share",
+        "flux_dial_template.svg")
+
+    for rate in (10, 50):
+        svg = FluxAuto.generateZHRDialSVG(template, 60, rate)
+        arc = re.search(r'<path[^>]*id="sporadic-portion"[^>]*>', svg).group(0)
+        x, y = [float(number) for number in re.search(r' 0 0 1 (\S+) (\S+) L', arc).groups()]
+
+        # The dial goes from 0 on the left to 100 on the right, over the top
+        assert np.degrees(np.arctan2(462 - y, 501.667 - x)) == pytest.approx(rate*1.8, abs=0.01)
+
+
+@pytest.mark.parametrize("block_geometry", [False, True])
+def test_website_zhr_equation(tmp_path, block_geometry):
+    """ The page states how the ZHR was calibrated, but only for the graphs in which it was. """
+
+    shower = SimpleNamespace(iau_code_int=4, name="GEM", name_full="Geminids")
+    results = {"GEM": [shower, [["night", datetime.datetime(2024, 12, 14)], ["night", datetime.datetime(2025, 12, 14)]],
+        "GEM.png", "GEM_full.png"]}
+    FluxAuto.generateWebsite(str(tmp_path), SimpleNamespace(showers=[]), datetime.datetime(2025, 12, 14), results,
+        results, "https://example.org", "<svg></svg>", "yearly.png", block_geometry=block_geometry)
+    page = (tmp_path/"index.html").read_text()
+
+    equation = "m<sub>eye</sub> = m<sub>camera</sub> + 1.9 + 2.5 log<sub>10</sub>(v / 50 km s<sup>&minus;1</sup>)"
+    assert page.count(equation) == (2 if block_geometry else 0)
+    assert ("Koschack" in page) == block_geometry
+    assert "PLOT_DESCRIPTION" not in page and "REFERENCE_ZHR" not in page

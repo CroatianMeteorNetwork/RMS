@@ -19,7 +19,7 @@ from RMS.Formats.Showers import FluxShowers
 from RMS.Math import isAngleBetween
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert
 from RMS.Misc import mkdirP, walkDirsToDepth
-from Utils.Flux import BLOCK_GEOMETRY, calculateMassIndex
+from Utils.Flux import BLOCK_GEOMETRY, VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED, calculateMassIndex
 from Utils.FluxBatch import fluxBatch, plotBatchFlux, FluxBatchBinningParams, saveBatchFluxCSV, \
     reportCameraTally
 from RMS.Misc import mkdirP, walkDirsToDepth, RmsDateTime
@@ -268,16 +268,25 @@ Information about the data is provided in a section below: <a href="#about">Abou
     """.format(website_plot_url)
 
     if block_geometry:
+
+        # State the calibration of the ZHR (see visualMagOffset) with the numbers which were used
         html_code += """
 <div style="max-width: 800px; margin: 0px auto; text-align: left;">
     <p>
         The points in the plots are the measurements, and the black lines are the usual activity of the shower and
         its population index. <b>The flux is given as measured by the Global Meteor Network. The ZHR is
-        calibrated with the rates reported by visual observers</b>, because the eye doesn't see the same meteors as
-        the cameras.
+        calibrated with the rates reported by visual observers</b>, because the eye sees meteors fainter than the
+        cameras do, and more so if they are fast:
+    </p>
+    <p style="text-align: center; font-size: 115%;">
+        m<sub>eye</sub> = m<sub>camera</sub> + {:.1f} + 2.5 log<sub>10</sub>(v / {:.0f} km s<sup>&minus;1</sup>)
+    </p>
+    <p>
+        Here, m is the magnitude of the meteors, and v is the speed at which they enter the atmosphere. The
+        calculation of the ZHR is described <a href="#about">below</a>.
     </p>
 </div>
-    """
+    """.format(VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED)
 
     # Generate HTML with the latest results
     for shower_code in results_ref_year:
@@ -405,7 +414,23 @@ Information about the data is provided in a section below: <a href="#about">Abou
     </p>
 
     <p>
-        The flux is computed only from the data of the Global Meteor Network, and it isn't adjusted to any other observations. The ZHR is computed from the flux and the population index. It has been calibrated with published ZHRs of visual observers, because the eye and the cameras don't see the same meteors. A single calibration is used for all showers and years.
+        The flux is computed only from the data of the Global Meteor Network, and it isn't adjusted to any other observations.
+    </p>
+
+    <p>
+        The ZHR is computed from the flux and the population index. It is the number of meteors which an observer notices in one hour if stars up to magnitude +6.5 are visible and the radiant is overhead:
+    </p>
+    <p style="text-align: center; font-size: 115%;">
+        ZHR = &sum; &Delta;F(m<sub>camera</sub>) A(m<sub>eye</sub>)
+    </p>
+    <p>
+        The sum goes over the magnitudes of the meteors. &Delta;F is the flux of the meteors in a small range of magnitudes, which follows from the measured flux and the population index, and A is the area in which an observer notices meteors of this brightness (Koschack and Rendtel, 1990). The magnitudes for the eye and for the cameras differ:
+    </p>
+    <p style="text-align: center; font-size: 115%;">
+        m<sub>eye</sub> = m<sub>camera</sub> + {:.1f} + 2.5 log<sub>10</sub>(v / {:.0f} km s<sup>&minus;1</sup>)
+    </p>
+    <p>
+        This correction was found by comparing the GMN fluxes of eight showers between 2020 and 2025 with published ZHRs of visual observers. It is the same for all showers and years, and it doesn't change the flux.
     </p>
 
     <p>
@@ -414,7 +439,7 @@ Information about the data is provided in a section below: <a href="#about">Abou
 
     <p>
         When a plot on the front page is clicked, a full plot including additional metadata will open. It also shows the flux extrapolated to a limiting meteor magnitude of +6.5, where the equivalent meteoroid mass uses the Mass-Magnitude-Velocity relationship of Verniani (1973), the number of meteors and cameras, the time-area product (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the radiant, the phase of the Moon and the limiting magnitude of the cameras.
-    </p>"""
+    </p>""".format(VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED)
 
     # Define the website footer
     website_footer = """
@@ -432,6 +457,7 @@ PLOT_DESCRIPTION
 
     <b>References</b>
     <ul>
+    REFERENCE_ZHR
     <li>Verniani, F., 1973. An analysis of the physical parameters of 5759 faint radio meteors. <i>Journal of Geophysical Research</i>, 78(35), pp.8429-8462.</li>
     
     <li>Vida, D., Erskine, R.C.B., Brown, P.G., Kambulow, J., Campbell-Brown, M. and Mazur, M.J., 2022. Computing optical meteor flux using global meteor network data. <i>Monthly Notices of the Royal Astronomical Society</i>, in press. <a href="https://doi.org/10.1093/mnras/stac1766" target="_blank">MNRAS</a>, <a href="https://arxiv.org/abs/2206.11365" target="_blank">arxiv</a>.</li>
@@ -467,7 +493,13 @@ PLOT_DESCRIPTION
 </center>
 </html>
     """
-    html_code += website_footer.replace("PLOT_DESCRIPTION", plot_description)
+    reference_zhr = ""
+    if block_geometry:
+        reference_zhr = "<li>Koschack, R. and Rendtel, J., 1990. Determination of spatial number density and mass " \
+            "index from visual meteor observations (I, II). <i>WGN, Journal of the International Meteor " \
+            "Organization</i>, 18, pp.44-58 and 119-140.</li>\n"
+
+    html_code += website_footer.replace("PLOT_DESCRIPTION", plot_description).replace("REFERENCE_ZHR", reference_zhr)
 
 
     # Save the HTML file

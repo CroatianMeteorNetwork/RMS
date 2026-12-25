@@ -397,6 +397,35 @@ From top to bottom:
 The CSV table has the usual columns, followed by the end of the bin, the number of cameras, the mean LM of the field,
 the index with its limits, and the limits of the fluxes and the ZHR for this uncertainty.
 
+## Website
+
+`Utils.FluxAuto` writes the page with the current activity (`generateWebsite`). With the per-block geometry, there are three
+graphs for every shower: the flux at the mean limiting magnitude, the ZHR and the population index. The points are the
+measurements, and the black lines are the usual activity of the shower and the index which is used. Neighbouring bins are
+averaged in these graphs until they cover 1/150 of the activity period and contain 50 meteors, because the error bars of a
+whole season would cover everything else. The full graphs and the tables contain every bin. The page states the equation for
+the magnitudes of the eye given above.
+
+**Usual activity.** The file `share/flux_activity.csv` describes the annual showers without outbursts. The flux and the ZHR
+are the sum of a constant background and of one or two components with the shape
+
+$$
+\frac{1}{F} = \frac{1}{F_{rise}} + \frac{1}{F_{fall}} , \quad
+F_{rise} \propto 10^{B_p \lambda} , \quad F_{fall} \propto 10^{-B_m \lambda} ,
+$$
+
+where $\lambda$ is the solar longitude (`showerActivity`). Far from the maximum, this is the double exponential of
+Jenniskens (1994, A&A 287, 990). The maximum is round, because the measured ones are: the pointed maximum of the double
+exponential is excluded by the 30 seasons used here ($-2 \ln L$ is 190 higher). The components were fitted to the ZHRs of all
+seasons of a shower together, and every season could be higher or lower as a whole. Most of the earlier curves were too high,
+for example 55 instead of 12 for the Orionids and 132 instead of 63 for the Perseids. The dial shows the highest sum of all
+showers in the next 24 hours.
+
+**Sporadic meteors.** The yearly graph and the dial add a ZHR of 10 for them (`background_sporadic_zhr`), instead of 25
+before. It was measured with the trajectories of 2025: the number of sporadic meteors relative to the number of members of a
+shower with a known ZHR, for the same nights and cameras, corresponds to 7 to 14 meteors per hour averaged over the night. It's
+5 to 9 in the evening and up to 19 on autumn mornings.
+
 ## Results
 
 Highest values of the smooth curves for 30 seasons, from 660,000 meteors recorded in 45,800 clear station nights
