@@ -88,6 +88,10 @@ cameras.
 Blocks closer than 15° to the radiant, slower than 4° per second or lower than 20° above the horizon are left out, and
 so are the meteors with their middle in them.
 
+Meteors are only assigned to a shower inside its activity period in the shower table. The first and the last nights also
+cover the time outside of it, so the exposures before the beginning and after the end of the period don't count either.
+Otherwise the flux at both ends of the activity would be too low.
+
 The mean of $m_i$ weighted by the exposure is the *mean LM of the field*, $\bar m$. Changing the index changes the
 exposure by $r^{\,\bar m - 6.5}$, so the flux at $\bar m$ doesn't depend on the index in the first order.
 

@@ -141,6 +141,58 @@ def test_compact_batch():
         np.testing.assert_allclose(got, expected)
 
 
+@pytest.mark.parametrize('sol_beg, sol_end, expected', [
+    # The middles of the bins are at 359.3, 359.5, 359.7, 359.9, 0.1 and 0.3 deg
+    (359.4, 0.2, [0, 1, 1, 1, 1, 0]),
+    (350., 359.8, [1, 1, 1, 0, 0, 0]),
+    (0.05, 10., [0, 0, 0, 0, 1, 1]),
+    # All areas are used if there is no period
+    (np.nan, np.nan, [1, 1, 1, 1, 1, 1])])
+def test_activity_period(sol_beg, sol_end, expected):
+    """ There is no exposure outside the activity period, also if it includes the solar longitude of 0. """
+
+    edges = np.radians(359.2 + 0.2*np.arange(7))
+    row = (edges, [], np.arange(6), 2.*np.ones(6), np.ones(6), 45.*np.ones(6))
+    shower = SimpleNamespace(lasun_beg=sol_beg, lasun_end=sol_end)
+
+    (station, limited), = FluxBatch.limitToActivityPeriod([('XX0001', row)], shower)
+    assert station == 'XX0001'
+    np.testing.assert_array_equal(limited[3], 2.*np.array(expected))
+
+    # Nothing else changes, and the original table is kept
+    for k in (0, 2, 4, 5):
+        np.testing.assert_array_equal(limited[k], row[k])
+    np.testing.assert_array_equal(row[3], 2.)
+
+
+@pytest.mark.parametrize('block_geometry', [True, False])
+def test_batch_end_of_activity(monkeypatch, tmp_path, block_geometry):
+    """ The time after the end of the activity period doesn't lower the flux of the last bin. """
+
+    # Bins of 0.01 deg from 151.9 to 152.3 deg. No meteors are assigned after the end of the period at 152.2 deg.
+    grid = np.radians(151.9 + 0.01*np.arange(41))
+    values = np.ones(40)
+    meteors = np.where(np.arange(40) < 30, 10, 0)
+    row = (grid, [datetime.datetime(2021, 8, 25)], meteors, 1e9*values, values, 4*values, 45*values, 90*values,
+        20*values, 6e4*values) + ((3*values,) if block_geometry else ())
+    shower = SimpleNamespace(name='KCG', lasun_beg=130., lasun_end=152.2)
+    points = [['XX0001', sol, 1., 0.5, 2., 2., 3.][:7 if block_geometry else 6] for sol in (152., 152.25)]
+
+    monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
+    monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: shower)
+    monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
+    monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel',
+        lambda *a, **k: ([], [('XX0001', row)], points, [2.]))
+    fbr = FluxBatch.fluxBatch(None, 'KCG', Flux.calculateMassIndex(2.), [], min_meteors=100, min_tap=0,
+        min_bin_duration=0., block_geometry=block_geometry, measure_index=False, metadata_dir=str(tmp_path))
+
+    # The three bins with 100 meteors each have the same exposure, and there is nothing after the end
+    np.testing.assert_array_equal(fbr.comb_num_meteors, 100)
+    np.testing.assert_allclose(fbr.comb_ta_prod, fbr.comb_ta_prod[0])
+    assert len(fbr.comb_flux) == 3
+    assert [entry[1] for entry in fbr.single_station_flux] == [152.]
+
+
 def test_batch_reference(monkeypatch, tmp_path):
     """ Pool reference magnitudes by exposure and save one table. """
 

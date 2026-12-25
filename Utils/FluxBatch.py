@@ -474,6 +474,51 @@ def calculateZenithLimit(row):
     return np.asarray(row[-1], dtype=float) - entryAngleLoss(elevation, FluxConfig())
 
 
+def insideActivityPeriod(sol, shower):
+    """ Find which solar longitudes are inside the activity period in the shower table.
+
+    Arguments:
+        sol: [ndarray] Solar longitudes in degrees.
+        shower: [Shower] Shower with the beginning and the end of the activity in degrees.
+
+    Return:
+        [ndarray] True inside the period. It's True everywhere if the shower has no period.
+    """
+
+    sol = np.asarray(sol, dtype=float)
+    sol_beg, sol_end = getattr(shower, 'lasun_beg', np.nan), getattr(shower, 'lasun_end', np.nan)
+    if not np.all(np.isfinite([sol_beg, sol_end])):
+        return np.ones(sol.shape, dtype=bool)
+
+    # The period can include the solar longitude of 0
+    return (sol - sol_beg)%360 <= (sol_end - sol_beg)%360
+
+
+def limitToActivityPeriod(stations, shower):
+    """ Leave out the exposures before the beginning and after the end of the activity period.
+
+    Meteors are only assigned to a shower inside its period in the shower table, but the first and the last nights also
+    cover the time outside of it. The flux at both ends would be too low if these exposures without meteors were used.
+
+    Arguments:
+        stations: [list] Pairs of a station code and its table.
+        shower: [Shower] Shower with the beginning and the end of the activity in degrees.
+
+    Return:
+        [list] Pairs of the station code and the table without areas outside the period.
+    """
+
+    result = []
+    for station, (edges, times, meteors, area, *others) in stations:
+
+        # A bin counts if its middle is inside the period
+        edges = np.asarray(edges, dtype=float)
+        inside = insideActivityPeriod(np.degrees(edges[1:] + edges[:-1])/2, shower)
+        result.append((station, (edges, times, meteors, np.where(inside, area, 0.0), *others)))
+
+    return result
+
+
 def applyIndexCurvature(stations):
     """ Take into account in the station exposures that there are fewer bright meteors than a power law predicts.
 
@@ -1972,6 +2017,11 @@ def fluxBatch(
         metadata_dir, 
         cpu_cores=cpu_cores, cache_path=cache_path, block_geometry=block_geometry, compact=True
         )
+
+    # The first and the last nights also cover the time outside the activity period, where no meteors are assigned
+    single_fixed_bin_information = limitToActivityPeriod(single_fixed_bin_information, shower)
+    inside = insideActivityPeriod([entry[1] for entry in single_station_flux], shower)
+    single_station_flux = [entry for entry, use in zip(single_station_flux, inside) if use]
 
     # The station exposures were computed using this population index. There are no stations if all of them were
     #   rejected.
