@@ -780,6 +780,12 @@ class Config:
         # no-op there. 0 disables the gate.
         self.flux_stage_slots = 2
 
+        # Concurrent passes over the captured FF files allowed per MACHINE, for the thumbnails, stack
+        # and timelapse made when a night is archived. Each pass reads tens of GB; on one hard disk
+        # several at once only compete for it, and are no faster together than one after another.
+        # A single-camera station always gets the slot. 0 disables the gate.
+        self.archive_pass_slots = 1
+
         # H.264 CRF of the frames timelapse (colour; grayscale uses CRF + 2)
         self.timelapse_frames_crf = 25
 
@@ -1062,6 +1068,9 @@ def parseSystem(config, parser):
 
     if parser.has_option(section, "flux_stage_slots"):
         config.flux_stage_slots = max(0, parser.getint(section, "flux_stage_slots"))
+
+    if parser.has_option(section, "archive_pass_slots"):
+        config.archive_pass_slots = max(0, parser.getint(section, "archive_pass_slots"))
 
     if parser.has_option(section, "time_server"):
         time_server = parser.get(section, "time_server").strip()
