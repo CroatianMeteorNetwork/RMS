@@ -41,10 +41,12 @@ in the log, the state of the night and the report of its joint fit, so the limit
 from __future__ import print_function, division, absolute_import
 
 import datetime
+import errno
 import json
 import multiprocessing
 import os
 import shutil
+import tempfile
 import time
 
 import numpy as np
@@ -1350,6 +1352,10 @@ REFIT_TIME_FORMAT = '%Y-%m-%d %H:%M:%S'
 # Directory of the star lists of the refit, in the data directory
 REFIT_WORK_DIR = 'auto_calibration_refit'
 
+# Name of the lock of the refit, in the directory of the temporary files: a computer with several cameras refits one of
+#   them at a time
+REFIT_LOCK_NAME = 'rms_calibration_refit.lock'
+
 # A night is used in the refit only with this many hours of clear chunks, and the refit needs this many nights
 REFIT_MIN_CLEAR_HOURS = 1.0
 REFIT_MIN_NIGHTS = 4
@@ -1359,7 +1365,7 @@ REFIT_HOLDOUT = (4, 1)
 REFIT_MAX_CHUNKS = 400
 
 # The refit, and the joint fit at the end of a night, start only with at least this many hours left until the next
-#   recording, which waits for them. The refit took an hour on a Raspberry Pi 4 and up to twice as long on older ones
+#   recording, which waits for them. The refit took an hour on a Raspberry Pi 4 and may take longer on older ones
 #   (20 to 25 minutes on a PC). It is given up after REFIT_MAX_HOURS, or REFIT_SPARE_HOURS before the recording
 REFIT_MIN_FREE_HOURS = 3.0
 REFIT_MAX_HOURS = 3.0
@@ -1628,12 +1634,51 @@ def _refitDistortion(selected, platepar, config, mask_img, nproc, stop_check=Non
     return fitted, report, 'the worst zone {:.2f}" better on {:d} nights'.format(gain, len(selected))
 
 
+def _takeRefitLock():
+    """ Take the lock of the periodic refit. After an update the refits of all cameras of a computer are due on the
+        same morning, and each of them needs its processors and a lot of memory for up to hours.
+
+    Return:
+        [file] The open lock file, which holds the lock until it is closed (or until this program ends). None if
+            another camera is being refitted. If there can't be a lock (e.g. the file can't be opened), an open file
+            without one, so the refit is made anyway.
+    """
+
+    # The file may belong to another user of the computer, reading it is enough for the lock
+    path = os.path.join(tempfile.gettempdir(), REFIT_LOCK_NAME)
+    lock_file = None
+    for mode in ('a', 'r'):
+        try:
+            lock_file = open(path, mode)
+            break
+        except (IOError, OSError):
+            continue
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    if (lock_file is None) or (fcntl is None):
+        return lock_file if lock_file is not None else open(os.devnull)
+
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (IOError, OSError) as e:
+        if e.errno in (errno.EWOULDBLOCK, errno.EACCES):
+            lock_file.close()
+            return None
+
+    return lock_file
+
+
 def periodicRefit(config, nproc=None, now=None, stopped=None):
     """ The periodic refit of the lens distortion of a classic camera on its recent nights (see refitNights):
         every auto_calibration_refit_days days, on the newest auto_calibration_refit_nights archived nights with
-        enough clear sky. It is postponed if the next recording starts soon (REFIT_MIN_FREE_HOURS), and given up if it
-        takes too long (REFIT_MAX_HOURS). The state (the time of the last refit and its outcome) is kept in the config
-        directory, the report with the star lists of the fit in the data directory.
+        enough clear sky. It is postponed if the next recording starts soon (REFIT_MIN_FREE_HOURS) or if another
+        camera of the computer is being refitted, and given up if it takes too long (REFIT_MAX_HOURS). The state (the
+        time of the last refit and its outcome) is kept in the config directory, the report with the star lists of the
+        fit in the data directory.
 
     Arguments:
         config: [Config] Configuration.
@@ -1647,8 +1692,6 @@ def periodicRefit(config, nproc=None, now=None, stopped=None):
     Return:
         [str] What was done, None if it wasn't time for a refit or it was stopped.
     """
-
-    from RMS.Astrometry.JointDistortionFit import formatReport
 
     if config.auto_calibration_refit_days <= 0:
         return None
@@ -1675,6 +1718,39 @@ def periodicRefit(config, nproc=None, now=None, stopped=None):
     if platepar is None:
         return None
 
+    # One camera of the computer at a time, this one comes after a later night if another one is being refitted
+    lock_file = _takeRefitLock()
+    if lock_file is None:
+        log.info("Automatic calibration, periodic refit: postponed, another camera of this computer is being refitted")
+        return None
+
+    # The refit, which ends well before the next recording
+    with lock_file:
+        stop_check = fitLimit(min(REFIT_MAX_HOURS, hours_left - REFIT_SPARE_HOURS), stopped=stopped)
+        return _refitRecentNights(config, platepar, platepar_path, state, now, nproc, stop_check, stopped=stopped)
+
+
+def _refitRecentNights(config, platepar, platepar_path, state, now, nproc, stop_check, stopped=None):
+    """ The periodic refit when it is due (see periodicRefit).
+
+    Arguments:
+        config: [Config] Configuration.
+        platepar: [Platepar] Platepar of the camera.
+        platepar_path: [str] Its path.
+        state: [dict] State of the refits (see _readRefitState).
+        now: [datetime] The time now (UTC).
+        nproc: [int] Workers of the fit.
+        stop_check: [function] Raises an error when the refit has to be given up (see fitLimit).
+
+    Keyword arguments:
+        stopped: [function] Tells whether the program is asked to stop. None by default.
+
+    Return:
+        [str] What was done, None if it was stopped.
+    """
+
+    from RMS.Astrometry.JointDistortionFit import formatReport
+
     # The archived nights of the camera, the newest first
     archived = os.path.join(config.data_dir, config.archived_dir)
     night_dirs = []
@@ -1687,10 +1763,9 @@ def periodicRefit(config, nproc=None, now=None, stopped=None):
     #   it runs out of memory), it isn't tried again every night
     _writeRefitState(config, dict(state, last_refit_utc=_timeText(now), last_action='started'))
 
-    # The refit, which ends well before the next recording
+    # The refit, None if it isn't better than the platepar of the camera
     work_dir = os.path.join(config.data_dir, REFIT_WORK_DIR)
-    limit = fitLimit(min(REFIT_MAX_HOURS, hours_left - REFIT_SPARE_HOURS), stopped=stopped)
-    fitted, report, reason = refitNights(night_dirs, platepar, config, work_dir, nproc=nproc, stop_check=limit,
+    fitted, report, reason = refitNights(night_dirs, platepar, config, work_dir, nproc=nproc, stop_check=stop_check,
                                          max_nights=config.auto_calibration_refit_nights)
 
     # A refit which was stopped with the program is made after the next night

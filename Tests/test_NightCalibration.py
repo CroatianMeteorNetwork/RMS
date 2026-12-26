@@ -974,6 +974,9 @@ def refit(tmp_path, monkeypatch):
         fitted.F_scale = 3600.0/60.0
         return fitted, report
 
+    # The lock of the refit isn't the one of this computer
+    monkeypatch.setattr(nc.tempfile, 'gettempdir', lambda: str(tmp_path))
+
     monkeypatch.setattr(ac, 'readChunks', _readChunks)
     def _clearChunks(chunks, *args, **kwargs):
         plan['masks'].append(kwargs.get('mask'))
@@ -1086,6 +1089,39 @@ def test_refit_postponed_before_the_next_recording(refit):
 
     # The next morning there is enough time
     assert nc.periodicRefit(config, nproc=1, now=day + datetime.timedelta(hours=33)).startswith('installed')
+
+
+def test_one_camera_of_a_computer_is_refitted_at_a_time(refit, monkeypatch):
+    """ While another program refits a camera, the refit of this one is postponed to a later night. The lock is free
+        again after a refit, also after one which ended with an error, and a refit without a lock file is still
+        made. """
+
+    fcntl = pytest.importorskip('fcntl')
+    config, plan = refit
+    now = datetime.datetime(2026, 11, 21, 9, tzinfo=datetime.timezone.utc)
+    lock_path = os.path.join(nc.tempfile.gettempdir(), nc.REFIT_LOCK_NAME)
+
+    # Another camera
+    with open(lock_path, 'w') as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        assert nc.periodicRefit(config, nproc=1, now=now) is None
+        assert nc._readRefitState(config) == {}
+
+    # A refit which ends with an error, then a normal one
+    refitNights = nc.refitNights
+
+    def _broken(*args, **kwargs):
+        raise ValueError
+
+    monkeypatch.setattr(nc, 'refitNights', _broken)
+    with pytest.raises(ValueError):
+        nc.periodicRefit(config, nproc=1, now=now)
+    monkeypatch.setattr(nc, 'refitNights', refitNights)
+    assert nc.periodicRefit(config, nproc=1, now=now + datetime.timedelta(days=8)) is not None
+
+    # The file can't be made
+    monkeypatch.setattr(nc.tempfile, 'gettempdir', lambda: os.path.join(config.data_dir, 'missing'))
+    assert nc.periodicRefit(config, nproc=1, now=now + datetime.timedelta(days=16)) is not None
 
 
 def test_refit_has_a_time_limit(refit, monkeypatch):
