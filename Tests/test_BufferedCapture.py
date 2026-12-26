@@ -375,6 +375,8 @@ def _makeGstCapture(protocol='tcp'):
     bc._bus_thread = None
     bc.start_timestamp = 0
     bc.last_raw_pts = None
+    bc.clock_drift = None
+    bc.arrival_times = {}
     bc.frame_shape = (48, 64, 3)
     bc.config = types.SimpleNamespace(media_backend='gst', protocol=protocol, fps=25.0, camera_buffer=1,
         camera_latency=0.05, deviceID='rtsp://127.0.0.1/test', udp_buffer_size=524288, gst_queue_size=100,

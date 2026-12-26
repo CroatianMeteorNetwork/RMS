@@ -49,6 +49,7 @@ from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, ru
 from RMS.Formats import FTfile, FTStruct
 from RMS.Logger import LoggingManager, getLogger, gstDebugLogger, getLoggingQueue, initChildProcess
 from RMS.CaptureModeSwitcher import switchCameraMode
+from RMS.ClockDrift import ClockDrift
 import Utils.CameraControl as cc
 
 # Get the logger from the main module
@@ -74,6 +75,10 @@ GST_READ_TIMEOUT_UDP = 3000
 #   (s) for a frame whose PTS is far (ns) after the last one, and is taken as a disconnection
 GST_STALL_WAIT = 0.5
 GST_STALL_PTS_JUMP = 1e9
+
+# Number of arrival times kept for frames which were not read yet. Frames which are dropped before they are read leave
+#   theirs behind
+MAX_ARRIVAL_TIMES = 1000
 
 if sys.version_info[0] < 3:
     # py2
@@ -288,6 +293,10 @@ class BufferedCapture(Process):
 
         # PTS of the last frame read from the running pipeline
         self.last_raw_pts = None
+
+        # Correction for the drift of the camera clock, and the arrival times of the frames by their PTS
+        self.clock_drift = None
+        self.arrival_times = {}
 
         # handle for the Gst bus-poller thread
         self._bus_should_exit = False
@@ -695,6 +704,9 @@ class BufferedCapture(Process):
                     self.last_running_time_ns = gst_timestamp_ns
                     self.last_pts_correction_ns = smoothed_pts - gst_timestamp_ns
 
+                    # Correct the time for the drift of the camera clock
+                    timestamp += self.clockDriftCorrection(gst_timestamp_ns, timestamp - self.start_timestamp)
+
                 finally:
                     # Always unmap buffer to prevent memory leaks
                     buffer.unmap(map_info)
@@ -706,6 +718,76 @@ class BufferedCapture(Process):
                     timestamp = time.time()
 
         return ret, frame, timestamp
+
+
+    def noteArrivalTime(self, pad, info):
+        """ Pad probe which notes the arrival time of a frame. It is called before the frame is decoded, so the
+            time does not depend on the load of the computer as much as the time when the frame is read.
+
+        Arguments:
+            pad: [Gst.Pad] The pad.
+            info: [Gst.PadProbeInfo] Information of the probe, with the buffer of the frame.
+
+        Return:
+            [Gst.PadProbeReturn] Always OK, the frame goes on.
+        """
+
+        arrival_time = time.time()
+
+        # An error in a probe would drop the frame, and the correction is not worth a frame
+        try:
+            buffer = info.get_buffer()
+            if (buffer is not None) and (buffer.pts != Gst.CLOCK_TIME_NONE):
+
+                self.arrival_times[buffer.pts] = arrival_time
+
+                # Remove the oldest times, of the frames which were dropped
+                if len(self.arrival_times) > MAX_ARRIVAL_TIMES:
+                    for pts in list(self.arrival_times)[:MAX_ARRIVAL_TIMES//2]:
+                        self.arrival_times.pop(pts, None)
+
+        except Exception as e:
+            log.debug("The arrival of a frame was not timed: {}".format(e))
+
+        return Gst.PadProbeReturn.OK
+
+
+    def startClockDrift(self):
+        """ Start to measure the drift of the camera clock on a new pipeline, before it runs. Without the arrival
+            times the frame times are not corrected.
+        """
+
+        self.arrival_times = {}
+        self.clock_drift = ClockDrift(self.config.fps)
+
+        tee = self.pipeline.get_by_name("t")
+        if tee is None:
+            log.warning("The arrival of the frames can't be timed, the drift of the camera clock is not corrected")
+            return None
+
+        tee.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self.noteArrivalTime)
+
+
+    def clockDriftCorrection(self, raw_pts, stream_time):
+        """ Get the correction of the time of a frame for the drift of the camera clock.
+
+        Arguments:
+            raw_pts: [int] PTS of the frame (ns).
+            stream_time: [float] Time of the frame from the start of the pipeline, by the camera clock (s).
+
+        Return:
+            [float] Correction to be added to the time of the frame (s).
+        """
+
+        if self.clock_drift is None:
+            return 0.0
+
+        # A frame without an arrival time gets the present correction, so the times don't jump
+        arrival_time = self.arrival_times.pop(raw_pts, None)
+        if arrival_time is None:
+            return self.clock_drift.correction
+
+        return self.clock_drift.update(stream_time, arrival_time)
 
 
     def extractRtspUrl(self, input_string):
@@ -997,6 +1079,10 @@ class BufferedCapture(Process):
         if segment_timestamp is None and corrected_running_time_ns is None and self.last_running_time_ns is not None:
             corrected_running_time_ns = self.last_running_time_ns + self.last_pts_correction_ns
             segment_timestamp = self.start_timestamp + (corrected_running_time_ns / 1e9)
+
+        # Correct the time for the drift of the camera clock, as the times of the frames are
+        if (segment_timestamp is not None) and (self.clock_drift is not None):
+            segment_timestamp += self.clock_drift.correction
 
         if segment_timestamp is not None:
             segment_time = UTCFromTimestamp.utcfromtimestamp(segment_timestamp)
@@ -1314,6 +1400,9 @@ class BufferedCapture(Process):
                 self.pipeline = Gst.parse_launch(pipeline_str)
                 if not self.pipeline:
                     raise ValueError("Could not create pipeline")
+
+                # Time the arrival of the frames, to correct the frame times for the drift of the camera clock
+                self.startClockDrift()
                 
                 # Start a daemon thread that drains the GstBus so it never fills
                 self._bus_thread = threading.Thread(target=self._busPoller, daemon=True)
@@ -2002,6 +2091,8 @@ class BufferedCapture(Process):
             self.last_pts_correction_ns = 0
             self.last_running_time_ns = None
             self.last_raw_pts = None
+            self.clock_drift = None
+            self.arrival_times = {}
 
             # Initialize smoothing variables
             self.startup_flag = True
