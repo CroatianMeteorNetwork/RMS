@@ -14,7 +14,9 @@ import RMS.Routines.CameraMotion as cm
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP, xyToRaDecPP
 from RMS.Astrometry.ApplyRecalibrate import ftpMatchTimes
 from RMS.Astrometry.Conversions import datetime2JD, jd2Date
+from RMS.DetectStarsAndMeteors import saveResultsFrameInterface
 from RMS.Formats.FFfile import constructFFName, filenameToDatetime, getMiddleTimeFF
+from RMS.Formats.FTPdetectinfo import readFTPdetectinfo
 from RMS.Formats.Platepar import Platepar
 from RMS.Routines.CameraMotion import CameraMotion
 
@@ -97,6 +99,7 @@ class _Sky(object):
         self.total_frames, self.motion, self.noise = n_frames, motion, noise
         self.det_bin, self.rng_seed = binning, seed
         self.width, self.height = WIDTH//binning, HEIGHT//binning
+        self.nrows, self.ncols = HEIGHT, WIDTH
         self.chunk_frames, self.fps = CHUNK, FPS
         self.beginning_datetime = BEGIN
         self.reads = []
@@ -382,6 +385,36 @@ def test_first_saved_row(platepar, config, monkeypatch, per_frame_rows, begin, s
 
     # The detection itself is not changed
     assert np.array_equal(cent, before)
+
+
+@pytest.mark.parametrize('per_frame_rows', [False, True])
+@pytest.mark.parametrize('image_fps, table', [(FPS, False), (1.0, True)])
+def test_time_of_the_first_row_is_the_saved_one(platepar, config, tmp_path, image_fps, table, per_frame_rows):
+    """ The time by which the platepar of a detection is chosen is the one which is read from the saved file, with
+        missing frames, and for images with their own times, in which the rows of the rolling shutter are read at the
+        rate of the camera and not at the one of the images. """
+
+    config.fps, config.mf_per_frame_rows = FPS, per_frame_rows
+    config.deinterlace_order, config.rolling_shutter_readout = -1, 0.032
+    config.height, config.width = HEIGHT, WIDTH
+    sky = _Sky(platepar, 300, np.zeros((300, 2)))
+    sky.fps, sky.seconds = image_fps, np.arange(300)/image_fps
+    sky.seconds[99:] += 1.2
+    if table:
+        sky.frame_time_table = {k: sky.currentFrameTime(k) for k in range(300)}
+    cent, _ = track(sky, 98, 240, n=3)
+    detections = [[0, 0, cent]]
+    ((frame, time),) = mfd.firstSavedRows(detections, sky, config)
+    assert frame != int(frame)
+
+    # Save the detection, and read the time of its first row as the recalibration does
+    rows = mfd.correctRollingShutter(mfd.outputRows(detections, per_frame_rows), sky, config)
+    _, _, name = saveResultsFrameInterface([], rows, sky, config, chunk_frames=CHUNK, output_dir=str(tmp_path),
+                                           write_empty=False)
+    meteors = readFTPdetectinfo(str(tmp_path), name, ret_input_format=True)[2]
+    saved_fps = readFTPdetectinfo(str(tmp_path), name)[0][4]
+    (saved,) = ftpMatchTimes(meteors, [saved_fps], {}).values()
+    assert abs((time - saved).total_seconds()) < 1e-3
 
 
 def test_positions_refer_to_the_chunk_of_the_first_saved_row(platepar, config):

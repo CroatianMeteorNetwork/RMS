@@ -5810,9 +5810,9 @@ def firstSavedRows(detections, img_handle, config, begin=None):
         if (begin is not None) and np.any(frames >= begin):
             frames = frames[frames >= begin]
 
-        # Its time as it will be saved, with the time within the frame
+        # Its time as it will be saved, with the time within the frame (see saveResultsFrameInterface)
         frame = float(frames[0])
-        time_first = subframePickTime(img_handle, frame, img_handle.fps)
+        time_first = subframePickTime(img_handle, frame, rollingShutterFPS(img_handle, config))
         first_rows.append((frame, time_first.replace(tzinfo=None)))
 
     return first_rows
