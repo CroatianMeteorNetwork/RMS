@@ -119,6 +119,20 @@ class RtspProbeResult:
     UNKNOWN_ERROR = "UNKNOWN_ERROR"        # Other connection errors
 
 
+def isCustomPipeline(device):
+    """ Check if the device is a complete GStreamer pipeline given by the user, and not the address of a camera.
+
+    Arguments:
+        device: [str or int] The device option of the config file.
+
+    Return:
+        [bool] True if the device names the sink from which RMS takes the frames (appsink name=appsink).
+    """
+
+    return re.search(r"\bname\s*=\s*\"?appsink\b", str(device)) is not None
+
+
+
 def validVideoCrop(crop_str):
     """ Validate a video_crop string of the form 'top=N bottom=N left=N right=N'
         (any subset of sides; values must be non-negative integers).
@@ -749,8 +763,9 @@ class BufferedCapture(Process):
 
         # If no match is found, return None or handle as appropriate
         else:
-            log.error("No RTSP URL found in the input string: {}".format(input_string))
-            raise ValueError("No RTSP URL found in the input string: {}".format(input_string))
+            message = "No RTSP URL found in the input string: {}".format(obfuscatePassword(str(input_string)))
+            log.error(message)
+            raise ValueError(message)
     
 
     def probeRtspService(self, max_attempts=720, probe_interval=10, timeout=1):
@@ -1240,6 +1255,22 @@ class BufferedCapture(Process):
                 which can be used for further processing of the captured video frames.
         """
 
+        # Use a complete pipeline given by the user as it is, RMS adds nothing to it
+        if isCustomPipeline(self.config.deviceID):
+
+            log.info("The device is a complete GStreamer pipeline, using it as given.")
+
+            # The space on the disk is reserved for the raw video only if raw_video_save is on
+            saves_video = "splitmuxsink0" in self.config.deviceID
+            if saves_video != (video_file_dir is not None):
+                log.warning("raw_video_save is {}, but the pipeline {} the video. Change one of them.".format(
+                    "off" if saves_video else "on", "saves" if saves_video else "does not save"))
+
+            # Only one attempt, as the functions which open the device repeat it until it works. They also update
+            #   the heartbeat between the attempts
+            return self.startGstPipeline(self.config.deviceID, max_retries=1)
+
+
         device_url = self.extractRtspUrl(self.config.deviceID)
 
         # Common timeout settings for both UDP and TCP
@@ -1312,6 +1343,27 @@ class BufferedCapture(Process):
          # Combine all parts of the pipeline
         pipeline_str = "{:s} {:s} {:s}".format(source_to_tee, processing_branch, storage_branch)
 
+        return self.startGstPipeline(pipeline_str, max_retries=max_retries, retry_interval=retry_interval)
+
+
+    def startGstPipeline(self, pipeline_str, max_retries=5, retry_interval=5):
+        """
+        Starts a GStreamer pipeline, either built by RMS or given by the user, and sets the time from which
+        the times of its frames are counted.
+
+        Arguments:
+            pipeline_str: [str] The GStreamer pipeline description. The sink from which RMS takes the frames
+                has to be named "appsink". The files of a splitmuxsink named "splitmuxsink0" are named after
+                their time and saved to the video directory.
+
+        Keyword arguments:
+            max_retries: [int] The maximum number of retry attempts
+            retry_interval: [float] The number of seconds to wait between retries
+
+        Returns:
+            Gst.Element: The appsink element of the pipeline, or False if it could not be started.
+        """
+
         # Obfuscate the password in the pipeline string before logging
         obfuscated_pipeline_str = obfuscatePassword(pipeline_str)
 
@@ -1328,7 +1380,14 @@ class BufferedCapture(Process):
 
                 # Parse and create the pipeline
                 self._bus_should_exit = False
-                self.pipeline = Gst.parse_launch(pipeline_str)
+
+                # A pipeline given by the user may be impossible to build (e.g. a missing plugin), and it is tried again
+                #   and again. With this flag GStreamer frees the part which was built after every attempt
+                if isCustomPipeline(self.config.deviceID):
+                    self.pipeline = Gst.parse_launch_full(pipeline_str, None, Gst.ParseFlags.FATAL_ERRORS)
+                else:
+                    self.pipeline = Gst.parse_launch(pipeline_str)
+
                 if not self.pipeline:
                     raise ValueError("Could not create pipeline")
                 
@@ -1336,11 +1395,9 @@ class BufferedCapture(Process):
                 self._bus_thread = threading.Thread(target=self._busPoller, daemon=True)
                 self._bus_thread.start()
                 
-                # If raw video saving is enabled, connect the "format-location-full" signal to the
-                # moveSegment function
-                if video_file_dir is not None:
-                    
-                    splitmuxsink = self.pipeline.get_by_name("splitmuxsink0")
+                # Name the raw video segments after their time, if the pipeline saves any
+                splitmuxsink = self.pipeline.get_by_name("splitmuxsink0")
+                if splitmuxsink is not None:
                     splitmuxsink.connect("format-location-full", self.moveSegment)
 
                 # Transition through states
@@ -1458,8 +1515,9 @@ class BufferedCapture(Process):
 
             reprobe = False
 
-            # If an analog camera is used, skip the probe
-            if "rtsp" in str(self.config.deviceID):
+            # If an analog camera is used, skip the probe. A pipeline given by the user is not probed either, as the
+            #   address can be written in it in many ways. It is simply started again until it works
+            if ("rtsp" in str(self.config.deviceID)) and not isCustomPipeline(self.config.deviceID):
                 success, probe_result = self.probeRtspService()
                 if not success:
                     error_messages = {
@@ -1541,7 +1599,7 @@ class BufferedCapture(Process):
 
             # Init the video device
             log.info("Initializing the video device...")
-            log.info("Device: " + str(self.config.deviceID))
+            log.info("Device: " + obfuscatePassword(str(self.config.deviceID)))
 
             # If media backend is set to gst, but GStreamer is not available, switch to openCV
             if (self.config.media_backend == 'gst') and (not GST_IMPORTED):
@@ -1616,6 +1674,17 @@ class BufferedCapture(Process):
                     if not structure:
                         raise ValueError("Could not determine frame shape.")
                     
+                    # The frames of a pipeline given by the user have to be in the configured format, as the size of the
+                    #   frame in memory depends on it
+                    video_format = getStructureValue(structure, 'format')
+                    if isCustomPipeline(self.config.deviceID) and (video_format != self.config.gst_colorspace):
+
+                        # Release the frame, as the pipeline is started again and every attempt would keep one
+                        buffer.unmap(map_info)
+
+                        raise ValueError("The pipeline gives {} frames, but gst_colorspace is {}. They have to be "
+                                         "the same.".format(video_format, self.config.gst_colorspace))
+
                     # Extract width, height, and format, and create frame
                     width = getStructureValue(structure, 'width')
                     height = getStructureValue(structure, 'height')
@@ -1662,6 +1731,23 @@ class BufferedCapture(Process):
                     return True
 
                 except Exception as e:
+
+                    # OpenCV can't open a pipeline given by the user, so it is started again later (e.g. when the
+                    #   camera is connected again)
+                    if isCustomPipeline(self.config.deviceID):
+                        log.error("The pipeline given as the device does not work and will be started again. "
+                                  "Error: {}".format(e))
+                        self.releaseResources()
+
+                        # The reconnection reads from any device which is not None
+                        self.device = None
+
+                        # Nothing was read, so do not count it as a reset of the frame time smoothing, which is
+                        #   switched off after many resets
+                        self.reset_count -= 1
+
+                        return False
+
                     log.info("Error initializing GStreamer, switching to alternative. Error: {}".format(e))
                     self.media_backend_override = True
                     self.releaseResources()
@@ -2062,8 +2148,7 @@ class BufferedCapture(Process):
                 # self.ft_test_time = time.time()
 
             # Initialize segment saving time for raw video saving
-            if self.config.raw_video_save:
-                self.last_segment_savetime = time.time()
+            self.last_segment_savetime = time.time()
 
             log.debug("Process-specific initialization complete")
 
@@ -2177,6 +2262,11 @@ class BufferedCapture(Process):
             if wait_for_reconnect:
 
                 print('Reconnecting...')
+
+                # A pipeline given by the user starts at once. Wait first, otherwise a camera which stops after a few
+                #   frames would be started many times per minute
+                if isCustomPipeline(self.config.deviceID):
+                    time.sleep(5)
 
                 while not self.exit.is_set() and not self.initVideoDevice():
 

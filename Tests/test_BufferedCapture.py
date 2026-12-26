@@ -20,7 +20,7 @@ import pytest
 import RMS.BufferedCapture as BufferedCaptureModule
 import RMS.ConfigReader as ConfigReader
 from RMS.BufferedCapture import BufferedCapture, validVideoCrop
-from RMS.Misc import AtomicFlag, frameBufferShape
+from RMS.Misc import AtomicFlag, frameBufferShape, obfuscatePassword
 
 
 @pytest.mark.parametrize('crop_str', ['', '   ', None])
@@ -501,3 +501,276 @@ def testGStreamerMessagesReachLog(gst_debug, gst_python):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
 
     assert "RESULT True 2" in out, out
+
+
+### Complete GStreamer pipeline as the device ###
+
+@pytest.mark.parametrize("device, expected", [
+    ("v4l2src device=/dev/video0 ! videoconvert ! appsink sync=0 name=appsink", True),
+    ('videotestsrc ! appsink name = "appsink"', True),
+    ("rtsp://192.168.42.10:554/user=admin&password=&channel=1&stream=0.sdp", False),
+    ("v4l2src ! videoconvert ! appsink", False),
+    ("v4l2src name=appsinksource ! appsink", False),
+    (0, False),
+])
+def testIsCustomPipeline(device, expected):
+    """ Only a pipeline which names its appsink is taken as it is, all other devices are opened as before. """
+
+    assert BufferedCaptureModule.isCustomPipeline(device) == expected
+
+
+def _makeCustomPipelineCapture(pixel_format, gst_colorspace, extra=""):
+    """ A capture object whose device is a complete pipeline with a live test source.
+
+    Arguments:
+        pixel_format: [str] Format of the frames of the pipeline.
+        gst_colorspace: [str] Format in the config.
+
+    Keyword arguments:
+        extra: [str] Another branch of the pipeline.
+
+    Return:
+        bc: [BufferedCapture]
+    """
+
+    bc = _makeGstCapture()
+    bc.config.deviceID = ("videotestsrc is-live=true ! video/x-raw,format={:s},width=64,height=48,framerate=25/1 ! "
+        "appsink name=appsink sync=0 {:s}".format(pixel_format, extra))
+    bc.config.gst_colorspace = gst_colorspace
+    bc.config.gst_decoder = 'decodebin'
+    bc.config.raw_video_save = False
+    bc.config.raw_video_duration = 30
+    bc.config.width, bc.config.height = 64, 48
+    bc.night_data_dir = None
+    bc.reset_count = 0
+    bc.convert_to_gray = False
+
+    return bc
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize("pixel_format, shape", [("BGR", (48, 64, 3)), ("GRAY8", (48, 64))])
+def testCustomPipelineIsUsedAsGiven(pixel_format, shape):
+    """ The frames of a complete pipeline are read with the times of the GStreamer backend. """
+
+    bc = _makeCustomPipelineCapture(pixel_format, pixel_format)
+
+    try:
+        assert bc.initVideoDevice()
+        assert bc.video_device_type == "gst"
+        assert not bc.media_backend_override
+
+        errors, timestamps = [], []
+        for _ in range(10):
+            ret, frame, timestamp = bc.read()
+            assert ret
+            assert frame.shape == shape
+            timestamps.append(timestamp)
+            errors.append(timestamp - time.time())
+
+    finally:
+        bc._bus_should_exit = True
+        bc.pipeline.set_state(BufferedCaptureModule.Gst.State.NULL)
+
+    # The frames are 40 ms apart, and only the configured camera delay (0.09 s) is subtracted
+    assert np.allclose(np.diff(timestamps), 0.04, atol=0.002)
+    assert abs(np.median(errors) + 0.09) < 0.1, errors
+
+
+def _failIfOpenCVIsUsed(monkeypatch):
+    """ Fail the test if the device is given to OpenCV. """
+
+    monkeypatch.setattr(BufferedCaptureModule.cv2, 'VideoCapture', lambda *args: pytest.fail("OpenCV was used"))
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testCustomPipelineWithWrongFormat(monkeypatch, caplog):
+    """ Frames in another format than the configured one would be read wrongly, so the pipeline is not used. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("GRAY8", "BGR")
+    bc.releaseRawArrays = lambda: None
+
+    with caplog.at_level("INFO"):
+        assert not bc.initVideoDevice()
+
+    assert "gst_colorspace is BGR" in caplog.text
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testCustomPipelineIsTriedAgain(monkeypatch):
+    """ A camera which is missing at the start or was disconnected is used as soon as it is back. OpenCV can't open a
+        pipeline, so the capture must not change to it. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    working_device = bc.config.deviceID
+
+    # The source can't be opened
+    bc.config.deviceID = "filesrc location=/nonexistent/camera ! appsink name=appsink"
+    for _ in range(2):
+        t_start = time.time()
+        assert not bc.initVideoDevice()
+        assert bc.device is None
+        assert not bc.media_backend_override
+
+        # The smoothing of the frame times is switched off after many resets, which a missing camera must not cause
+        assert bc.reset_count == 0
+
+        # The callers repeat the attempts and update the heartbeat between them, so one attempt has to be short
+        assert time.time() - t_start < 5
+
+    # The source is back
+    bc.config.deviceID = working_device
+    try:
+        assert bc.initVideoDevice()
+        assert bc.video_device_type == "gst"
+        assert bc.read()[0]
+
+    finally:
+        bc._bus_should_exit = True
+        bc.pipeline.set_state(BufferedCaptureModule.Gst.State.NULL)
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="The open files can only be counted on Linux")
+def testFailedPipelineLeavesNoFilesOpen(monkeypatch):
+    """ A pipeline with a missing plugin is started again and again, so a failed attempt must not leave files open. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "videotestsrc ! nonexistentelement ! appsink name=appsink"
+
+    # The first attempt also opens the files which GStreamer needs all the time
+    assert not bc.initVideoDevice()
+    n_files = len(os.listdir("/proc/self/fd"))
+
+    for _ in range(3):
+        assert not bc.initVideoDevice()
+
+    assert len(os.listdir("/proc/self/fd")) == n_files
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize("location", ['"rtsp://192.0.2.1:554"', "rtspt://192.0.2.1/live", "rtsps://192.0.2.1/live"])
+def testCustomPipelineIsNotProbed(monkeypatch, location):
+    """ The address can be written in many ways in a pipeline, so it is not looked for, and the pipeline is started. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "rtspsrc location={:s} ! decodebin ! videoconvert ! appsink name=appsink".format(location)
+    bc.probeRtspService = lambda *args, **kwargs: pytest.fail("The address was probed")
+
+    started = []
+    bc.startGstPipeline = lambda pipeline_str, **kwargs: started.append(pipeline_str)
+
+    assert not bc.initVideoDevice()
+    assert started == [bc.config.deviceID]
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testCameraAddressIsOpenedAsBefore(monkeypatch):
+    """ Guard: a camera address is probed first, and is given to OpenCV if GStreamer can't open it. """
+
+    opened = []
+    monkeypatch.setattr(BufferedCaptureModule.cv2, 'VideoCapture', lambda device: opened.append(device))
+
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "rtsp://192.0.2.1:554/user=admin&password=&channel=1&stream=0.sdp"
+    bc.config.initialize_camera = bc.config.continuous_capture = False
+    bc.config.rms_root_dir, bc.config.stationID = "", "XX0001"
+    bc.createGstreamDevice = lambda *args, **kwargs: False
+
+    # The camera does not answer
+    bc.probeRtspService = lambda: (False, BufferedCaptureModule.RtspProbeResult.TIMEOUT)
+    assert not bc.initVideoDevice()
+    assert not opened
+
+    # The camera answers, but the pipeline does not start
+    bc.probeRtspService = lambda: (True, BufferedCaptureModule.RtspProbeResult.SUCCESS)
+    assert bc.initVideoDevice()
+    assert opened == [bc.config.deviceID]
+    assert bc.media_backend_override
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testCustomPipelineVideoSetting(monkeypatch, caplog):
+    """ A pipeline which saves the video while raw_video_save is off, or the other way round, is reported. """
+
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.startGstPipeline = lambda pipeline_str, **kwargs: pipeline_str
+    device = bc.config.deviceID
+
+    with caplog.at_level("WARNING"):
+        assert bc.createGstreamDevice('BGR') == device
+        assert "raw_video_save" not in caplog.text
+
+        bc.createGstreamDevice('BGR', video_file_dir="videos")
+        assert "raw_video_save is on, but the pipeline does not save" in caplog.text
+
+        bc.config.deviceID = device + " videotestsrc ! x264enc ! splitmuxsink name=splitmuxsink0"
+        bc.createGstreamDevice('BGR')
+        assert "raw_video_save is off, but the pipeline saves" in caplog.text
+
+
+@pytest.mark.parametrize("text, expected", [
+
+    # The address of a camera, with the password as a parameter
+    ("rtsp://192.0.2.1:554/user=admin&password=SECRET&channel=1&stream=0.sdp",
+     "rtsp://192.0.2.1:554/user=admin&password=****&channel=1&stream=0.sdp"),
+    ('rtspsrc location="rtsp://192.0.2.1:554/user=admin&password=SECRET" ! appsink name=appsink',
+     'rtspsrc location="rtsp://192.0.2.1:554/user=admin&password=****" ! appsink name=appsink'),
+
+    ("rtsp://192.0.2.1:554/user=admin&channel=1&password=SECRET",
+     "rtsp://192.0.2.1:554/user=admin&channel=1&password=****"),
+    ("rtsp://192.0.2.1:554/username=admin&password=SEC'RET&channel=1",
+     "rtsp://192.0.2.1:554/username=admin&password=****&channel=1"),
+
+    # The password in front of the address
+    ("rtsp://admin:SECRET@192.0.2.1:554/live", "rtsp://admin:****@192.0.2.1:554/live"),
+    ("RTSP://admin:SECRET@192.0.2.1:554/live", "RTSP://admin:****@192.0.2.1:554/live"),
+    ("http://admin:SECRET@192.0.2.1/video", "http://admin:****@192.0.2.1/video"),
+    ("rtspsrc location=rtspt://admin:SEC@RET@192.0.2.1/live ! appsink name=appsink",
+     "rtspsrc location=rtspt://admin:****@192.0.2.1/live ! appsink name=appsink"),
+
+    # The password as a property of the source
+    ('rtspsrc location=rtsp://192.0.2.1/live user-id=admin user-pw=SECRET ! appsink name=appsink',
+     'rtspsrc location=rtsp://192.0.2.1/live user-id=admin user-pw=**** ! appsink name=appsink'),
+    ('rtspsrc user-pw = "SECRET WORD" location=rtsp://192.0.2.1/live ! appsink name=appsink',
+     'rtspsrc user-pw = "****" location=rtsp://192.0.2.1/live ! appsink name=appsink'),
+    ("rtspsrc user-pw='SECRET WORD' location=rtsp://192.0.2.1/live ! appsink name=appsink",
+     "rtspsrc user-pw='****' location=rtsp://192.0.2.1/live ! appsink name=appsink"),
+
+    # Nothing to hide: no password, an empty one and the default one
+    ("rtsp://192.0.2.1:554/live", "rtsp://192.0.2.1:554/live"),
+    ("rtsp://192.0.2.1:554/user=admin&password=&channel=1&stream=0.sdp",
+     "rtsp://192.0.2.1:554/user=admin&password=&channel=1&stream=0.sdp"),
+    ("rtsp://192.0.2.1:554/user=admin&password=password&channel=1",
+     "rtsp://192.0.2.1:554/user=admin&password=password&channel=1"),
+    ("v4l2src device=/dev/video0 ! appsink name=appsink", "v4l2src device=/dev/video0 ! appsink name=appsink"),
+    ("0", "0"),
+])
+def testPasswordIsHidden(text, expected):
+    """ The password of the camera is hidden in the log, in all ways in which it can be given. """
+
+    assert obfuscatePassword(text) == expected
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testPasswordIsNotLogged(monkeypatch, caplog):
+    """ The password is in no message of the log when a device is opened. """
+
+    _failIfOpenCVIsUsed(monkeypatch)
+    bc = _makeCustomPipelineCapture("BGR", "BGR")
+    bc.releaseRawArrays = lambda: None
+    bc.config.deviceID = "filesrc location=/nonexistent/rtsp://admin:SECRET@192.0.2.1 ! appsink name=appsink"
+
+    with caplog.at_level("DEBUG"):
+        assert not bc.initVideoDevice()
+
+    assert "admin:****@192.0.2.1" in caplog.text
+    assert "SECRET" not in caplog.text
