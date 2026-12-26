@@ -1029,20 +1029,23 @@ N_SECTIONS = 4
 #   fails on the held-out chunks and is dropped, so two independent sections which are good and agree are enough
 MIN_SECTIONS = 2
 
+# Minimum number of stars matched in the fit of a section
+MIN_SECTION_STARS = 40
+
 # A camera without a platepar gets more tries, because the plate solver can fail on many of its chunks (e.g. if it
 #   only sees few stars): up to this many sections, N_SECTIONS at a time, and no more of them after this many minutes
 FIRST_MAX_SECTIONS = 12
 FIRST_MAX_MINUTES = 30
+
+# Fewer matched stars are enough for the first platepar, because many cameras only see 30 to 40 stars at a time. A fit
+#   can go wrong with so few stars, but then it fails on the held-out chunks
+FIRST_MIN_STARS = 20
 
 # A first platepar which isn't good yet (e.g. in the corners, where one chunk has few stars) can start a joint fit if
 #   its pointing is recalibrated on this share of the held-out chunks, and the median zone matches this share of its
 #   stars
 START_MIN_RECALIBRATED_SHARE = 0.5
 START_MIN_ZONE_SHARE = 0.5
-
-# Minimum number of stars matched in the fit of a section. Many cameras only see 30 to 40 stars at a time. A fit can go
-#   wrong with so few stars, but then it fails on the held-out chunks
-MIN_SECTION_STARS = 20
 
 # The plate solver stops at the first solution with a log odds ratio above this (its default of 60 makes it search on
 #   through all index files after a correct solution of 30-40 on a sparse chunk; a wrong solution is caught by the
@@ -1655,7 +1658,7 @@ def candidateModels(platepar, config):
     return [model, None]
 
 
-def _fitSection(chunk, dir_path, config, catalog_stars, **kwargs):
+def _fitSection(chunk, dir_path, config, catalog_stars, min_stars=MIN_SECTION_STARS, **kwargs):
     """ Fit a platepar from scratch on the stars of one chunk (blind plate solve and distortion fit, see AutoPlatepar).
 
     Arguments:
@@ -1665,7 +1668,8 @@ def _fitSection(chunk, dir_path, config, catalog_stars, **kwargs):
         catalog_stars: [ndarray] Catalog stars (ra, dec, mag).
 
     Keyword arguments:
-        Passed to AutoPlatepar.autoFitPlatepar.
+        min_stars: [int] Minimum number of stars the fit has to match. MIN_SECTION_STARS by default.
+        Others are passed to AutoPlatepar.autoFitPlatepar.
 
     Return:
         (platepar, section): [tuple] The platepar (None if it could not be fitted or matched too few stars), and a
@@ -1694,7 +1698,7 @@ def _fitSection(chunk, dir_path, config, catalog_stars, **kwargs):
 
     # The section is used only if its fit matched enough stars
     section['matched'] = len(paired_stars) if paired_stars else 0
-    section['fitted'] = (platepar is not None) and (section['matched'] >= MIN_SECTION_STARS)
+    section['fitted'] = (platepar is not None) and (section['matched'] >= min_stars)
 
     return (platepar if section['fitted'] else None), section
 
@@ -1784,7 +1788,10 @@ def fitCandidate(chunk_dirs, section_chunks, held_out, catalog_stars, config, ma
 
     # Several sections are needed to compare them. For the first platepar of a camera one is enough, and more of them
     #   are tried until one is good
-    n_rounds, min_sections = (FIRST_MAX_SECTIONS//N_SECTIONS, 1) if first_fit else (1, MIN_SECTIONS)
+    if first_fit:
+        n_rounds, min_sections, min_stars = FIRST_MAX_SECTIONS//N_SECTIONS, 1, FIRST_MIN_STARS
+    else:
+        n_rounds, min_sections, min_stars = 1, MIN_SECTIONS, MIN_SECTION_STARS
     sections = spreadChunks(section_chunks, n_rounds*N_SECTIONS)
 
     # Every section is fitted independently, and judged on the held-out chunks: a section fitted to a wrong solution
@@ -1804,8 +1811,8 @@ def fitCandidate(chunk_dirs, section_chunks, held_out, catalog_stars, config, ma
 
             # Fitted from scratch, in the given model (the config's if none is given)
             name, jd, _ = chunk
-            platepar, section = _fitSection(chunk, chunk_dirs[name], config, catalog_stars, mask=mask,
-                                            use_flat=use_flat, position_hint=position_hint,
+            platepar, section = _fitSection(chunk, chunk_dirs[name], config, catalog_stars, min_stars=min_stars,
+                                            mask=mask, use_flat=use_flat, position_hint=position_hint,
                                             stop_logodds=SOLVE_STOP_LOGODDS, **(model or {}))
             info['sections'].append(section)
             if platepar is None:

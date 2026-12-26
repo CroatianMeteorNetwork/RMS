@@ -845,10 +845,11 @@ def test_sections_which_fail_on_held_out_chunks_are_dropped(monkeypatch):
     assert sum(1 for s in info['sections'] if s.get('held_out_ok') is False) == 2
 
 
-@pytest.mark.parametrize("matched, fitted", [(28, True), (15, False)])
-def test_first_fit_on_few_stars(monkeypatch, matched, fitted):
-    """ Many cameras only see 30 to 40 stars at a time. Their fits are used if they are good on the held-out chunks,
-        and only those which matched very few stars aren't. """
+@pytest.mark.parametrize("matched, first_fit, fitted", [(28, True, True), (15, True, False), (28, False, False),
+                                                        (45, False, True)])
+def test_first_fit_on_few_stars(monkeypatch, matched, first_fit, fitted):
+    """ Many cameras only see 30 to 40 stars at a time. That is enough for their first platepar if it is good on the
+        held-out chunks, but not to replace a platepar. """
 
     import RMS.Astrometry.AutoPlatepar as ap
 
@@ -862,7 +863,8 @@ def test_first_fit_on_few_stars(monkeypatch, matched, fitted):
     monkeypatch.setattr(ac, 'sectionDifference', lambda a, b, jd, fwhm: (0.0, 0.0))
     monkeypatch.setattr(ac, 'fitPhotometry', lambda *args, **kwargs: {})
 
-    candidate, info = ac.fitCandidate({c[0]: '.' for c in chunks}, chunks, chunks[:2], None, config)
+    candidate, info = ac.fitCandidate({c[0]: '.' for c in chunks}, chunks, chunks[:2], None, config,
+                                      first_fit=first_fit)
 
     assert (candidate is not None) == fitted, info
 
@@ -896,7 +898,7 @@ def _firstFit(monkeypatch, shares, recalibrated=10, **kwargs):
             return None, None, None
         platepar = _platepar()
         platepar.mag_lev = share
-        return platepar, list(range(30)), ff_name
+        return platepar, list(range(ac.MIN_SECTION_STARS)), ff_name
 
     monkeypatch.setattr(ap, 'autoFitPlatepar', _fit)
     monkeypatch.setattr(ac, 'scorePlatepar', lambda platepar, *args, **kwargs: _score(
