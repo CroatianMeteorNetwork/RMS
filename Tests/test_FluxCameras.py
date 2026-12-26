@@ -2,6 +2,7 @@
 
 import datetime
 import multiprocessing
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,7 +11,7 @@ import pytest
 from RMS.Astrometry.Conversions import datetime2JD
 from RMS.ConfigReader import Config
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert
-from Utils import Flux, FluxBatch
+from Utils import Flux, FluxBatch, FluxCameras
 from Utils.FluxCameras import CAMERA_MEMORY, CAMERA_SPREAD, CameraTable, calculateSeason
 
 
@@ -109,6 +110,31 @@ def test_simultaneous_runs(tmp_path):
         process.join()
     assert [process.exitcode for process in processes] == [0]*4
     assert len(CameraTable(path).counts['XX0001']) == 42
+
+
+def test_run_which_hangs_with_the_lock(tmp_path, monkeypatch, capsys):
+    """ A run which hangs while it holds the lock doesn't block the other ones forever. """
+
+    fcntl = pytest.importorskip('fcntl')
+    monkeypatch.setattr(FluxCameras, 'LOCK_TIMEOUT', 0.3, raising=False)
+    path = str(tmp_path/'flux_cameras.csv')
+    table = CameraTable(path)
+    table.updateFile('PER', 2025, dict(XX0001=(2025.6, 50, 60.)))
+
+    # The update is given up, and the table stays as it was
+    with open(path + '.lock', 'w') as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        update = threading.Thread(target=table.updateFile, args=('GEM', 2025, dict(XX0001=(2025.95, 70, 80.))),
+            daemon=True)
+        update.start()
+        update.join(10)
+        assert not update.is_alive()
+    assert "GEM 2025 aren't added" in capsys.readouterr().out
+    assert set(CameraTable(path).counts['XX0001']) == {('PER', 2025)}
+
+    # It works again when the lock is free
+    table.updateFile('GEM', 2025, dict(XX0001=(2025.95, 70, 80.)))
+    assert set(CameraTable(path).counts['XX0001']) == {('PER', 2025), ('GEM', 2025)}
 
 
 def simulateSeason(year, seed, alone=False):

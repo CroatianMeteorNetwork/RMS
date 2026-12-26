@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 
 import csv
 import os
+from time import monotonic, sleep
 
 import numpy as np
 
@@ -36,6 +37,9 @@ COUNTRY_SPREAD = 0.08
 #   Values between 1 and 8 predict the numbers in a season almost equally well.
 CAMERA_MEMORY = 1.0
 
+# A run only holds the lock of the table for a moment. If another one still has it after this time (s), it hangs
+LOCK_TIMEOUT = 60.0
+
 
 def calculateSeason(jd, sol):
     """ Season of an observation. A new season starts at the equinox in March, not at New Year. In this way showers
@@ -54,6 +58,37 @@ def calculateSeason(jd, sol):
     time = 2000 + (jd - 2451545.0)/365.24219
 
     return int(round(time - sol/360.0)), time
+
+
+def lockFile(lock_file):
+    """ Lock a file so that only one run at a time changes the table. Another run is waited for, but not forever.
+
+    Arguments:
+        lock_file: [file] Open file which is only used for the lock. The lock ends when it is closed.
+
+    Return:
+        [bool] False if another run still holds the lock after LOCK_TIMEOUT, True if the table can be changed.
+    """
+
+    if fcntl is None:
+        return True
+
+    deadline = monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+
+        # Another run holds the lock
+        except BlockingIOError:
+            if monotonic() >= deadline:
+                return False
+            sleep(0.05)
+
+        # Some network drives don't support locks. The file stays complete without them.
+        except OSError as e:
+            print("The table of the cameras can't be locked: {:s}".format(str(e)))
+            return True
 
 
 class CameraTable(object):
@@ -162,7 +197,8 @@ class CameraTable(object):
 
 
     def updateFile(self, shower_code, season, counts):
-        """ Replace the numbers of a season in the table and in its file.
+        """ Replace the numbers of a season in the table and in its file. Nothing changes if another run doesn't
+            release the file, the next run of the shower then adds the numbers.
 
         Arguments:
             shower_code: [str] Code of the shower.
@@ -172,13 +208,10 @@ class CameraTable(object):
 
         # Another run can have added other seasons to the file, so read it again. Only one run changes it at a time.
         with open(self.path + '.lock', 'w') as lock_file:
-            if fcntl is not None:
-                try:
-                    fcntl.flock(lock_file, fcntl.LOCK_EX)
-
-                # Some network drives don't support locks. The file stays complete without them.
-                except OSError as e:
-                    print("The table of the cameras can't be locked: {:s}".format(str(e)))
+            if not lockFile(lock_file):
+                print("Another run has locked the table of the cameras for more than {:.0f} s, the numbers of "
+                    "{:s} {:d} aren't added".format(LOCK_TIMEOUT, shower_code, season))
+                return None
 
             self.load()
             self.update(shower_code, season, counts)
