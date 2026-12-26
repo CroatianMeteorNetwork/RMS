@@ -18,6 +18,13 @@ or an existing platepar whose astrometry fails on the night's stars) is refitted
 clear chunks of the night, every few chunks held out. It is installed only if it meets the quality control of
 the joint fit; the replaced platepar is kept. The night is then reduced with the installed platepar as usual.
 
+Every few days, after the night was processed and queued for the upload (periodicRefit, called by StartCapture), the
+lens distortion is refitted on the recent nights, and the refit is installed if it is clearly better.
+
+On a small computer a joint fit takes up to hours, so the fits have a time limit and aren't started shortly before the
+next recording (REFIT_MIN_FREE_HOURS), and a platepar whose astrometry keeps failing isn't fitted every night
+(END_RETRY_DAYS).
+
 The astrometry and the photometry of a platepar are judged separately (AutoCalibration.judgeScoreSplit). The
 joint fit refits the astrometry and keeps the photometry of its start. A platepar whose photometry alone fails
 (e.g. on a night with haze) is never refitted with it: only its photometry is refitted, or, on a sky with haze
@@ -35,13 +42,16 @@ from __future__ import print_function, division, absolute_import
 
 import datetime
 import json
+import multiprocessing
 import os
 import shutil
+import time
 
 import numpy as np
 
 from RMS.Astrometry import AutoCalibration as ac
-from RMS.Logger import getLogger
+from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
+from RMS.Misc import AtomicFlag, exitIfParentGone, setParentDeathSignal, startParentWatch
 
 
 log = getLogger("rmslogger")
@@ -70,6 +80,11 @@ END_MAX_CHUNKS = 150
 END_HOLDOUT_CHUNKS = 4
 END_MIN_HOURS = 2.0
 END_MIN_SPAN_SHARE = 0.5
+
+# The joint fit at the end of the night is given up after this many hours, as the rest of the processing of the night
+#   waits for it. An existing platepar whose astrometry keeps failing is fitted again only after this many days
+END_MAX_FIT_HOURS = 1.0
+END_RETRY_DAYS = 7
 
 # The first fit waits until the number of stars per chunk stops growing (the end of the twilight, or clouds
 #   clearing): the median of the last STABLE_MINUTES must not exceed that of the STABLE_MINUTES before by more than
@@ -291,6 +306,34 @@ def _mask(config, night_dir, default_as_backup=True):
         return None
 
 
+def fitLimit(hours, stopped=None):
+    """ A limit on the time of a joint fit, to be given to it as its stop_check (see
+        JointDistortionFit.jointDistortionFit).
+
+    Arguments:
+        hours: [float] The fit is given up this many hours from now.
+
+    Keyword arguments:
+        stopped: [function] Tells whether the fit has to be given up at once (e.g. as Ctrl+C was pressed). None by
+            default.
+
+    Return:
+        [function] The check, which raises an error when the fit has to be given up.
+    """
+
+    t_end = time.monotonic() + 3600.0*hours
+
+    def _stopCheck():
+        """ Raise an error when the fit has to be given up. """
+
+        if (stopped is not None) and stopped():
+            raise RuntimeError("the program is stopping")
+        if time.monotonic() >= t_end:
+            raise RuntimeError("it isn't done after {:.1f} h".format(hours))
+
+    return _stopCheck
+
+
 def _quietJointFit(dir_paths, platepar, config, **kwargs):
     """ The joint fit of the distortion (JointDistortionFit.jointDistortionFit) on the given directories, its
         errors logged and returned as None.
@@ -365,6 +408,32 @@ class NightCalibration(object):
         return ac._platepar(path, self.config.use_flat)
 
 
+    def _othersPlatepar(self):
+        """ Whether the camera got a platepar from someone else (e.g. the operator) since the calibration started. It
+            is never replaced during the night.
+
+        Return:
+            [bool] True if there is a platepar which this calibration didn't install.
+        """
+
+        return (self.state.get('installed') is None) and os.path.isfile(self.platepar_path)
+
+
+    def _keepOthersPlatepar(self, jd):
+        """ End the calibration of the night, as the camera got a platepar from someone else.
+
+        Arguments:
+            jd: [float] Julian date of the last chunk.
+
+        Return:
+            [str] What was done.
+        """
+
+        self.state['done'] = True
+
+        return self._record(jd, 'the camera got a platepar in the meantime, it is kept')
+
+
     def _record(self, jd, action, **details):
         """ Record an action of the calibration in the state (saved) and the log.
 
@@ -406,6 +475,8 @@ class NightCalibration(object):
 
         chunks = sorted(chunks, key=lambda chunk: chunk[1])
         now_jd = chunks[-1][1]
+        if self._othersPlatepar():
+            return self._keepOthersPlatepar(now_jd)
 
         # After the last fit of the night nothing more is fitted, but a platepar installed by it is still checked
         #   on new stars
@@ -476,7 +547,10 @@ class NightCalibration(object):
             return self._record(now_jd, 'first fit {:d} failed: {:s}'.format(state['attempts'], '; '.join(reasons)),
                                 fit=info)
 
-        # Installed at once, and checked on new stars later
+        # Installed at once, and checked on new stars later. The fit takes minutes, a platepar which was installed
+        #   during it is kept
+        if self._othersPlatepar():
+            return self._keepOthersPlatepar(now_jd)
         path = installPlatepar(candidate, self.platepar_path, 'first platepar of the night', dry_run=self.dry_run)
         state['installed'] = path
         state['installed_jd'] = state['check_from_jd'] = now_jd
@@ -684,7 +758,7 @@ def runNightCalibration(config, night_dir, stop_event, poll_seconds=POLL_SECONDS
     Arguments:
         config: [Config] Configuration.
         night_dir: [str] Night directory.
-        stop_event: [multiprocessing.Event] Set at the end of the capture.
+        stop_event: [AtomicFlag] Set at the end of the capture.
 
     Keyword arguments:
         poll_seconds: [float] Seconds between the reads of the new stars. POLL_SECONDS by default.
@@ -718,6 +792,27 @@ def runNightCalibration(config, night_dir, stop_event, poll_seconds=POLL_SECONDS
         stop_event.wait(poll_seconds)
 
 
+def _nightCalibrationProcess(config, night_dir, stop_event, parent_pid, logging_queue):
+    """ The process of the calibration of the night (see runNightCalibration).
+
+    Arguments:
+        config: [Config] Configuration.
+        night_dir: [str] Night directory.
+        stop_event: [AtomicFlag] Set at the end of the capture.
+        parent_pid: [int] PID of the process which started this one.
+        logging_queue: [multiprocessing.Queue] Queue of the log, None if there is none.
+    """
+
+    # It ends with the capture, also if that is killed. Otherwise it would go on next to the calibration of the
+    #   restarted capture
+    death_signal = setParentDeathSignal()
+    initChildProcess(logging_queue, config)
+    exitIfParentGone(parent_pid, 'NightCalibration')
+    startParentWatch(parent_pid, 'NightCalibration', stop_event, death_signal=death_signal)
+
+    runNightCalibration(config, night_dir, stop_event)
+
+
 class NightCalibrationProcess(object):
     """ The calibration of the night in its own process, next to the capture (see runNightCalibration). """
 
@@ -729,12 +824,11 @@ class NightCalibrationProcess(object):
             night_dir: [str] Night directory.
         """
 
-        import multiprocessing
-
-        # The process stops when the event is set (or at the end of the main process)
-        self.stop_event = multiprocessing.Event()
-        self.process = multiprocessing.Process(target=runNightCalibration, args=(config, night_dir, self.stop_event),
-                                               name='NightCalibration')
+        # The process stops when the flag is set (or at the end of the main process)
+        self.stop_event = AtomicFlag()
+        self.process = multiprocessing.Process(target=_nightCalibrationProcess, name='NightCalibration',
+                                               args=(config, night_dir, self.stop_event, os.getpid(),
+                                                     getLoggingQueue()))
         self.process.daemon = True
         self.process.start()
         log.info("Automatic calibration of the night started (no platepar)")
@@ -771,7 +865,7 @@ def nightHoldout(clear):
 
 
 def jointFitNight(clear, start, config, night_dir, night_hours, ff_frames=256, nproc=1,
-                  max_chunks=END_MAX_CHUNKS, mask=None):
+                  max_chunks=END_MAX_CHUNKS, mask=None, stop_check=None):
     """ The joint fit of the lens distortion on the clear chunks of a night, the chunks of nightHoldout held out,
         with the quality control of a night (END_MIN_HOURS of clear chunks over END_MIN_SPAN_SHARE of the
         night). The report of the fit is written to the night directory (auto_calibration_joint_report.txt).
@@ -788,6 +882,7 @@ def jointFitNight(clear, start, config, night_dir, night_hours, ff_frames=256, n
         nproc: [int] Workers of the fit. 1 by default.
         max_chunks: [int] At most this many chunks in the fit and held out. END_MAX_CHUNKS by default.
         mask: [ndarray] Mask image of the camera (0 is masked), for the quality control. None by default.
+        stop_check: [function] Raises an error when the fit has to be given up (see fitLimit). None by default.
 
     Return:
         (fitted, report): [tuple] The fitted platepar and the report with the verdict of the quality control
@@ -804,7 +899,8 @@ def jointFitNight(clear, start, config, night_dir, night_hours, ff_frames=256, n
     fitted, report = _quietJointFit([fit_dir], start, config, n_iter=JOINT_ITERATIONS, chunk_step=1,
                                     holdout_names=nightHoldout(clear), max_chunks=max_chunks, nproc=nproc,
                                     qc_options={'min_hours': END_MIN_HOURS,
-                                                'min_span_hours': END_MIN_SPAN_SHARE*night_hours}, mask=mask)
+                                                'min_span_hours': END_MIN_SPAN_SHARE*night_hours}, mask=mask,
+                                    stop_check=stop_check)
 
     # The report of the fit is kept with the night
     if report is not None:
@@ -815,7 +911,7 @@ def jointFitNight(clear, start, config, night_dir, night_hours, ff_frames=256, n
 
 
 def endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_path, platepar_fmt, dry_run=None,
-                          nproc=None):
+                          nproc=None, recording_follows=False):
     """ The joint fit of the lens distortion on the clear chunks of the whole night (see the module docstring),
         before the night is reduced. The measured sky of the judgements of the night (during the night and at
         its end) is then summarized in one line (see summarizeNightSky), for the tuning of the haze limits.
@@ -831,6 +927,8 @@ def endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_p
     Keyword arguments:
         dry_run: [bool] Only save the fitted platepars as candidates. config.auto_calibration_dry_run by default.
         nproc: [int] Workers of the joint fit. config.auto_calibration_nproc by default.
+        recording_follows: [bool] This computer records the next night after the processing, so there is no joint fit
+            if the next recording starts soon. False by default (e.g. a night which is processed again by hand).
 
     Return:
         (platepar, platepar_path, platepar_fmt): [tuple] The platepar to reduce the night with.
@@ -847,7 +945,7 @@ def endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_p
 
     # The calibration of the end of the night
     result = _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_path, platepar_fmt,
-                                    dry_run=dry_run, nproc=nproc)
+                                    dry_run=dry_run, nproc=nproc, recording_follows=recording_follows)
 
     # The sky of the night in one line, in the log, the state and the report of the joint fit of the night. It
     #   never changes the platepar the night is reduced with
@@ -911,8 +1009,39 @@ def summarizeNightSky(night_dir, config, report_path=None):
     return summary
 
 
+def _nightFitReason(config, existing, recording_follows, now=None):
+    """ Why there is no joint fit at the end of a night: the next recording starts soon, or the platepar of the camera
+        was fitted a few days ago already (a platepar whose astrometry keeps failing would be fitted every night).
+
+    Arguments:
+        config: [Config] Configuration.
+        existing: [bool] The camera had its platepar before this night.
+        recording_follows: [bool] This computer records the next night after the processing.
+
+    Keyword arguments:
+        now: [datetime] The time now (UTC). None by default (the clock).
+
+    Return:
+        [str] The reason, None if the joint fit can be made.
+    """
+
+    now = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+
+    if recording_follows:
+        hours_left = _hoursToRecording(config, now)
+        if hours_left < REFIT_MIN_FREE_HOURS:
+            return '{:.1f} h until the next recording, {:.1f} h are needed'.format(hours_left, REFIT_MIN_FREE_HOURS)
+
+    if existing:
+        days = _daysSince(_readRefitState(config).get('last_night_fit_utc'), now)
+        if (days is not None) and (days < END_RETRY_DAYS):
+            return 'the last one was {:.1f} days ago, the next one comes after {:d} days'.format(days, END_RETRY_DAYS)
+
+    return None
+
+
 def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_path, platepar_fmt,
-                           dry_run=None, nproc=None):
+                           dry_run=None, nproc=None, recording_follows=False):
     """ The joint fit of the lens distortion on the clear chunks of the whole night, see endOfNightCalibration
         (without the summary of the sky of the night).
 
@@ -928,6 +1057,7 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
         dry_run: [bool] Only save the fitted platepars as candidates. config.auto_calibration_dry_run by
             default.
         nproc: [int] Workers of the joint fit. config.auto_calibration_nproc by default.
+        recording_follows: [bool] This computer records the next night after the processing. False by default.
 
     Return:
         (platepar, platepar_path, platepar_fmt): [tuple] The platepar to reduce the night with.
@@ -1033,7 +1163,7 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
 
         photometry_fails = not verdict['photometry_ok']
         log.info("Automatic calibration at the end of the night: the astrometry of the platepar fails "
-                 "({:s}), it is refitted".format('; '.join(verdict['reasons'])))
+                 "({:s})".format('; '.join(verdict['reasons'])))
 
     # The vignetting of the start is refitted first if asked for, on the chunks the joint fit is fitted on, so the
     #   quality control of the joint fit (which keeps the photometry of its start) judges it on chunks which were
@@ -1046,24 +1176,37 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
         log.info("Automatic calibration at the end of the night: {:s} the refitted vignetting ({:s})".format(
             'kept' if info['kept'] else 'did not keep', info['reason']))
 
-    # The joint fit of the whole night
-    fitted, report = jointFitNight(clear, start, config, night_dir, (chunks[-1][1] - chunks[0][1])*24.0,
-                                   ff_frames=ff_frames, nproc=nproc, mask=mask_img)
+    # The joint fit of the whole night, if there is time for it. The time of the fit of an existing platepar is saved
+    #   before it: if the computer can't do it (e.g. it runs out of memory), it isn't tried again every night
+    fitted, report = None, None
+    existing = (platepar is not None) and (not fitted_tonight)
+    not_made = _nightFitReason(config, existing, recording_follows)
+    if not_made is None:
+        if existing:
+            _writeRefitState(config, dict(_readRefitState(config), last_night_fit_utc=_timeText()))
+        fitted, report = jointFitNight(clear, start, config, night_dir, (chunks[-1][1] - chunks[0][1])*24.0,
+                                       ff_frames=ff_frames, nproc=nproc, mask=mask_img,
+                                       stop_check=fitLimit(END_MAX_FIT_HOURS))
 
     # Installed if it meets the quality control; otherwise the start is installed if it isn't yet (it was good on
     #   held-out chunks)
     installed, reason = None, None
     if (fitted is not None) and report['qc']['ok']:
         installed, reason = fitted, 'joint fit of the night'
-    elif start is not platepar:
-        installed, reason = start, '{:s} (the joint fit {:s})'.format(
-            'fitted from scratch on the night' if from_scratch else 'vignetting refitted on the night',
-            'failed' if report is None else 'fails: ' + ', '.join(report['qc']['failed']))
     else:
-        failure = 'failed' if (report is None) \
-            else 'fails its quality control: ' + ', '.join(report['qc']['failed'])
-        log.info("Automatic calibration at the end of the night: the joint fit {:s}, the astrometry of the "
-                 "platepar is kept".format(failure))
+        if not_made is not None:
+            failure = 'was not made: ' + not_made
+        elif report is None:
+            failure = 'failed'
+        else:
+            failure = 'fails its quality control: ' + ', '.join(report['qc']['failed'])
+
+        if start is not platepar:
+            installed, reason = start, '{:s} (the joint fit {:s})'.format(
+                'fitted from scratch on the night' if from_scratch else 'vignetting refitted on the night', failure)
+        else:
+            log.info("Automatic calibration at the end of the night: the joint fit {:s}, the astrometry of the "
+                     "platepar is kept".format(failure))
 
     # A photometry which failed on the night's stars is judged again on the platepar the night is reduced with
     #   (the joint fit keeps the photometry of its start). If it still fails, it is refitted separately with
@@ -1187,8 +1330,10 @@ def _installNight(installed, platepar, platepar_path, platepar_fmt, config, reas
 
 ### Periodic refit over many nights ###
 
-# Name of the state of the periodic refit, in the config directory
+# Name of the state of the periodic refit (and of the last joint fit of a single night), in the config directory, and
+#   the format of its times (UTC)
 REFIT_STATE_NAME = 'auto_calibration_refit.json'
+REFIT_TIME_FORMAT = '%Y-%m-%d %H:%M:%S'
 
 # Directory of the star lists of the refit, in the data directory
 REFIT_WORK_DIR = 'auto_calibration_refit'
@@ -1201,9 +1346,12 @@ REFIT_MIN_NIGHTS = 4
 REFIT_HOLDOUT = (4, 1)
 REFIT_MAX_CHUNKS = 400
 
-# The refit starts only with at least this many hours left until the next recording, which waits for it. The refit
-#   took an hour on a Raspberry Pi 4 (20 to 25 minutes on a PC)
+# The refit, and the joint fit at the end of a night, start only with at least this many hours left until the next
+#   recording, which waits for them. The refit took an hour on a Raspberry Pi 4 and up to twice as long on older ones
+#   (20 to 25 minutes on a PC). It is given up after REFIT_MAX_HOURS, or REFIT_SPARE_HOURS before the recording
 REFIT_MIN_FREE_HOURS = 3.0
+REFIT_MAX_HOURS = 3.0
+REFIT_SPARE_HOURS = 0.5
 
 # The refit replaces the platepar only if the worst zone or corner of the held-out nights gets better by at least
 #   this many standard errors of its mean residual (besides the quality control of the joint fit). A share of the
@@ -1244,6 +1392,78 @@ def _worstZones(before, after, min_stars):
     return worst_before, n_before, worst_after
 
 
+def _readRefitState(config):
+    """ The state of the periodic refit and of the last joint fit of a single night.
+
+    Arguments:
+        config: [Config] Configuration.
+
+    Return:
+        [dict] The state, empty if there is none or it can't be read.
+    """
+
+    path = os.path.join(config.config_file_path, REFIT_STATE_NAME)
+    if not os.path.isfile(path):
+        return {}
+
+    try:
+        with open(path) as f:
+            return dict(json.load(f))
+    except Exception as e:
+        log.warning("Automatic calibration: the state of the refit can't be read ({:s})".format(repr(e)))
+        return {}
+
+
+def _writeRefitState(config, state):
+    """ Write the state of the periodic refit atomically (see _readRefitState).
+
+    Arguments:
+        config: [Config] Configuration.
+        state: [dict] The state.
+    """
+
+    path = os.path.join(config.config_file_path, REFIT_STATE_NAME)
+    with open(path + '.tmp', 'w') as f:
+        json.dump(state, f, indent=4, sort_keys=True)
+    os.replace(path + '.tmp', path)
+
+
+def _timeText(now=None):
+    """ A time as text for the state of the refit.
+
+    Keyword arguments:
+        now: [datetime] The time (UTC). None by default (the clock).
+
+    Return:
+        [str] The time.
+    """
+
+    now = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+
+    return now.strftime(REFIT_TIME_FORMAT)
+
+
+def _daysSince(time_text, now):
+    """ Days since a time of the state of the refit.
+
+    Arguments:
+        time_text: [str] The time (see _timeText), None if there is none.
+        now: [datetime] The time now (UTC).
+
+    Return:
+        [float] The days. None without a time, or if it is in the future (the clock was wrong when it was saved).
+    """
+
+    try:
+        then = datetime.datetime.strptime(time_text, REFIT_TIME_FORMAT).replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+    days = (now - then).total_seconds()/86400.0
+
+    return days if days >= 0 else None
+
+
 def _hoursToRecording(config, now):
     """ Hours left until the next recording of the night starts.
 
@@ -1266,7 +1486,7 @@ def _hoursToRecording(config, now):
     return (start_time - now).total_seconds()/3600.0
 
 
-def refitNights(night_dirs, platepar, config, work_dir, max_nights=None, nproc=1):
+def refitNights(night_dirs, platepar, config, work_dir, max_nights=None, nproc=1, stop_check=None):
     """ Refit the lens distortion of a platepar on the clear chunks of many nights with the joint fit (every few
         nights held out), and decide whether it replaces the platepar: the fit has to meet its quality control,
         and the worst zone or corner of the held-out nights has to get better by REFIT_MIN_GAIN_SE standard errors
@@ -1283,6 +1503,7 @@ def refitNights(night_dirs, platepar, config, work_dir, max_nights=None, nproc=1
     Keyword arguments:
         max_nights: [int] At most this many nights (the newest with enough clear sky). None by default (all).
         nproc: [int] Workers of the fit. 1 by default.
+        stop_check: [function] Raises an error when the fit has to be given up (see fitLimit). None by default.
 
     Return:
         (platepar, report, reason): [tuple] The platepar which replaces the given one (None if it isn't
@@ -1324,7 +1545,7 @@ def refitNights(night_dirs, platepar, config, work_dir, max_nights=None, nproc=1
     if len(selected) < REFIT_MIN_NIGHTS:
         return None, None, 'only {:d} nights with {:.0f} h of clear sky'.format(len(selected), REFIT_MIN_CLEAR_HOURS)
 
-    fitted, report, reason = _refitDistortion(selected, platepar, config, mask_img, nproc)
+    fitted, report, reason = _refitDistortion(selected, platepar, config, mask_img, nproc, stop_check=stop_check)
 
     # The vignetting of the platepar the camera will have is refitted on the newest night if asked for, also when
     #   the distortion isn't replaced
@@ -1342,7 +1563,7 @@ def refitNights(night_dirs, platepar, config, work_dir, max_nights=None, nproc=1
     return fitted, report, reason
 
 
-def _refitDistortion(selected, platepar, config, mask_img, nproc):
+def _refitDistortion(selected, platepar, config, mask_img, nproc, stop_check=None):
     """ The joint fit of the lens distortion of the periodic refit and the decision whether it replaces the
         platepar (see refitNights).
 
@@ -1352,6 +1573,9 @@ def _refitDistortion(selected, platepar, config, mask_img, nproc):
         config: [Config] Configuration.
         mask_img: [ndarray] Mask image for the quality control, None if there is none.
         nproc: [int] Workers of the fit.
+
+    Keyword arguments:
+        stop_check: [function] Raises an error when the fit has to be given up (see fitLimit). None by default.
 
     Return:
         (platepar, report, reason): [tuple] The fitted platepar if it replaces the given one (None otherwise), the
@@ -1364,7 +1588,7 @@ def _refitDistortion(selected, platepar, config, mask_img, nproc):
     #   (its distortion with the pointing of every night carried over), the one the fit would replace
     fitted, report = _quietJointFit(selected, platepar, config, n_iter=JOINT_ITERATIONS, chunk_step=1,
                                     holdout=REFIT_HOLDOUT, max_chunks=REFIT_MAX_CHUNKS, nproc=nproc,
-                                    holdout_baseline='start', mask=mask_img)
+                                    holdout_baseline='start', mask=mask_img, stop_check=stop_check)
     if fitted is None:
         return None, None, 'the joint fit failed'
     if not report['qc']['ok']:
@@ -1392,11 +1616,12 @@ def _refitDistortion(selected, platepar, config, mask_img, nproc):
     return fitted, report, 'the worst zone {:.2f}" better on {:d} nights'.format(gain, len(selected))
 
 
-def periodicRefit(config, nproc=None, now=None):
+def periodicRefit(config, nproc=None, now=None, stopped=None):
     """ The periodic refit of the lens distortion of a classic camera on its recent nights (see refitNights):
         every auto_calibration_refit_days days, on the newest auto_calibration_refit_nights archived nights with
-        enough clear sky. It is postponed if the next recording starts soon (REFIT_MIN_FREE_HOURS). The state (the
-        time of the last refit and its outcome) is kept in the config directory, the report next to it.
+        enough clear sky. It is postponed if the next recording starts soon (REFIT_MIN_FREE_HOURS), and given up if it
+        takes too long (REFIT_MAX_HOURS). The state (the time of the last refit and its outcome) is kept in the config
+        directory, the report with the star lists of the fit in the data directory.
 
     Arguments:
         config: [Config] Configuration.
@@ -1404,9 +1629,11 @@ def periodicRefit(config, nproc=None, now=None):
     Keyword arguments:
         nproc: [int] Workers of the fit. config.auto_calibration_nproc by default.
         now: [datetime] The time now (UTC). None by default (the clock).
+        stopped: [function] Tells whether the program is asked to stop, then the refit is given up and comes after a
+            later night. None by default.
 
     Return:
-        [str] What was done, None if it wasn't time for a refit.
+        [str] What was done, None if it wasn't time for a refit or it was stopped.
     """
 
     from RMS.Astrometry.JointDistortionFit import formatReport
@@ -1418,19 +1645,10 @@ def periodicRefit(config, nproc=None, now=None):
     now = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
 
     # Only every few days
-    state_path = os.path.join(config.config_file_path, REFIT_STATE_NAME)
-    state = {}
-    if os.path.isfile(state_path):
-        try:
-            with open(state_path) as f:
-                state = json.load(f)
-        except Exception:
-            state = {}
-    last = state.get('last_refit_utc')
-    if last is not None:
-        last = datetime.datetime.strptime(last, '%Y-%m-%d %H:%M:%S').replace(tzinfo=datetime.timezone.utc)
-        if now - last < datetime.timedelta(days=config.auto_calibration_refit_days):
-            return None
+    state = _readRefitState(config)
+    days = _daysSince(state.get('last_refit_utc'), now)
+    if (days is not None) and (days < config.auto_calibration_refit_days):
+        return None
 
     # Not if the next recording would have to wait for the refit, which then comes after a later night
     hours_left = _hoursToRecording(config, now)
@@ -1453,9 +1671,21 @@ def periodicRefit(config, nproc=None, now=None):
                              if name.startswith(config.stationID) and os.path.isdir(os.path.join(archived, name))),
                             reverse=True)
 
+    # The time of this refit is saved before it, also if nothing is installed then: if the computer can't do it (e.g.
+    #   it runs out of memory), it isn't tried again every night
+    _writeRefitState(config, dict(state, last_refit_utc=_timeText(now), last_action='started'))
+
+    # The refit, which ends well before the next recording
     work_dir = os.path.join(config.data_dir, REFIT_WORK_DIR)
-    fitted, report, reason = refitNights(night_dirs, platepar, config, work_dir,
-                                         max_nights=config.auto_calibration_refit_nights, nproc=nproc)
+    limit = fitLimit(min(REFIT_MAX_HOURS, hours_left - REFIT_SPARE_HOURS), stopped=stopped)
+    fitted, report, reason = refitNights(night_dirs, platepar, config, work_dir, nproc=nproc, stop_check=limit,
+                                         max_nights=config.auto_calibration_refit_nights)
+
+    # A refit which was stopped with the program is made after the next night
+    if (fitted is None) and (stopped is not None) and stopped():
+        _writeRefitState(config, state)
+        log.info("Automatic calibration, periodic refit: stopped, it comes after a later night")
+        return None
 
     # The report next to the star lists of the fit
     if report is not None:
@@ -1471,12 +1701,7 @@ def periodicRefit(config, nproc=None, now=None):
         action = 'kept the platepar ({:s})'.format(reason)
     log.info("Automatic calibration, periodic refit: {:s}".format(action))
 
-    # The time of this refit, also if nothing was installed
-    state['last_refit_utc'] = now.strftime('%Y-%m-%d %H:%M:%S')
-    state['last_action'] = action
-    with open(state_path + '.tmp', 'w') as f:
-        json.dump(state, f, indent=4, sort_keys=True)
-    os.replace(state_path + '.tmp', state_path)
+    _writeRefitState(config, dict(state, last_refit_utc=_timeText(now), last_action=action))
 
     return action
 

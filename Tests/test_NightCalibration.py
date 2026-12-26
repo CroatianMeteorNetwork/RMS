@@ -14,6 +14,9 @@ import copy
 import datetime
 import json
 import os
+import signal
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -278,6 +281,36 @@ def test_installed_platepar_never_replaced_by_a_worse_one(setup):
     assert np.all(np.diff(minutes) == int(config.auto_calibration_retry_min))
 
 
+def test_platepar_of_the_operator_is_kept(setup, monkeypatch):
+    """ A platepar which the operator installs during the night is never replaced, neither before a fit nor when it
+        comes during one. """
+
+    config, night_dir, plan = setup
+    plan['first'] = [2.0, 2.0]
+
+    # Before the first fit
+    calibration = nc.NightCalibration(config, night_dir)
+    assert calibration.update(_chunks(ac.MIN_CLEAR_CHUNKS - 1)) is None
+    ac.writePlatepar(_platepar(5.0), nc.installPath(config))
+    assert 'got a platepar in the meantime' in calibration.update(_chunks(ac.MIN_CLEAR_CHUNKS))
+    assert not plan['calls']
+    assert (_installed(config) == 5.0) and calibration.state['done']
+
+    # During the first fit
+    os.remove(nc.installPath(config))
+    os.remove(os.path.join(night_dir, nc.STATE_NAME))
+    fitCandidate = ac.fitCandidate
+
+    def _slowFit(*args, **kwargs):
+        ac.writePlatepar(_platepar(6.0), nc.installPath(config))
+        return fitCandidate(*args, **kwargs)
+
+    monkeypatch.setattr(ac, 'fitCandidate', _slowFit)
+    calibration = nc.NightCalibration(config, night_dir)
+    assert 'got a platepar in the meantime' in calibration.update(_chunks(ac.MIN_CLEAR_CHUNKS))
+    assert (_installed(config) == 6.0) and calibration.state['done']
+
+
 def test_check_waits_for_new_stars(setup):
     """ The check needs enough clear chunks taken after the installed platepar: without new clear chunks (e.g.
         clouds after the install) nothing is done and no attempt is counted. """
@@ -426,6 +459,73 @@ def test_end_of_night_keeps_a_good_existing_platepar(setup, monkeypatch):
     assert platepar.mag_lev == 3.0
 
 
+def test_end_of_night_without_time_for_the_fit(setup, monkeypatch):
+    """ When the next recording starts soon there is no joint fit, as the recording waits for the processing. A night
+        which is processed again by hand has no such limit. The fit itself has a time limit. """
+
+    config, night_dir, plan = setup
+    plan['refit'] = 3.0
+    monkeypatch.setattr(ac, 'readChunks', lambda night_dir, config, file_name=None: (_chunks(240), 256))
+    hours = {'left': nc.REFIT_MIN_FREE_HOURS - 0.1}
+    monkeypatch.setattr(nc, '_hoursToRecording', lambda config, now: hours['left'])
+    nc.writeState(night_dir, dict(nc.readState(night_dir), installed=nc.installPath(config)))
+
+    def _night(recording_follows):
+        ac.writePlatepar(_platepar(1.0), nc.installPath(config))
+        plan['calls'] = []
+        platepar, _, _ = nc.endOfNightCalibration(config, night_dir, 'CALSTARS.txt', _platepar(1.0),
+                                                  nc.installPath(config), 'json', nproc=1,
+                                                  recording_follows=recording_follows)
+        return platepar.mag_lev, len([call for call in plan['calls'] if call[0] == 'refit'])
+
+    assert _night(True) == (1.0, 0)
+    assert _night(False) == (3.0, 1)
+    hours['left'] = nc.REFIT_MIN_FREE_HOURS + 0.1
+    assert _night(True) == (3.0, 1)
+    assert callable(plan['joint_kwargs']['stop_check'])
+
+
+def test_failing_platepar_is_not_fitted_every_night(setup, monkeypatch):
+    """ An existing platepar whose astrometry keeps failing while its joint fit fails the quality control is fitted
+        again only after some days. The time is saved before the fit, so a computer which can't do it (e.g. it runs
+        out of memory) doesn't try it every night. """
+
+    config, night_dir, plan = setup
+    plan['refit'] = 3.0
+    plan['good_above'] = 2.0
+    plan['qc_ok'] = False
+
+    def _fits():
+        plan['calls'] = []
+        platepar, _, _ = _endOfNight(setup, monkeypatch, _platepar(1.0), False)
+        assert platepar.mag_lev == 1.0
+        return len([call for call in plan['calls'] if call[0] == 'refit'])
+
+    assert _fits() == 1
+    assert _fits() == 0
+
+    # Some days later
+    state = nc._readRefitState(config)
+    then = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=nc.END_RETRY_DAYS + 0.1)
+    nc._writeRefitState(config, dict(state, last_night_fit_utc=nc._timeText(then)))
+    assert _fits() == 1
+
+    # A fit which ends the whole program
+    def _crash(*args, **kwargs):
+        raise SystemExit
+
+    nc._writeRefitState(config, {})
+    monkeypatch.setattr(nc, '_quietJointFit', _crash)
+    with pytest.raises(SystemExit):
+        _fits()
+    assert _fits() == 0
+
+    # The platepar which was installed tonight is fitted on the whole night in any case
+    nc.writeState(night_dir, dict(nc.readState(night_dir), installed=nc.installPath(config)))
+    with pytest.raises(SystemExit):
+        _fits()
+
+
 def test_end_of_night_without_a_platepar(setup, monkeypatch):
     """ Without a platepar (e.g. the night processed again, or no clear sky during the night) one is fitted from
         scratch on the night and refitted; if the joint fit fails, the one from scratch is installed if it
@@ -517,6 +617,25 @@ def test_night_calibration_process_starts_and_stops(tmp_path):
     nc.writeState(night_dir, dict(nc.readState(night_dir), done=True))
     sc.startNightCalibration(config, night_dir)
     assert night_dir not in sc.NIGHT_CALIBRATIONS
+
+
+def test_killed_night_calibration_does_not_block_the_capture(tmp_path):
+    """ When the process of the calibration was killed (e.g. by the system, when the memory was full), the end of the
+        capture doesn't wait for it. """
+
+    config = cr.Config()
+    config.config_file_path = str(tmp_path)
+    calibration = nc.NightCalibrationProcess(config, str(tmp_path))
+    time.sleep(2)
+    os.kill(calibration.process.pid, signal.SIGKILL)
+    calibration.process.join(10)
+
+    # In a thread, so the test ends if it blocks
+    stopping = threading.Thread(target=calibration.stop)
+    stopping.daemon = True
+    stopping.start()
+    stopping.join(30)
+    assert not stopping.is_alive()
 
 
 def test_platepar_of_the_last_attempt_is_checked(setup):
@@ -936,6 +1055,109 @@ def test_refit_postponed_before_the_next_recording(refit):
 
     # The next morning there is enough time
     assert nc.periodicRefit(config, nproc=1, now=day + datetime.timedelta(hours=33)).startswith('installed')
+
+
+def test_refit_has_a_time_limit(refit, monkeypatch):
+    """ The refit is given up after some hours, and before the next recording. """
+
+    config, plan = refit
+    limits = []
+    monkeypatch.setattr(nc, 'fitLimit', lambda hours, stopped=None: limits.append(hours))
+    now = datetime.datetime(2026, 11, 21, 9, tzinfo=datetime.timezone.utc)
+    for k, hours_left in enumerate((20.0, nc.REFIT_MIN_FREE_HOURS)):
+        monkeypatch.setattr(nc, '_hoursToRecording', lambda config, now: hours_left)
+        assert nc.periodicRefit(config, nproc=1, now=now + datetime.timedelta(days=8*k)) is not None
+
+    assert limits == [nc.REFIT_MAX_HOURS, nc.REFIT_MIN_FREE_HOURS - nc.REFIT_SPARE_HOURS]
+
+
+def test_fit_limit(monkeypatch):
+    """ The limit gives up a fit when its time is over or when the program is stopping. """
+
+    clock = {'t': 1000.0}
+    monkeypatch.setattr(nc.time, 'monotonic', lambda: clock['t'])
+    stopping = {'now': False}
+    check = nc.fitLimit(2.0, stopped=lambda: stopping['now'])
+
+    check()
+    clock['t'] += 2*3600 - 1
+    check()
+    stopping['now'] = True
+    with pytest.raises(RuntimeError, match='stopping'):
+        check()
+    stopping['now'] = False
+    clock['t'] += 1
+    with pytest.raises(RuntimeError, match='2.0 h'):
+        check()
+
+
+def test_refit_which_fails_is_not_repeated_every_night(refit, monkeypatch):
+    """ The time of the refit is saved before it: if the whole program is killed during it (e.g. the computer runs out
+        of memory), the next one comes after the usual days. A refit which was stopped with the program comes after the
+        next night. """
+
+    config, plan = refit
+    now = datetime.datetime(2026, 11, 21, 9, tzinfo=datetime.timezone.utc)
+    jointFit = nc._quietJointFit
+
+    def _killed(*args, **kwargs):
+        raise SystemExit
+
+    monkeypatch.setattr(nc, '_quietJointFit', _killed)
+    with pytest.raises(SystemExit):
+        nc.periodicRefit(config, nproc=1, now=now)
+    assert nc._readRefitState(config)['last_action'] == 'started'
+    assert nc.periodicRefit(config, nproc=1, now=now + datetime.timedelta(days=1)) is None
+
+    # Stopped with Ctrl+C a week later: nothing is installed, and the state is the one before
+    later = now + datetime.timedelta(days=8)
+    monkeypatch.setattr(nc, '_quietJointFit', lambda *args, **kwargs: (None, None))
+    before = nc._readRefitState(config)
+    assert nc.periodicRefit(config, nproc=1, now=later, stopped=lambda: True) is None
+    assert nc._readRefitState(config) == before
+    monkeypatch.setattr(nc, '_quietJointFit', jointFit)
+    assert nc.periodicRefit(config, nproc=1, now=later, stopped=lambda: False).startswith('installed')
+
+
+def test_broken_state_of_the_refit(refit):
+    """ A state which can't be read, or a time in the future (saved while the clock was wrong), doesn't stop the
+        refits. """
+
+    config, plan = refit
+    now = datetime.datetime(2026, 11, 21, 9, tzinfo=datetime.timezone.utc)
+    path = os.path.join(config.config_file_path, nc.REFIT_STATE_NAME)
+    for text in ('{"last_refit_utc": "2026-', '[]', '{"last_refit_utc": 5}',
+                 '{"last_refit_utc": "2036-02-07 06:28:16"}'):
+        with open(path, 'w') as f:
+            f.write(text)
+        assert nc.periodicRefit(config, nproc=1, now=now) is not None
+        assert nc._readRefitState(config)['last_refit_utc'] == '2026-11-21 09:00:00'
+
+
+def test_refit_of_a_platepar_which_is_far_off(refit, monkeypatch):
+    """ The refit of a camera whose platepar is off by more than the limit of the transfer of a pointing can be
+        installed: the fitted distortion gets the pointing of the platepar without that limit. """
+
+    import RMS.Astrometry.JointDistortionFit as jdf
+
+    # The real transfer of the pointing, which the other tests replace
+    monkeypatch.undo()
+    config, plan = refit
+    start = _platepar(1.0)
+    start.F_scale = 15.6
+    start.setDistortionType('radial3-odd', reset_params=True)
+    start.updateRefAltAz()
+    fitted = copy.deepcopy(start)
+    fitted.mag_lev = 2.0
+    fitted.x_poly_fwd[-1] = fitted.x_poly_rev[-1] = 0.03
+    with pytest.raises(ValueError):
+        jdf.transferPointing(fitted, start)
+
+    report = {'qc': {'ok': True, 'failed': []}, 'held_out_stats': {'start': {'stats': _stats(30.0)},
+                                                                   'fitted': {'stats': _stats(5.0)}}}
+    monkeypatch.setattr(nc, '_quietJointFit', lambda *args, **kwargs: (fitted, report))
+    refitted, _, reason = nc._refitDistortion(['night'], start, config, None, 1)
+    assert refitted.mag_lev == 2.0, reason
 
 
 def test_refit_off(refit):

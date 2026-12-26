@@ -827,6 +827,29 @@ def stopNightCalibration(night_data_dir):
 
 
 
+def refitCalibration(config):
+    """ The periodic refit of the automatic calibration on the recent nights (see
+        RMS.Astrometry.NightCalibration.periodicRefit), if it is enabled. Ctrl+C ends it.
+
+    Arguments:
+        config: [Config] Configuration.
+
+    Return:
+        None
+    """
+
+    if not config.auto_calibration:
+        return
+
+    # The calibration never stops the capture
+    try:
+        from RMS.Astrometry.NightCalibration import periodicRefit
+        periodicRefit(config, stopped=lambda: STOP_CAPTURE)
+    except Exception:
+        log.warning("The periodic refit of the automatic calibration failed", exc_info=True)
+
+
+
 def startNightCompressor(config, night_data_dir, frame_buffers, detector, duration, video_file=None):
     """ Start the compression of a night capture into the given directory.
 
@@ -1660,7 +1683,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
             try:
                 night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, _ =  \
                     processNight(night_data_dir, config, detection_results=detection_results, \
-                        nodetect=nodetect)
+                        nodetect=nodetect, recording_follows=True)
 
                 night_processed = True
 
@@ -1726,6 +1749,12 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
             else:
                 log.warning("Skipping the external script, the night was not successfully processed!")
+
+
+            # Automatic calibration: every few days the lens distortion is refitted on the recent nights. It comes
+            #   last, as it can take hours on a small computer and the night is already queued for the upload by now
+            if night_processed and (session_cut_utc is None) and (not STOP_CAPTURE) and (not disk_full):
+                refitCalibration(config)
 
 
         # Continuous mode, polar day: the daytime session was split - make and upload the timelapse of the
@@ -1947,7 +1976,8 @@ def processIncompleteCaptures(config, upload_manager, skip_dir=None):
 
             # Reprocess the night
             night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, detector = \
-                                                        processNight(captured_dir_path, config)
+                                                        processNight(captured_dir_path, config,
+                                                            recording_follows=True)
 
             # Record at once that the missing archive was recreated, so a failure in the steps
             #   below cannot trigger another full reprocess
@@ -2318,6 +2348,9 @@ if __name__ == "__main__":
 
         # Disable continuous capture for video file capture
         config.continuous_capture = False
+
+        # The video may come from another camera, so its stars never change the calibration of this one
+        config.auto_calibration = False
         
         # Capture the video frames from the video file
         runCapture(config, duration=None, video_file=video_file, nodetect=cml_args.nodetect,

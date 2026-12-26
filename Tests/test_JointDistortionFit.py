@@ -14,8 +14,11 @@ The pointing transfer carries the pointing of a platepar over to another distort
 import copy
 import json
 import logging
+import multiprocessing
 import os
 import shutil
+import signal
+import time
 
 import cv2
 import numpy as np
@@ -616,6 +619,98 @@ def test_snr_min_by_the_version_of_the_calstars(nights, tmp_path):
     assert 'SNR >= 15.0 (10.0 for 1 nights with older CALSTARS files)' in header
 
 
+class KillsItsProcess(object):
+    """ A platepar which kills the process it is recalibrated in, as the system does when the memory is full. """
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+class NeverDone(object):
+    """ A platepar whose recalibration never ends. """
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        time.sleep(600)
+
+
+def _brokenTasks(platepar, config, n=4):
+    """ Tasks of the recalibration (see recalibrateChunks) with the given object as the platepar of all of them, and
+        the data of the workers. """
+
+    jd = date2JD(2026, 11, 5, 2, 0, 0)
+    tasks = [(k, platepar, chunkName(jd), jd, np.ones((20, 8)), 256) for k in range(n)]
+
+    return tasks, (np.zeros((1, 3)), np.zeros((1, 3)), config, 1.0, LIM_MAG, None)
+
+
+@pytest.mark.parametrize("method", ['fork', 'forkserver'])
+def test_killed_worker_ends_the_recalibration(monkeypatch, method):
+    """ When a process of the recalibration is killed (e.g. by the system, when a small computer runs out of memory),
+        the fit ends with an error instead of waiting for its results forever. """
+
+    monkeypatch.setattr(JointDistortionFit, 'multiprocessing', multiprocessing.get_context(method))
+    tasks, data = _brokenTasks(KillsItsProcess(), makeConfig())
+
+    start = time.time()
+    with pytest.raises(RuntimeError, match="ended without its results"):
+        JointDistortionFit.recalibrateChunks(tasks, data, nproc=2)
+    assert time.time() - start < 60
+    assert not [p for p in multiprocessing.active_children() if p.name == 'Recalibration']
+
+
+def test_recalibration_given_up_by_the_stop_check(nights):
+    """ The check which is given to the fit ends it at once, also while its processes are busy, and none of them is
+        left running. """
+
+    config = makeConfig()
+
+    def _late(calls, n):
+        """ A check which gives up at its n-th call. """
+        def _check():
+            calls.append(time.time())
+            if len(calls) >= n:
+                raise RuntimeError("no time left")
+        return _check
+
+    # In parallel, with processes which never end by themselves
+    calls = []
+    tasks, data = _brokenTasks(NeverDone(), config)
+    with pytest.raises(RuntimeError, match="no time left"):
+        JointDistortionFit.recalibrateChunks(tasks, data, nproc=2, stop_check=_late(calls, 3))
+    assert calls[-1] - calls[0] < 60
+    assert not [p for p in multiprocessing.active_children() if p.name == 'Recalibration']
+
+    # In this process, between two chunks. The log is as loud as before
+    level = logging.getLogger("rmslogger").level
+    config, _, start, dirs, _ = nights
+    calls = []
+    with pytest.raises(RuntimeError, match="no time left"):
+        jointDistortionFit(dirs, start, config, n_iter=1, chunk_step=1, nproc=1, stop_check=_late(calls, 5))
+    assert len(calls) == 5
+    assert logging.getLogger("rmslogger").level == level
+    assert not JointDistortionFit._worker_data
+
+
+def test_recalibration_the_same_with_and_without_workers(nights):
+    """ The recalibrated chunks don't depend on the number of processes. """
+
+    config, _, start, dirs, _ = nights
+    chunks = JointDistortionFit.readChunks(dirs[0], config)
+    tasks = [(k, start, chunk[0], chunk[1], chunk[2], chunk[3]) for k, chunk in enumerate(chunks)]
+    catalog_stars = loadCatalogStars(config, 5.0, jd=chunks[0][1])
+    data = (catalog_stars, catalog_stars, config, 3.0, 5.0, None)
+
+    alone, parallel = [JointDistortionFit.recalibrateChunks(tasks, data, nproc=nproc) for nproc in (1, 2)]
+    assert sorted(alone) == sorted(parallel) == [task[0] for task in tasks]
+    for key, (platepar, matched) in alone.items():
+        assert len(matched) and np.array_equal(matched, parallel[key][1])
+        assert platepar.RA_d == parallel[key][0].RA_d
+
+
 def test_held_out_numpy_and_missing_dirs(caplog):
     """ The held-out nights take numpy integers, and directories which are not among the nights are reported. """
 
@@ -955,7 +1050,7 @@ def _failed(fitted, start, report, config, **options):
     return qualityControl(fitted, start, report, config, limits)['failed']
 
 
-def test_quality_control_failures(nights, fit_held_chunks):
+def test_quality_control_failures(nights, fit_held_chunks, monkeypatch):
     """ Every check fails when its condition isn't met: too few chunks or stars in a zone, worse held-out stars or
         zones, no convergence, many outlier chunks, a mapping far from the start, no held-out stars. """
 
@@ -1001,6 +1096,14 @@ def test_quality_control_failures(nights, fit_held_chunks):
 
     # A mapping far from the starting platepar's
     assert _failed(fitted, start, report, config, max_model_change_diag=1e-6) == ['change from the starting platepar']
+
+    # The two directions of the mapping disagree by more than the limit, which is accepted only if those of the
+    #   starting platepar don't agree better
+    for start_px, fitted_px, failed in ((3.0, 2.0, []), (1.0, 2.0, ['forward and reverse agree']),
+                                        (np.inf, np.inf, ['forward and reverse agree'])):
+        roundtrips = {id(start): start_px, id(fitted): fitted_px}
+        monkeypatch.setattr(JointDistortionFit, 'modelSanity', lambda platepar: (0, roundtrips[id(platepar)]))
+        assert _failed(fitted, start, report, config) == failed
 
 
 def test_start_far_off_is_refitted(tmp_path_factory):
@@ -1109,6 +1212,39 @@ def test_change_behind_the_mask_does_not_count(nights, fit_held_chunks):
     limits.update(SMALL_QC, max_model_change_diag=(change + change_open)/2/np.hypot(1280, 720))
     for mask_img, failed in ((None, ['change from the starting platepar']), (mask, [])):
         assert qualityControl(truth, far_off, report, config, limits, mask=mask_img)['failed'] == failed
+
+
+def test_camera_with_a_masked_corner_is_refitted(nights, monkeypatch):
+    """ The joint fit of a camera with a tree in a corner, where it never has stars: with the mask it meets the
+        quality control and is right where the image is open, without the mask the empty corner fails it. """
+
+    config, truth, start, dirs, pointings = nights
+    mask = cornerMask('BR')
+    readChunks = JointDistortionFit.readChunks
+
+    def _behindTheTree(dir_path, config):
+        """ The chunks without the stars of the masked corner. """
+        chunks = []
+        for chunk in readChunks(dir_path, config):
+            stars = chunk[2]
+            is_open = mask[stars[:, 0].astype(int), stars[:, 1].astype(int)] > 0
+            chunks.append(tuple(chunk[:2]) + (stars[is_open],) + tuple(chunk[3:]))
+        return chunks
+
+    monkeypatch.setattr(JointDistortionFit, 'readChunks', _behindTheTree)
+
+    verdicts = {}
+    for name, mask_img in (('mask', mask), ('no mask', None)):
+        fitted, report = jointDistortionFit(dirs, start, config, n_iter=2, chunk_step=1, nproc=4,
+                                            holdout_chunks=N_CHUNKS, qc_options=SMALL_QC, mask=mask_img)
+        verdicts[name] = report['qc']['failed']
+        assert report['iterations'][-1]['stats']['corners']['BR'][2] == 0
+        rms, _ = mappingDifference(fitted, transferPointing(truth, fitted, max_rms=None)[0],
+                                   usable_px=ac._usableArea(mask, truth, 0))
+        assert rms < 2*NOISE_PX
+
+    assert verdicts['mask'] == []
+    assert 'stars in every zone and corner' in verdicts['no mask']
 
 
 def test_cli_uses_the_mask_of_the_newest_night(nights, tmp_path, monkeypatch):

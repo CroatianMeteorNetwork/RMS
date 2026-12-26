@@ -43,6 +43,7 @@ import logging
 import multiprocessing
 import numbers
 import os
+import signal
 import sys
 
 import numpy as np
@@ -59,6 +60,7 @@ from RMS.Formats.FFfile import getMiddleTimeFF
 from RMS.Formats.Platepar import Platepar, PointingOffsets, normalFitRecord
 from RMS.Logger import getLogger
 from RMS.Math import angularSeparation
+from RMS.Misc import exitIfParentGone, setParentDeathSignal
 
 
 log = getLogger("rmslogger")
@@ -140,8 +142,9 @@ OUTLIER_NIGHT_FACTOR = 2.0
 #   - converged: the mapping of the image changed by less than a fraction of a pixel (rms) in the last fit, and
 #       few chunks were left out as outliers;
 #   - a sane model: where the image isn't masked, the mapping changed from the starting platepar's by less than a
-#       share of the image diagonal, it doesn't fold over anywhere in the image, and its forward and reverse
-#       directions agree.
+#       share of the image diagonal (22 px on a 720p image: a platepar made with a few stars near the centre can be
+#       that far off in the corners), it doesn't fold over anywhere in the image, and its forward and reverse
+#       directions agree, or at least not worse than those of the starting platepar.
 QC_DEFAULTS = {
     'min_chunks': 20,
     'min_held_chunks': 5,
@@ -156,7 +159,7 @@ QC_DEFAULTS = {
     'judge_min_chunks': 8,
     'max_change_px': 0.05,
     'max_outlier_share': 0.1,
-    'max_model_change_diag': 0.005,
+    'max_model_change_diag': 0.015,
     'max_roundtrip_px': 0.5,
 }
 
@@ -661,6 +664,11 @@ def matchStars(platepar, jd, stars, catalog_stars, match_radius, lim_mag, bright
                             catalog_fov[j, 1], catalog_fov[j, 2], x_cat[j], y_cat[j]])
 
 
+# Seconds between the checks of the processes of the recalibration while their results are awaited, and seconds they
+#   are given to end by themselves
+WORKER_POLL_SECONDS = 0.5
+WORKER_END_SECONDS = 10
+
 # The data the recalibration workers share, set once per worker (see _setWorkerData)
 _worker_data = {}
 
@@ -688,19 +696,38 @@ def _setWorkerData(catalog_stars, match_catalog_stars, config, match_radius, lim
                         match_radius=match_radius, lim_mag=lim_mag, bright_mag=bright_mag)
 
 
-def _initPoolWorker(*args):
-    """ Initialize a process of the pool of workers: set its data (see _setWorkerData) and keep the log of its many
-        recalibrations quiet (only in the worker process).
+def _recalibrationProcess(connection, tasks, worker_data, parent_pid):
+    """ A process of the recalibration (see recalibrateChunks): recalibrates its share of the chunks and sends the
+        results through its own pipe.
 
     Arguments:
-        args: [tuple] Arguments of _setWorkerData.
-
-    Return:
-        None
+        connection: [multiprocessing.Connection] Sending end of the pipe of this process.
+        tasks: [list] The tasks of this process (see _recalibrateWorker).
+        worker_data: [tuple] Arguments of _setWorkerData.
+        parent_pid: [int] PID of the process which made the pipe.
     """
 
-    _setWorkerData(*args)
+    # Ctrl+C is handled by the main process, which ends this one. If the main process is killed, this one ends too
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    setParentDeathSignal()
+
+    # The capture and the other processes of a station go first
+    try:
+        os.nice(19)
+    except (AttributeError, OSError):
+        pass
+
+    # The log of the many recalibrations is kept quiet (only in this process)
+    _setWorkerData(*worker_data)
     logging.getLogger("rmslogger").setLevel(logging.WARNING)
+
+    results = []
+    for task in tasks:
+        exitIfParentGone(parent_pid, 'Recalibration')
+        results.append(_recalibrateWorker(task))
+
+    connection.send(results)
+    connection.close()
 
 
 def _recalibrateWorker(task):
@@ -731,35 +758,130 @@ def _recalibrateWorker(task):
     return key, recalibrated, matched
 
 
-def recalibrateChunks(tasks, pool=None):
-    """ Recalibrate chunks and match their stars, in parallel if a pool of workers is given.
+def recalibrateChunks(tasks, worker_data, nproc=1, stop_check=None):
+    """ Recalibrate chunks and match their stars, in parallel processes if asked for.
+
+    Every process gets a share of the chunks and has its own pipe for the results. A multiprocessing.Pool isn't used
+    here: when one of its workers is killed (e.g. by the system when a small computer runs out of memory), it waits
+    for the results of that worker forever.
 
     Arguments:
         tasks: [list] Tasks (key, platepar to start from, chunk name, jd, stars, frames of the chunk).
+        worker_data: [tuple] Arguments of _setWorkerData.
 
     Keyword arguments:
-        pool: [multiprocessing.Pool] Pool of workers initialized by _initPoolWorker. None by default, in which case
-            the chunks are recalibrated here (_setWorkerData must have been called).
+        nproc: [int] Number of processes. 1 by default, in which case the chunks are recalibrated in this process.
+        stop_check: [function] Called without arguments between the chunks and while waiting for the results. It
+            raises an error if the fit has to be given up. None by default.
 
     Return:
         [dict] For every key the recalibrated platepar and the matched stars (None, None if the recalibration
             failed).
     """
 
+    n_workers = min(nproc, len(tasks))
+
     # Recalibrated here: the log of the recalibrations is kept quiet only while they run
-    if pool is None:
+    if n_workers <= 1:
+        _setWorkerData(*worker_data)
         rms_log = logging.getLogger("rmslogger")
         previous_level = rms_log.level
         rms_log.setLevel(logging.WARNING)
+        results = []
         try:
-            results = [_recalibrateWorker(task) for task in tasks]
+            for task in tasks:
+                if stop_check is not None:
+                    stop_check()
+                results.append(_recalibrateWorker(task))
         finally:
             rms_log.setLevel(previous_level)
+            _worker_data.clear()
 
     else:
-        results = pool.map(_recalibrateWorker, tasks, chunksize=4)
+        results = _recalibrateInParallel(tasks, worker_data, n_workers, stop_check=stop_check)
 
     return {key: (platepar, matched) for key, platepar, matched in results}
+
+
+def _recalibrateInParallel(tasks, worker_data, n_workers, stop_check=None):
+    """ Recalibrate chunks in several processes (see recalibrateChunks). All of them are ended on any error.
+
+    Arguments:
+        tasks: [list] Tasks of _recalibrateWorker.
+        worker_data: [tuple] Arguments of _setWorkerData.
+        n_workers: [int] Number of processes.
+
+    Keyword arguments:
+        stop_check: [function] Raises an error if the fit has to be given up (see recalibrateChunks). None by
+            default.
+
+    Return:
+        [list] Results of _recalibrateWorker, in any order.
+    """
+
+    workers, results, finished = [], [], False
+    try:
+
+        # Every process gets every n-th chunk, so all of them have chunks of all nights and take about as long. The
+        #   sending end of a pipe is closed here, so the pipe ends when its process does
+        for i in range(n_workers):
+            receiver, sender = multiprocessing.Pipe(duplex=False)
+            process = multiprocessing.Process(target=_recalibrationProcess, name='Recalibration',
+                                              args=(sender, tasks[i::n_workers], worker_data, os.getpid()))
+            process.daemon = True
+            process.start()
+            sender.close()
+            workers.append((process, receiver))
+
+        for process, receiver in workers:
+            results += _waitForResults(process, receiver, stop_check=stop_check)
+
+        finished = True
+
+    # The processes which sent their results end by themselves, after an error they are ended
+    finally:
+        for process, receiver in workers:
+            receiver.close()
+            if finished:
+                process.join(WORKER_END_SECONDS)
+            if process.is_alive():
+                process.kill()
+                process.join(WORKER_END_SECONDS)
+
+    return results
+
+
+def _waitForResults(process, receiver, stop_check=None):
+    """ Wait for the results of a process of the recalibration for as long as it runs.
+
+    Arguments:
+        process: [multiprocessing.Process] The process.
+        receiver: [multiprocessing.Connection] Receiving end of its pipe.
+
+    Keyword arguments:
+        stop_check: [function] Raises an error if the fit has to be given up (see recalibrateChunks). None by
+            default.
+
+    Return:
+        [list] Its results. A RuntimeError is raised if it ended without them.
+    """
+
+    # A process which was killed never sends anything
+    ended = False
+    while (not ended) and (not receiver.poll(WORKER_POLL_SECONDS)):
+        if stop_check is not None:
+            stop_check()
+        ended = (not process.is_alive()) and (not receiver.poll())
+
+    # The end of the process also ends its pipe, before or in the middle of the results
+    if not ended:
+        try:
+            return receiver.recv()
+        except (EOFError, OSError):
+            process.join(WORKER_END_SECONDS)
+
+    raise RuntimeError("A process of the recalibration ended without its results (exit code {!s})".format(
+        process.exitcode))
 
 
 def _zoneSelections(x, y, width, height):
@@ -1047,7 +1169,7 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
                        max_stars=20000, chunk_step=2, match_radius=None, lim_mag=None, nproc=None, decentering=None,
                        holdout_chunks=None, holdout_names=None, max_chunks=None, qc=True, qc_options=None,
                        holdout_baseline='night', mask=None, fit_by='JointDistortionFit', bright_mag=None,
-                       snr_min_v1=SNR_MIN_V1, max_iter=None):
+                       snr_min_v1=SNR_MIN_V1, max_iter=None, stop_check=None):
     """ Fit one distortion on the stars of many nights, with the pointing of every chunk fitted separately (see
         the description of the module).
 
@@ -1102,6 +1224,9 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             equation, several times lower). SNR_MIN_V1 by default.
         max_iter: [int] Largest number of fits. After n_iter fits, more are made while the last one changed the
             mapping by more than the quality control allows (max_change_px). None by default (only n_iter fits).
+        stop_check: [function] Called without arguments again and again during the fit, which can take hours on a
+            small computer. It raises an error if the fit has to be given up (e.g. as the next recording starts
+            soon). None by default.
 
     Return:
         (platepar, report): [tuple] The fitted platepar (the distortion of the last fit with the pointing of the
@@ -1276,14 +1401,8 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
         return [(key, starts[key[0]], _chunk(key)[0], _chunk(key)[1], _chunk(key)[2], _chunk(key)[3])
                 for key in keys]
 
-    # The workers of the recalibration, which share the catalogs and the config. Without a pool the data is set
-    #   here (the log is kept quiet only while recalibrating, see recalibrateChunks)
-    init_args = (catalog_stars, match_catalog_stars, config, match_radius, lim_mag, bright_mag)
-    pool = None
-    if nproc > 1:
-        pool = multiprocessing.Pool(nproc, initializer=_initPoolWorker, initargs=init_args)
-    else:
-        _setWorkerData(*init_args)
+    # The data which the recalibration of all chunks shares
+    worker_data = (catalog_stars, match_catalog_stars, config, match_radius, lim_mag, bright_mag)
 
     report = {'nights': [night['dir'] for night in nights], 'held_out': sorted(nights[n]['dir'] for n in held),
               'distortion_type': distortion_type, 'decentering': decentering, 'match_radius': match_radius,
@@ -1293,142 +1412,125 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
               'held_chunks': len(held_keys), 'iterations': []}
     width, height = platepar.X_res, platepar.Y_res
 
-    try:
+    # Recalibrate the chunks with the current distortion and fit the distortion on their stars, in turn. The
+    #   last round only recalibrates, for the residuals of the final distortion
+    distortion = copy.deepcopy(platepar)
+    for iteration in range(last_iteration + 1):
 
-        # Recalibrate the chunks with the current distortion and fit the distortion on their stars, in turn. The
-        #   last round only recalibrates, for the residuals of the final distortion
-        distortion = copy.deepcopy(platepar)
-        for iteration in range(last_iteration + 1):
+        # Every chunk recalibrated from the pointing of its night carried over to the current distortion
+        starts = {n: _startOf(nights[n], distortion) for n in set(key[0] for key in train_keys)}
+        results = recalibrateChunks(_tasks(train_keys, starts), worker_data, nproc=nproc, stop_check=stop_check)
 
-            # Every chunk recalibrated from the pointing of its night carried over to the current distortion
-            starts = {n: _startOf(nights[n], distortion) for n in set(key[0] for key in train_keys)}
-            results = recalibrateChunks(_tasks(train_keys, starts), pool=pool)
+        # The residuals of the stars of the chunks of the fit
+        matched, scale, n_recalibrated = _collect(results, train_keys, snr_min_nights)
+        entry = {'iteration': iteration, 'recalibrated': n_recalibrated,
+                 'stats': residualStats(matched, scale, width, height)}
+        report['iterations'].append(entry)
+        log.info("Iteration {:d}: {:s}".format(iteration, _statsLine(entry['stats'], n_recalibrated,
+                                                                        len(train_keys))))
 
-            # The residuals of the stars of the chunks of the fit
-            matched, scale, n_recalibrated = _collect(results, train_keys, snr_min_nights)
-            entry = {'iteration': iteration, 'recalibrated': n_recalibrated,
-                     'stats': residualStats(matched, scale, width, height)}
-            report['iterations'].append(entry)
-            log.info("Iteration {:d}: {:s}".format(iteration, _statsLine(entry['stats'], n_recalibrated,
-                                                                            len(train_keys))))
+        # The nights whose chunks give no stars for the fit are reported once
+        if iteration == 0:
+            _warnNightsWithoutStars(nights, train_keys, results, snr_min_nights)
 
-            # The nights whose chunks give no stars for the fit are reported once
-            if iteration == 0:
-                _warnNightsWithoutStars(nights, train_keys, results, snr_min_nights)
+        # After n_iter fits, more are made only while the mapping still changes. From a platepar which is far
+        #   off, only the stars near the centre match at first, and every fit matches more of those further out
+        last_change = report['iterations'][-2]['change_px'][0] if iteration > 0 else np.inf
+        if (iteration == last_iteration) or ((iteration >= n_iter)
+                                             and (last_change <= options['max_change_px'])):
+            break
 
-            # After n_iter fits, more are made only while the mapping still changes. From a platepar which is far
-            #   off, only the stars near the centre match at first, and every fit matches more of those further out
-            last_change = report['iterations'][-2]['change_px'][0] if iteration > 0 else np.inf
-            if (iteration == last_iteration) or ((iteration >= n_iter)
-                                                 and (last_change <= options['max_change_px'])):
-                break
+        # The chunks and nights whose residuals are far larger than the others' are left out of this fit
+        outliers = _outliers(results, train_keys, snr_min_nights)
+        entry['outlier_chunks'] = len(outliers)
 
-            # The chunks and nights whose residuals are far larger than the others' are left out of this fit
-            outliers = _outliers(results, train_keys, snr_min_nights)
-            entry['outlier_chunks'] = len(outliers)
+        # The chunks with enough matched stars for the fit of the distortion
+        fit_platepars, fit_stars = {}, {}
+        for key in train_keys:
+            if key in outliers:
+                continue
+            pp_chunk, stars = results[key]
+            if pp_chunk is None:
+                continue
+            stars = _goodStars(stars, snr_min_nights[key[0]])
+            if len(stars) >= MIN_CHUNK_STARS:
+                fit_platepars[key], fit_stars[key] = pp_chunk, stars
+        if not fit_platepars:
+            raise ValueError("No recalibrated chunk has {:d} matched stars of the minimum SNR for the fit "
+                "({:s})".format(MIN_CHUNK_STARS, ', '.join('{:.1f}'.format(value)
+                                                          for value in sorted(set(snr_min_nights.values())))))
 
-            # The chunks with enough matched stars for the fit of the distortion
-            fit_platepars, fit_stars = {}, {}
-            for key in train_keys:
-                if key in outliers:
-                    continue
-                pp_chunk, stars = results[key]
-                if pp_chunk is None:
-                    continue
-                stars = _goodStars(stars, snr_min_nights[key[0]])
-                if len(stars) >= MIN_CHUNK_STARS:
-                    fit_platepars[key], fit_stars[key] = pp_chunk, stars
-            if not fit_platepars:
-                raise ValueError("No recalibrated chunk has {:d} matched stars of the minimum SNR for the fit "
-                    "({:s})".format(MIN_CHUNK_STARS, ', '.join('{:.1f}'.format(value)
-                                                              for value in sorted(set(snr_min_nights.values())))))
+        previous = distortion
+        distortion, n_fit, reference_key = fitDistortion(fit_platepars, fit_stars, jds, distortion_type,
+                                                         max_stars, decentering=decentering, fit_by=fit_by)
+        entry['fit_chunks'], entry['fit_stars'] = len(fit_platepars), n_fit
 
-            previous = distortion
-            distortion, n_fit, reference_key = fitDistortion(fit_platepars, fit_stars, jds, distortion_type,
-                                                             max_stars, decentering=decentering, fit_by=fit_by)
-            entry['fit_chunks'], entry['fit_stars'] = len(fit_platepars), n_fit
+        # How much the mapping of the image changed in this fit (px), which shows whether the fit converged
+        try:
+            entry['change_px'] = mappingDifference(distortion, previous, usable_px=usable_px)
+        except ValueError:
+            entry['change_px'] = (np.inf, np.inf)
+        report['reference'] = (nights[reference_key[0]]['dir'], _chunk(reference_key)[0])
 
-            # How much the mapping of the image changed in this fit (px), which shows whether the fit converged
-            try:
-                entry['change_px'] = mappingDifference(distortion, previous, usable_px=usable_px)
-            except ValueError:
-                entry['change_px'] = (np.inf, np.inf)
-            report['reference'] = (nights[reference_key[0]]['dir'], _chunk(reference_key)[0])
+    # The final distortion is kept, but a warning is given if an earlier one fitted the stars clearly better
+    _warnIfWorse(report['iterations'])
 
-        # The final distortion is kept, but a warning is given if an earlier one fitted the stars clearly better
-        _warnIfWorse(report['iterations'])
+    # The chunks of the final distortion which are outliers
+    report['iterations'][-1]['outlier_chunks'] = len(_outliers(results, train_keys, snr_min_nights))
 
-        # The chunks of the final distortion which are outliers
-        report['iterations'][-1]['outlier_chunks'] = len(_outliers(results, train_keys, snr_min_nights))
+    # The residuals of every night of the fit with the final distortion
+    report['night_stats'] = []
+    for n in sorted(set(key[0] for key in train_keys)):
+        keys = [key for key in train_keys if key[0] == n]
+        matched, scale, n_recalibrated = _collect(results, keys, snr_min_nights)
+        report['night_stats'].append((nights[n]['dir'], len(keys), n_recalibrated,
+                                      residualStats(matched, scale, width, height)))
+    report['stars'] = {'fit': _collect(results, train_keys, snr_min_nights)[0]}
 
-        # The residuals of every night of the fit with the final distortion
-        report['night_stats'] = []
-        for n in sorted(set(key[0] for key in train_keys)):
-            keys = [key for key in train_keys if key[0] == n]
-            matched, scale, n_recalibrated = _collect(results, keys, snr_min_nights)
-            report['night_stats'].append((nights[n]['dir'], len(keys), n_recalibrated,
-                                          residualStats(matched, scale, width, height)))
-        report['stars'] = {'fit': _collect(results, train_keys, snr_min_nights)[0]}
+    # The held-out nights recalibrated from their own platepars (as they were) and from the fitted distortion
+    #   with their pointing carried over
+    if held_keys:
 
-        # The held-out nights recalibrated from their own platepars (as they were) and from the fitted distortion
-        #   with their pointing carried over
-        if held_keys:
+        held_nights = sorted(set(key[0] for key in held_keys))
+        if holdout_baseline == 'start':
+            own = dict((n, _startOf(nights[n], platepar)) for n in held_nights)
+        else:
+            own = dict((n, nights[n]['platepar'] if nights[n]['platepar'] is not None else platepar)
+                       for n in held_nights)
+        fitted = dict((n, _startOf(nights[n], distortion)) for n in held_nights)
+        report['held_out_stats'] = {}
+        for label, starts in (('start', own), ('fitted', fitted)):
 
-            held_nights = sorted(set(key[0] for key in held_keys))
-            if holdout_baseline == 'start':
-                own = dict((n, _startOf(nights[n], platepar)) for n in held_nights)
-            else:
-                own = dict((n, nights[n]['platepar'] if nights[n]['platepar'] is not None else platepar)
-                           for n in held_nights)
-            fitted = dict((n, _startOf(nights[n], distortion)) for n in held_nights)
-            report['held_out_stats'] = {}
-            for label, starts in (('start', own), ('fitted', fitted)):
+            results = recalibrateChunks(_tasks(held_keys, starts), worker_data, nproc=nproc, stop_check=stop_check)
+            matched, scale, n_recalibrated = _collect(results, held_keys, snr_min_nights)
+            per_night = []
+            for n in held_nights:
+                keys = [key for key in held_keys if key[0] == n]
+                m, s, r = _collect(results, keys, snr_min_nights)
+                per_night.append((nights[n]['dir'], len(keys), r, residualStats(m, s, width, height)))
+            report['held_out_stats'][label] = {'chunks': len(held_keys), 'recalibrated': n_recalibrated,
+                                               'stats': residualStats(matched, scale, width, height),
+                                               'nights': per_night}
+            report['stars']['held_out_' + label] = matched
+            log.info("Held out ({:s}): {:s}".format(label, _statsLine(
+                report['held_out_stats'][label]['stats'], n_recalibrated, len(held_keys))))
 
-                results = recalibrateChunks(_tasks(held_keys, starts), pool=pool)
-                matched, scale, n_recalibrated = _collect(results, held_keys, snr_min_nights)
-                per_night = []
-                for n in held_nights:
-                    keys = [key for key in held_keys if key[0] == n]
-                    m, s, r = _collect(results, keys, snr_min_nights)
-                    per_night.append((nights[n]['dir'], len(keys), r, residualStats(m, s, width, height)))
-                report['held_out_stats'][label] = {'chunks': len(held_keys), 'recalibrated': n_recalibrated,
-                                                   'stats': residualStats(matched, scale, width, height),
-                                                   'nights': per_night}
-                report['stars']['held_out_' + label] = matched
-                log.info("Held out ({:s}): {:s}".format(label, _statsLine(
-                    report['held_out_stats'][label]['stats'], n_recalibrated, len(held_keys))))
-
-        # The quality control of the fit. The judgement of the automatic calibration is made on the held-out
-        #   chunks of every night, from the fitted distortion with the pointing of the night
-        if qc:
-            judge_groups = []
-            if options['judge'] and held_keys:
-                for n in sorted(set(key[0] for key in held_keys)):
-                    keys = [key for key in held_keys if key[0] == n]
-                    own_platepar = own[n]
-                    judge_groups.append((nights[n]['dir'], _startOf(nights[n], distortion), own_platepar,
-                                         [_chunk(key) for key in keys]))
-            chunk_hours = [sum(chunk[4] for chunk in night['chunks'])/3600.0 for night in nights]
-            spans = [(night['chunks'][-1][1] - night['chunks'][0][1])*24.0 for night in nights]
-            report['qc'] = qualityControl(distortion, platepar, report, config, options, judge_groups=judge_groups,
-                                          clear_hours=float(np.sum(chunk_hours)), longest_span_hours=max(spans),
-                                          mask=mask)
-            log.info("Quality control: {:s}".format(_qcLine(report['qc'])))
-
-    # On an error the workers are stopped right away
-    except BaseException:
-        if pool is not None:
-            pool.terminate()
-            pool.join()
-            pool = None
-        raise
-
-    # The workers are stopped and the shared data of the recalibration in this process is released
-    finally:
-        if pool is not None:
-            pool.close()
-            pool.join()
-        _worker_data.clear()
+    # The quality control of the fit. The judgement of the automatic calibration is made on the held-out
+    #   chunks of every night, from the fitted distortion with the pointing of the night
+    if qc:
+        judge_groups = []
+        if options['judge'] and held_keys:
+            for n in sorted(set(key[0] for key in held_keys)):
+                keys = [key for key in held_keys if key[0] == n]
+                own_platepar = own[n]
+                judge_groups.append((nights[n]['dir'], _startOf(nights[n], distortion), own_platepar,
+                                     [_chunk(key) for key in keys]))
+        chunk_hours = [sum(chunk[4] for chunk in night['chunks'])/3600.0 for night in nights]
+        spans = [(night['chunks'][-1][1] - night['chunks'][0][1])*24.0 for night in nights]
+        report['qc'] = qualityControl(distortion, platepar, report, config, options, judge_groups=judge_groups,
+                                      clear_hours=float(np.sum(chunk_hours)), longest_span_hours=max(spans),
+                                      mask=mask, stop_check=stop_check)
+        log.info("Quality control: {:s}".format(_qcLine(report['qc'])))
 
     # The photometry of the starting platepar is kept, it isn't fitted here
     for name in PHOTOMETRY_PARAMETERS:
@@ -1511,7 +1613,7 @@ def _openZones(usable_px):
 
 
 def qualityControl(fitted, start, report, config, options, judge_groups=(), clear_hours=None,
-                   longest_span_hours=None, mask=None):
+                   longest_span_hours=None, mask=None, stop_check=None):
     """ The quality control of a joint fit: whether the fitted distortion can be installed (see QC_DEFAULTS for
         the checks).
 
@@ -1534,6 +1636,8 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
         mask: [ndarray] Mask image of the camera (0 is masked): for the selection of the clear chunks, the zones and
             corners which are mostly masked need no stars, and the mapping may change by any amount where the image
             is masked. None by default.
+        stop_check: [function] Raises an error if the fit has to be given up (see jointDistortionFit). None by
+            default.
 
     Return:
         [dict] 'ok' (True if all checks are met), 'checks' (list of dictionaries with the 'name' of the check, whether
@@ -1635,6 +1739,8 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
         good_groups, failed, not_judged = [], [], []
         for name, platepar, start_platepar, group_chunks in judge_groups:
             label = os.path.basename(os.path.normpath(name))
+            if stop_check is not None:
+                stop_check()
 
             # The clear held-out chunks of the group, spread over it
             clear = AutoCalibration.clearChunks([chunk[:3] for chunk in group_chunks], int(fitted.X_res),
@@ -1686,8 +1792,12 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
            'largest {:.2f} px (max {:.2f} px)'.format(change_max, limit))
     folds, roundtrip = modelSanity(fitted)
     _check('no fold-over', folds == 0, '{:d} folded cells'.format(folds))
-    _check('forward and reverse agree', roundtrip <= options['max_roundtrip_px'],
-           'largest difference {:.3f} px (max {:.3f})'.format(roundtrip, options['max_roundtrip_px']))
+
+    # The two polynomials of a strongly distorted lens can disagree by more than the limit whatever the fit, then the
+    #   fit is only compared with the starting platepar
+    limit = max(options['max_roundtrip_px'], modelSanity(start)[1])
+    _check('forward and reverse agree', np.isfinite(roundtrip) and (roundtrip <= limit),
+           'largest difference {:.3f} px (max {:.3f})'.format(roundtrip, limit))
 
     failed_names = [check['name'] for check in checks if not check['ok']]
 

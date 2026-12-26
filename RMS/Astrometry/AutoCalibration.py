@@ -82,6 +82,9 @@ MATCH_RADIUS_FWHM = 1.0
 #   and 0.79 in the median zone, with a catalog 1 mag deeper 0.99 or more in all of them
 SHARE_EXTRA_MAG = 1.5
 
+# The deeper catalog isn't deeper than this magnitude: beyond it the full catalog would be downloaded (almost 300 MB)
+SHARE_MAX_MAG = 9.0
+
 # Columns of the stars of a chunk (CALSTARS)
 STAR_Y, STAR_X, STAR_INTENSITY, STAR_AMPLITUDE, STAR_FWHM, STAR_BACKGROUND, STAR_SNR, STAR_SATURATED = range(8)
 
@@ -549,7 +552,7 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
                                                                                   w - 1)]
 
     # The deeper catalog of the share of the matched stars (see SHARE_EXTRA_MAG)
-    share_lim_mag = lim_mag + SHARE_EXTRA_MAG
+    share_lim_mag = max(lim_mag, min(lim_mag + SHARE_EXTRA_MAG, SHARE_MAX_MAG))
     share_catalog_stars = _loadCatalog(config, chunks[0][1], lim_mag=share_lim_mag) if len(chunks) else None
 
     # Positions, matches, distances (FWHM) and photometric residuals of the stars of all chunks, and the

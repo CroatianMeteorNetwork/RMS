@@ -1041,6 +1041,11 @@ def test_share_of_the_faint_stars_measured_with_a_deeper_catalog(monkeypatch):
     assert np.all(score.zone_share[score.judged()] > 0.99)
     assert score.dist < 0.02
 
+    # It is never deeper than the catalog which comes with RMS, unless the limit of the config itself is
+    for config_limit, used in ((ac.SHARE_MAX_MAG - 1, ac.SHARE_MAX_MAG), (ac.SHARE_MAX_MAG + 1, ac.SHARE_MAX_MAG + 1)):
+        ac.scorePlatepar(platepar, chunks, bright, config, recalibrate=False, lim_mag=config_limit)
+        assert limits[-1] == used
+
     # Without the deeper catalog the centre looks wrong
     monkeypatch.setattr(ac, 'SHARE_EXTRA_MAG', 0.0)
     shallow = ac.scorePlatepar(platepar, chunks, bright, config, recalibrate=False)
