@@ -1098,8 +1098,10 @@ def test_quality_control_failures(nights, fit_held_chunks, monkeypatch):
     assert _failed(fitted, start, report, config, max_model_change_diag=1e-6) == ['change from the starting platepar']
 
     # The two directions of the mapping disagree by more than the limit, which is accepted only if those of the
-    #   starting platepar don't agree better
+    #   starting platepar don't agree better, and never by more than a few pixels
     for start_px, fitted_px, failed in ((3.0, 2.0, []), (1.0, 2.0, ['forward and reverse agree']),
+                                        (30.0, 4.9, []), (30.0, 5.1, ['forward and reverse agree']),
+                                        (np.inf, 0.4, []), (np.inf, 2.0, ['forward and reverse agree']),
                                         (np.inf, np.inf, ['forward and reverse agree'])):
         roundtrips = {id(start): start_px, id(fitted): fitted_px}
         monkeypatch.setattr(JointDistortionFit, 'modelSanity', lambda platepar: (0, roundtrips[id(platepar)]))

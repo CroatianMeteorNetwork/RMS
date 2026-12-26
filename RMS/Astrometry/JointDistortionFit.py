@@ -144,7 +144,7 @@ OUTLIER_NIGHT_FACTOR = 2.0
 #   - a sane model: where the image isn't masked, the mapping changed from the starting platepar's by less than a
 #       share of the image diagonal (22 px on a 720p image: a platepar made with a few stars near the centre can be
 #       that far off in the corners), it doesn't fold over anywhere in the image, and its forward and reverse
-#       directions agree, or at least not worse than those of the starting platepar.
+#       directions agree, or at least not worse than those of the starting platepar (up to a few pixels).
 QC_DEFAULTS = {
     'min_chunks': 20,
     'min_held_chunks': 5,
@@ -161,6 +161,7 @@ QC_DEFAULTS = {
     'max_outlier_share': 0.1,
     'max_model_change_diag': 0.015,
     'max_roundtrip_px': 0.5,
+    'max_start_roundtrip_px': 5.0,
 }
 
 # The two directions of the mapping are compared within this share of the distance from the centre to the corners:
@@ -1794,8 +1795,11 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
     _check('no fold-over', folds == 0, '{:d} folded cells'.format(folds))
 
     # The two polynomials of a strongly distorted lens can disagree by more than the limit whatever the fit, then the
-    #   fit is only compared with the starting platepar
-    limit = max(options['max_roundtrip_px'], modelSanity(start)[1])
+    #   fit is only compared with the starting platepar, up to a larger limit (the start may be broken)
+    start_roundtrip = modelSanity(start)[1]
+    if not np.isfinite(start_roundtrip):
+        start_roundtrip = 0.0
+    limit = max(options['max_roundtrip_px'], min(start_roundtrip, options['max_start_roundtrip_px']))
     _check('forward and reverse agree', np.isfinite(roundtrip) and (roundtrip <= limit),
            'largest difference {:.3f} px (max {:.3f})'.format(roundtrip, limit))
 

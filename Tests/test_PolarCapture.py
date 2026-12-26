@@ -502,8 +502,8 @@ class CaptureHarness(object):
                 return self.detector
 
         def fakeProcessNight(night_data_dir, config, detection_results=None, nodetect=False,
-                recording_follows=False):
-            assert recording_follows
+                recording_follows=False, stopped=None):
+            assert recording_follows and callable(stopped)
             harness.processed_nights.append(night_data_dir)
             harness.events.append('process')
             if harness.on_process is not None:

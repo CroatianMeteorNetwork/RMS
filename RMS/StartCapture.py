@@ -1683,7 +1683,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
             try:
                 night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, _ =  \
                     processNight(night_data_dir, config, detection_results=detection_results, \
-                        nodetect=nodetect, recording_follows=True)
+                        nodetect=nodetect, recording_follows=True, stopped=lambda: STOP_CAPTURE)
 
                 night_processed = True
 
@@ -1977,7 +1977,7 @@ def processIncompleteCaptures(config, upload_manager, skip_dir=None):
             # Reprocess the night
             night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, detector = \
                                                         processNight(captured_dir_path, config,
-                                                            recording_follows=True)
+                                                            recording_follows=True, stopped=lambda: STOP_CAPTURE)
 
             # Record at once that the missing archive was recreated, so a failure in the steps
             #   below cannot trigger another full reprocess

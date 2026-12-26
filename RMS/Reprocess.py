@@ -164,7 +164,8 @@ def getPlatepar(config, night_data_dir):
 
 
 
-def processNight(night_data_dir, config, detection_results=None, nodetect=False, recording_follows=False):
+def processNight(night_data_dir, config, detection_results=None, nodetect=False, recording_follows=False,
+        stopped=None):
     """ Given the directory with FF files, run detection and archiving.  
     
     Arguments:  
@@ -177,6 +178,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
         nodetect: [bool] True if detection should be skipped. False by default.  
         recording_follows: [bool] True if this computer records the next night after the processing, so the automatic
             calibration makes no long fit if that starts soon. False by default.  
+        stopped: [function] Tells whether the program is asked to stop, then a long fit of the automatic calibration
+            is given up. None by default.  
 
     Return:  
         night_archive_dir: [str] Path to the night directory in ArchivedFiles.  
@@ -251,7 +254,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
             try:
                 from RMS.Astrometry.NightCalibration import endOfNightCalibration
                 platepar, platepar_path, platepar_fmt = endOfNightCalibration(config, night_data_dir, calstars_name,
-                    platepar, platepar_path, platepar_fmt, recording_follows=recording_follows)
+                    platepar, platepar_path, platepar_fmt, recording_follows=recording_follows, stopped=stopped)
             except Exception:
                 log.warning("The automatic calibration at the end of the night failed", exc_info=True)
 
