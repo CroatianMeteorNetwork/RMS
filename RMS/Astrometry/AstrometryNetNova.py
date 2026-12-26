@@ -70,6 +70,9 @@ CONTRAILCAST_API_URL = 'https://astro.contrailcast.com/api/'
 PRIMARY_API_URL = CONTRAILCAST_API_URL
 FALLBACK_API_URL = NOVA_API_URL
 
+# Seconds after which a request to a server which doesn't answer is given up
+URL_TIMEOUT = 60
+
 DEBUG = False
 
 
@@ -169,7 +172,7 @@ class Client(object):
         request = Request(url=url, headers=headers, data=data)
 
         try:
-            f = urlopen(request)
+            f = urlopen(request, timeout=URL_TIMEOUT)
             txt = f.read()
             printDebug('Got json:', txt)
             result = json2python(txt)
@@ -564,7 +567,7 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
     else:
         # Custom server - use jobs/<id>/wcs_file endpoint with UUID
         wcs_fits_link = api_url.rstrip('/') + "/jobs/{}/wcs_file".format(solved_id)
-    wcs_fits = urlopen(wcs_fits_link).read()
+    wcs_fits = urlopen(wcs_fits_link, timeout=URL_TIMEOUT).read()
 
     # Load the WCS file
     # Suppress warnings about standalone WCS (no image data) and non-standard SIP keywords
@@ -648,7 +651,7 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
     if api_url is not None and 'nova.astrometry.net' not in api_url:
         try:
             info_url = api_url.rstrip('/') + "/jobs/{}/info".format(solved_id)
-            info_resp = urlopen(info_url)
+            info_resp = urlopen(info_url, timeout=URL_TIMEOUT)
             info_data = json.loads(info_resp.read())
 
             # Parse star_data if available

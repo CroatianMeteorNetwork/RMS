@@ -494,6 +494,10 @@ class Config:
         self.event_monitor_keep_days = 0
 
 
+        ##### Compression
+
+        # Lossless compression of the images in the FF files (fits format only)
+        self.hdu_compress = False
 
 
         ##### Weave compilation arguments
@@ -649,9 +653,9 @@ class Config:
 
         # Automatic calibration (see RMS.Astrometry.AutoCalibration): fit and install a platepar from the stars,
         #   minutes between the checks whether a clearly better platepar can be fitted, fit the vignetting also when
-        #   a platepar exists, and only save the fitted platepars as candidates without installing them. The
-        #   default config file turns it on; a config file without the option keeps it off
-        self.auto_calibration = False
+        #   a platepar exists, and only save the fitted platepars as candidates without installing them. It is
+        #   also on if the option is missing from the config file, so existing stations use it after an update
+        self.auto_calibration = True
         self.auto_calibration_interval = 30.0
         self.auto_calibration_fit_vignetting = False
         self.auto_calibration_dry_run = False
@@ -1566,7 +1570,12 @@ def parseBuildArgs(config, parser):
 
 def parseCompression(config, parser):
     section = "Compression"
-    pass
+    if not parser.has_section(section):
+        return
+
+    # Lossless compression of the images in the FF files
+    if parser.has_option(section, "hdu_compress"):
+        config.hdu_compress = parser.getboolean(section, "hdu_compress")
 
 
 
