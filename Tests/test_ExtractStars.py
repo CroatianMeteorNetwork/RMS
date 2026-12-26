@@ -274,6 +274,30 @@ def test_extract_stars_next_to_bright_clouds():
     assert np.max(distances) < 0.3
 
 
+def test_extract_very_bright_stars():
+    """ Stars which saturate more than half of the fitted segment are extracted, at the right place. """
+
+    # The brighter of the two stars saturates 37 of the 64 pixels
+    rng = np.random.default_rng(6)
+    yy, xx = np.mgrid[0:200, 0:300]
+    img = 30 + rng.normal(0, 0.7, (200, 300))
+    stars = [(80.3, 100.4, 1600, 1.7), (120.2, 200.1, 500, 1.5)]
+    for y, x, amplitude, sigma in stars:
+        img += amplitude*np.exp(-((yy - y)**2 + (xx - x)**2)/(2*sigma**2))
+    img = np.clip(np.round(img), 0, 255).astype(np.uint8)
+    assert np.count_nonzero(img[76:84, 96:104] == 255) > 32
+
+    status = ExtractStars.extractStars(img, intensity_threshold=18)
+
+    assert len(status[0]) == 2
+    for y, x, _, _ in stars:
+        i = np.argmin(np.hypot(np.array(status[0]) - x, np.array(status[1]) - y))
+        assert np.hypot(status[0][i] - x, status[1][i] - y) < 0.2
+
+        # The background is the one of the sky
+        assert abs(status[5][i] - 30) < 5
+
+
 def test_fit_gaussians_as_scipy():
     """ The fit of many Gaussians at once gives the same Gaussians as fitting them one by one with scipy. """
 

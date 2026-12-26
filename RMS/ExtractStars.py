@@ -769,6 +769,11 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
             # Start from the median and the peak of each segment. The median of the whole image is far from the
             #   background of the stars next to clouds or to the Moon, and their fits didn't converge
             offset_init = np.median(segments, axis=(1, 2))
+
+            # The saturated part of a very bright star can cover most of the segment, so take its darkest pixel
+            saturated = np.max(segments, axis=(1, 2)) >= saturation_threshold_report
+            offset_init[saturated] = np.min(segments[saturated], axis=(1, 2))
+
             amplitude_init = np.maximum(np.max(segments, axis=(1, 2)) - offset_init, 1.0)
             center_init = np.full(len(indices), float(segment_radius))
             init_params = np.column_stack([amplitude_init, center_init, center_init, np.ones(len(indices)),
