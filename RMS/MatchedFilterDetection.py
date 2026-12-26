@@ -84,7 +84,8 @@ from RMS.Routines.DynamicFTPCompressionCy import sampleMedianMAD
 from RMS.Routines.SkyQuality import CalibrationError, SkyQualityMap, SkyReference, chunkFirstFrames, chunkStarts
 from RMS.Routines.MatchedFilterKernels import (DeviceFrames, VelocityStacker, fitMovingPSF, forcedTrackSignal,
                                                streakAperture, CUDA_AVAILABLE)
-from RMS.Detection import getPolarLine, removeDuplicateDetections, joinContinuousDetections, rollingShutterFPS
+from RMS.Detection import getPolarLine, removeDuplicateDetections, joinContinuousDetections, rollingShutterFPS, \
+    subframePickTime
 
 
 log = getLogger("logger")
@@ -5778,12 +5779,13 @@ def newCameraMotion(img_handle, config, platepar):
             or (not hasattr(img_handle, 'chunk_frames')):
         return None
 
-    return CameraMotion(platepar, img_handle.chunk_frames, binning=config.detection_binning_factor)
+    return CameraMotion(platepar, img_handle.chunk_frames, img_handle.fps, binning=config.detection_binning_factor,
+                        chunk_images=config.monitor_save_images)
 
 
 def firstSavedRows(detections, img_handle, config, begin=None):
-    """ The frame of the first row which will be saved of every detection, as its platepar is chosen by it in the
-        recalibration (see CameraMotion.referenceChunk).
+    """ The frame and the time of the first row which will be saved of every detection, as its platepar is chosen by it
+        in the recalibration (see CameraMotion.referenceChunk).
 
     Arguments:
         detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the measurements.
@@ -5795,7 +5797,7 @@ def firstSavedRows(detections, img_handle, config, begin=None):
             from there). None by default (all rows are saved).
 
     Return:
-        [list] The frame of the first row of every detection.
+        [list] (frame [float], time [datetime]) of the first row of every detection.
     """
 
     first_rows = []
@@ -5807,7 +5809,11 @@ def firstSavedRows(detections, img_handle, config, begin=None):
         frames = rows[0][2][:, 0] if rows else np.asarray(cent)[:, 0]
         if (begin is not None) and np.any(frames >= begin):
             frames = frames[frames >= begin]
-        first_rows.append(float(frames[0]))
+
+        # Its time as it will be saved, with the time within the frame
+        frame = float(frames[0])
+        time_first = subframePickTime(img_handle, frame, img_handle.fps)
+        first_rows.append((frame, time_first.replace(tzinfo=None)))
 
     return first_rows
 
@@ -8407,6 +8413,9 @@ def processFile(file_path, config, output_dir, platepar_path=None, dark_path=Non
         config.flat_file = os.path.abspath(flat_path)
     if mask_path:
         config.mask_file = os.path.abspath(mask_path)
+
+    # The images of the chunks are not saved here, so the detections are named after their first rows
+    config.monitor_save_images = False
 
     # Open the input and load the calibration images (the dark, flat and mask)
     img_handle = detectInputType(file_path, config, detection=True, preload_video=True)

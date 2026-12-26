@@ -30,6 +30,7 @@ from scipy.spatial import cKDTree
 
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP, xyToRaDecPP
 from RMS.Astrometry.Conversions import datetime2JD, jd2Date
+from RMS.Formats.FFfile import filenameToDatetime
 from RMS.Routines.MatchedFilterKernels import fitMovingPSF
 
 
@@ -147,25 +148,31 @@ def commonOffset(offsets):
 
 
 class CameraMotion(object):
-    def __init__(self, platepar, chunk_frames, binning=1):
+    def __init__(self, platepar, chunk_frames, fps, binning=1, chunk_images=False):
         """ The motion of the camera during the chunks of an input, measured where the detections need it.
 
         Arguments:
             platepar: [Platepar] Platepar of the camera, for the motion of the sky.
             chunk_frames: [int] Number of frames in a chunk of the star extraction.
+            fps: [float] Frame rate.
 
         Keyword arguments:
             binning: [int] Binning of the frames of the detection. The motion is measured in binned pixels, while the
                 positions of the stars and of the detections are not binned. 1 by default.
+            chunk_images: [bool] The images of the chunks are saved, and the detections are named after them (see
+                referenceChunk). False by default.
         """
 
         self.platepar = platepar
         self.chunk_frames = int(chunk_frames)
+        self.fps = float(fps)
         self.binning = int(binning)
+        self.chunk_images = chunk_images
 
-        # The stars of the chunks and the motion measured during the chunks (None if it can't be), by the first frame of
-        #   the chunk
+        # The stars of the chunks, the times of the chunks in their names and the motion measured during them (None if
+        #   it can't be), by the first frame of the chunk
         self.stars = {}
+        self.begins = {}
         self.chunks = {}
 
         # The number of corrected detections and the chunks which their offsets are from (see correct), and the time
@@ -188,6 +195,7 @@ class CameraMotion(object):
         for entry, first in zip(star_list, first_frames):
             if (first >= 0) and (int(first) not in self.stars) and len(entry[1]):
                 self.stars[int(first)] = np.array([row[:8] for row in entry[1]], dtype=np.float64)
+                self.begins[int(first)] = filenameToDatetime(entry[0])
 
 
     ### The chunks which a detection needs ###
@@ -216,11 +224,13 @@ class CameraMotion(object):
 
 
     def referenceChunk(self, first_row, references=None):
-        """ The chunk whose platepar a detection gets in the recalibration, the one whose middle is nearest to its first
-            row (see ApplyRecalibrate.recalibrateIndividualFFsAndApplyAstrometry).
+        """ The chunk whose platepar a detection gets in the recalibration: the one which contains its first row if the
+            detection is named after the image of the chunk, and otherwise the one whose middle is nearest in time to
+            its first row. They differ if frames are missing in the chunk. The chunks are matched as in
+            ApplyRecalibrate.ftpMatchTimes, by the times in their names.
 
         Arguments:
-            first_row: [float] Frame of the first row which is saved of the detection.
+            first_row: [tuple] Frame [float] and time [datetime] of the first row which is saved of the detection.
 
         Keyword arguments:
             references: [list] First frames of the chunks which are saved with the detection. None by default (all).
@@ -233,10 +243,17 @@ class CameraMotion(object):
         if len(firsts) == 0:
             return None
 
-        # The first frame of a chunk belongs to it, and not to the chunk before, so its middle is compared
-        middle = math.floor(first_row) + 0.5
+        # The chunk which contains the first row
+        frame, time = first_row
+        inside = firsts[(firsts <= frame) & (frame < firsts + self.chunk_frames)]
+        if self.chunk_images and len(inside):
+            return int(inside[-1])
 
-        return int(firsts[np.argmin(np.abs(firsts + self.chunk_frames/2.0 - middle))])
+        # The chunk whose middle is nearest in time
+        half = self.chunk_frames/2.0/self.fps
+        distances = [abs((time - self.begins[first]).total_seconds() - half) for first in firsts]
+
+        return int(firsts[np.argmin(distances)])
 
 
     @staticmethod
@@ -271,7 +288,7 @@ class CameraMotion(object):
             detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the
                 measurements.
             detector: [MatchedFilterDetector] The detector, which reads and calibrates the frames.
-            first_rows: [list] Frame of the first row which is saved of every detection.
+            first_rows: [list] Frame and time of the first row which is saved of every detection (see referenceChunk).
 
         Keyword arguments:
             references: [list] As for referenceChunk.
@@ -512,7 +529,7 @@ class CameraMotion(object):
         Arguments:
             detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the
                 measurements (see MatchedFilterDetection.perFrameRows).
-            first_rows: [list] Frame of the first row which is saved of every detection.
+            first_rows: [list] Frame and time of the first row which is saved of every detection.
 
         Keyword arguments:
             references: [list] As for referenceChunk.

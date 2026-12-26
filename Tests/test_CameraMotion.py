@@ -12,8 +12,9 @@ import pytest
 import RMS.MatchedFilterDetection as mfd
 import RMS.Routines.CameraMotion as cm
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP, xyToRaDecPP
+from RMS.Astrometry.ApplyRecalibrate import ftpMatchTimes
 from RMS.Astrometry.Conversions import datetime2JD, jd2Date
-from RMS.Formats.FFfile import constructFFName
+from RMS.Formats.FFfile import constructFFName, filenameToDatetime, getMiddleTimeFF
 from RMS.Formats.Platepar import Platepar
 from RMS.Routines.CameraMotion import CameraMotion
 
@@ -181,15 +182,21 @@ def track(sky, first, last, n=1, x0=60.0, y0=50.0, vx=0.15, vy=0.1, error=0.0, s
     return np.array(rows, dtype=np.float64), np.array(truth)
 
 
+def firstRow(sky, frame):
+    """ The frame and the time of a row, as MatchedFilterDetection.firstSavedRows gives them. """
+
+    return frame, sky.currentFrameTime(int(frame)) + datetime.timedelta(seconds=(frame - int(frame))/FPS)
+
+
 def correct(sky, platepar, cents, first_rows=None, **kwargs):
     """ Measure the motion and correct the detections, as the detection does. The first saved rows are the first
         measurements by default. """
 
-    motion = CameraMotion(platepar, CHUNK, binning=sky.det_bin)
+    motion = CameraMotion(platepar, CHUNK, FPS, binning=sky.det_bin)
     motion.addStars(*sky.starList())
     detections = [[0.0, 0.0, cent] for cent in cents]
     if first_rows is None:
-        first_rows = [cent[0, 7] for cent in cents]
+        first_rows = [firstRow(sky, cent[0, 7]) for cent in cents]
     motion.measure(detections, sky, first_rows, **kwargs)
 
     return motion, [det[2] for det in motion.correct(detections, first_rows, **kwargs)]
@@ -262,13 +269,13 @@ def test_too_few_stars(platepar):
 
     # Without stars in one chunk (a cloud), only the rows there are left as they were measured
     sky = _Sky(platepar, 400, sway(400))
-    motion = CameraMotion(platepar, CHUNK)
+    motion = CameraMotion(platepar, CHUNK, FPS)
     star_list, firsts = sky.starList()
     star_list[2] = [star_list[2][0], star_list[2][1][:3]]
     motion.addStars(star_list, firsts)
     cent, truth = track(sky, 0, 400)
-    motion.measure([[0, 0, cent]], sky, [cent[0, 0]])
-    out = motion.correct([[0, 0, cent]], [cent[0, 0]])[0][2]
+    motion.measure([[0, 0, cent]], sky, [firstRow(sky, 0)])
+    out = motion.correct([[0, 0, cent]], [firstRow(sky, 0)])[0][2]
     cloud = (cent[:, 0] >= 200) & (cent[:, 0] < 300)
     assert np.array_equal(out[cloud], cent[cloud])
     assert np.std(out[~cloud, 8] - truth[~cloud, 0]) < 0.03
@@ -310,19 +317,44 @@ def test_published_part_of_a_track(platepar):
     #   pointing during the first of these chunks
     sky = _Sky(platepar, 400, sway(400))
     cent, truth = track(sky, 40, 390)
-    _, (out,) = correct(sky, platepar, [cent], first_rows=[200], references=[200, 300])
+    _, (out,) = correct(sky, platepar, [cent], first_rows=[firstRow(sky, 200)], references=[200, 300])
     error = out[:, 8:10] - truth - pointing(sky, 200)
     assert np.all(np.std(error, axis=0) < 0.03) and np.all(np.abs(np.mean(error, axis=0)) < 0.01)
 
 
-@pytest.mark.parametrize('first, expected', [(0, 0), (99, 0), (100, 100), (100.6, 100), (199.5, 100), (399, 300),
-                                             (450, 300)])
-def test_reference_is_the_chunk_of_the_recalibration(platepar, first, expected):
+@pytest.mark.parametrize('first, expected', [(0, 0), (99, 0), (100.4, 100), (100.6, 100), (199.5, 100), (399, 300)])
+@pytest.mark.parametrize('chunk_images', [False, True])
+def test_reference_is_the_chunk_of_the_recalibration(platepar, first, expected, chunk_images):
     """ The chunk whose middle is nearest to the first row, as in ApplyRecalibrate. """
 
-    motion = CameraMotion(platepar, CHUNK)
-    motion.addStars(*_Sky(platepar, 400, np.zeros((400, 2))).starList())
-    assert motion.referenceChunk(first) == expected
+    sky = _Sky(platepar, 400, np.zeros((400, 2)))
+    motion = CameraMotion(platepar, CHUNK, FPS, chunk_images=chunk_images)
+    motion.addStars(*sky.starList())
+    assert motion.referenceChunk(firstRow(sky, first)) == expected
+
+
+@pytest.mark.parametrize('chunk_images, frame, references, expected', [
+    (False, 90, None, 100), (True, 90, None, 0), (False, 30, None, 0), (True, 90, [100], 100), (True, 150, None, 100)])
+def test_reference_with_missing_frames(platepar, chunk_images, frame, references, expected):
+    """ Two seconds are missing before frame 60, so frame 90 is nearer in time to the middle of the second chunk (which
+        the recalibration computes from the time in its name and the frame rate). A detection which is named after the
+        image of the chunk with its first row gets the platepar of this chunk, if it has stars. """
+
+    sky = _Sky(platepar, 300, np.zeros((300, 2)), gap=(60, 2.0))
+    motion = CameraMotion(platepar, CHUNK, FPS, chunk_images=chunk_images)
+    star_list, firsts = sky.starList()
+    motion.addStars(star_list, firsts)
+    row = firstRow(sky, frame)
+    assert motion.referenceChunk(row, references=references) == expected
+
+    # The same as the recalibration of a detection without a chunk image
+    if not chunk_images:
+        middles = {name: getMiddleTimeFF(name, FPS, ff_frames=CHUNK, dt_obj=True) for name, _ in star_list}
+        name = constructFFName('XX0001', row[1])
+        rows = [[(row[1] - filenameToDatetime(name)).total_seconds()*FPS, 0, 0]]
+        saved_time = ftpMatchTimes([[name, 1, 0, 0, rows]], [FPS], middles)[name]
+        nearest = min(middles, key=lambda key: abs((saved_time - middles[key]).total_seconds()))
+        assert [entry[0] for entry in star_list].index(nearest) == firsts.index(expected)
 
 
 @pytest.mark.parametrize('per_frame_rows, begin, shutter, expected', [
@@ -344,7 +376,9 @@ def test_first_saved_row(platepar, config, monkeypatch, per_frame_rows, begin, s
     sky = _Sky(platepar, 300, np.zeros((300, 2)))
     cent, _ = track(sky, 99, 240, n=4)
     before = cent.copy()
-    assert mfd.firstSavedRows([[0, 0, cent]], None, config, begin=begin) == [expected]
+    ((frame, time),) = mfd.firstSavedRows([[0, 0, cent]], sky, config, begin=begin)
+    assert frame == expected
+    assert abs((time - firstRow(sky, expected)[1]).total_seconds()) < 1e-5
 
     # The detection itself is not changed
     assert np.array_equal(cent, before)
@@ -359,7 +393,7 @@ def test_positions_refer_to_the_chunk_of_the_first_saved_row(platepar, config):
     motion[:100, 0] += 0.5
     sky = _Sky(platepar, 300, motion)
     cent, truth = track(sky, 99, 240, n=4)
-    _, (out,) = correct(sky, platepar, [cent], first_rows=mfd.firstSavedRows([[0, 0, cent]], None, config))
+    _, (out,) = correct(sky, platepar, [cent], first_rows=mfd.firstSavedRows([[0, 0, cent]], sky, config))
     error = out[::4, 8:10] - truth
     assert np.all(np.abs(np.mean(error - pointing(sky, 100), axis=0)) < 0.01)
     assert np.abs(np.mean(error[:, 0]) - pointing(sky, 0)[0]) > 0.4
@@ -370,7 +404,7 @@ def test_errors_of_the_star_positions_do_not_add_up(platepar, monkeypatch):
         Over a long detection of a steady camera these errors must not add up to a drift, and nothing is corrected. """
 
     n_chunks, rng = 30, np.random.RandomState(7)
-    motion = CameraMotion(platepar, CHUNK)
+    motion = CameraMotion(platepar, CHUNK, FPS)
     monkeypatch.setattr(CameraMotion, 'skyMotion', lambda self, x, y, jd1, jd2: np.zeros((len(x), 2)))
     stars = rng.uniform(20, 220, (40, 2))
     for k in range(n_chunks):
@@ -378,6 +412,7 @@ def test_errors_of_the_star_positions_do_not_add_up(platepar, monkeypatch):
         # Every chunk has other stars in part, and noise of 0.01 px in the offsets of its frames
         positions = (stars + rng.normal(0, 0.03, stars.shape))[rng.permutation(40)[:34]]
         motion.stars[k*CHUNK] = np.zeros((34, 8))
+        motion.begins[k*CHUNK] = BEGIN + datetime.timedelta(seconds=k*CHUNK/FPS)
         motion.chunks[k*CHUNK] = cm.ChunkMotion(k*CHUNK, rng.normal(0, 0.01, (CHUNK, 2)),
                                                 np.full((CHUNK, 2), 0.01), 0.0, positions)
 
@@ -389,7 +424,7 @@ def test_errors_of_the_star_positions_do_not_add_up(platepar, monkeypatch):
 
     sky = types.SimpleNamespace(motion=np.zeros((n_chunks*CHUNK, 2)))
     cent, _ = track(sky, 0, n_chunks*CHUNK)
-    assert motion.correct([[0, 0, cent]], [cent[0, 0]])[0][2] is cent
+    assert motion.correct([[0, 0, cent]], [(0, BEGIN)])[0][2] is cent
 
 
 def test_outliers_and_missing_stars():
@@ -420,7 +455,7 @@ def test_outliers_and_missing_stars():
 def test_detection_without_the_correction(config, platepar):
     """ No correction without the option, the platepar or the chunks of the stars, nor with smoothed positions. """
 
-    handle = types.SimpleNamespace(chunk_frames=CHUNK)
+    handle = types.SimpleNamespace(chunk_frames=CHUNK, fps=FPS)
     config.mf_camera_motion, config.mf_smooth_frames = True, 0
     assert isinstance(mfd.newCameraMotion(handle, config, platepar), CameraMotion)
     assert mfd.newCameraMotion(handle, config, None) is None
@@ -436,17 +471,17 @@ def test_failure_leaves_the_detections_as_they_were(platepar, config, monkeypatc
     sky = _Sky(platepar, 200, sway(200))
     cent, _ = track(sky, 0, 200)
     detections = [[0.0, 0.0, cent]]
-    motion = CameraMotion(platepar, CHUNK)
+    motion = CameraMotion(platepar, CHUNK, FPS)
 
     def fail(*args, **kwargs):
         raise ValueError('no frames')
 
     monkeypatch.setattr(sky, 'readFrames', fail)
-    mfd.measureCameraMotion(motion, detections, sky, *sky.starList(), img_handle=None, config=config)
-    out = mfd.correctCameraMotion(motion, detections, None, config)
+    mfd.measureCameraMotion(motion, detections, sky, *sky.starList(), img_handle=sky, config=config)
+    out = mfd.correctCameraMotion(motion, detections, sky, config)
     assert out[0][2] is cent
     monkeypatch.setattr(motion, 'correct', fail)
-    assert mfd.correctCameraMotion(motion, detections, None, config) is detections
+    assert mfd.correctCameraMotion(motion, detections, sky, config) is detections
 
 
 class _SwayingHandle(_GrowingHandle):
