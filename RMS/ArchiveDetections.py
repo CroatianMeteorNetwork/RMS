@@ -2,13 +2,13 @@
 
 
 import os
-import shutil
 import sys
 import traceback
 
 
 
 from RMS.Formats.FFfile import validFFName
+from RMS.Formats.FRbin import validFRName
 from RMS.Logger import getLogger
 from RMS.Misc import archiveDir, tarWithProgress
 from RMS.Routines import MaskImage
@@ -79,7 +79,7 @@ def selectFiles(config, dir_path, ff_detected):
 
 
         # Take all FR bin files, and their parent FF bin files
-        if upload_frs and ('FR' in file_name) and ('.bin' in file_name):
+        if upload_frs and validFRName(file_name):
 
             fr_split = file_name.split('_')
 
@@ -149,14 +149,16 @@ def archiveFieldsums(dir_path):
 
 
 
-def archiveDetections(captured_path, archived_path, ff_detected, config, extra_files=None):
+def archiveDetections(captured_path, archived_path, ff_detected, config, extra_files=None,
+        metadata_extra_files=None):
     """ Create thumbnails and compress all files with detections and the accompanying files
         in one archive, suffix _detected
 
         or
 
         only the fr*.bin, ff*.fits and extra_files in one archive, suffix _imgdata,
-        and everything apart from fr*.bin and ff*.fits in another archive, suffix _metadata
+        and everything apart from fr*.bin and ff*.fits in another archive, suffix _metadata, with both
+        extra_files and metadata_extra_files
 
     Arguments:
         captured_path: [str] Path where the captured files are located.
@@ -166,7 +168,11 @@ def archiveDetections(captured_path, archived_path, ff_detected, config, extra_f
 
     Keyword arguments:
         extra_files: [list] A list of extra files (with full paths) which will be saved to the night
-            archive.
+            archive. With the split upload they go into both archives (calibration files: config, platepar,
+            mask, flat, recalibrated platepars, sample FF files, FT archive).
+        metadata_extra_files: [list] A list of extra files (with full paths) derived from the night
+            (timelapse, flux, summaries...). With the split upload they go only into the _metadata archive.
+            None by default.
 
     Return:
         archive_name: [str] Name of the archive where the files were compressed to.
@@ -282,7 +288,7 @@ def archiveDetections(captured_path, archived_path, ff_detected, config, extra_f
 
         # Create the imgdata set which is the union of the sets of FF files and FR files
         imgdata_set = (set([item for item in file_list if item.startswith("FF") and item.endswith(".fits")]) |
-                       set([item for item in file_list if item.startswith("FR") and item.endswith(".bin")]))
+                       set([item for item in file_list if validFRName(item)]))
 
         # Create the metadata set which is all the files from _detected excluding the files in imgdata_set,
         # (*.fits and *.bin)
@@ -296,22 +302,41 @@ def archiveDetections(captured_path, archived_path, ff_detected, config, extra_f
         imgdata_archived_path = f"{archived_path}_imgdata"
         imgdata_archive_name = f"{archive_base}_imgdata"
 
+        # The _detected and _metadata archives get all extra files, the _imgdata archive only the calibration
+        #   files, not the products derived from the night
+        imgdata_extra_files = list(extra_files) if extra_files else []
+        all_extra_files = imgdata_extra_files + (list(metadata_extra_files) if metadata_extra_files else [])
+
         # In all cases, generate the _detected directory and archive as a record for the station
 
         # Make the archive directory and compress into _detected.tar.bz2 if config.upload_split is False.
 
         create_detected_tar_bz2 = not config.upload_split
-        archive_name = archiveDir(captured_path, file_list, archived_path, archive_name, extra_files=extra_files,
-                                  create_archive=create_detected_tar_bz2)
+        archive_name = archiveDir(captured_path, file_list, archived_path, archive_name,
+                                  extra_files=all_extra_files, create_archive=create_detected_tar_bz2)
 
         if config.upload_split:
+
+            # A derived product left in the _imgdata staging directory by an interrupted earlier run (of an older
+            #   version which copied them there) is removed, so it does not go into the archive. The rest is kept:
+            #   e.g. the FT archive of the night is made only once, a retry relies on the staged copy
+            for file_path in (metadata_extra_files or []):
+                stale_path = os.path.join(imgdata_archived_path, os.path.basename(file_path))
+                if os.path.isfile(stale_path) and not os.path.islink(stale_path):
+                    try:
+                        os.remove(stale_path)
+                    except OSError as e:
+                        log.warning("Could not remove {:s} from the image data: {:s}".format(stale_path, repr(e)))
+
             # Create a directory to hold the metadata files, archive, then remove the directory
             metadata_archive_name = archiveDir(captured_path, metadata_set, metadata_archived_path,
-                                               metadata_archive_name, extra_files=extra_files, delete_dest_dir=True)
+                                               metadata_archive_name, extra_files=all_extra_files,
+                                               delete_dest_dir=True)
 
             # Create a directory to hold the imgdata files, archive, then remove the directory
             imgdata_archive_name = archiveDir(captured_path, imgdata_set, imgdata_archived_path,
-                                              imgdata_archive_name, extra_files=extra_files, delete_dest_dir=True)
+                                              imgdata_archive_name, extra_files=imgdata_extra_files,
+                                              delete_dest_dir=True)
 
             # Set to archive_name to None to prevent upload from this execution path
             archive_name = None

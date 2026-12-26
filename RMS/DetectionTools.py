@@ -235,7 +235,10 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
         a = -np.tan(theta)
         b = rho/np.cos(theta)
          
-        for y in range(int(-hh), int(hh)):
+        # Go through all image rows; the centre is a half-integer for odd heights, so subtract it
+        #   from the integer row index to get the centred coordinate.
+        for yi in range(img_h):
+            y = yi - hh
 
             x0 = a*y + b
              
@@ -252,7 +255,7 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
                 if x < 0 or x >= img_w:
                     continue
                  
-                indicesy.append(y + hh)
+                indicesy.append(yi)
                 indicesx.append(x)
                  
     else:
@@ -263,7 +266,10 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
         a = -1/np.tan(theta)
         b = rho/np.sin(theta)
          
-        for x in range(int(-hw), int(hw)):
+        # Go through all image columns; the centre is a half-integer for odd widths, so subtract
+        #   it from the integer column index to get the centred coordinate.
+        for xi in range(img_w):
+            x = xi - hw
             y0 = a*x + b
              
             y1 = int(y0 - half_limit + hh)
@@ -280,7 +286,7 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
                     continue
                  
                 indicesy.append(y)
-                indicesx.append(x + hw)
+                indicesx.append(xi)
 
     # Convert indices to integer
     indicesx = np.array(indicesx, dtype=np.uint16)

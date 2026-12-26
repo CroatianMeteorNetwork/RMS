@@ -34,6 +34,7 @@ Tools for sky fitting, making flat fields, calibrating night data, and astrometr
 
 Utilities for transforming data formats (like `.bin` files and FF files) into readable textures, CSVs, or formats used by other software.
 
+- **`ConvertCompressedFits.py`**: Converts the FF files of a folder between the normal and the compressed FITS format (see `hdu_compress` in the config file).
 - **`FFtoFrames.py`**: Converts FF (Fits-like Format) files into individual reconstructed video frames (PNG).
 - **`BatchFFtoImage.py`**: Batch converts FF files to standard image files (e.g., JPG, PNG).
 - **`FieldSumToTxt.py`**: Converts FS (Field Sum) binary files into CSV files.
@@ -79,6 +80,24 @@ Detailed atmospheric and orbital analysis tools, particularly for computing mete
 ## 🗃️ File & Log Management
 
 - **`LogArchiver.py`**: Handles archiving of logs to the main server.
+
+---
+
+## ⚙️ Runnable Modules in `RMS/`
+
+The main pipeline modules live in the `RMS/` package and are run the same way, using `python -m RMS.<ModuleName>`:
+
+- **`RMS.StartCapture`**: Starts the capture pipeline - recording, compression, detection, calibration, and upload. The main entry point for running a station.
+- **`RMS.Reprocess`**: Reprocesses a night directory from raw FF files - detection, calibration, archiving, and all night products.
+- **`RMS.DetectStarsAndMeteors`**: Runs star extraction and meteor detection on FF files in a given directory.
+- **`RMS.ExtractStars`**: Extracts stars from FF files and writes a CALSTARS file.
+- **`RMS.EventMonitor`**: Monitors the network event list and uploads footage if a fireball trajectory crossed the station's field of view.
+- **`RMS.DownloadMask`**: Downloads a new mask file for the station from the server.
+- **`RMS.CaptureDuration`**: Prints the capture start time and duration for the night (given the station coordinates).
+- **`RMS.DeleteOldObservations`**: Frees up disk space by deleting old observation data.
+- **`RMS.MLFilter`**: Filters detections using the machine-learning meteor classifier.
+
+Other pipeline modules (e.g. `RMS.ArchiveDetections`, `RMS.UploadManager`, `RMS.DownloadPlatepar`, `RMS.CaptureModeSwitcher`) are internal - their `__main__` blocks are hardcoded test stubs, not user CLIs. They run as part of `RMS.StartCapture`/`RMS.Reprocess`.
 
 ---
 

@@ -14,6 +14,7 @@ import RMS.ConfigReader as cr
 from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP
 from RMS.Astrometry.Conversions import date2JD, jd2Date
 from RMS.Formats.FFfile import validFFName, getMiddleTimeFF
+from RMS.Formats.FTPdetectinfo import readFTPdetectinfo
 from RMS.Formats.FFfile import read as readFF
 from RMS.Formats.Platepar import Platepar
 from RMS.Math import angularSeparation
@@ -23,14 +24,85 @@ from RMS.Routines.MaskImage import loadMask, MaskStructure
 import multiprocessing as mp
 import ctypes
 from RMS.QueuedPool import QueuedPool
+from RMS.Misc import setMultiprocessingStartMethod
 import time
 import datetime
+
+
+# Distance from the meteor track which is kept by the meteor mask, as a fraction of the shorter image side
+METEOR_MASK_RADIUS = 0.1
+
+
+def findFTPFile(dir_path, config):
+    """ Find the FTPdetectinfo file of a night directory.
+
+    Arguments:
+        dir_path: [str] Path to the night directory.
+        config: [Config] Used for the station code if there is no .config in the directory.
+
+    Return:
+        [str] Path to the FTPdetectinfo file, None if there is none.
+    """
+
+    # The station code of the night, which can be of another camera than the given config
+    if os.path.isfile(os.path.join(dir_path, '.config')):
+        config = cr.loadConfigFromDirectory('.config', dir_path)
+
+    # Skip the copies made before the recalibration and the machine learning filter
+    ftp_list = glob(os.path.join(dir_path, 'FTPdetectinfo_{}*.txt'.format(config.stationID)))
+    ftp_list = sorted(x for x in ftp_list if ('backup' not in x) and ('unfiltered' not in x))
+
+    if len(ftp_list) < 1:
+        print('unable to find FTPdetect file in {}'.format(dir_path))
+        return None
+
+    return ftp_list[0]
+
+
+def makeMeteorMask(tracks, mask_img):
+    """ Mask everything except the surroundings of the meteor tracks.
+
+    Arguments:
+        tracks: [list] A list of (x, y) image coordinates for every meteor on the image.
+        mask_img: [ndarray] Mask of the camera (0 is masked).
+
+    Return:
+        [ndarray] The mask of the camera, also 0 away from the meteors (everywhere if there are none).
+    """
+
+    meteor_mask = np.zeros_like(mask_img)
+
+    # Draw the tracks as lines with the thickness of the area which is kept
+    radius = max(1, int(METEOR_MASK_RADIUS*min(mask_img.shape)))
+    for track in tracks:
+        points = np.round(np.array(track)).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(meteor_mask, [points], False, 255, thickness=2*radius)
+
+    return np.minimum(meteor_mask, mask_img)
+
+
+def flattenOutsideMask(img, mask_img):
+    """ Remove everything which is brighter than the noise outside the mask. The noise itself is left, as the
+        areas inside the mask would otherwise be seen as brighter patches on the stack.
+
+    Arguments:
+        img: [ndarray] The maximum minus the average image.
+        mask_img: [ndarray] Mask, the image is not changed where it is not 0.
+
+    Return:
+        [ndarray] The changed copy of the image.
+    """
+
+    # Nearly all pixels of the image are noise, so a high percentile is the upper end of the noise
+    noise_level = np.percentile(img, 95).astype(img.dtype)
+
+    return np.where(mask_img > 0, img, np.minimum(img, noise_level))
 
 
 def trackStack(dir_paths, config, border=5, background_compensation=True, 
         hide_plot=False, showers=None, darkbackground=False, out_dir=None,
         scalefactor=None, draw_constellations=False, one_core_free=False,
-        textoption=0):
+        textoption=0, mask_meteors=False):
     """ Generate a stack with aligned stars, so the sky appears static. The folder should have a
         platepars_all_recalibrated.json file.
 
@@ -51,6 +123,8 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
         draw_constellations: [bool] Show constellation lines on stacked image
         one_core_free: [bool] leave one core free whilst processing
         textoption: [int] 0 - no text, 1 - filename, 2 - stationID, date, meteor count overlayed
+        mask_meteors: [bool] Only stack the parts of the images around the detected meteors, which leaves out
+            aircraft and other moving objects. False by default.
     """
     start_time = time.time()
     # normalise the path in a platform neutral way
@@ -88,20 +162,9 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
         # Get FTP file so we can filter by shower
         for dir_path in dir_paths: 
 
-            if os.path.isfile(os.path.join(dir_path,'.config')):
-                tmpcfg = cr.loadConfigFromDirectory('.config', dir_path)
-            else:
-                tmpcfg = config
-
-            ftp_list = glob(os.path.join(dir_path, 'FTPdetectinfo_{}*.txt'.format(tmpcfg.stationID)))
-            ftp_list = [x for x in ftp_list if 'backup' not in x and 'unfiltered' not in x]
-            ftp_list.sort() 
-
-            if len(ftp_list) < 1:
-                print('unable to find FTPdetect file in {}'.format(dir_path))
+            ftp_file = findFTPFile(dir_path, config)
+            if ftp_file is None:
                 return False
-            
-            ftp_file = ftp_list[0] 
 
             print('Performing shower association using {}'.format(ftp_file))
 
@@ -122,6 +185,23 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
                 if validFFName(file_name):
                     ff_list.append(file_name)    
     ff_list = list(set(ff_list))
+
+    # Collect the tracks of the meteors on every FF file, only of the chosen showers if they are given
+    ftp_points = {}
+    if mask_meteors:
+        for dir_path in dir_paths:
+
+            ftp_file = findFTPFile(dir_path, config)
+            if ftp_file is None:
+                return False
+
+            for meteor in readFTPdetectinfo(*os.path.split(ftp_file)):
+
+                ff_name, meteor_no, meteor_meas = meteor[0], meteor[2], meteor[-1]
+                if not shouldInclude(showers, ff_name, associations, meteor_no=meteor_no):
+                    continue
+
+                ftp_points.setdefault(ff_name, []).append([(entry[2], entry[3]) for entry in meteor_meas])
 
     # Take the platepar with the middle time as the reference one
     ff_found_list = []
@@ -272,15 +352,22 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
     thead_pool = QueuedPool(stackFrame, cores=cores, backup_dir=None, print_state=False, func_extra_args=(recalibrated_platepars, mask, border,
                                                                                    pp_ref, img_size, jd_middle, pp_stack, config,
                                                                                    avg_stack_sum_shared, avg_stack_count_shared, max_deaveraged_shared,
-                                                                                   background_compensation, finished_count, num_ffs))
-    thead_pool.startPool()
-    # add jobs
-    for i, ff_name in enumerate(enumlist):
-        if shouldInclude(showers, ff_name, associations):
-            num_plotted += 1
-            thead_pool.addJob([ff_name])
-    printProgress(0, num_plotted)
-    thead_pool.closePool()
+                                                                                   background_compensation, finished_count, num_ffs, ftp_points, mask_meteors))
+    pool_closed = False
+    try:
+        thead_pool.startPool()
+        # add jobs
+        for i, ff_name in enumerate(enumlist):
+            if shouldInclude(showers, ff_name, associations):
+                num_plotted += 1
+                thead_pool.addJob([ff_name])
+        printProgress(0, num_plotted)
+        thead_pool.closePool()
+        pool_closed = True
+    finally:
+        if (not pool_closed) and (thead_pool.pool is not None):
+            thead_pool._shutdownPool()
+        thead_pool.shutdownManager()
 
     # End if the number of plotted FFs is zero
     if num_plotted == 0:
@@ -374,7 +461,7 @@ def trackStack(dir_paths, config, border=5, background_compensation=True,
 
 
 def stackFrame(ff_name, recalibrated_platepars, mask, border, pp_ref, img_size, jd_middle, pp_stack, conf, avg_stack_sum_arr,
-               avg_stack_count_arr, max_deaveraged_arr, background_compensation, finished_count, num_ffs):
+               avg_stack_count_arr, max_deaveraged_arr, background_compensation, finished_count, num_ffs, ftp_points, mask_meteors):
     ff_basename = os.path.basename(ff_name)
 
     avg_stack_sum = getArray(img_size, avg_stack_sum_arr)
@@ -420,6 +507,10 @@ def stackFrame(ff_name, recalibrated_platepars, mask, border, pp_ref, img_size, 
     # Compute deaveraged maxpixel image
     max_deavg = maxpixel - avepixel
 
+    # Keep only the surroundings of the meteors. The average image, which gives the background, is not masked
+    if mask_meteors:
+        max_deavg = flattenOutsideMask(max_deavg, makeMeteorMask(ftp_points.get(ff_basename, []), mask.img))
+
     # Normalize the background brightness by applying a large-kernel median filter to avepixel
     if background_compensation:
 
@@ -459,13 +550,27 @@ def stackFrame(ff_name, recalibrated_platepars, mask, border, pp_ref, img_size, 
     printProgress(finished_count.value, num_ffs)
 
 
-def shouldInclude(shower_list, ff_name, associations):
+def shouldInclude(shower_list, ff_name, associations, meteor_no=1.0):
+    """ Check if a meteor belongs to one of the chosen showers.
+
+    Arguments:
+        shower_list: [list] Codes of the chosen showers, None to include everything.
+        ff_name: [str] Name or path of the FF file.
+        associations: [dict] Associations of the meteors to the showers, from showerAssociation.
+
+    Keyword arguments:
+        meteor_no: [float] Number of the meteor on the FF file. 1 by default.
+
+    Return:
+        [bool] True if the meteor should be included.
+    """
+
     if shower_list is None:
         return True
     else:
         ff_basename = os.path.basename(ff_name)
         try:
-            shower = associations[(ff_basename, 1.0)][1]
+            shower = associations[(ff_basename, meteor_no)][1]
             return shower.name in shower_list
         except:
             return False
@@ -486,6 +591,11 @@ def getArray(size, shared_arr):
 
 
 if __name__ == "__main__":
+
+    # Pin the multiprocessing start method for consistent behavior across Python versions
+    # (3.6-3.14). Must be done before any Process/Pool is created.
+    setMultiprocessingStartMethod()
+
     # ## PARSE INPUT ARGUMENTS ###
     # Init the command line arguments parser
     arg_parser = argparse.ArgumentParser(description=""" Generate a stack with aligned stars.
@@ -526,6 +636,9 @@ if __name__ == "__main__":
     arg_parser.add_argument('--freecore', action="store_true",
                             help="""Leave at least one core free""")
 
+    arg_parser.add_argument('--mask-meteors', action="store_true",
+                            help="""Only stack the parts of the images around the detected meteors, which leaves out aircraft and other moving objects.""")
+
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
 
@@ -548,4 +661,4 @@ if __name__ == "__main__":
         hide_plot=cml_args.hideplot, showers=showers,
         darkbackground=cml_args.darkbackground, out_dir=cml_args.output, scalefactor=cml_args.scalefactor,
         draw_constellations=cml_args.constellations, one_core_free=cml_args.freecore,
-        textoption = text_option)
+        textoption = text_option, mask_meteors=cml_args.mask_meteors)

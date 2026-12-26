@@ -1,6 +1,6 @@
 #!/bin/bash
 
-echo "Waiting 10 seconds to init the Pi..."
+echo "$(date): waiting 10 seconds to init the Pi..."
 echo ""
 echo "IMPORTANT: RMS will first update itself."
 echo "Do not touch any file during the update and do not close this window."
@@ -18,8 +18,14 @@ RMSCONFIG=~/source/RMS/.config
 # Auto run enable flag file
 RMSAUTORUNFILE=~/.rmsautorunflag
 
-RMSSTARTCAPTURE=~/Desktop/RMS_StartCapture.sh
-RMSUPDATESCRIPT=~/Desktop/RMS_Update.sh
+# The Desktop directory has another name if the system is not in English
+DESKTOP=~/Desktop
+if [ ! -d "$DESKTOP" ] && command -v xdg-user-dir > /dev/null; then
+    DESKTOP="$(xdg-user-dir DESKTOP)"
+fi
+
+RMSSTARTCAPTURE="$DESKTOP/RMS_StartCapture.sh"
+RMSUPDATESCRIPT="$DESKTOP/RMS_Update.sh"
 
 
 # Function for editing the RMS config
@@ -53,10 +59,10 @@ else
 
     echo ""
     echo "Updating to the latest version of RMS..."
-    bash $RMSUPDATESCRIPT
+    bash "$RMSUPDATESCRIPT"
 
     # If the configuration was done, run recording
-    bash $RMSSTARTCAPTURE
+    bash "$RMSSTARTCAPTURE"
     exit 1
   fi
 fi
@@ -193,7 +199,7 @@ if [[ "$key" = "" ]]; then
   yes y | ssh-keygen -t rsa -m PEM -N "" -f ~/.ssh/id_rsa >/dev/null
 
   # Link the public SSH key to desktop
-  ln -s ~/.ssh/id_rsa.pub ~/Desktop/id_rsa.pub
+  ln -s ~/.ssh/id_rsa.pub "$DESKTOP/id_rsa.pub"
 
   echo ""
   echo "A file called id_rsa.pub appeared on Desktop, please send this file to Denis "
@@ -205,7 +211,7 @@ fi
 
 echo ""
 echo "Updating to the latest version of RMS..."
-bash $RMSUPDATESCRIPT
+bash "$RMSUPDATESCRIPT"
 
 echo ""
 echo "4) Editing the configuration file"
@@ -254,4 +260,4 @@ echo "1" > $RMSAUTORUNFILE
 
 
 # If the configuration was done, run recording
-bash $RMSSTARTCAPTURE
+bash "$RMSSTARTCAPTURE"

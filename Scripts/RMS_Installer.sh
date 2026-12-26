@@ -31,7 +31,7 @@ sudo apt-get -y upgrade
 # Install all required packages
 sudo apt-get install -y \
     git wget zip openssh-server \
-    python3 python3-dev python3-pip python3-tk python3-pil \
+    python3 python3-dev python3-pip python3-tk python3-pil python3-pil.imagetk python3-six \
     mplayer \
     socat chrony \
     imagemagick ffmpeg \
@@ -46,7 +46,8 @@ sudo apt-get install -y \
     gstreamer1.0-plugins-ugly \
     gstreamer1.0-libav \
     python3-opencv \
-    python3-pyqt5
+    python3-pyqt5 \
+    python3-pyqt5.qtsvg
 
 # Install gstreamer python plugin loader if available (not present on all platforms)
 sudo apt-get install -y gstreamer1.0-python3-plugin-loader 2>/dev/null || true
@@ -76,7 +77,5 @@ python -m pip install -r ~/source/RMS/requirements.txt
 cd ~/source/RMS
 python -m pip install -e . --no-deps --no-build-isolation
 
-# Create desktop shortcuts if running in desktop environment
-if [ -d "$HOME/Desktop" ]; then
-    ~/source/RMS/Scripts/GenerateDesktopLinks.sh
-fi
+# Create desktop shortcuts if running in desktop environment (nothing is done if there is no Desktop)
+~/source/RMS/Scripts/GenerateDesktopLinks.sh
