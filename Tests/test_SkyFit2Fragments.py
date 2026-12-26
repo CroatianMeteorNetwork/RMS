@@ -808,6 +808,40 @@ def test_kalman_leaves_out_unused_picks(pt):
     assert (pt.pick_list[FRAMES[3]]['x_centroid'], pt.pick_list[FRAMES[3]]['y_centroid']) == (x + 10, y - 10)
 
 
+def test_kalman_of_a_file_leaves_out_unused_picks(pt, tmp_path):
+    """ The filter run on a saved file does the same: the unused pick is not filtered, and keeps its row. """
+
+    from Utils.KalmanFilter import KalmanFilter, loadECSV, saveECSV
+
+    pickFragment(pt, 0, FRAMES)
+    goTo(pt, FRAMES[3])
+    x, y = position(FRAMES[3])
+    click(pt, x + 10, y - 10)
+    pt.tab.annotations.trajectory_use.click()
+    path, _, names, rows = save(pt)
+
+    picks, times = loadECSV(path)
+    used = FRAMES[:3] + FRAMES[4:]
+    np.testing.assert_allclose(picks, [position(frame) for frame in used], atol=0.1)
+    assert len(times) == len(used)
+
+    kalman_filter = KalmanFilter(measurements=picks, times=times, sigma_xy=0.5, perc_sigma_vxy=20)
+    np.testing.assert_allclose(kalman_filter.getPicks(), [position(frame) for frame in used], atol=0.1)
+    saveECSV(kalman_filter.getPicks() + 0.25, kalman_filter.getTimes(), pt.platepar, str(tmp_path), path)
+
+    # Only the used picks have new positions, and nothing else has changed
+    new_path, = glob.glob(os.path.join(str(tmp_path), "*_kalman.ecsv"))
+    with open(new_path) as f:
+        new_names, *new_rows = [line.split(',') for line in f.read().splitlines() if not line.startswith('#')]
+    assert new_names == names
+    for i, (row, new_row) in enumerate(zip(rows, new_rows)):
+        new_row = dict(zip(new_names, new_row))
+        moved = 0.25 if i != 3 else 0
+        assert abs(float(new_row['x_image']) - float(row['x_image']) - moved) < 0.15*(i != 3) + 1e-9
+        assert (new_row['ra'] == row['ra'].strip() or float(new_row['ra']) == float(row['ra'])) == (i == 3)
+        assert new_row['trajectory_use'] == row['trajectory_use']
+
+
 def test_loaded_state_starts_with_the_main_fragment(pt, fireballDir):
     """ The fragment which was selected in the previous event is not picked in the loaded one. """
 
