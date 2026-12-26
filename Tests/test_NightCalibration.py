@@ -116,6 +116,7 @@ def setup(tmp_path, monkeypatch):
         if (kwargs.get('judge_photometry', True) and plan['photometry_fails']
                 and (platepar.vignetting_coeff == BAD_VIGNETTING)):
             return None, {'reason': 'only 0 sections are good on the held-out chunks'}
+        assert kwargs['first_fit']
         return platepar, {}
 
     def _jointFit(dir_paths, platepar, config, **kwargs):
@@ -846,6 +847,30 @@ def test_first_platepar_at_the_end_of_the_night_with_a_failing_photometry(setup,
     assert result.mag_lev == 3.0
     assert result.vignetting_coeff == pytest.approx(0.0005 if photometric else BAD_VIGNETTING)
     assert nc.readState(night_dir)['end_of_night']['photometry']['reliable'] is photometric
+
+
+def test_start_which_is_not_good_is_never_installed(setup, monkeypatch):
+    """ A platepar fitted from scratch at the end of the night which isn't good yet starts the joint fit. Only the
+        joint fit can be installed: if it fails, the camera still has no platepar. """
+
+    config, night_dir, plan = setup
+    plan['good_above'] = 1.0
+    plan['photometry_fails'] = True
+    plan['first_vignetting'] = BAD_VIGNETTING
+
+    # The joint fit is good
+    plan['first'] = [0.5]
+    plan['refit'] = 3.0
+    result, _, _ = _endOfNight(setup, monkeypatch, None, False)
+    assert (result.mag_lev == 3.0) and (_installed(config) == 3.0)
+    assert ('refit', 0.5) in [call[:2] for call in plan['calls']]
+
+    # The joint fit fails
+    os.remove(nc.installPath(config))
+    plan['first'] = [0.5]
+    plan['refit'] = None
+    result, _, _ = _endOfNight(setup, monkeypatch, None, False)
+    assert (result is None) and (_installed(config) is None)
 
 
 def test_photometry_failing_on_haze_during_the_night_is_recorded(setup):

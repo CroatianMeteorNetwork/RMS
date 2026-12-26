@@ -573,7 +573,7 @@ class NightCalibration(object):
         candidate, info = ac.fitCandidate({name: all_dir for name, _, _ in clear}, pool, held_out, catalog_stars,
                                           config, mask=self.mask, use_flat=config.use_flat,
                                           fit_vignetting=(not config.use_flat), ff_frames=ff_frames,
-                                          judge_photometry=False, fit_by='NightCalibration')
+                                          judge_photometry=False, first_fit=True, fit_by='NightCalibration')
 
         # Only the astrometry has to be good. The camera has no calibration at all so far, and a photometry which
         #   fails (e.g. because of haze, or if one side of the image is darker) is refitted by the next attempts
@@ -1189,6 +1189,7 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
     #   refitted. A photometry which fails on the night's stars (of the platepar installed tonight, or with
     #   the astrometry of an existing one) is handled after the joint fit
     start = platepar
+    start_good = True
     photometry_fails = False
     clear_share = len(clear)/len(chunks)
     if start is None:
@@ -1204,19 +1205,22 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
         start, info = ac.fitCandidate({name: all_dir for name, _, _ in clear}, fit_chunks, held_out,
                                       catalog_stars, config, mask=mask, use_flat=config.use_flat,
                                       fit_vignetting=(not config.use_flat), ff_frames=ff_frames,
-                                      judge_photometry=False, fit_by='NightCalibration')
+                                      judge_photometry=False, first_fit=True, for_joint_fit=True,
+                                      fit_by='NightCalibration')
         if start is None:
             log.info("Automatic calibration at the end of the night: no platepar could be fitted ({:s})".format(
                 info.get('reason', '')))
             return platepar, platepar_path, platepar_fmt
         verdict = ac.judgeScoreSplit(ac.scorePlatepar(start, held_out, catalog_stars, config, ff_frames=ff_frames,
                                                       mask=mask_img))
-        if not verdict['astrometry_ok']:
-            log.info("Automatic calibration at the end of the night: the platepar fitted from scratch fails "
-                     "({:s})".format('; '.join(verdict['astrometry_reasons'])))
-            return platepar, platepar_path, platepar_fmt
 
-        # Only the astrometry has to be good, the photometry is refitted after the joint fit
+        # A platepar which isn't good yet can still start the joint fit, but it is never installed itself
+        start_good = verdict['astrometry_ok']
+        if not start_good:
+            log.info("Automatic calibration at the end of the night: the platepar fitted from scratch is only used "
+                     "to start the joint fit ({:s})".format('; '.join(verdict['astrometry_reasons'])))
+
+        # The photometry is refitted after the joint fit
         photometry_fails = not verdict['photometry_ok']
 
     elif fitted_tonight:
@@ -1316,9 +1320,13 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
         else:
             failure = 'fails its quality control: ' + ', '.join(report['qc']['failed'])
 
-        if start is not platepar:
+        if (start is not platepar) and start_good:
             installed, reason = start, '{:s} (the joint fit {:s})'.format(
                 'fitted from scratch on the night' if from_scratch else 'vignetting refitted on the night', failure)
+        elif platepar is None:
+            log.info("Automatic calibration at the end of the night: the joint fit {:s}, the camera still has no "
+                     "platepar".format(failure))
+            return platepar, platepar_path, platepar_fmt
         else:
             log.info("Automatic calibration at the end of the night: the joint fit {:s}, the astrometry of the "
                      "platepar is kept".format(failure))
