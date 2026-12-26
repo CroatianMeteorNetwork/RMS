@@ -300,7 +300,7 @@ def camera(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, 'readChunks', _readChunks)
     monkeypatch.setattr(ac, 'scorePlatepar', _scorePlatepar)
     monkeypatch.setattr(ac, 'fitCandidate', _fitCandidate)
-    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd: None)
+    monkeypatch.setattr(ac, '_loadCatalog', lambda config, jd, lim_mag=None: None)
 
     def _process(name, platepar_path=None):
         """ Run the automatic calibration on the next file, return its judgement. """
@@ -998,6 +998,69 @@ def test_chunk_read_from_its_calstars_is_scored_at_its_time(tmp_path):
     assert score.dist < 0.02
 
 
+def test_share_of_the_faint_stars_measured_with_a_deeper_catalog(monkeypatch):
+    """ The centre of the image sees fainter stars than the catalog limit of the config has. A good platepar doesn't
+        fail there, its distances and photometry only use the stars within the limit, and a platepar which is wrong
+        in the centre still fails. """
+
+    from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP
+
+    config = cr.parse(REPO_CONFIG)
+    config.width, config.height = 1280, 720
+    platepar, jd = _platepar(), 2461000.5
+    lim_mag = config.catalog_mag_limit
+
+    # Stars over the image, two thirds of those in the inner half are fainter than the limit of the config
+    rng = np.random.default_rng(4)
+    x, y = rng.uniform(20, 1260, 1500), rng.uniform(20, 700, 1500)
+    inner = np.hypot(x - 640, y - 360) < 0.5*np.hypot(640, 360)
+    faint = inner & (rng.uniform(size=len(x)) < 0.67)
+    _, ra, dec, _ = xyToRaDecPP(np.full(len(x), jd), x, y, np.ones(len(x)), platepar, extinction_correction=False,
+                                jd_time=True)
+    catalog = np.column_stack([ra, dec, np.where(faint, lim_mag + 1, lim_mag - 1)])
+
+    # The faint stars are measured 0.6 px off their positions
+    stars = _stars(x + 0.6*faint, y, fwhm=2.0)
+    chunks = [('FF_XX0001_20261121_000000_000_0000000.fits', jd, stars)]
+
+    limits = []
+
+    def _loadCatalog(config, jd, lim_mag=None):
+        """ The catalog down to the limit which is asked for. """
+        lim_mag = config.catalog_mag_limit if lim_mag is None else lim_mag
+        limits.append(lim_mag)
+        return catalog[catalog[:, 2] <= lim_mag]
+
+    monkeypatch.setattr(ac, '_loadCatalog', _loadCatalog)
+    bright = catalog[~faint]
+
+    # All stars are found, and the faint ones don't change the distances
+    score = ac.scorePlatepar(platepar, chunks, bright, config, recalibrate=False)
+    assert limits == [lim_mag + ac.SHARE_EXTRA_MAG]
+    assert score.n_matched == len(x)
+    assert np.all(score.zone_share[score.judged()] > 0.99)
+    assert score.dist < 0.02
+
+    # It isn't deeper than the catalog which comes with RMS, unless that would be too little for a deep limit
+    deep = ac.SHARE_MAX_MAG - 0.9
+    for config_limit, used in ((ac.SHARE_MAX_MAG - 1, ac.SHARE_MAX_MAG), (deep, deep + ac.SHARE_EXTRA_MAG)):
+        ac.scorePlatepar(platepar, chunks, bright, config, recalibrate=False, lim_mag=config_limit)
+        assert limits[-1] == used
+
+    # Without the deeper catalog the centre looks wrong
+    monkeypatch.setattr(ac, 'SHARE_EXTRA_MAG', 0.0)
+    shallow = ac.scorePlatepar(platepar, chunks, bright, config, recalibrate=False)
+    monkeypatch.undo()
+    assert shallow.worstZoneShare() < 0.5
+    assert shallow.dist == pytest.approx(score.dist)
+
+    # Stars 5 px off their catalog positions in the centre aren't found in the deeper catalog either
+    monkeypatch.setattr(ac, '_loadCatalog', _loadCatalog)
+    shifted = _stars(x + 5.0*inner, y, fwhm=2.0)
+    wrong = ac.scorePlatepar(platepar, [chunks[0][:2] + (shifted,)], bright, config, recalibrate=False)
+    assert wrong.worstZoneShare() < 0.2
+
+
 def test_chunks_timed_by_the_frame_rate_of_the_calstars_header(tmp_path, monkeypatch):
     """ The chunks of a CALSTARS file with the measured frame rate in its header are timed with it (not with the
         frame rate of the config), and their recalibration uses the same time. """
@@ -1112,22 +1175,27 @@ def test_fitted_vignetting_within_the_limit_of_a_platepar(monkeypatch):
     assert coeff == pytest.approx(limit, rel=0.02)
 
 
-def test_default_config_turns_auto_calibration_on_and_a_missing_option_keeps_it_off(tmp_path):
-    """ The default config file turns automatic calibration on, an older config file without the option keeps
-    it off.
+def test_auto_calibration_is_on_unless_the_config_file_turns_it_off(tmp_path):
+    """ Automatic calibration is on with the default config file and with an older config file without the
+    option. Only a config file which turns it off keeps it off.
     """
 
     # The default config file has the option on
     assert cr.parse(REPO_CONFIG).auto_calibration
 
-    # The same config file without the option keeps it off
     with open(REPO_CONFIG) as f:
         lines = [line for line in f if not line.startswith("auto_calibration:")]
 
-    old_config = tmp_path/".config"
+    # An older config file, without the option
+    old_config = tmp_path/"old.config"
     old_config.write_text("".join(lines))
+    assert cr.parse(str(old_config)).auto_calibration
 
-    assert not cr.parse(str(old_config)).auto_calibration
+    # The option turned off by the operator, in the section where the default config file has it
+    section = next(i for i, line in enumerate(lines) if line.startswith("auto_calibration_interval:"))
+    off_config = tmp_path/"off.config"
+    off_config.write_text("".join(lines[:section] + ["auto_calibration: false\n"] + lines[section:]))
+    assert not cr.parse(str(off_config)).auto_calibration
 
 
 def _vignettedChunks(monkeypatch, true_coeff, n_chunks=12, n_stars=400):

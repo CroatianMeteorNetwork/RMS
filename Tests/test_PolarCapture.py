@@ -468,6 +468,10 @@ class CaptureHarness(object):
         self.events = []
         self.delete_results = []
 
+        # The last steps after a night was processed: the external script ('script'), and the files which were
+        #   queued for the upload when the automatic calibration was refitted
+        self.last_steps = []
+
         # Paths each disk cleanup was told to keep, and whether the night processing fails
         self.delete_keeps = []
         self.processing_fails = False
@@ -497,7 +501,9 @@ class CaptureHarness(object):
                 harness.events.append('stop')
                 return self.detector
 
-        def fakeProcessNight(night_data_dir, config, detection_results=None, nodetect=False):
+        def fakeProcessNight(night_data_dir, config, detection_results=None, nodetect=False,
+                recording_follows=False, stopped=None):
+            assert recording_follows and callable(stopped)
             harness.processed_nights.append(night_data_dir)
             harness.events.append('process')
             if harness.on_process is not None:
@@ -558,7 +564,8 @@ class CaptureHarness(object):
                 ('BufferedCapture', FakeProcess), ('Compressor', FakeCompressor), ('QueuedPool', HarnessDetector),
                 ('processNight', fakeProcessNight), ('processFramesFiles', fakeProcessFramesFiles),
                 ('deleteOldObservations', fakeDelete), ('wait', fakeWait),
-                ('runExternalScript', lambda *a, **k: None),
+                ('runExternalScript', lambda *a, **k: harness.last_steps.append('script')),
+                ('refitCalibration', lambda config: harness.last_steps.append(list(harness.upload_manager.files))),
                 ('startObservationSummaryReport', lambda *a, **k: ''),
                 ('getObservationSummaryDict', lambda *a, **k: {}),
                 ('addObsParam', lambda *a, **k: None),
@@ -768,6 +775,29 @@ def test_runcapture_keeps_new_night_outside_polar_night(monkeypatch, tmp_path):
     # Only the polar day split cleans up without anything to keep, the start of the second night keeps just
     #   its own new directory
     assert h.delete_keeps == [None, [h.processed_nights[1]]]
+
+
+def test_runcapture_refit_of_the_calibration_comes_last(monkeypatch, tmp_path):
+    """ The refit of the automatic calibration can take hours on a small computer, so it comes after everything else
+        of the night, when the night is already queued for the upload. There is none while the next night is recorded
+        (a polar night split), when the capture is stopping, or after a night which couldn't be processed. """
+
+    # A night which ends in the morning, then the capture is stopped during the day
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.run(['day', 'stop'])
+    night = os.path.basename(h.processed_nights[0]) + '_detected.tar.bz2'
+    assert h.last_steps == ['script', [night, 'timelapse_1.tar']]
+
+    # Two nights without a day between them, the second one is stopped
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.run(['cut', 'stop'])
+    assert h.last_steps == ['script', 'script']
+
+    # A night which couldn't be processed
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.processing_fails = True
+    h.run(['day', 'stop'])
+    assert h.last_steps == []
 
 
 def test_runcapture_split_low_disk(monkeypatch, tmp_path):
