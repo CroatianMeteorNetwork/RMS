@@ -49,6 +49,8 @@ def frechetDist(P,Q):
 def samplePolarLine(rho, theta, img_h, img_w, nsamples=10):
     """ Samples the line given in polar coordinates and returns Cartesian coordinates of the samples.
 
+    The samples cover the length of the longer side of the image.
+
     @param rho: distance parameter of the line in polar coordinates (px)
     @param theta: angle parameter of the line in polar coordinates (degrees)
     @param img_h: image height (px)
@@ -71,8 +73,10 @@ def samplePolarLine(rho, theta, img_h, img_w, nsamples=10):
     x0 = a*rho
     y0 = b*rho
 
-    # Sample points on the line
-    samples = np.linspace(0, img_h, nsamples) - hh
+    # Sample points on the line. The length sets how far apart the ends of two lines at an angle are, so the limit for
+    #   merging them (line_min_dist) depends on it. It is the longer side, as a meteor can cross the whole image
+    half_length = max(img_h, img_w)/2.0
+    samples = np.linspace(-half_length, half_length, nsamples)
 
     # Calculate the line array
     x_array = x0 + samples*(-b) + hw

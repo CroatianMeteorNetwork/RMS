@@ -9,6 +9,8 @@ by half a pixel. The tests check that every row and column of an odd-sized image
 the stripe, and that the results for even image sizes are unchanged.
 """
 
+import time
+
 import numpy as np
 
 from RMS.DetectionTools import getStripeIndices
@@ -70,6 +72,26 @@ def test_stripe_indices_odd_size_indices_in_bounds():
 
             assert indicesy.min() >= 0 and indicesy.max() < img_h
             assert indicesx.min() >= 0 and indicesx.max() < img_w
+
+
+def test_stripe_indices_of_an_almost_vertical_line():
+    """ Lines just below 180 and 360 degrees give the stripe of a vertical line, in no time.
+
+    At these angles the stripe is millions of pixels long in every column. All of them were checked if they are inside
+    the image, so the detection was stuck on such a line for minutes or more.
+    """
+    img_h, img_w = 40, 60
+
+    time_start = time.time()
+    for rho, theta in [(10.0, 360 - 1e-5), (-10.0, 180 - 1e-5)]:
+        indicesy, indicesx = getStripeIndices(rho, theta, 5, img_h, img_w)
+
+        # The stripe is 5 px wide, 10 px to the right of the image center, on all rows
+        assert set(indicesx.tolist()) == set(range(38, 43))
+        assert set(indicesy.tolist()) == set(range(img_h))
+        assert len(indicesy) == 5*img_h
+
+    assert time.time() - time_start < 2
 
 
 def test_stripe_indices_even_size_unchanged():
