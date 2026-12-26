@@ -183,9 +183,13 @@ class Plus(QtGui.QPainterPath):
     ex. item.setSymbol(Plus())
 
     Consists of two lines with no fill making a plus sign
+
+    Keyword arguments:
+        dotted: [bool] Draw the lines from their ends to the centre, so that dotted lines start with a dot
+            at every end and no line is drawn twice. False by default.
     """
 
-    def __init__(self):
+    def __init__(self, dotted=False):
         QtGui.QPainterPath.__init__(self)
         points = np.asarray([
             (-0.5, 0),
@@ -194,10 +198,16 @@ class Plus(QtGui.QPainterPath):
             (0, -0.5),
         ])
 
-        for i in range(0, len(points), 2):
-            self.moveTo(*points[i])
-            self.lineTo(*points[i + 1])
-        self.closeSubpath()
+        if dotted:
+            for point in points:
+                self.moveTo(*point)
+                self.lineTo(0, 0)
+
+        else:
+            for i in range(0, len(points), 2):
+                self.moveTo(*points[i])
+                self.lineTo(*points[i + 1])
+            self.closeSubpath()
 
 
 class Cross(QtGui.QPainterPath):
@@ -973,6 +983,7 @@ class CursorItem(pg.GraphicsObject):
         self._center = QtCore.QPoint(0, 0)
         self._r = r
         self.mode = 0
+        self.color = None
         self.thickness = thickness
 
         self.pxmode = pxmode
@@ -988,6 +999,16 @@ class CursorItem(pg.GraphicsObject):
                         2 is a single filled in red circle
         """
         self.mode = mode
+        self.update()
+
+    def setColor(self, color):
+        """
+        Set the colour of the picking and the photometry cursor (modes 0 and 2)
+
+        Arguments:
+            color [tuple]: (R, G, B), None for the default colours
+        """
+        self.color = color
         self.update()
 
     @property
@@ -1023,7 +1044,8 @@ class CursorItem(pg.GraphicsObject):
 
         painter = QtGui.QPainter(self.picture)
         if self.mode == 0:
-            pen = QtGui.QPen(QtCore.Qt.GlobalColor.yellow, self.thickness, QtCore.Qt.PenStyle.SolidLine)
+            pen = QtGui.QPen(QtGui.QColor(*(self.color or (255, 255, 0))), self.thickness,
+                             QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
             painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QtCore.QPoint(0, 0), r, r)
@@ -1039,9 +1061,10 @@ class CursorItem(pg.GraphicsObject):
             painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QtCore.QPoint(0, 0), 2*r, 2*r)
         else:
-            pen = QtGui.QPen(QtGui.QColor(255, 0, 0), self.thickness, QtCore.Qt.PenStyle.SolidLine)
+            color = self.color or (255, 0, 0)
+            pen = QtGui.QPen(QtGui.QColor(*color), self.thickness, QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
-            painter.setBrush(QtGui.QColor(255, 0, 0, 100))
+            painter.setBrush(QtGui.QColor(*color, 100))
             painter.drawEllipse(QtCore.QPoint(0, 0), r, r)
         painter.end()
 
@@ -1404,6 +1427,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.settings = SettingsWidget(gui)
         self.help = HelpWidget(gui)
         self.debruijn = DebruijnSequenceManager(gui)
+        self.annotations = AnnotationsWidget(gui)
 
         self.index = 0
         self.maximized = True
@@ -1539,6 +1563,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
 
         # Remove ManualReduction-specific tabs
         self.removeTabText('Debruijn')
+        self.removeTabText('Annotations')
 
         # Add Skyfit-specific tabs
         self.insertTab(1, self.param_manager, "Fit Parameters")
@@ -1559,6 +1584,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.settings.onManualReduction()
 
         # Add ManualReduction-specific tabs
+        self.insertTab(1, self.annotations, 'Annotations')
         if self.gui.img.img_handle.input_type == 'dfn':
             self.insertTab(1, self.debruijn, 'Debruijn')
 
@@ -2021,6 +2047,187 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
                 pick['mode'] = 1
 
             self.gui.updatePicks()
+
+
+# Colours of the main fragment (0, the colour of the normal picks) and of the additional fragments 1-8. The first six
+#   of those are also told apart with the common kinds of colour blindness, and all are visible on the dark sky.
+#   Yellow is not among them, as it is the colour of the cursor which picks the main fragment
+FRAGMENT_COLORS = [
+    (255, 0, 0),      # Red
+    (0, 255, 255),    # Cyan
+    (150, 205, 0),    # Lime
+    (170, 60, 255),   # Violet
+    (100, 160, 210),  # Steel blue
+    (255, 160, 150),  # Salmon
+    (225, 130, 255),  # Pink
+    (0, 150, 90),     # Green
+    (255, 200, 90),   # Light orange
+]
+
+# Colour of the cursor which picks the main fragment
+MAIN_CURSOR_COLOR = (255, 255, 0)
+
+
+class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
+    """ Manual reduction tab for picking the fragments of a fireball and marking its flares. The normal picks are the
+        main fragment (0). While another fragment is selected, picking and colouring work on that fragment, and the
+        picks of the main one stay as they are.
+    """
+
+    def __init__(self, gui):
+        QtWidgets.QWidget.__init__(self)
+        self.gui = gui
+
+        layout = QtWidgets.QVBoxLayout()
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+        self.setLayout(layout)
+
+        # Tab help button (top-right)
+        self.addCornerHelpButton('mr_annotations', "Help: the Annotations tab")
+
+        layout.addWidget(QtWidgets.QLabel('Fragment to pick (keys 0-{:d})'.format(len(FRAGMENT_COLORS) - 1)))
+        self.fragment = QtWidgets.QComboBox()
+        self.fragment.setToolTip("Left click, right click and SHIFT + click on the image work on this fragment. "
+            "Give a fragment the same number at all stations of the event. The first and the last frame of its "
+            "picks are shown after their number.")
+        for fragment_id, color in enumerate(FRAGMENT_COLORS):
+
+            # Show the marker color of the fragment as a dot next to its name. The main fragment is picked with a
+            #   yellow cursor, so its dot also has a yellow ring
+            dot = QtGui.QPixmap(12, 12)
+            dot.fill(QtCore.Qt.GlobalColor.transparent)
+            painter = QtGui.QPainter(dot)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            painter.setBrush(QtGui.QColor(*(color if fragment_id else MAIN_CURSOR_COLOR)))
+            painter.drawEllipse(1, 1, 10, 10)
+            if fragment_id == 0:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor(*color))
+                painter.drawEllipse(QtCore.QRectF(3.25, 3.25, 5.5, 5.5))
+            painter.end()
+
+            self.fragment.addItem(QtGui.QIcon(dot), '')
+
+        self.fragment.currentIndexChanged.connect(self.onFragmentChanged)
+        layout.addWidget(self.fragment)
+
+        # The fragments are only matched between the stations by their numbers, so a wrong number has to be easy to
+        #   correct after the picking
+        self.change_number = QtWidgets.QPushButton('Change its number...')
+        self.change_number.setToolTip("Give the picks of this fragment another number, e.g. to match the other "
+            "stations. If the new number is taken, the two fragments change places.")
+        self.change_number.clicked.connect(self.onChangeNumber)
+        layout.addWidget(self.change_number)
+
+        layout.addWidget(QtWidgets.QLabel('Main fragment pick on this frame'))
+
+        self.flare = QtWidgets.QCheckBox('Flare (B)')
+        self.flare.setToolTip("Mark this pick as part of a flare. Mark every frame of the flare: "
+            "consecutive marked picks are one flare. To separate two flares, leave a pick between them "
+            "unmarked.")
+        self.flare.clicked.connect(self.onAnnotationChanged)
+        layout.addWidget(self.flare)
+
+        self.trajectory_use = QtWidgets.QCheckBox('Use in main trajectory (X)')
+        self.trajectory_use.setToolTip("Untick to keep this pick in the ECSV file, e.g. for the light curve, but "
+            "leave it out of the trajectory (e.g. a saturated flare).")
+        self.trajectory_use.clicked.connect(self.onAnnotationChanged)
+        layout.addWidget(self.trajectory_use)
+
+        # The keyboard stays with the image after a click in this tab. Otherwise SPACE (the next frame) would toggle
+        #   the last clicked checkbox instead
+        for widget in (self.fragment, self.change_number, self.flare, self.trajectory_use):
+            widget.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+
+        self.updateAnnotations()
+
+    def selectFragment(self, fragment_id):
+        """ Select the fragment to pick.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 0 for the main one.
+        """
+
+        self.fragment.setCurrentIndex(fragment_id)
+
+    def currentPick(self):
+        """ The pick of the main fragment on the current frame, which can be annotated, or None. """
+
+        # Without data (SkyFit2 started with no input) there is no current frame
+        if not self.gui.hasData():
+            return None
+
+        # The gaps of the DFN shutter are not annotated
+        pick = self.gui.getCurrentPick()
+        return pick if pick and (pick['x_centroid'] is not None) and (pick['mode'] == 1) else None
+
+    def updateAnnotations(self):
+        """ Show the number of picks of every fragment, and the annotations of the pick on the current frame. """
+
+        # Show how many picks every fragment has and on which frames
+        for fragment_id in range(self.fragment.count()):
+
+            text = '{:d} - {:s}'.format(fragment_id, 'Fragment' if fragment_id else 'Main')
+            frames = list(self.gui.goodPicks(fragment_id))
+            if frames:
+                text += ' ({:d} picks, {:d}-{:d})'.format(len(frames), frames[0], frames[-1])
+
+            self.fragment.setItemText(fragment_id, text)
+
+        # Only the main fragment is annotated, so only while it is selected
+        fragment_id = self.fragment.currentIndex()
+        pick = self.currentPick() if (fragment_id == 0) else None
+
+        self.flare.setEnabled(pick is not None)
+        self.flare.setChecked((pick is not None) and pick.get('flare', False))
+
+        self.trajectory_use.setEnabled(pick is not None)
+        self.trajectory_use.setChecked((pick is not None) and pick.get('trajectory_use', True))
+
+        self.change_number.setEnabled((fragment_id > 0) and (len(self.gui.goodPicks(fragment_id)) > 0))
+
+    def onFragmentChanged(self):
+        """ Show the selected fragment in this tab, the info panel, the cursors and the coloured pixels. """
+
+        self.updateAnnotations()
+
+        if not self.gui.hasData():
+            return
+
+        fragment_id = self.fragment.currentIndex()
+        for cursor in (self.gui.cursor, self.gui.cursor2):
+            cursor.setColor(FRAGMENT_COLORS[fragment_id] if fragment_id else None)
+
+        self.gui.updateLeftLabels()
+        self.gui.drawPhotometryColoring()
+
+    def onAnnotationChanged(self):
+        """ Store the checkbox states in the main fragment pick on the current frame. """
+
+        pick = self.currentPick()
+        if (pick is None) or (self.fragment.currentIndex() != 0):
+            return
+
+        pick['flare'] = self.flare.isChecked()
+        pick['trajectory_use'] = self.trajectory_use.isChecked()
+
+        # Redraw the pick marker with the new annotation and refit the great circle without the picks not
+        #   used in the main trajectory
+        self.gui.updatePicks()
+        self.gui.updateGreatCircle()
+        self.gui.updateLeftLabels()
+
+    def onChangeNumber(self):
+        """ Ask for a new number of the selected fragment and change it. """
+
+        old = self.fragment.currentIndex()
+        numbers = [str(k) for k in range(1, len(FRAGMENT_COLORS)) if k != old]
+        new, accepted = QtWidgets.QInputDialog.getItem(self, 'Change the fragment number',
+            'New number of fragment {:d}:'.format(old), numbers, 0, False)
+
+        if accepted:
+            self.gui.changeFragmentNumber(old, int(new))
+            self.selectFragment(int(new))
 
 
 class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):

@@ -479,9 +479,27 @@ def parseDirForECSV(file_path, ignore_kalman):
                     ecsv_files.append(os.path.join(root, file))
     return ecsv_files
 
+def usedInTrajectory(table):
+    """ Find the picks which are used in the trajectory. The ones marked as not used in SkyFit2 have a poor position,
+        so they would pull the filtered positions of the others away.
+
+    Arguments:
+        table: [astropy Table] Table of an ECSV file.
+
+    Return:
+        [ndarray of bools] False for the rows which are not used. All rows are used if the file has no marks.
+    """
+
+    if 'trajectory_use' not in table.colnames:
+        return np.ones(len(table), dtype=bool)
+
+    return np.array([str(value).strip().lower() != 'false' for value in table['trajectory_use']], dtype=bool)
+
+
 def loadECSV(ECSV_file_path):
     """
-    Loads the ECSV file and adds the relevant info to pick_list
+    Loads the ECSV file and adds the relevant info to pick_list. The picks which are not used in the trajectory are
+    left out.
     Args:
         self (PlateTool : optional): PlateTool object if used within SkyFit2
         ECSV_file_path (str : optional): Path to the ECSV file to load
@@ -507,6 +525,12 @@ def loadECSV(ECSV_file_path):
             raise ValueError("ECSV file must contain 'x_image', 'y_image', "
                             "and 'datetime' columns.")
 
+        # The frames on which only additional fragments were picked have no main fragment position, and the
+        #   filtered picks are written back to every row
+        if np.ma.is_masked(table['x_image']):
+            raise ValueError("ECSV file has frames without a main fragment pick, which the Kalman filter "
+                            "does not support.")
+
         # Populate arrays
         picks = np.column_stack((table['x_image'].data, table['y_image'].data))
         
@@ -530,7 +554,10 @@ def loadECSV(ECSV_file_path):
                 # Assume it's already datetime objects or compatible
                 pick_frame_times = table['datetime'].data
 
-        return np.array(picks), np.array(pick_frame_times)
+        # Leave out the picks which are not used in the trajectory
+        used = usedInTrajectory(table)
+
+        return np.array(picks)[used], np.array(pick_frame_times)[used]
         
     # Raise error box
     except Exception as e:
@@ -557,17 +584,15 @@ def saveECSV(picks, times, platepar, save_path, orig_path):
     # Read the ECSV file using Astropy
     table = Table.read(file_path, format='ascii.ecsv')
 
-    # Ensure the table length matches the recalculated RA/DEC data
-    if len(table) != len(ra):
-        raise ValueError(f"Data length mismatch: expected {len(ra)} rows but file has {len(table)}")
+    # Ensure the number of filtered picks matches the recalculated RA/DEC data
+    used = usedInTrajectory(table)
+    if np.count_nonzero(used) != len(ra):
+        raise ValueError(f"Data length mismatch: expected {len(ra)} rows but file has {np.count_nonzero(used)}")
 
-    # Update columns
-    table['ra'] = ra
-    table['dec'] = dec
-    table['azimuth'] = az
-    table['altitude'] = alt
-    table['x_image'] = picks[:, 0]
-    table['y_image'] = picks[:, 1]
+    # Update columns. The picks which are not used in the trajectory keep their positions
+    for name, values in [('ra', ra), ('dec', dec), ('azimuth', az), ('altitude', alt),
+                         ('x_image', picks[:, 0]), ('y_image', picks[:, 1])]:
+        table[name][used] = values
 
     # Write back out: preserve header (metadata), overwrite data
     table.write(file_path, format='ascii.ecsv', overwrite=True, delimiter=',')

@@ -330,6 +330,11 @@ def _topic_tabs(gui):
                  "constellations, coordinate grids, distortion), image gamma, magnitude limits, "
                  "invert colours and more."))
 
+    if mode == 'manualreduction':
+        rows.append(("Annotations",
+                     "Pick up to 8 more fragments of a fireball, and mark flares or picks which should not be "
+                     "used in the trajectory."))
+
     if mode == 'manualreduction' and _is_dfn(gui):
         rows.append(("Debruijn",
                      "Recover the time of a DFN fireball from its shutter-break sequence."))
@@ -340,7 +345,7 @@ def _topic_tabs(gui):
     tab_topics = {
         "Levels": "levels", "Fit Parameters": "astrometry", "Station": "station",
         "Star Detection": "stardetect", "Mask": "mask", "Settings": "settings",
-        "Debruijn": "debruijn",
+        "Debruijn": "debruijn", "Annotations": "mr_annotations",
     }
     linked_rows = []
     for name, desc in rows:
@@ -1057,8 +1062,10 @@ def _topic_fireballs(gui):
 
         + "<p>Wake and fragmentation also pull a centroid backwards or sideways, so prefer manual "
         "leading-edge picks there as well. <a href=\"topic:mr_astra\">ASTRA</a> can help refine "
-        "difficult picks.</p>"
-        + _nav_links(related=[('mr_picking', 'Pick meteor positions'), ('mr_astra', 'ASTRA')])
+        "difficult picks. If you see separate fragments, you can pick each of them, see "
+        "<a href=\"topic:mr_annotations\">fragments and flares</a>.</p>"
+        + _nav_links(related=[('mr_annotations', 'Fragments and flares'),
+                              ('mr_picking', 'Pick meteor positions'), ('mr_astra', 'ASTRA')])
     )
     return _page("Measuring fireballs", body)
 
@@ -1075,6 +1082,60 @@ def _topic_mr_lightcurve(gui):
         "the current frame image with " + _key(c + " + W") + ".</p>"
     )
     return _page("Light curve &amp; saving", body)
+
+
+def _topic_mr_annotations(gui):
+    body = (
+        "<p class=\"lead\">Use the <b>Annotations</b> tab for fireballs which fragment or flare. If you don't need it, "
+        "leave it alone: the picks and the saved files are then the same as without it.</p>"
+        "<h3>Picking the fragments</h3>"
+        "<p>Your normal picks are the <b>main fragment</b>, number 0. Pick it first, along the whole meteor.</p>"
+        "<ol>"
+        "<li>Select a fragment in the tab or with its key (" + _key("1") + "-" + _key("8") + "). The cursor gets the "
+        "colour of the fragment, and the info panel (" + _key("F1") + ") shows its number.</li>"
+        "<li>Step through the frames and pick the fragment as usual: left click adds or moves the pick, right click "
+        "removes it. The picks of the other fragments don't change. Start where the fragment is clearly apart: while "
+        "two of them touch, the centroid is pulled towards the other one.</li>"
+        "<li>Go back to the main fragment with " + _key("0") + ".</li>"
+        "</ol>"
+        "<p>Every fragment has its own colour, and its number is shown next to its pick on the current frame. From the "
+        "second pick on, it has its own great circle. The tab shows how many picks every fragment has.</p>"
+        + _callout("<b>Use the same number for the same fragment at every station.</b> The trajectory solver only knows "
+                   "from the number which picks belong together. To correct a number, select the fragment and click "
+                   "<i>Change its number</i>.", kind="note")
+        + "<h3>Photometry of the fragments</h3>"
+        "<p>" + _key("SHIFT") + " + click colours the pixels of the selected fragment, with "
+        "<i>Single Click Photometry</i> they are coloured with the pick. The pixels of the selected fragment are "
+        "brighter than those of the others. A pixel belongs to one fragment only: pixels which another fragment has "
+        "are not taken from it, remove them there first (" + _key("SHIFT") + " + right click). A fragment which you "
+        "did not colour has no magnitude in the file.</p>"
+        "<h3>Flares and saturated picks of the main fragment</h3>"
+        "<ul>"
+        "<li><b>Flare</b> (" + _key("B") + ") marks the pick on this frame as a flare, drawn with thick lines. Mark "
+        "every frame of the flare. Consecutive marked picks are one flare; to separate two flares, leave a pick "
+        "between them unmarked.</li>"
+        "<li><b>Use in main trajectory</b> (" + _key("X") + "): untick it for a pick with a poor position, e.g. in a "
+        "saturated flare. The pick stays in the file for the light curve, but the trajectory solver and the great "
+        "circle leave it out. It is drawn with dotted lines.</li>"
+        "</ul>"
+        "<h3>What is saved</h3>"
+        "<p>The ECSV file has one row per frame, following the GFE (GDEF) standard. If there are additional fragments, "
+        "flares or picks left out, it has more columns:</p>"
+        + _defn_table([
+            ("frame_number", "Frame of the row in the video or FF file."),
+            ("flare, trajectory_use", "The two marks of the main fragment, True or False."),
+            ("ra1, dec1, ..., snr1",
+             "Fragment 1, with the same columns as the main fragment, and so on for the others. The values are empty on "
+             "the frames where the fragment was not picked, only its time is always there."),
+        ])
+        + "<p>In the FTPdetectinfo file every fragment is a separate meteor: the main fragment is meteor 1, fragment 1 "
+        "is meteor 2, and so on. The picks which are not used in the main trajectory are left out, as they can't be "
+        "marked in that file, and the flares are not marked either.</p>"
+        + _callout("The coloured pixels are only kept in the state file.", kind="note")
+        + _nav_links(related=[('mr_picking', 'Pick meteor positions'),
+                              ('mr_fireballs', 'Measuring fireballs')])
+    )
+    return _page("Fragments and flares", body)
 
 
 def _topic_mr_astra(gui):
@@ -1153,6 +1214,9 @@ def _topic_shortcuts_mr(gui):
         (c + " + W", "Save current frame"),
         (c + " + S", "Save FTPdetectinfo and ECSV"),
         (c + " + K", "Open ASTRA GUI"),
+        ("0 - 8", "Select the fragment to pick (0 = main fragment)"),
+        ("B", "Toggle Flare of the main fragment pick"),
+        ("X", "Toggle Use in main trajectory of the main fragment pick"),
     ])
     body = "<h3>Navigation</h3>" + nav + "<h3>Picking &amp; files</h3>" + actions
     return _page("Keyboard reference - Manual Reduction", body)
@@ -1211,6 +1275,8 @@ HELP_TOPICS = [
                                desc="Mark the meteor position on each frame.")),
     ('mr_fireballs',      dict(title="Measuring fireballs",                modes=('manualreduction',), enabled=_always,        build=_topic_fireballs,       section="Meteor measurement",
                                desc="Saturation, wake, fragmentation: how to pick them.")),
+    ('mr_annotations',    dict(title="Fragments and flares", modes=('manualreduction',), enabled=_always,      build=_topic_mr_annotations,  section="Meteor measurement",
+                               desc="Pick the fragments of a fireball and mark its flares.")),
     ('mr_lightcurve',     dict(title="Light curve &amp; saving",          modes=('manualreduction',), enabled=_always,        build=_topic_mr_lightcurve,   section="Meteor measurement",
                                desc="View the light curve and export results.")),
     ('debruijn',          dict(title="DFN / Debruijn timing",             modes=('manualreduction',), enabled=_is_dfn,        build=_topic_debruijn,        section="Meteor measurement",

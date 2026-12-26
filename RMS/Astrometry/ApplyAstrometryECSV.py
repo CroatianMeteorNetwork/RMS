@@ -1,11 +1,12 @@
 """ Apply a platepar conversion to measurements from an ECSV files. """
 
 import os
+import re
 import shutil
 import datetime
 
 import numpy as np
-from astropy.table import QTable
+from astropy.table import MaskedColumn, QTable, Table
 
 import RMS.Formats.Platepar
 from RMS.Astrometry.Conversions import trueRaDec2ApparentAltAz, trueOfDateRaDec2ApparentAltAz
@@ -61,7 +62,12 @@ def applyAstrometryECSV(dir_path, ecsv_file, platepar_file, platepar=None, time_
     with open(os.path.join(dir_path, ecsv_file)) as f:
         ecsv_content = f.readlines()
 
-        data = QTable.read(ecsv_content, format='ascii.ecsv')
+        data = Table.read(ecsv_content, format='ascii.ecsv')
+
+
+    # Suffixes of the columns of every fragment (GFE standard, Appendix 4): none for the main one, and the number of
+    #   the fragment for the additional ones (e.g. x_image1)
+    suffixes = [""] + [name[len('x_image'):] for name in data.colnames if re.match(r'x_image[1-9]\d*$', name)]
 
 
     # Compute alt/az pointing
@@ -81,7 +87,8 @@ def applyAstrometryECSV(dir_path, ecsv_file, platepar_file, platepar=None, time_
     data.meta['cy'] = platepar.Y_res                               # Vertical camera resolution in pixels
     data.meta['astrometry_number_stars'] = len(platepar.star_list) # The number of stars identified and used in the astrometric calibration
     data.meta['mag_label'] = 'mag'                                       # The label of the Magnitude column in the Point Observation data
-    data.meta['no_frags'] = 1                                            # The number of meteoroid fragments described in this data
+    if len(suffixes) == 1:
+        data.meta['no_frags'] = 1                                         # The number of meteoroid fragments described in this data
     data.meta['obs_az'] = azim                                           # The azimuth of the centre of the field of view in decimal degrees. North = 0, increasing to the East
     data.meta['obs_ev'] = elev                                           # The elevation of the centre of the field of view in decimal degrees. Horizon =0, Zenith = 90
     data.meta['obs_rot'] = rotationWrtHorizon(platepar)             # Rotation of the field of view from horizontal, decimal degrees. Clockwise is positive
@@ -90,66 +97,71 @@ def applyAstrometryECSV(dir_path, ecsv_file, platepar_file, platepar=None, time_
     data.meta.update(refractionMeta(platepar))                           # The refraction of the stars and of the directions below
 
     
-    ### Extract input parameters ###
-    
-    # Get the time in the appropriate format
-    dt_data = data['datetime']
-    time_data = []
-    dt_updated = []
-    for dt_str in dt_data:
+    ### Compute the values of every fragment ###
 
-        # Read in the datetime
-        dt = datetime.datetime.strptime(dt_str, ECSV_DATETIME_FORMAT)
+    for suffix in suffixes:
 
-        # Apply a time correction if necessary
-        if time_corr is not None:
-            dt += datetime.timedelta(seconds=time_corr)
+        # Get the time in the appropriate format (the fragments are on different rows of the image, so they have their
+        #   own times with a rolling shutter). Other programs can give only one time per row
+        dt_name = 'datetime' + suffix if ('datetime' + suffix) in data.colnames else 'datetime'
+        time_data = []
+        dt_updated = []
+        for dt_str in data[dt_name]:
 
-        dt_updated.append(dt)
-        time_data.append([dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond/1000])
+            # Read in the datetime
+            dt = datetime.datetime.strptime(dt_str, ECSV_DATETIME_FORMAT)
 
-    time_data = np.array(time_data)
+            # Apply a time correction if necessary
+            if (time_corr is not None) and (dt_name == 'datetime' + suffix):
+                dt += datetime.timedelta(seconds=time_corr)
 
-    # Extract image coordinates
-    x_picks = np.array(data['x_image'])
-    y_picks = np.array(data['y_image'])
+            dt_updated.append(dt)
+            time_data.append([dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond/1000])
 
-    # Check if the raw pixel values are given for magnitude computation
-    mag_write = True
-    if 'integrated_pixel_value' in data.columns:
-        px_intens_data = data['integrated_pixel_value']
+        time_data = np.array(time_data)
+        data[dt_name] = [dt.strftime(ECSV_DATETIME_FORMAT) for dt in dt_updated]
 
-    else:
+        # The position is empty on the frames where the fragment was not picked
+        not_picked = np.ma.getmaskarray(data['x_image' + suffix]) | np.ma.getmaskarray(data['y_image' + suffix])
+
+        # Extract image coordinates (any value where they are missing, these rows are emptied below)
+        x_picks = np.ma.filled(np.ma.array(data['x_image' + suffix], dtype=np.float64), 0)
+        y_picks = np.ma.filled(np.ma.array(data['y_image' + suffix], dtype=np.float64), 0)
+
+        # Check if the raw pixel values are given for magnitude computation. If they are not and the magnitudes
+        #   already exist, don't write them again. The intensity is missing where it was not measured
+        mag_write = ('integrated_pixel_value' + suffix) in data.colnames
         px_intens_data = np.ones_like(x_picks)
+        no_photometry = not_picked
+        if mag_write:
+            no_photometry = not_picked | np.ma.getmaskarray(data['integrated_pixel_value' + suffix])
+            px_intens_data = np.ma.filled(data['integrated_pixel_value' + suffix], 1)
 
-        # If the intensity data is not given and the magnitudes already exist, don't write them again
-        mag_write = False
+        # Compute RA/Dec using the platepar file
+        jd_data, ra_data, dec_data, mag_data = xyToRaDecPP(time_data, x_picks, y_picks, px_intens_data, platepar,
+            measurement=True)
+
+        # Compute alt/az (topocentric, i.e. without refraction)
+        azim_data, alt_data = trueRaDec2ApparentAltAz(ra_data, dec_data, jd_data, platepar.lat, platepar.lon, \
+            refraction=False)
+
+        # Update the dataframe
+        if not suffix:
+            data['JD'] = jd_data
+
+        for name, values in (('ra', ra_data), ('dec', dec_data), ('azimuth', azim_data), ('altitude', alt_data)):
+            data[name + suffix] = MaskedColumn(values, mask=not_picked) if np.any(not_picked) else values
+
+        # Add magnitude information if raw intensities were available
+        if mag_write:
+            data['mag_data' + suffix] = MaskedColumn(mag_data, mask=no_photometry) if np.any(no_photometry) \
+                else mag_data
 
 
-    ###
-
-    
-    # Compute RA/Dec using the platepar file
-    jd_data, ra_data, dec_data, mag_data = xyToRaDecPP(time_data, x_picks, y_picks, px_intens_data, platepar, 
-        measurement=True)
-
-    # Compute alt/az (topocentric, i.e. without refraction)
-    azim_data, alt_data = trueRaDec2ApparentAltAz(ra_data, dec_data, jd_data, platepar.lat, platepar.lon, \
-        refraction=False)
-
-
-    # Update the dataframe
-    data['datetime'] = [dt.strftime(ECSV_DATETIME_FORMAT) for dt in dt_updated]
-    data['JD']       = jd_data
-    data['ra']       = ra_data
-    data['dec']      = dec_data
-    data['azimuth']  = azim_data
-    data['altitude'] = alt_data
-
-    # Add magnitude information if raw intensities were available
-    if mag_write:
-        data['mag_data'] = mag_data
-
+    # Without fragments, the units of the image coordinates are described in the header like they always were (a QTable
+    #   cannot have empty values)
+    if len(suffixes) == 1:
+        data = QTable(data)
 
     # Save the updated ECSV file to disk
     data.write(os.path.join(dir_path, ecsv_file), format='ascii.ecsv', delimiter=',', overwrite=True)
