@@ -479,7 +479,11 @@ class GstVideoFile():
         # Set the frame cursor to the given frame number
         if num == 1:
 
-            self.pipeline.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, int(value*self.fps*Gst.SECOND))
+            # Seek to the middle of the frame, as its beginning can be rounded into the previous frame (e.g. at
+            #   29.97 FPS)
+            seek_time = (value + 0.5)/self.fps
+
+            self.pipeline.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, int(seek_time*Gst.SECOND))
             self.first_frame = None
             self.current_frame = value
             
