@@ -147,6 +147,29 @@ def commonOffset(offsets):
     return common, 1.0/np.sqrt(total), means
 
 
+def shiftsOfFrames(frames, middles, shifts):
+    """ The shifts of single frames from those of the measurements, in the same way as the positions of the frames are
+        computed from the positions of the measurements (see MatchedFilterDetection.perFrameRows): interpolated between
+        the measurements, and extrapolated beyond them with the slope at the ends. The corrected positions of the
+        frames are then those which the corrected measurements give.
+
+    Arguments:
+        frames: [ndarray] The frames.
+        middles: [ndarray] Middle frames of the measurements, sorted.
+        shifts: [ndarray] Shifts of the measurements along one axis (px).
+
+    Return:
+        [ndarray] Shifts of the frames along the axis (px).
+    """
+
+    result = np.interp(frames, middles, shifts)
+    if len(middles) > 1:
+        slopes = np.diff(shifts)/np.diff(middles)
+        result += np.minimum(frames - middles[0], 0)*slopes[0] + np.maximum(frames - middles[-1], 0)*slopes[-1]
+
+    return result
+
+
 class CameraMotion(object):
     def __init__(self, platepar, chunk_frames, fps, binning=1, chunk_images=False):
         """ The motion of the camera during the chunks of an input, measured where the detections need it.
@@ -553,12 +576,12 @@ class CameraMotion(object):
                 corrected.append([rho, theta, cent])
                 continue
 
-            # Correct the positions of the measurements, and those of the frames, which are interpolated between them
+            # Correct the positions of the measurements, and those of the frames, which are computed from them
             cent = np.array(cent, dtype=np.float64)
             known = np.isfinite(cent[:, 7])
             index = np.searchsorted(middles, cent[known, 7])
             for i in range(2):
-                cent[:, 1 + i] -= np.interp(cent[:, 0], middles, shifts[:, i])
+                cent[:, 1 + i] -= shiftsOfFrames(cent[:, 0], middles, shifts[:, i])
                 cent[known, 8 + i] -= shifts[index, i]
             corrected.append([rho, theta, cent])
             self.corrected += 1

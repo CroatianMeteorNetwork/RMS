@@ -427,6 +427,38 @@ def test_errors_of_the_star_positions_do_not_add_up(platepar, monkeypatch):
     assert motion.correct([[0, 0, cent]], [(0, BEGIN)])[0][2] is cent
 
 
+@pytest.mark.parametrize('n_measurements, photometry', [(5, False), (5, True), (2, True), (1, True)])
+def test_frames_at_the_ends_of_a_detection(platepar, monkeypatch, n_measurements, photometry):
+    """ The positions of the frames before the middle of the first measurement and after the one of the last are
+        extrapolated from the measurements, so after the correction they have to be those which the corrected
+        measurements give, also in frames with photometry only. """
+
+    # Measurements of 10 frames of an object, and the same shifted by the motion of the camera
+    rng, n_frames = np.random.RandomState(5), 10
+    cent = np.zeros((n_measurements, 8 + 2*n_frames))
+    cent[:, 0] = 24.5 + n_frames*np.arange(n_measurements)
+    cent[:, 1], cent[:, 2] = 50 + 0.4*cent[:, 0], 80 - 0.2*cent[:, 0]
+    cent[:, 3:7], cent[:, 7], cent[:, 8:8 + n_frames] = [500, 100, 9, 0], n_frames, 500
+    shifts = rng.uniform(-1, 1, (n_measurements, 2))
+    shifted = cent.copy()
+    shifted[:, 1:3] += shifts
+
+    # The photometry starts before the first measurement and ends after the last one
+    phot = None
+    if photometry:
+        frames = np.arange(5, 40 + n_frames*n_measurements)
+        phot = frames, np.full(len(frames), 500.0), np.zeros(len(frames)), np.full(len(frames), 60.0)
+
+    motion = CameraMotion(platepar, CHUNK, FPS)
+    motion.chunks[0] = cm.ChunkMotion(0, np.zeros((CHUNK, 2)), np.zeros((CHUNK, 2)), 0.0, np.zeros((10, 2)))
+    monkeypatch.setattr(CameraMotion, 'referenceChunk', lambda self, first_row, references=None: 0)
+    monkeypatch.setattr(CameraMotion, 'measurementShifts', lambda self, reference, frames: shifts)
+    rows = mfd.perFrameRows(shifted, n_frames, phot)
+    out = motion.correct([[0, 0, rows]], [(rows[0, 0], BEGIN)])[0][2]
+    assert np.allclose(out, mfd.perFrameRows(cent, n_frames, phot), atol=1e-9, equal_nan=True)
+    assert not np.allclose(out[:, 1:3], rows[:, 1:3], atol=1e-3)
+
+
 def test_outliers_and_missing_stars():
     """ The common offset with stars which are missing in some frames, an object which crosses a star, and a star which
         doesn't move with the others. """
