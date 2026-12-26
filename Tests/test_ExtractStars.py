@@ -13,8 +13,11 @@ import datetime
 from types import SimpleNamespace
 
 import numpy as np
+import scipy.ndimage as ndimage
+import scipy.optimize as opt
 
 import RMS.ExtractStars as ExtractStars
+from RMS.Math import fitTwoDGaussians, twoDGaussian
 from RMS.Routines import Image, MaskImage
 
 
@@ -187,6 +190,163 @@ def test_extract_stars_ignores_mask_of_another_size():
 
     # Both stars are candidates
     assert extra_info['num_candidates'] == 2
+
+
+def test_extract_stars_with_too_many_candidates():
+    """ An image with more candidates than the limit is not skipped: stars from the whole image are extracted,
+        although a noisy bright corner has most of the candidates. """
+
+    img, stars = starField(n_stars=60, height=400, width=600)
+
+    # The glare of the Moon in a corner: a steep gradient and strong noise
+    rng = np.random.default_rng(1)
+    yy, xx = np.mgrid[0:400, 0:600]
+    glare = np.exp(-(yy**2 + xx**2)/(2*70.0**2))
+    img = np.clip(img + 150*glare + 40*glare*rng.normal(0, 1, img.shape), 0, 255).astype(np.float32)
+
+    extra_info = {}
+    limit = 80
+    status = ExtractStars.extractStars(img, max_star_candidates=limit, extra_info=extra_info)
+    assert extra_info['num_candidates'] > limit
+    assert status is not False
+    assert len(status[0]) <= limit
+
+    # Nearly all stars outside the glare are found, on every side of the image
+    found = [(y, x) for y, x, _ in stars if np.hypot(y, x) > 250]
+    found_all = len(found)
+    found = [(y, x) for y, x in found
+             if np.min(np.hypot(np.array(status[0]) - x, np.array(status[1]) - y)) < 1.5]
+    assert len(found) > 0.85*found_all
+    assert len(set((y > 200, x > 300) for y, x in found)) == 4
+
+
+def test_extract_stars_limit_does_not_change_other_images():
+    """ The extraction does not depend on the limit as long as there are not more candidates. """
+
+    img, _ = starField()
+    extra_info = {}
+    reference = ExtractStars.extractStars(img.astype(np.float32), max_star_candidates=1000, extra_info=extra_info)
+    status = ExtractStars.extractStars(img.astype(np.float32), max_star_candidates=extra_info['num_candidates'])
+
+    for ref_values, values in zip(reference, status):
+        assert np.array_equal(ref_values, values)
+
+
+def test_extract_stars_on_an_overcast_image_with_too_many_candidates():
+    """ The noise of an overcast image has many maxima, but no stars are extracted from it. """
+
+    # Clouds with some noise, as on the average of the frames
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[0:400, 0:600]
+    img = 70 + 10*np.sin(xx/90.0)*np.cos(yy/70.0) + ndimage.gaussian_filter(rng.normal(0, 5, (400, 600)), 0.7)
+    img = np.round(img).astype(np.uint8)
+
+    # All maxima are fitted, and dozens of them look like stars
+    extra_info = {}
+    status = ExtractStars.extractStars(img, intensity_threshold=4, max_star_candidates=100000,
+                                       extra_info=extra_info)
+    assert len(status[0]) > 20
+
+    # Above the limit these false stars are removed
+    status = ExtractStars.extractStars(img, intensity_threshold=4,
+                                       max_star_candidates=extra_info['num_candidates'] - 1)
+    assert len(status[0]) == 0
+
+
+def test_extract_stars_next_to_bright_clouds():
+    """ Faint stars in a clear part of the sky are found although clouds raise the median of the image far above
+        the level of the sky next to the stars. """
+
+    # Bright clouds on two thirds of the image, and stars only on the dark rest
+    rng = np.random.default_rng(4)
+    positions = [(y, x) for y in range(30, 380, 40) for x in range(430, 580, 40)]
+    yy, xx = np.mgrid[0:400, 0:600]
+    img = 40 + 50/(1 + np.exp((xx - 390)/4.0)) + rng.normal(0, 0.5, (400, 600))
+    for y, x in positions:
+        img += 16*np.exp(-((yy - y)**2 + (xx - x)**2)/(2*1.1**2))
+    img = np.round(img).astype(np.uint8)
+    assert np.median(img) > 80
+
+    status = ExtractStars.extractStars(img, intensity_threshold=8)
+
+    # All stars are found at the right places
+    distances = [np.min(np.hypot(np.array(status[0]) - x, np.array(status[1]) - y)) for y, x in positions]
+    assert np.max(distances) < 0.3
+
+
+def test_extract_very_bright_stars():
+    """ Stars which saturate more than half of the fitted segment are extracted, at the right place. """
+
+    # The brighter of the two stars saturates 37 of the 64 pixels
+    rng = np.random.default_rng(6)
+    yy, xx = np.mgrid[0:200, 0:300]
+    img = 30 + rng.normal(0, 0.7, (200, 300))
+    stars = [(80.3, 100.4, 1600, 1.7), (120.2, 200.1, 500, 1.5)]
+    for y, x, amplitude, sigma in stars:
+        img += amplitude*np.exp(-((yy - y)**2 + (xx - x)**2)/(2*sigma**2))
+    img = np.clip(np.round(img), 0, 255).astype(np.uint8)
+    assert np.count_nonzero(img[76:84, 96:104] == 255) > 32
+
+    status = ExtractStars.extractStars(img, intensity_threshold=18)
+
+    assert len(status[0]) == 2
+    for y, x, _, _ in stars:
+        i = np.argmin(np.hypot(np.array(status[0]) - x, np.array(status[1]) - y))
+        assert np.hypot(status[0][i] - x, status[1][i] - y) < 0.2
+
+        # The background is the one of the sky
+        assert abs(status[5][i] - 30) < 5
+
+
+def test_fit_gaussians_as_scipy():
+    """ The fit of many Gaussians at once gives the same Gaussians as fitting them one by one with scipy. """
+
+    # Round and elongated stars at various angles with some noise, the brightest ones are saturated
+    rng = np.random.default_rng(5)
+    y_ind, x_ind = np.indices((8, 8))
+    saturation = 255*np.ones((8, 8))
+    segments = []
+    for i in range(60):
+        params = (rng.uniform(15, 400), 4 + rng.uniform(-0.7, 0.7), 4 + rng.uniform(-0.7, 0.7),
+                  rng.uniform(0.8, 1.6), rng.uniform(0.8, 1.6), rng.uniform(-np.pi, np.pi), 40)
+        segments.append(twoDGaussian((y_ind, x_ind, saturation), *params).reshape(8, 8)
+                        + rng.normal(0, 0.5, (8, 8)))
+    segments = np.minimum(segments, 255)
+
+    offset_init = np.median(segments, axis=(1, 2))
+    amplitude_init = np.max(segments, axis=(1, 2)) - offset_init
+    init_params = np.array([[amplitude_init[i], 4, 4, 1, offset_init[i]] for i in range(len(segments))])
+    fit_params, converged = fitTwoDGaussians(segments, init_params, 255)
+    assert np.all(converged)
+
+    for segment, params, init in zip(segments, fit_params, init_params):
+
+        popt, _ = opt.curve_fit(twoDGaussian, (y_ind, x_ind, saturation), segment.ravel(),
+                                p0=(init[0], 4, 4, 1, 1, 0, init[4]), maxfev=1000)
+
+        # The same Gaussian, whatever sigma is called sigma Y
+        assert np.allclose(twoDGaussian((y_ind, x_ind, saturation), *params),
+                           twoDGaussian((y_ind, x_ind, saturation), *popt), atol=0.02)
+        assert np.allclose(params[1:3], popt[1:3], atol=0.001)
+        assert np.allclose(sorted(params[3:5]), sorted(np.abs(popt[3:5])), atol=0.001)
+
+        # Sigma Y is the one along the axis which is closer to the Y axis of the image
+        assert abs(params[5]) <= np.pi/4 + 1e-9
+
+
+def test_fit_gaussians_rejects_what_is_not_a_star():
+    """ Segments with invalid pixels or with a dark spot are not fitted, and they don't disturb the others. """
+
+    y_ind, x_ind = np.indices((8, 8))
+    star = 40 + 50*np.exp(-((y_ind - 4)**2 + (x_ind - 4)**2)/(2*1.2**2))
+    invalid = star.copy()
+    invalid[2, 3] = np.nan
+    segments = np.array([star, invalid, 80 - star, star])
+
+    params, converged = fitTwoDGaussians(segments, [[50, 4, 4, 1, 40]]*4, 255)
+
+    assert list(converged) == [True, False, False, True]
+    assert np.allclose(params[[0, 3], :5], [50, 4, 4, 1.2, 1.2], atol=1e-3)
 
 
 def test_extract_stars_ff_uses_data_bit_depth(monkeypatch):

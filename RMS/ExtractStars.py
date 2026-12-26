@@ -25,7 +25,6 @@ import argparse
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
-import scipy.optimize as opt
 import scipy.ndimage as ndimage
 import scipy.ndimage.filters as filters
 from scipy.spatial import cKDTree
@@ -36,7 +35,7 @@ from RMS.Formats import FFfile
 from RMS.Formats import CALSTARS
 from RMS.DetectionTools import loadImageCalibration
 from RMS.Logger import getLogger
-from RMS.Math import twoDGaussian
+from RMS.Math import fitTwoDGaussians
 from RMS.Routines import MaskImage
 from RMS.Routines import Image
 from RMS.Routines import SkyNoise
@@ -53,6 +52,55 @@ pyximport.install(setup_args={'include_dirs':[np.get_include()]})
 log = getLogger("rmslogger")
 
 
+# Smallest S/N of the stars on images with too many star candidates. Noise and clouds also have maxima which look like
+#   stars, but 99% of them have a S/N below 1.9 (measured on starless images with the noise of 30 cameras), while 86% of
+#   the real stars are above this limit (if 200 candidates are fitted)
+MIN_SNR_MANY_CANDIDATES = 2.0
+
+
+
+def selectStarCandidates(img_convolved, img_min, labeled, num_objects, max_star_candidates, neighborhood_size):
+    """ Select the star candidates which are fitted when there are too many of them: the most prominent ones of
+        every part of the image.
+
+    Arguments:
+        img_convolved: [ndarray] The smoothed image.
+        img_min: [ndarray] Minimum filtered smoothed image.
+        labeled: [ndarray] Image of the labels of the candidates, from 1.
+        num_objects: [int] Number of candidates.
+        max_star_candidates: [int] Number of candidates to select, smaller than the number of candidates.
+        neighborhood_size: [int] Size of the neighbourhood of the minimum filter (in pixels).
+
+    Return:
+        [ndarray] Sorted labels of the selected candidates.
+    """
+
+    labels = np.arange(1, num_objects + 1)
+
+    # The height of a candidate above its local background (the image minus its morphological opening). Unlike
+    #   the level itself, it is not larger on the glare of the Moon or on clouds, so the stars come first
+    prominence_img = img_convolved - filters.maximum_filter(img_min, neighborhood_size)
+    prominence = np.array(ndimage.maximum(prominence_img, labeled, labels))
+    positions = np.array(ndimage.maximum_position(prominence_img, labeled, labels))
+
+    # Divide the image into tiles, with about 4 or more candidates to select in each
+    n_tiles = int(np.clip(np.sqrt(max_star_candidates/4.0), 1, 8))
+    tile_y = positions[:, 0]*n_tiles//labeled.shape[0]
+    tile_x = positions[:, 1]*n_tiles//labeled.shape[1]
+    tile = tile_y*n_tiles + tile_x
+
+    # Rank the candidates by the prominence in their own tile
+    order = np.lexsort((-prominence, tile))
+    rank = np.empty(num_objects, dtype=int)
+    rank[order] = np.arange(num_objects) - np.searchsorted(tile[order], tile[order])
+
+    # Every tile gives the same number of candidates, so that the vignetted corners keep their stars and a
+    #   noisy region doesn't take them all. What the poor tiles leave is filled with the most prominent rest
+    quota = max(1, max_star_candidates//n_tiles**2)
+    selected = np.lexsort((-prominence, rank >= quota))[:max_star_candidates]
+
+    return np.sort(labels[selected])
+
 
 def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates=1000, border=10,
                  neighborhood_size=10, intensity_threshold=18,
@@ -68,8 +116,9 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
         img_median: [float] Median value of the image. If not given, it will be computed.
         mask: [ndarray] Mask image. None by default.
         gamma: [float] Gamma correction factor for the image.
-        max_star_candidates: [int] Maximum number of star candidates to process. If the number of 
-            candidates is larger than this number, the image will be skipped.
+        max_star_candidates: [int] Maximum number of star candidates to process, which limits the time of the PSF
+            fits. If there are more, only the most prominent ones of every part of the image are fitted, and only
+            stars well above the noise are kept (see MIN_SNR_MANY_CANDIDATES).
         border: [int] apply a mask on the detections by removing all that are too close to the given image 
             border (in pixels)
         neighborhood_size: [int] size of the neighbourhood for the maximum search (in pixels)
@@ -140,13 +189,17 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     if extra_info is not None:
         extra_info['num_candidates'] = num_objects
 
-    # Skip the image early if there are too many maxima and no candidate plot was requested
-    if (num_objects > max_star_candidates) and (not show_candidates):
-        log.warning('Too many candidate stars to process! {:d}/{:d}'.format(num_objects, max_star_candidates))
-        return False
+    # Fit only a part of the candidates if there are too many, e.g. on the clearest images of a sensitive camera
+    #   or on noise. Skipping the image would also skip its meteor detection
+    labels = np.arange(1, num_objects + 1)
+    if num_objects > max_star_candidates:
+        log.warning('Too many candidate stars to process! {:d}/{:d}, only the most prominent ones are used'.format(
+            num_objects, max_star_candidates))
+        labels = selectStarCandidates(img_convolved, img_min, labeled, num_objects, max_star_candidates,
+                                      neighborhood_size)
 
     # Find centres of mass of each labeled objects
-    xy = np.array(ndimage.center_of_mass(img_convolved, labeled, range(1, num_objects + 1)))
+    xy = np.array(ndimage.center_of_mass(img_convolved, labeled, labels))
 
     # Remove all detection on the border
     #xy = xy[np.where((xy[:, 1] > border) & (xy[:,1] < ff.ncols - border) & (xy[:,0] > border) & (xy[:,0] < ff.nrows - border))]
@@ -163,13 +216,8 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
     if show_candidates:
         plotStars(
             img, x_init, y_init, bit_depth=bit_depth,
-            title='Star candidates before PSF fitting ({:d})'.format(num_objects)
+            title='Star candidates before PSF fitting ({:d})'.format(len(x_init))
         )
-
-    # Skip PSF fitting if the diagnostic plot showed more candidates than the configured limit
-    if num_objects > max_star_candidates:
-        log.warning('Too many candidate stars to process! {:d}/{:d}'.format(num_objects, max_star_candidates))
-        return False
 
     # Fit a PSF to each star on the raw image
     (
@@ -182,11 +230,23 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
         max_feature_ratio=max_feature_ratio, bit_depth=bit_depth
         )
 
+    # Remove the false stars of an image with too many candidates. If it is overcast nothing is left, so no meteors
+    #   are searched for on it
+    if num_objects > max_star_candidates:
+
+        clear = [i for i, star_snr in enumerate(snr) if star_snr >= MIN_SNR_MANY_CANDIDATES]
+        (
+            x_arr, y_arr, amplitude, intensity,
+            sigma_y_fitted, sigma_x_fitted, background, snr, saturated_count
+        ) = [[values[i] for i in clear] for values in (
+            x_arr, y_arr, amplitude, intensity,
+            sigma_y_fitted, sigma_x_fitted, background, snr, saturated_count)]
+
     # Compare all raw candidates with the stars which passed PSF fitting
     if show_candidates:
         plotStars(
             img, x_init, y_init, bit_depth=bit_depth,
-            title='PSF fitting result ({:d}/{:d} fitted)'.format(len(x_arr), num_objects),
+            title='PSF fitting result ({:d}/{:d} fitted)'.format(len(x_arr), len(x_init)),
             x_fitted=x_arr, y_fitted=y_arr
         )
     
@@ -632,6 +692,8 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
     
     Arguments:
         img: [ndarray] Image data.
+        img_median: [float] Median value of the image. Not used any more, as the background is estimated next to
+            every star, but kept so that the existing calls work.
         x_init: [list] A list of estimated star position (X axis).
         y_init: [list] A list of estimated star position (Y axis).
         
@@ -658,10 +720,6 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
     snr_fitted = []
     saturated_count_fitted = []
 
-    # Initial guess for positions and sigmas (amplitude and offset are seeded per-star
-    # below from the actual segment, so the fit converges at any bit depth).
-    init_pos_sigma = (segment_radius, segment_radius, 1.0, 1.0, 0.0)
-
     # Get the image dimensions
     nrows, ncols = img.shape
 
@@ -672,73 +730,69 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
     saturation_threshold_report = int(round(0.98*(2**bit_depth - 1)))
     
     
-    # Go through all stars
-    for star in zip(list(y_init), list(x_init)):
+    # Extract an image segment around each star
+    star_segments = []
+    corners = []
+    for y, x in zip(list(y_init), list(x_init)):
 
-        y, x = star
-
-        y_min = y - segment_radius
-        y_max = y + segment_radius
-        x_min = x - segment_radius
-        x_max = x + segment_radius
-
-        if y_min < 0:
-            y_min = 0
-        if y_max > nrows:
-            y_max = nrows
-        if x_min < 0:
-            x_min = 0
-        if x_max > ncols:
-            x_max = ncols
-
-        # Check if any of these values is NaN and skip the star
-        if np.any(np.isnan([x_min, x_max, y_min, y_max])):
+        # Skip the star if its position is not known
+        if np.isnan(y) or np.isnan(x):
             continue
 
-        x_min = int(x_min)
-        x_max = int(x_max)
-        y_min = int(y_min)
-        y_max = int(y_max)
+        # Get the range of the segment inside the image
+        y_min = int(max(y - segment_radius, 0))
+        y_max = int(min(y + segment_radius, nrows))
+        x_min = int(max(x - segment_radius, 0))
+        x_max = int(min(x + segment_radius, ncols))
 
-        # Extract an image segment around each star
         star_seg = img[y_min:y_max, x_min:x_max]
 
         # Skip empty segments (can happen at the very edge of the image)
         if star_seg.size == 0:
             continue
 
-        # Create x and y indices
-        y_ind, x_ind = np.indices(star_seg.shape, dtype=np.int32)
+        star_segments.append(star_seg)
+        corners.append((y_min, x_min))
 
-        # Estimate saturation level from image type
-        saturation = (2**bit_depth - 1)*np.ones_like(y_ind)
 
-        # Seed the amplitude from this segment's peak so the fit converges regardless of bit
-        # depth. A fixed amplitude guess (e.g. 30, an 8-bit value) starts ~1000x too low on
-        # 16-bit data, so bright stars never converge within maxfev and are silently dropped.
-        amp_guess = max(float(np.max(star_seg)) - img_median, 1.0)
-        initial_guess = (amp_guess,) + init_pos_sigma + (img_median,)
+    # Fit a PSF to all stars, a few hundred segments of the same size at a time. The number of iterations is limited,
+    #   as most of the candidates which are not stars need more
+    fit_params = [None]*len(star_segments)
+    for shape in set([star_seg.shape for star_seg in star_segments]):
 
-        # Fit a PSF to the star
-        try:
-            # Fit the 2D Gaussian with the limited number of iterations - this reduces the processing time
-            # and most of the bad star candidates take more iterations to fit
-            popt, pcov = opt.curve_fit(twoDGaussian, (y_ind, x_ind, saturation), star_seg.ravel(), \
-                p0=initial_guess, maxfev=200)
-            # print(popt)
-        except RuntimeError:
-            # print('Fitting failed!')
+        same_shape = [i for i, star_seg in enumerate(star_segments) if star_seg.shape == shape]
+        for k in range(0, len(same_shape), 500):
 
-            # Skip stars that can't be fitted in 200 iterations
+            indices = same_shape[k:k + 500]
+            segments = np.array([star_segments[i] for i in indices], dtype=np.float64)
+
+            # Start from the median and the peak of each segment. The median of the whole image is far from the
+            #   background of the stars next to clouds or to the Moon, and their fits didn't converge
+            offset_init = np.median(segments, axis=(1, 2))
+
+            # The saturated part of a very bright star can cover most of the segment, so take its darkest pixel
+            saturated = np.max(segments, axis=(1, 2)) >= saturation_threshold_report
+            offset_init[saturated] = np.min(segments[saturated], axis=(1, 2))
+
+            amplitude_init = np.maximum(np.max(segments, axis=(1, 2)) - offset_init, 1.0)
+            center_init = np.full(len(indices), float(segment_radius))
+            init_params = np.column_stack([amplitude_init, center_init, center_init, np.ones(len(indices)),
+                                           offset_init])
+
+            params, converged = fitTwoDGaussians(segments, init_params, 2**bit_depth - 1)
+            for i, star_params, star_converged in zip(indices, params, converged):
+                if star_converged:
+                    fit_params[i] = star_params
+
+
+    # Go through all stars which could be fitted
+    for star_seg, (y_min, x_min), popt in zip(star_segments, corners, fit_params):
+
+        if popt is None:
             continue
 
         # Unpack fitted gaussian parameters
         amplitude, yo, xo, sigma_y, sigma_x, theta, offset = popt
-
-        # Take absolute values of some parameters
-        amplitude = abs(amplitude)
-        sigma_x = abs(sigma_x)
-        sigma_y = abs(sigma_y)
 
         # Filter hot pixels by looking at the ratio between x and y sigmas (HPs are very narrow)
         if min(sigma_y/sigma_x, sigma_x/sigma_y) < roundness_threshold:
@@ -766,11 +820,11 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
         if crop_x_max >= star_seg.shape[1]: crop_x_max = star_seg.shape[1] - 1
 
         # If the segment is too small, set a fixed size
-        if (y_max - y_min) < 3:
+        if star_seg.shape[0] < 3:
             crop_y_min = int(yo - 2)
             crop_y_max = int(yo + 2)
 
-        if (x_max - x_min) < 3:
+        if star_seg.shape[1] < 3:
             crop_x_min = int(xo - 2)
             crop_x_max = int(xo + 2)
 
@@ -859,7 +913,8 @@ def fitPSF(img, img_median, x_init, y_init, gamma=1.0, segment_radius=4, roundne
         saturated_count_fitted.append(saturated_count)
 
         # # Plot fitted stars
-        # data_fitted = twoDGaussian((y_ind, x_ind), *popt) - offset
+        # y_ind, x_ind = np.indices(star_seg.shape)
+        # data_fitted = twoDGaussian((y_ind, x_ind, 2**bit_depth - 1), *popt) - offset
 
         # fig, ax = plt.subplots(1, 1)
         # ax.hold(True)
