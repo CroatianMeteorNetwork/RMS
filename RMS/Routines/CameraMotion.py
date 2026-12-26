@@ -215,17 +215,15 @@ class CameraMotion(object):
         return np.where(near, chunk, -1)
 
 
-    def referenceChunk(self, cent, references=None, begin=None):
+    def referenceChunk(self, first_row, references=None):
         """ The chunk whose platepar a detection gets in the recalibration, the one whose middle is nearest to its first
             row (see ApplyRecalibrate.recalibrateIndividualFFsAndApplyAstrometry).
 
         Arguments:
-            cent: [ndarray] Rows of the detection, [frame, x, y, ...].
+            first_row: [float] Frame of the first row which is saved of the detection.
 
         Keyword arguments:
             references: [list] First frames of the chunks which are saved with the detection. None by default (all).
-            begin: [int] First frame of the saved rows (a track which continues from an earlier part of the input is
-                saved from there). None by default (all rows are saved).
 
         Return:
             [int] First frame of the chunk, None without chunks.
@@ -236,9 +234,9 @@ class CameraMotion(object):
             return None
 
         # The first frame of a chunk belongs to it, and not to the chunk before, so its middle is compared
-        first_row = math.floor(max(cent[0, 0], begin or 0)) + 0.5
+        middle = math.floor(first_row) + 0.5
 
-        return int(firsts[np.argmin(np.abs(firsts + self.chunk_frames/2.0 - first_row))])
+        return int(firsts[np.argmin(np.abs(firsts + self.chunk_frames/2.0 - middle))])
 
 
     @staticmethod
@@ -264,7 +262,7 @@ class CameraMotion(object):
 
     ### The motion during a chunk ###
 
-    def measure(self, detections, detector, references=None, begin=None):
+    def measure(self, detections, detector, first_rows, references=None):
         """ Measure the motion of the camera during the chunks which the detections need: those of their frames, and the
             one whose platepar they get. The frames are read again, so for an input which is read in segments this is
             done while the segment of the detections is in memory.
@@ -273,15 +271,16 @@ class CameraMotion(object):
             detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the
                 measurements.
             detector: [MatchedFilterDetector] The detector, which reads and calibrates the frames.
+            first_rows: [list] Frame of the first row which is saved of every detection.
 
         Keyword arguments:
-            references, begin: As for referenceChunk.
+            references: [list] As for referenceChunk.
         """
 
         # The first and the last frame which are needed with the stars of every chunk
         total_frames = detector.img_handle.total_frames
         needed = collections.defaultdict(list)
-        for _, _, cent in detections:
+        for (_, _, cent), first_row in zip(detections, first_rows):
             _, frames = self.measurementFrames(cent)
             if not frames:
                 continue
@@ -292,7 +291,7 @@ class CameraMotion(object):
                 needed[int(first)] += [int(np.min(frames[chunks == first])), int(np.max(frames[chunks == first]))]
 
             # The mean pointing during the chunk whose platepar the detection gets
-            reference = self.referenceChunk(cent, references=references, begin=begin)
+            reference = self.referenceChunk(first_row, references=references)
             if reference in self.stars:
                 needed[reference].append(reference)
 
@@ -504,7 +503,7 @@ class CameraMotion(object):
         return offsets, errors, shift_errors
 
 
-    def correct(self, detections, references=None, begin=None):
+    def correct(self, detections, first_rows, references=None):
         """ Correct the positions of the detections for the motion of the camera from its mean pointing during the chunk
             whose platepar they get (see measure, which has to be called before). Along an axis on which the motion is
             not clearly larger than its error, the positions are left as they were measured, and so are the measurements
@@ -513,9 +512,10 @@ class CameraMotion(object):
         Arguments:
             detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the
                 measurements (see MatchedFilterDetection.perFrameRows).
+            first_rows: [list] Frame of the first row which is saved of every detection.
 
         Keyword arguments:
-            references, begin: As for referenceChunk.
+            references: [list] As for referenceChunk.
 
         Return:
             [list] The detections, with new centroids where they were corrected.
@@ -524,12 +524,12 @@ class CameraMotion(object):
         self.corrected, self.used_chunks = 0, set()
 
         corrected = []
-        for rho, theta, cent in detections:
+        for (rho, theta, cent), first_row in zip(detections, first_rows):
 
             # The offsets in the frames of the measurements
             shifts = None
             middles, frames = self.measurementFrames(cent)
-            reference = self.referenceChunk(cent, references=references, begin=begin)
+            reference = self.referenceChunk(first_row, references=references)
             if frames and (self.chunks.get(reference) is not None):
                 shifts = self.measurementShifts(reference, frames)
             if shifts is None:

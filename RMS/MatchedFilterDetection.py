@@ -5781,7 +5781,39 @@ def newCameraMotion(img_handle, config, platepar):
     return CameraMotion(platepar, img_handle.chunk_frames, binning=config.detection_binning_factor)
 
 
-def measureCameraMotion(motion, detections, detector, star_list, first_frames, references=None, begin=None):
+def firstSavedRows(detections, img_handle, config, begin=None):
+    """ The frame of the first row which will be saved of every detection, as its platepar is chosen by it in the
+        recalibration (see CameraMotion.referenceChunk).
+
+    Arguments:
+        detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the measurements.
+        img_handle: [FrameInterface] Image handle of the input.
+        config: [Config] Configuration object.
+
+    Keyword arguments:
+        begin: [int] First frame of the saved rows (a track which continues from an earlier part of the input is saved
+            from there). None by default (all rows are saved).
+
+    Return:
+        [list] The frame of the first row of every detection.
+    """
+
+    first_rows = []
+    for rho, theta, cent in detections:
+
+        # The rows as they will be reported (a detection which isn't reported at all doesn't matter)
+        rows = correctRollingShutter(outputRows([[rho, theta, np.array(cent)]], config.mf_per_frame_rows), img_handle,
+                                     config)
+        frames = rows[0][2][:, 0] if rows else np.asarray(cent)[:, 0]
+        if (begin is not None) and np.any(frames >= begin):
+            frames = frames[frames >= begin]
+        first_rows.append(float(frames[0]))
+
+    return first_rows
+
+
+def measureCameraMotion(motion, detections, detector, star_list, first_frames, img_handle, config, references=None,
+                        begin=None):
     """ Measure the motion of the camera in the frames of the detections (see CameraMotion.measure), while they are in
         memory. A failure is logged and doesn't fail the input, whose detections are then not corrected.
 
@@ -5791,10 +5823,12 @@ def measureCameraMotion(motion, detections, detector, star_list, first_frames, r
         detector: [MatchedFilterDetector] The detector of the detections.
         star_list: [list] Stars of the chunks so far.
         first_frames: [list] First frames of the chunks (see chunkFirstFrames).
+        img_handle: [FrameInterface] Image handle of the input.
+        config: [Config] Configuration object.
 
     Keyword arguments:
-        references, begin: The chunks and the first frame which are saved (see CameraMotion.referenceChunk). None by
-            default (all).
+        references: [list] First frames of the chunks which are saved with the detections. None by default (all).
+        begin: [int] First frame of the saved rows (see firstSavedRows). None by default (all rows are saved).
     """
 
     if (motion is None) or (not detections) or (detector is None):
@@ -5803,13 +5837,14 @@ def measureCameraMotion(motion, detections, detector, star_list, first_frames, r
     t0 = time()
     try:
         motion.addStars(star_list, first_frames)
-        motion.measure(detections, detector, references=references, begin=begin)
+        motion.measure(detections, detector, firstSavedRows(detections, img_handle, config, begin=begin),
+                       references=references)
     except Exception:
         log.warning('Matched filter: the motion of the camera could not be measured:\n' + traceback.format_exc())
     motion.seconds += time() - t0
 
 
-def correctCameraMotion(motion, detections, references=None, begin=None):
+def correctCameraMotion(motion, detections, img_handle, config, references=None, begin=None):
     """ Correct the positions of the detections for the motion of the camera from frame to frame, which was measured
         with measureCameraMotion (see CameraMotion.correct). Applied once to the detections of an input, before their
         rows are made final (see outputRows).
@@ -5817,6 +5852,8 @@ def correctCameraMotion(motion, detections, references=None, begin=None):
     Arguments:
         motion: [CameraMotion] The motion of the camera, None if the detections are not corrected.
         detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the measurements.
+        img_handle: [FrameInterface] Image handle of the input.
+        config: [Config] Configuration object.
 
     Keyword arguments:
         references, begin: As for measureCameraMotion.
@@ -5830,7 +5867,8 @@ def correctCameraMotion(motion, detections, references=None, begin=None):
 
     t0 = time()
     try:
-        detections = motion.correct(detections, references=references, begin=begin)
+        detections = motion.correct(detections, firstSavedRows(detections, img_handle, config, begin=begin),
+                                    references=references)
     except Exception:
         log.warning('Matched filter: the detections could not be corrected for the motion of the camera:\n'
                     + traceback.format_exc())
@@ -5978,8 +6016,9 @@ def detectMatchedFilter(img_handle, config, mask=None, dark=None, flat_struct=No
     if frame_range is None:
         motion = newCameraMotion(img_handle, config, platepar) if star_list else None
         if (motion is not None) and detections:
-            measureCameraMotion(motion, detections, detector, star_list, chunkFirstFrames(star_list, img_handle))
-            detections = correctCameraMotion(motion, detections)
+            measureCameraMotion(motion, detections, detector, star_list, chunkFirstFrames(star_list, img_handle),
+                                img_handle, config)
+            detections = correctCameraMotion(motion, detections, img_handle, config)
             detector.camera_motion = motion.summary()
             detector.timing['camera_motion'] += motion.seconds
         detections = outputRows(detections, config.mf_per_frame_rows)
@@ -7061,7 +7100,8 @@ class MatchedFilterRunner(object):
         self.segment_detections.append(detections)
 
         # The motion of the camera during the detections, while the frames of the segment are in memory
-        measureCameraMotion(self.motion, detections, detector, star_list, self.star_firsts)
+        measureCameraMotion(self.motion, detections, detector, star_list, self.star_firsts, self.img_handle,
+                            self.config)
 
         log.info('Matched filter: segment {:d}/{:d} ({:d}-{:d}): {:d} detections'.format(k + 1, len(ranges), first,
                                                                                        end, len(detections)))
@@ -7154,7 +7194,7 @@ class MatchedFilterRunner(object):
                                                           config.mf_track_deviation_length)
 
         # The positions corrected for the motion of the camera, which was measured in the segments
-        detections = correctCameraMotion(self.motion, detections)
+        detections = correctCameraMotion(self.motion, detections, img_handle, config)
         if self.motion is not None:
             timing['camera_motion'] += self.motion.seconds
 
@@ -8035,9 +8075,10 @@ class LiveMatchedFilterRunner(object):
             # The positions corrected for the motion of the camera, relative to the chunk of the piece whose platepar
             #   the published rows get
             references = [f for f, entry in piece_chunks if len(entry[1])]
-            measureCameraMotion(self.motion, detections, view, self.star_list, self.star_firsts,
+            measureCameraMotion(self.motion, detections, view, self.star_list, self.star_firsts, self.buffer, config,
                                 references=references, begin=first)
-            detections = correctCameraMotion(self.motion, detections, references=references, begin=first)
+            detections = correctCameraMotion(self.motion, detections, self.buffer, config, references=references,
+                                             begin=first)
 
             # The rows as reported, and the times corrected for a rolling shutter
             detections = correctRollingShutter(outputRows(detections, config.mf_per_frame_rows), self.buffer,
