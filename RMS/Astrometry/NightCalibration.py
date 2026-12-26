@@ -990,10 +990,12 @@ def endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_p
                                     stopped=stopped)
 
     # A platepar which someone else (e.g. the operator) installed during the fits stays the one of the camera. The
-    #   night was recorded before it, so it is still reduced with the previous one
+    #   night was recorded before it, so it is still reduced with the previous one, saved with the night
     if (platepar is not None) and (result[0] is platepar) and (_mtime(platepar_path) != read_time):
         log.info("Automatic calibration at the end of the night: the camera got a platepar in the meantime, it is kept")
-        result = (platepar, os.path.join(night_dir, config.platepar_name), platepar_fmt)
+        night_path = os.path.join(night_dir, config.platepar_name)
+        ac.writePlatepar(platepar, night_path)
+        result = (platepar, night_path, platepar_fmt)
 
     # The sky of the night in one line, in the log, the state and the report of the joint fit of the night. It
     #   never changes the platepar the night is reduced with

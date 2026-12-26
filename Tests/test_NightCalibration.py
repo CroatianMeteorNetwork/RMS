@@ -533,8 +533,12 @@ def test_end_of_night_keeps_a_platepar_installed_during_the_fit(setup, monkeypat
     for plan['qc_ok'] in (True, False):
         platepar, path, _ = _endOfNight(setup, monkeypatch, _platepar(1.0), True)
         assert platepar.mag_lev == 1.0
-        assert path == os.path.join(night_dir, config.platepar_name)
         assert _installed(config) == 6.0
+
+        # The processing reads the platepar of the night from its path
+        assert path == os.path.join(night_dir, config.platepar_name)
+        assert ac._platepar(path, config.use_flat).mag_lev == 1.0
+        os.remove(path)
 
 
 def test_stopped_end_of_night_is_fitted_the_next_night(setup, monkeypatch):
