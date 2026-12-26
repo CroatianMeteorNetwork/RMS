@@ -4,7 +4,9 @@
 
 from __future__ import print_function, division, absolute_import
 
+import socket
 import struct
+import threading
 import zlib
 
 import numpy as np
@@ -149,6 +151,34 @@ def testUnknownRequestedFieldWarns(tmp_path, capsys):
     assert extras['preferred_name'].tolist() == [b'Alpha', b'Beta']
 
 
+@pytest.mark.parametrize('lim_mag, n_stars', [(None, 3), (8.0, 2)])
+def testLimitingMagnitudeIsOptional(tmp_path, lim_mag, n_stars):
+    """ All stars are returned without a limiting magnitude (the default), also when the magnitudes are computed
+        from the band ratios.
+
+    Arguments:
+        tmp_path: [pytest fixture] Temporary directory.
+        lim_mag: [float] Limiting magnitude, or None.
+        n_stars: [int] Number of stars which should be returned.
+    """
+
+    # Three stars of magnitudes 5, 7 and 9 in the G band
+    rows = np.zeros(3, dtype=GMN_CATALOG_DTYPE_V1)
+    rows['ra'], rows['dec'], rows['phot_g_mean_mag'] = [10, 20, 30], [40, 30, 20], [5, 7, 9]
+
+    path = tmp_path/'lim_mag_catalog.bin'
+    _writeCatalog(str(path), 18, zlib.compress(rows.tobytes()), num_rows=3)
+
+    try:
+        catalog = StarCatalog.loadGMNStarCatalog(str(path), lim_mag=lim_mag, mag_band_ratios=[0, 0, 0, 0, 1, 0, 0],
+                                                 catalog_file=path.name)[0]
+    finally:
+        _clearCatalogCache(path.name)
+
+    assert len(catalog) == n_stars
+    assert np.allclose(catalog[:, 2], [5, 7, 9][:n_stars])
+
+
 def testUnsupportedCatalogVersionIsKept(monkeypatch, tmp_path):
     """ An intact catalog with an unknown number of columns is a newer version: it is kept, not downloaded
         again, and the bundled catalog is used.
@@ -191,3 +221,40 @@ def testUnreadableCatalogIsNotDeleted(monkeypatch, tmp_path):
     assert calls['result'] == 'fallback'
     assert calls['downloads'] == 0
     assert (tmp_path/full_name).exists()
+
+
+@pytest.mark.parametrize("reply", [b'', b'HTTP/1.0 200 OK\r\nContent-Length: 1000\r\n\r\nfirst bytes'])
+def testDownloadFromASilentServerIsGivenUp(monkeypatch, tmp_path, reply):
+    """ A server which takes the connection and doesn't answer, or stops in the middle of the file, can't block the
+        program forever. """
+
+    timeouts, connections = [], []
+    urlopen = StarCatalog.urlopen
+
+    def _urlopen(url, timeout=None):
+        """ The request with its time limit recorded, and given one if it has none, so the test ends. """
+        timeouts.append(timeout)
+        return urlopen(url, timeout=5 if timeout is None else timeout)
+
+    def _answer(server):
+        """ Send the reply and keep the connection open. """
+        connections.append(server.accept()[0])
+        connections[0].sendall(reply)
+
+    monkeypatch.setattr(StarCatalog, 'urlopen', _urlopen)
+    monkeypatch.setattr(StarCatalog, 'DOWNLOAD_TIMEOUT', 0.5, raising=False)
+
+    server = socket.socket()
+    try:
+        server.bind(('127.0.0.1', 0))
+        server.listen(1)
+        threading.Thread(target=_answer, args=(server,), daemon=True).start()
+        url = 'http://127.0.0.1:{:d}/catalog.bin'.format(server.getsockname()[1])
+        assert StarCatalog.downloadCatalog(url, str(tmp_path), 'catalog.bin') is False
+    finally:
+        for connection in connections + [server]:
+            connection.close()
+
+    # The time limit was used, and nothing is left of the download
+    assert timeouts == [0.5]
+    assert list(tmp_path.iterdir()) == []

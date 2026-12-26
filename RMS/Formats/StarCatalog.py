@@ -22,6 +22,10 @@ from RMS.Misc import RmsDateTime
 from datetime import datetime
 
 
+# A download is given up if the server doesn't send anything for this long (s)
+DOWNLOAD_TIMEOUT = 60
+
+
 # Data structure for the GMN catalog (v1 - 18 columns, legacy format)
 GMN_CATALOG_DTYPE_V1 = np.dtype([
     ('designation', 'S30'),
@@ -141,7 +145,7 @@ def downloadCatalog(url, dir_path, file_name):
     os.close(tmp_fd)
 
     try:
-        response = urlopen(url)
+        response = urlopen(url, timeout=DOWNLOAD_TIMEOUT)
         total_size = int(response.info().get('Content-Length', 0))
         block_size = 1024 * 1024  # 1 MB
         downloaded_size = 0
@@ -510,7 +514,6 @@ def loadGMNStarCatalog(file_path,
         # Stars where ALL requested bands are missing get ~75 mag and are filtered by LM cut
         total_flux = np.maximum(total_flux, 1e-30)
         synthetic_mag = -2.5 * np.log10(total_flux)
-        mag_mask = synthetic_mag <= lim_mag
 
     else:
         synthetic_mag = catalog_data['V']

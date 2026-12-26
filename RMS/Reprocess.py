@@ -107,7 +107,9 @@ def getPlatepar(config, night_data_dir):
             if config.stationID != platepar.station_code:
 
                 # If they don't match, don't use this platepar
-                log.info("The station code in the platepar doesn't match the station code in config file! Not using the platepar...")
+                log.warning("The station code in the platepar ({:s}) doesn't match the station code in the config "
+                    "file ({:s})! Not using the platepar...".format(str(platepar.station_code),
+                    str(config.stationID)))
 
                 platepar = None
                 platepar_fmt = None
@@ -135,7 +137,9 @@ def getPlatepar(config, night_data_dir):
             if (fov_ratio < 0.5) or (fov_ratio > 2):
                     
                 # If they don't match, don't use this platepar
-                log.info("The FOV in the platepar is not within a factor of 2 of the FOV in the config file! Not using the platepar...")
+                log.warning("The FOV in the platepar ({:.1f} x {:.1f} deg) is not within a factor of 2 of the FOV in "
+                    "the config file ({:.1f} x {:.1f} deg)! Not using the platepar...".format(platepar.fov_h,
+                    platepar.fov_v, config.fov_w, config.fov_h))
 
                 platepar = None
                 platepar_fmt = None
@@ -146,7 +150,9 @@ def getPlatepar(config, night_data_dir):
         if (int(config.width) != int(platepar.X_res)) or (int(config.height) != int(platepar.Y_res)):
 
             # If they don't match, don't use this platepar
-            log.info("The image resolution in config and platepar don't match! Not using the platepar...")
+            log.warning("The image resolution in the config file ({:d}x{:d}) and the platepar ({:d}x{:d}) don't "
+                "match! Not using the platepar...".format(int(config.width), int(config.height),
+                int(platepar.X_res), int(platepar.Y_res)))
 
             platepar = None
             platepar_fmt = None
@@ -158,7 +164,8 @@ def getPlatepar(config, night_data_dir):
 
 
 
-def processNight(night_data_dir, config, detection_results=None, nodetect=False):
+def processNight(night_data_dir, config, detection_results=None, nodetect=False, recording_follows=False,
+        stopped=None):
     """ Given the directory with FF files, run detection and archiving.  
     
     Arguments:  
@@ -169,6 +176,10 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
         detection_results: [list] An optional list of detection. If None (default), detection will be done
             on the the files in the folder.  
         nodetect: [bool] True if detection should be skipped. False by default.  
+        recording_follows: [bool] True if this computer records the next night after the processing, so the automatic
+            calibration makes no long fit if that starts soon. False by default.  
+        stopped: [function] Tells whether the program is asked to stop, then a long fit of the automatic calibration
+            is given up. None by default.  
 
     Return:  
         night_archive_dir: [str] Path to the night directory in ArchivedFiles.  
@@ -243,7 +254,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
             try:
                 from RMS.Astrometry.NightCalibration import endOfNightCalibration
                 platepar, platepar_path, platepar_fmt = endOfNightCalibration(config, night_data_dir, calstars_name,
-                                                                              platepar, platepar_path, platepar_fmt)
+                    platepar, platepar_path, platepar_fmt, recording_follows=recording_follows, stopped=stopped)
             except Exception:
                 log.warning("The automatic calibration at the end of the night failed", exc_info=True)
 
@@ -498,7 +509,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
             timelapse_file_name = night_data_dir_name.replace("_detected", "") + "_timelapse.mp4"
 
             # Generate the timelapse
-            generateTimelapse(night_data_dir, output_file=timelapse_file_name)
+            generateTimelapse(night_data_dir, output_file=timelapse_file_name, gamma=config.timelapse_gamma)
 
             timelapse_path = os.path.join(night_data_dir, timelapse_file_name)
 
@@ -702,15 +713,6 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
     # Processing is complete. Nothing after this point can leave the night needing a reprocess
     updateProcessingStatus(config, night_data_dir, archiving='completed',
         completed_utc=RmsDateTime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
-
-    # Automatic calibration: the periodic refit of the lens distortion on the recent archived nights (see
-    #   RMS.Astrometry.NightCalibration.periodicRefit). It never stops the processing of the night
-    if config.auto_calibration:
-        try:
-            from RMS.Astrometry.NightCalibration import periodicRefit
-            periodicRefit(config)
-        except Exception as e:
-            log.warning("The periodic refit of the automatic calibration failed: {:s}".format(repr(e)))
 
 
     return night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, detector
@@ -1046,7 +1048,7 @@ if __name__ == "__main__":
         help='Path to the folder with FF files.')
 
     arg_parser.add_argument('-c', '--config', nargs=1, metavar='CONFIG_PATH', type=str, 
-        help="Path to a config file which will be used instead of the default one.")
+        help="Path to a config file which will be used instead of the default one. To load the .config file in the given data directory, write '.' (dot).")
     
     arg_parser.add_argument('--num_cores', metavar='NUM_CORES', type=int, default=None, 
         help="Number of cores to use for detection. Default is what is specific in the config file. " 

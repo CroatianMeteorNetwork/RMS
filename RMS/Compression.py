@@ -34,7 +34,7 @@ from RMS.Logger import getLogger, getLoggingQueue, initChildProcess, flushChildL
     LOG_CHILD_EXIT_FLUSH_TIMEOUT
 from RMS.Misc import UTCFromTimestamp, frameBufferShape, AtomicFlag, stableDoubleRead, setParentDeathSignal, \
     exitIfParentGone, startParentWatch
-from RMS.Routines.Image import saveImage
+from RMS.Routines.Image import saveLiveImage
 
 # Import Cython functions
 import pyximport
@@ -243,7 +243,8 @@ class Compressor(multiprocessing.Process):
             ff.starttime = dt.isoformat(timespec='microseconds')
         
         # Write the FF file
-        FFfile.write(ff, self.data_dir, filename_millis, fmt=self.config.ff_format)
+        FFfile.write(ff, self.data_dir, filename_millis, fmt=self.config.ff_format,
+                     compress=self.config.hdu_compress)
         
         return filename_millis, filename_micros
 
@@ -252,27 +253,13 @@ class Compressor(multiprocessing.Process):
         """ Save a live.jpg file to the data directory with the latest compressed image. """
 
 
-        # Name of the file
-        live_name = 'live.jpg'
-
-        # Generate the name for the file
-        timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(startTime))
-
         maxpixel, _, _, _ = np.split(array, 4, axis=0)
-        maxpixel = np.array(maxpixel[0])
-
-        # Draw text to image
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        text = self.config.stationID + " " + timestamp + " UTC"
-        cv2.putText(maxpixel, text, (10, maxpixel.shape[0] - 6), font, 0.4, (255, 255, 255), 1, \
-            cv2.LINE_AA)
 
         # Save the labelled image to disk
         try:
-            # Save the file to disk
-            saveImage(os.path.join(self.config.data_dir, live_name), maxpixel)
-        except:
-            log.error("Could not save {:s} to disk!".format(live_name))
+            saveLiveImage(self.config.data_dir, self.config.stationID, maxpixel[0], startTime)
+        except Exception:
+            log.error("Could not save live.jpg to disk!")
     
 
 

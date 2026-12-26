@@ -86,6 +86,7 @@ def makeNight(tmp_path, upload_split):
     config.auto_calibration = False
     config.save_frame_times = True
     config.timelapse_generate_captured = True
+    config.timelapse_gamma = 0.6
     config.stack_mask = False
 
     for name in FF_NAMES + [FR_NAME]:
@@ -140,8 +141,9 @@ def stubs(monkeypatch):
         for name in ("flux_XX0001_20261215.json", "flux_XX0001_20261215.ecsv", config.platepars_flux_recalibrated_name):
             touch(os.path.join(night_dir, name))
 
-    def generateTimelapse(night_dir, output_file=None):
-        """ Write the timelapse with the given name into the night directory. """
+    def generateTimelapse(night_dir, output_file=None, gamma=None):
+        """ Write the timelapse with the given name into the night directory, only with the gamma of the config. """
+        assert gamma == 0.6
         touch(os.path.join(night_dir, output_file), size=5000)
 
     def plotFFTimeIntervals(night_dir, fps=None):

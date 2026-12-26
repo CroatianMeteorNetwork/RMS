@@ -1,12 +1,15 @@
 """ Tests of small BufferedCapture helpers: the check of the video_crop config value, the release of the
-    raw frame arrays, and the opening of a video file as the video source.
+    raw frame arrays, the opening of a video file as the video source, the reading of a live GStreamer pipeline, and the
+    GStreamer messages in the log.
 """
 
 from __future__ import print_function, division, absolute_import
 
+import multiprocessing
 import os
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -15,8 +18,9 @@ import numpy as np
 import pytest
 
 import RMS.BufferedCapture as BufferedCaptureModule
+import RMS.ConfigReader as ConfigReader
 from RMS.BufferedCapture import BufferedCapture, validVideoCrop
-from RMS.Misc import AtomicFlag
+from RMS.Misc import AtomicFlag, frameBufferShape
 
 
 @pytest.mark.parametrize('crop_str', ['', '   ', None])
@@ -58,6 +62,22 @@ def testReleaseRawArraysClearsShape():
 
     assert bc.current_raw_frame_shape is None
     assert bc.raw_array_shape is None
+
+
+def testSingleChannelFrameIsGrayscale():
+    """ A GRAY8 frame is reported as grayscale, not as a color frame because its columns differ. """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    gray = np.random.RandomState(0).randint(0, 255, (720, 1280), dtype=np.uint8)
+    color = np.random.RandomState(0).randint(0, 255, (720, 1280, 3), dtype=np.uint8)
+
+    assert bc.isGrayscale(gray) is True
+    assert bc.isGrayscale(np.zeros((720, 1280), dtype=np.uint8)) is True
+
+    # The channels of a color camera are compared as before
+    assert bc.isGrayscale(np.dstack([gray]*3))
+    assert not bc.isGrayscale(color)
+    assert bc.isGrayscale(np.zeros((720, 1280, 3), dtype=np.uint8)) is None
 
 
 ### Video file as the video source ###
@@ -267,3 +287,217 @@ def testVideoFileOpensWithGStreamer(tmp_path):
         pytest.fail("Reading the video file with GStreamer blocked")
 
     assert "RESULT True gst (48, 64) 300 300 False" in out, out
+
+
+### Reading a live GStreamer pipeline ###
+
+def _makeGstCapture(protocol='tcp'):
+    """ A capture object which reads frames of 64x48 px from a GStreamer pipeline, without starting a process.
+
+    Keyword arguments:
+        protocol: [str] Transport of the RTSP stream, tcp or udp.
+
+    Return:
+        bc: [BufferedCapture]
+    """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    bc.video_file = None
+    bc.media_backend_override = False
+    bc.device = None
+    bc.pipeline = None
+    bc._bus_thread = None
+    bc.start_timestamp = 0
+    bc.last_raw_pts = None
+    bc.frame_shape = (48, 64, 3)
+    bc.config = types.SimpleNamespace(media_backend='gst', protocol=protocol, fps=25.0, camera_buffer=1,
+        camera_latency=0.05, deviceID='rtsp://127.0.0.1/test', udp_buffer_size=524288, gst_queue_size=100,
+        video_scale_width=None, video_scale_height=None, video_crop=None)
+
+    # The smoothing of the frame times has its own state and is not tested here
+    bc.smoothPTS = lambda pts: pts
+
+    return bc
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('protocol, stall', [('tcp', 0.75), ('udp', 2.2)])
+def testReadBridgesShortStall(protocol, stall):
+    """ A stall which does not lose the stream is waited out: up to 1 s, and with UDP the 2 s for which the jitter
+        buffer holds the stream after a lost packet. A failed read builds the pipeline again and loses about 15 s. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    bc = _makeGstCapture(protocol)
+    bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
+        "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    bc.device = bc.pipeline.get_by_name("appsink")
+    bc.pipeline.set_state(Gst.State.PLAYING)
+
+    # The next frame of the stream comes after the stall
+    def pushFrame():
+        time.sleep(stall)
+        buf = Gst.Buffer.new_wrapped(b"\x10"*(64*48*3))
+        buf.pts = Gst.SECOND
+        bc.pipeline.get_by_name("src").emit("push-buffer", buf)
+
+    source = threading.Thread(target=pushFrame)
+    source.start()
+
+    try:
+        ret, frame, _ = bc.read()
+    finally:
+        source.join()
+        bc.pipeline.set_state(Gst.State.NULL)
+
+    assert ret
+    assert frame.shape == (48, 64, 3)
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('wait, jump, expected', [(1.2, 1.24, False), (1.2, 0.08, True), (0, 1.24, True)])
+def testLongStallIsADisconnection(wait, jump, expected):
+    """ With UDP, packets which were held up for more than 1 s start the clock of the stream anew: the frame comes after
+        a wait and its PTS has jumped. A lost packet has no jump, and a slow reader does not wait. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    bc = _makeGstCapture('udp')
+    bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
+        "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    bc.device = bc.pipeline.get_by_name("appsink")
+    bc.pipeline.set_state(Gst.State.PLAYING)
+
+    # Two frames, the second one after the wait
+    def pushFrames():
+        for delay, pts in ((0, 1), (wait, 1 + jump)):
+            time.sleep(delay)
+            buf = Gst.Buffer.new_wrapped(b"\x10"*(64*48*3))
+            buf.pts = int(pts*Gst.SECOND)
+            bc.pipeline.get_by_name("src").emit("push-buffer", buf)
+
+    source = threading.Thread(target=pushFrames)
+    source.start()
+
+    try:
+        assert bc.read()[0]
+
+        # Without a wait, the second frame is there before it is read
+        if wait == 0:
+            source.join()
+            time.sleep(0.2)
+        assert bc.read()[0] == expected
+    finally:
+        source.join()
+        bc.pipeline.set_state(Gst.State.NULL)
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testFrameTimeWithoutStartDelay(monkeypatch):
+    """ The time the pipeline takes from its start to PLAYING, where its clock starts, is not in the frame times. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    delay = 0.5
+    bc = _makeGstCapture()
+
+    # A live test source instead of the camera, which notes when each frame was taken
+    pipeline = Gst.parse_launch("videotestsrc name=src is-live=true ! "
+        "video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    taken = {}
+
+    def noteTime(pad, info):
+        taken[info.get_buffer().pts] = time.time()
+        return Gst.PadProbeReturn.OK
+
+    pipeline.get_by_name("src").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, noteTime)
+    monkeypatch.setattr(Gst, 'parse_launch', lambda pipeline_str: pipeline)
+
+    # A slow computer: the pipeline waits before the change to PLAYING
+    def slowStateChange(pipeline, target_state, timeout=60):
+        if target_state == Gst.State.PLAYING:
+            time.sleep(delay)
+        return BufferedCapture.handleStateChange(bc, pipeline, target_state, timeout)
+
+    bc.handleStateChange = slowStateChange
+
+    pts_read = []
+    bc.smoothPTS = lambda pts: pts_read.append(pts) or pts
+
+    errors = []
+    try:
+        bc.device = bc.createGstreamDevice('BGR', max_retries=1)
+        for _ in range(10):
+            ret, _, timestamp = bc.read()
+            assert ret
+            errors.append(timestamp - taken[pts_read[-1]])
+    finally:
+        bc._bus_should_exit = True
+        pipeline.set_state(Gst.State.NULL)
+
+    # Only the configured camera delay is subtracted: 1 frame at 25 fps and 0.05 s
+    assert abs(np.median(errors) + 0.09) < 0.1, errors
+
+
+### GStreamer messages in the log ###
+
+def _runGstLogging(gst_python):
+    """ Run the start of the capture process up to the opening of the camera, make a GStreamer element fail and print
+        the messages which reached the RMS log (run in a subprocess by testGStreamerMessagesReachLog).
+
+    Arguments:
+        gst_python: [bool] Behave as with the gst-python package, whose functions raise an error before Gst.init().
+    """
+
+    from gi.repository import Gst
+
+    if gst_python:
+
+        real_init, real_set_active = Gst.init, Gst.debug_set_active
+
+        def notInitialized(*args):
+            raise RuntimeError("Please call Gst.init(argv) before using GStreamer")
+
+        def init(argv):
+            Gst.debug_set_active = real_set_active
+            return real_init(argv)
+
+        Gst.debug_set_active, Gst.init = notInitialized, init
+
+    messages = []
+    BufferedCaptureModule.gstDebugLogger = lambda category, *args: messages.append(category.get_name())
+    BufferedCaptureModule.initChildProcess = lambda *args: None
+
+    # run() ends when the camera can't be opened
+    config = ConfigReader.Config()
+    array = multiprocessing.Array('B', int(np.prod(frameBufferShape(config))))
+    start_time = multiprocessing.Value('d', 0.0)
+
+    bc = BufferedCapture(array, start_time, array, start_time, config)
+    bc.parent_pid = os.getppid()
+    bc.initVideoDevice = bc.exit.set
+    bc.run()
+
+    Gst.init(None)
+    pipeline = Gst.parse_launch("filesrc location=/does/not/exist ! fakesink")
+    pipeline.set_state(Gst.State.PLAYING)
+    pipeline.set_state(Gst.State.NULL)
+
+    print("RESULT", "filesrc" in messages, int(Gst.debug_get_default_threshold()))
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('gst_debug, gst_python', [('2', False), ('2', True), ('2,rtspsrc:5', False)])
+def testGStreamerMessagesReachLog(gst_debug, gst_python):
+    """ The GStreamer messages go to the RMS log also with gst-python installed, and with a level for one element. """
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = "import Tests.test_BufferedCapture as t; t._runGstLogging({!r})".format(gst_python)
+
+    out = subprocess.run([sys.executable, "-c", code], cwd=repo_root, env=dict(os.environ, GST_DEBUG=gst_debug),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
+
+    assert "RESULT True 2" in out, out

@@ -2,12 +2,15 @@
 
 from __future__ import print_function, division, absolute_import
 
+import json
+
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import RMS.Astrometry.AstrometryNet as AstrometryNet
+import RMS.Astrometry.AstrometryNetNova as AstrometryNetNova
 from RMS.Astrometry.AstrometryNetNova import rotationEqStandard
 
 
@@ -154,3 +157,111 @@ def testVerboseSolveLeavesTheLogLevelAlone(monkeypatch):
 
     finally:
         log.setLevel(level)
+
+
+@pytest.mark.parametrize('local_available', [False, True])
+def testRemoteSolversGetThePositionHint(monkeypatch, local_available):
+    """ Every remote attempt (coordinates only, image, fallback server) searches around the given pointing, both
+        without the local solver and after it fails.
+
+    Arguments:
+        monkeypatch: [pytest fixture] Replaces the solvers.
+        local_available: [bool] Whether the local solver is installed (it fails with an error then).
+    """
+
+    calls = []
+
+    def failLocalSolve(**kwargs):
+        """ A local solver which stops with an error. """
+        raise RuntimeError('local failure')
+
+    def remoteSolve(**kwargs):
+        """ Record the request: no solution from the coordinates, an error of the first server, a solution. """
+
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return None
+        if len(calls) == 2:
+            raise RuntimeError('image upload failed')
+
+        return 'solution'
+
+    monkeypatch.setattr(AstrometryNet, 'ASTROMETRY_NET_AVAILABLE', local_available)
+    monkeypatch.setattr(AstrometryNet, 'astrometryNetSolveLocal', failLocalSolve)
+    monkeypatch.setattr(AstrometryNet, 'novaAstrometryNetSolve', remoteSolve)
+
+    hint = (123.0, 45.0, 20.0)
+    result = AstrometryNet.astrometryNetSolve(img=np.zeros((10, 10), dtype=np.uint8), x_data=np.array([1.0, 2.0]),
+                                              y_data=np.array([3.0, 4.0]), position_hint=hint)
+
+    assert result == 'solution'
+    assert [call['position_hint'] for call in calls] == [hint]*3
+    assert [call['img'] is None for call in calls] == [True, False, True]
+    assert [call['api_url'] for call in calls] == [AstrometryNet.PRIMARY_API_URL]*2 \
+        + [AstrometryNet.FALLBACK_API_URL]
+
+
+@pytest.mark.parametrize('position_hint, fields', [
+    ((370, 45, 20), {'center_ra': 10.0, 'center_dec': 45.0, 'radius': 20.0}),
+    (None, {})])
+def testPositionHintUploadFields(monkeypatch, position_hint, fields):
+    """ The hint is sent in the fields of the astrometry.net API, and nothing is sent for a search of the whole
+        sky. A refused upload is a failed solve (None), so that the next server is tried.
+
+    Arguments:
+        monkeypatch: [pytest fixture] Replaces the client of the service.
+        position_hint: [tuple] (ra, dec, radius) in degrees, or None.
+        fields: [dict] The expected fields of the upload.
+    """
+
+    uploads = []
+
+    class RefusingClient(object):
+        """ A client whose uploads are recorded and refused. """
+
+        def __init__(self, apiurl=None):
+            pass
+
+        def login(self, api_key):
+            pass
+
+        def upload(self, **kwargs):
+            uploads.append(kwargs)
+            return {'status': 'failure'}
+
+    monkeypatch.setattr(AstrometryNetNova, 'Client', RefusingClient)
+
+    result = AstrometryNetNova.novaAstrometryNetSolve(x_data=[1.0, 2.0], y_data=[3.0, 4.0],
+                                                      api_url='https://example.invalid/api/',
+                                                      position_hint=position_hint)
+
+    assert result is None
+    assert {key: uploads[0][key] for key in ('center_ra', 'center_dec', 'radius') if key in uploads[0]} == fields
+
+
+def testServerWhichDoesNotAnswerIsGivenUp(monkeypatch):
+    """ Every request to a plate solving server has a time limit, so a server which doesn't answer can't stop a
+        station. """
+
+    timeouts = []
+
+    def _urlopen(request, timeout=None):
+        """ Answers of a server which solves the field, up to the download of the solution. """
+
+        timeouts.append(timeout)
+        url = request if isinstance(request, str) else request.get_full_url()
+        if url.endswith('wcs_file'):
+            raise IOError("no answer")
+
+        answer = {'status': 'success', 'session': 'x', 'subid': 1, 'jobs': ['a']}
+        return SimpleNamespace(read=lambda: json.dumps(answer).encode())
+
+    monkeypatch.setattr(AstrometryNetNova, 'urlopen', _urlopen)
+    monkeypatch.setattr(AstrometryNetNova.time, 'sleep', lambda seconds: None)
+    with pytest.raises(IOError):
+        AstrometryNetNova.novaAstrometryNetSolve(x_data=np.arange(20.0), y_data=np.arange(20.0),
+                                                 api_url='http://127.0.0.1/api/')
+
+    # The login, the upload, the status of the field, that of the job, the calibration and the solution
+    assert len(timeouts) >= 5
+    assert all(timeout == AstrometryNetNova.URL_TIMEOUT for timeout in timeouts)

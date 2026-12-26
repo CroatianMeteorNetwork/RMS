@@ -70,6 +70,9 @@ CONTRAILCAST_API_URL = 'https://astro.contrailcast.com/api/'
 PRIMARY_API_URL = CONTRAILCAST_API_URL
 FALLBACK_API_URL = NOVA_API_URL
 
+# Seconds after which a request to a server which doesn't answer is given up
+URL_TIMEOUT = 60
+
 DEBUG = False
 
 
@@ -169,7 +172,7 @@ class Client(object):
         request = Request(url=url, headers=headers, data=data)
 
         try:
-            f = urlopen(request)
+            f = urlopen(request, timeout=URL_TIMEOUT)
             txt = f.read()
             printDebug('Got json:', txt)
             result = json2python(txt)
@@ -301,7 +304,7 @@ class Client(object):
 
 
 def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None, fov_w_range=None,
-    api_key=None, x_center=None, y_center=None, api_url=None):
+    api_key=None, x_center=None, y_center=None, api_url=None, position_hint=None):
     """ Find an astrometric solution of X, Y image coordinates of stars detected on an image using the
         nova.astrometry.net service or a compatible API.
 
@@ -318,6 +321,8 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
         y_center: [float] Y coordinate of the image center. If not given, the image center will be used.
         api_url: [str] Custom API URL. None by default, in which case nova.astrometry.net will be used.
             Can be set to use alternative servers like 'https://astro.contrailcast.com/api/'.
+        position_hint: [tuple] (ra, dec, radius) in degrees: only search within the radius of the given pointing.
+            None by default (the whole sky).
 
     Return:
         (ra, dec, orientation, scale, fov_w, fov_h, star_data): [tuple of floats] All in degrees,
@@ -409,6 +414,12 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
         kwargs['scale_upper'] = scale_upper
         kwargs['scale_units'] = 'degwidth'  # FOV range is in degrees
 
+    # Only search around the pointing if it is roughly known (the server stops a search after about a minute)
+    if position_hint is not None:
+        ra_hint, dec_hint, radius_hint = position_hint
+        kwargs['center_ra'] = float(ra_hint)%360.0
+        kwargs['center_dec'] = float(dec_hint)
+        kwargs['radius'] = float(radius_hint)
 
     # Upload image or the list of stars
     if file_handle is not None:
@@ -446,7 +457,8 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
         print('Upload failed: status', stat)
         print(upres)
 
-        return False
+        # No solution, like the other failures, so that the caller tries the next server
+        return None
 
     # Submission ID
     sub_id = upres['subid']
@@ -555,7 +567,7 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
     else:
         # Custom server - use jobs/<id>/wcs_file endpoint with UUID
         wcs_fits_link = api_url.rstrip('/') + "/jobs/{}/wcs_file".format(solved_id)
-    wcs_fits = urlopen(wcs_fits_link).read()
+    wcs_fits = urlopen(wcs_fits_link, timeout=URL_TIMEOUT).read()
 
     # Load the WCS file
     # Suppress warnings about standalone WCS (no image data) and non-standard SIP keywords
@@ -639,7 +651,7 @@ def novaAstrometryNetSolve(ff_file_path=None, img=None, x_data=None, y_data=None
     if api_url is not None and 'nova.astrometry.net' not in api_url:
         try:
             info_url = api_url.rstrip('/') + "/jobs/{}/info".format(solved_id)
-            info_resp = urlopen(info_url)
+            info_resp = urlopen(info_url, timeout=URL_TIMEOUT)
             info_data = json.loads(info_resp.read())
 
             # Parse star_data if available

@@ -9,7 +9,8 @@ from astropy.table import QTable
 
 import RMS.Formats.Platepar
 from RMS.Astrometry.Conversions import trueRaDec2ApparentAltAz, trueOfDateRaDec2ApparentAltAz
-from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, computeFOVSize, rotationWrtHorizon
+from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, computeFOVSize, rotationWrtHorizon, \
+    refractionMeta
 
 
 ECSV_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
@@ -86,6 +87,7 @@ def applyAstrometryECSV(dir_path, ecsv_file, platepar_file, platepar=None, time_
     data.meta['obs_rot'] = rotationWrtHorizon(platepar)             # Rotation of the field of view from horizontal, decimal degrees. Clockwise is positive
     data.meta['fov_horiz'] = fov_horiz                                   # Horizontal extent of the field of view, decimal degrees
     data.meta['fov_vert'] = fov_vert                                     # Vertical extent of the field of view, decimal degrees
+    data.meta.update(refractionMeta(platepar))                           # The refraction of the stars and of the directions below
 
     
     ### Extract input parameters ###
