@@ -4,7 +4,9 @@ joint fit of the lens distortion on the whole night at its end.
 During the night (NightCalibration, run by runNightCalibration in a low-priority process next to the capture): the
 stars which the detection measures on every FF file are read from its backup files in the night directory. As soon
 as there are enough clear chunks and the twilight is over, a platepar is fitted from scratch
-(AutoCalibration.fitCandidate) and, if it is good on chunks it wasn't fitted on, installed at once. After auto_calibration_check_min minutes it is checked on
+(AutoCalibration.fitCandidate) and, if its astrometry is good on chunks it wasn't fitted on, installed at once. Its
+photometry can still fail, because without a platepar the camera would have no calibration at all, and the photometry
+is refitted later. After auto_calibration_check_min minutes the platepar is checked on
 new stars (clear chunks taken after it was installed, not used in any fit), and a new one is fitted on all the
 clear chunks so far, starting from the installed one (a joint fit of the night so far, see
 JointDistortionFit). The two are scored on the same new chunks and the better one is installed. If the installed
@@ -571,13 +573,16 @@ class NightCalibration(object):
         candidate, info = ac.fitCandidate({name: all_dir for name, _, _ in clear}, pool, held_out, catalog_stars,
                                           config, mask=self.mask, use_flat=config.use_flat,
                                           fit_vignetting=(not config.use_flat), ff_frames=ff_frames,
-                                          fit_by='NightCalibration')
+                                          judge_photometry=False, first_fit=True, fit_by='NightCalibration')
 
-        score = None
+        # Only the astrometry has to be good. The camera has no calibration at all so far, and a photometry which
+        #   fails (e.g. because of haze, or if one side of the image is darker) is refitted by the next attempts
+        score, verdict = None, None
         if candidate is not None:
             score = ac.scorePlatepar(candidate, held_out, catalog_stars, config, ff_frames=ff_frames,
                                      mask=self.mask_img)
-            ok, reasons = ac.judgeScore(score)
+            verdict = ac.judgeScoreSplit(score)
+            ok, reasons = verdict['astrometry_ok'], verdict['astrometry_reasons']
         else:
             ok, reasons = False, [info.get('reason', 'no candidate')]
 
@@ -594,8 +599,11 @@ class NightCalibration(object):
         state['check_from_jd'] = now_jd
         state['next_attempt_jd'] = now_jd + config.auto_calibration_check_min/1440.0
 
-        return self._record(now_jd, 'installed the first platepar (fit {:d})'.format(state['attempts']),
-                            score=score.toDict())
+        action = 'installed the first platepar (fit {:d})'.format(state['attempts'])
+        if not verdict['photometry_ok']:
+            action += ', its photometry is not reliable yet ({:s})'.format('; '.join(verdict['photometry_reasons']))
+
+        return self._record(now_jd, action, score=score.toDict(), verdict=verdict)
 
 
     def _checkAndRefit(self, current, clear, now_jd, ff_frames, refit=True):
@@ -1181,6 +1189,7 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
     #   refitted. A photometry which fails on the night's stars (of the platepar installed tonight, or with
     #   the astrometry of an existing one) is handled after the joint fit
     start = platepar
+    start_good = True
     photometry_fails = False
     clear_share = len(clear)/len(chunks)
     if start is None:
@@ -1196,17 +1205,23 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
         start, info = ac.fitCandidate({name: all_dir for name, _, _ in clear}, fit_chunks, held_out,
                                       catalog_stars, config, mask=mask, use_flat=config.use_flat,
                                       fit_vignetting=(not config.use_flat), ff_frames=ff_frames,
+                                      judge_photometry=False, first_fit=True, for_joint_fit=True,
                                       fit_by='NightCalibration')
         if start is None:
             log.info("Automatic calibration at the end of the night: no platepar could be fitted ({:s})".format(
                 info.get('reason', '')))
             return platepar, platepar_path, platepar_fmt
-        ok, reasons = ac.judgeScore(ac.scorePlatepar(start, held_out, catalog_stars, config, ff_frames=ff_frames,
-                                                     mask=mask_img))
-        if not ok:
-            log.info("Automatic calibration at the end of the night: the platepar fitted from scratch fails "
-                     "({:s})".format('; '.join(reasons)))
-            return platepar, platepar_path, platepar_fmt
+        verdict = ac.judgeScoreSplit(ac.scorePlatepar(start, held_out, catalog_stars, config, ff_frames=ff_frames,
+                                                      mask=mask_img))
+
+        # A platepar which isn't good yet can still start the joint fit, but it is never installed itself
+        start_good = verdict['astrometry_ok']
+        if not start_good:
+            log.info("Automatic calibration at the end of the night: the platepar fitted from scratch is only used "
+                     "to start the joint fit ({:s})".format('; '.join(verdict['astrometry_reasons'])))
+
+        # The photometry is refitted after the joint fit
+        photometry_fails = not verdict['photometry_ok']
 
     elif fitted_tonight:
 
@@ -1305,9 +1320,13 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
         else:
             failure = 'fails its quality control: ' + ', '.join(report['qc']['failed'])
 
-        if start is not platepar:
+        if (start is not platepar) and start_good:
             installed, reason = start, '{:s} (the joint fit {:s})'.format(
                 'fitted from scratch on the night' if from_scratch else 'vignetting refitted on the night', failure)
+        elif platepar is None:
+            log.info("Automatic calibration at the end of the night: the joint fit {:s}, the camera still has no "
+                     "platepar".format(failure))
+            return platepar, platepar_path, platepar_fmt
         else:
             log.info("Automatic calibration at the end of the night: the joint fit {:s}, the astrometry of the "
                      "platepar is kept".format(failure))

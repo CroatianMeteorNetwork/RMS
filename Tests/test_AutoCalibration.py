@@ -845,6 +845,133 @@ def test_sections_which_fail_on_held_out_chunks_are_dropped(monkeypatch):
     assert sum(1 for s in info['sections'] if s.get('held_out_ok') is False) == 2
 
 
+@pytest.mark.parametrize("matched, first_fit, fitted", [(28, True, True), (15, True, False), (28, False, False),
+                                                        (45, False, True)])
+def test_first_fit_on_few_stars(monkeypatch, matched, first_fit, fitted):
+    """ Many cameras only see 30 to 40 stars at a time. That is enough for their first platepar if it is good on the
+        held-out chunks, but not to replace a platepar. """
+
+    import RMS.Astrometry.AutoPlatepar as ap
+
+    config = cr.parse(REPO_CONFIG)
+    chunks = [('FF_XX0001_20251225_0100{:02d}_000_0000000.fits'.format(i), 2461000.5 + i/1440.0,
+               _stars(np.linspace(10, 500, 32), np.linspace(10, 500, 32))) for i in range(8)]
+
+    monkeypatch.setattr(ap, 'autoFitPlatepar', lambda dir_path, config, catalog_stars, ff_name=None, **kwargs: (
+        _platepar(), list(range(matched)), ff_name))
+    monkeypatch.setattr(ac, 'scorePlatepar', lambda *args, **kwargs: _score([0.95]*8))
+    monkeypatch.setattr(ac, 'sectionDifference', lambda a, b, jd, fwhm: (0.0, 0.0))
+    monkeypatch.setattr(ac, 'fitPhotometry', lambda *args, **kwargs: {})
+
+    candidate, info = ac.fitCandidate({c[0]: '.' for c in chunks}, chunks, chunks[:2], None, config,
+                                      first_fit=first_fit)
+
+    assert (candidate is not None) == fitted, info
+
+
+def _firstFit(monkeypatch, shares, recalibrated=10, **kwargs):
+    """ Fit a candidate on 24 chunks with a stand-in of the plate solver.
+
+    Arguments:
+        shares: [list] What the plate solver finds on every chunk it is given, in the order it is asked: the share of
+            the matched stars in the corners, None if it finds no solution.
+
+    Keyword arguments:
+        recalibrated: [int] How many of 10 held-out chunks are recalibrated. 10 by default.
+        Others are passed to fitCandidate.
+
+    Return:
+        (candidate, info, names): [tuple] What fitCandidate returned, and the chunks the plate solver was given.
+    """
+
+    import RMS.Astrometry.AutoPlatepar as ap
+
+    config = cr.parse(REPO_CONFIG)
+    chunks = [('FF_XX0001_20251225_0100{:02d}_000_0000000.fits'.format(i), 2461000.5 + i/1440.0,
+               _stars(np.linspace(10, 500, 32), np.linspace(10, 500, 32))) for i in range(24)]
+    names = []
+
+    def _fit(dir_path, config, catalog_stars, ff_name=None, **kwargs):
+        names.append(ff_name)
+        share = shares[len(names) - 1]
+        if share is None:
+            return None, None, None
+        platepar = _platepar()
+        platepar.mag_lev = share
+        return platepar, list(range(ac.MIN_SECTION_STARS)), ff_name
+
+    monkeypatch.setattr(ap, 'autoFitPlatepar', _fit)
+    monkeypatch.setattr(ac, 'scorePlatepar', lambda platepar, *args, **kwargs: _score(
+        [0.95]*7 + [platepar.mag_lev], recalibrated=recalibrated))
+    monkeypatch.setattr(ac, 'sectionDifference', lambda a, b, jd, fwhm: (0.0, 0.0))
+    monkeypatch.setattr(ac, 'fitPhotometry', lambda *args, **kwargs: {})
+
+    candidate, info = ac.fitCandidate({c[0]: '.' for c in chunks}, chunks, chunks[:10], None, config, **kwargs)
+
+    return candidate, info, names
+
+
+def test_first_platepar_tries_more_sections(monkeypatch):
+    """ The plate solver can fail on many chunks of a camera which sees few stars. If the camera has no platepar, more
+        chunks are tried until one gives a good fit, which is enough. A candidate which would replace a platepar still
+        needs two good sections of the first four. """
+
+    shares = [None]*5 + [0.9] + [None]*6
+
+    candidate, info, names = _firstFit(monkeypatch, shares, first_fit=True)
+    assert candidate is not None, info
+    assert candidate.mag_lev == pytest.approx(0.9)
+
+    # The good one was in the second round, so there is no third one, and every chunk is tried only once
+    assert len(names) == len(set(names)) == 2*ac.N_SECTIONS
+
+    # The chunks of the first round are already spread over all of them
+    minutes = sorted(int(name[23:25]) for name in names[:ac.N_SECTIONS])
+    assert (minutes[0] == 0) and (minutes[-1] >= 16)
+
+    candidate, info, names = _firstFit(monkeypatch, shares)
+    assert (candidate is None) and (len(names) == ac.N_SECTIONS)
+
+    # The number of tries is limited
+    candidate, info, names = _firstFit(monkeypatch, [None]*24, first_fit=True)
+    assert (candidate is None) and (len(names) == ac.FIRST_MAX_SECTIONS)
+    assert info['reason'] == 'only 0 sections could be fitted'
+
+
+def test_first_platepar_stops_trying_after_the_time_limit(monkeypatch):
+    """ If the plate solver takes very long to fail, only the first round is made. """
+
+    clock = {'now': 0.0}
+
+    def _time():
+        clock['now'] += 61.0*ac.FIRST_MAX_MINUTES
+        return clock['now']
+
+    monkeypatch.setattr(ac.time, 'time', _time)
+    candidate, _, names = _firstFit(monkeypatch, [None]*24, first_fit=True)
+    assert (candidate is None) and (len(names) == ac.N_SECTIONS)
+
+
+def test_start_of_a_joint_fit(monkeypatch):
+    """ If no section is good, e.g. in the corners where one chunk has few stars, the best one can still start a joint
+        fit, but only if it was asked for, and never a wrong solution. """
+
+    shares = [None, 0.3, 0.5, 0.2] + [None]*8
+
+    # The best one is used
+    candidate, info, _ = _firstFit(monkeypatch, shares, first_fit=True, for_joint_fit=True)
+    assert candidate is not None, info
+    assert candidate.mag_lev == pytest.approx(0.5)
+
+    candidate, info, _ = _firstFit(monkeypatch, shares, first_fit=True)
+    assert candidate is None
+    assert info['reason'] == 'only 0 sections are good on the held-out chunks'
+
+    # The held-out chunks can't be recalibrated with a wrong solution
+    candidate, _, _ = _firstFit(monkeypatch, shares, recalibrated=1, first_fit=True, for_joint_fit=True)
+    assert candidate is None
+
+
 def test_sections_are_judged_with_their_own_photometry(monkeypatch):
     """ A new camera: the sections come from the plate solver with the default vignetting coefficient, which can be
         far from the camera's (e.g. a wide 1080p camera without a flat). Every section's photometry, with its

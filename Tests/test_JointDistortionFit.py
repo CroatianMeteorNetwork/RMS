@@ -34,10 +34,10 @@ from RMS.Astrometry import JointDistortionFit
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP, xyToRaDecPP
 from RMS.Astrometry.AutoPlatepar import loadCatalogStars
 from RMS.Astrometry.Conversions import date2JD, jd2Date, JD2HourAngle
-from RMS.Astrometry.JointDistortionFit import (CORNER_NAMES, QC_DEFAULTS, TRANSFER_MAX_RMS, ZONE_GRID,
-                                               heldOutNights, jointDistortionFit, mappingDifference, matchStars,
-                                               modelSanity, qualityControl, readNights, readPlatepar, residualStats,
-                                               transferPointing)
+from RMS.Astrometry.JointDistortionFit import (CORNER_NAMES, MODEL_CHECK_RADIUS, QC_DEFAULTS, TRANSFER_MAX_RMS,
+                                               ZONE_GRID, heldOutNights, jointDistortionFit, mappingDifference,
+                                               matchStars, modelSanity, qualityControl, readNights, readPlatepar,
+                                               residualStats, transferPointing)
 from RMS.Formats import CALSTARS
 from RMS.Formats.FFfile import getMiddleTimeFF
 from RMS.Formats.Platepar import Platepar
@@ -1193,27 +1193,59 @@ def test_masked_corner_needs_no_stars(nights, fit_held_chunks):
 
 
 def test_change_behind_the_mask_does_not_count(nights, fit_held_chunks):
-    """ Platepars are compared only where the image isn't masked: a starting platepar which is wrong in the corners
-        differs less from the right one if they are masked, so the quality control accepts a fit which changed the
-        mapping a lot only behind the mask. An image which is masked almost completely is compared as a whole. """
+    """ Platepars are compared only where the image isn't masked: a starting platepar which is wrong far from the
+        centre differs less from the right one if the sides of the image are masked, so the quality control accepts a
+        fit which changed the mapping a lot only behind the mask. An image which is masked almost completely is
+        compared as a whole. """
 
     config, truth, start, dirs, pointings = nights
     fitted, report = fit_held_chunks
     far_off = wrongDistortion(truth, corner_px=FAR_OFF_PX)
-    mask = cornerMask(*CORNER_NAMES)
+    mask = np.full((720, 1280), 255, dtype=np.uint8)
+    mask[:, :250] = 0
+    mask[:, -250:] = 0
     usable_px = ac._usableArea(mask, truth, 0)
 
-    rms, change = mappingDifference(truth, far_off)
-    rms_open, change_open = mappingDifference(truth, far_off, usable_px=usable_px)
+    rms, change = mappingDifference(truth, far_off, max_radius=MODEL_CHECK_RADIUS)
+    rms_open, change_open = mappingDifference(truth, far_off, usable_px=usable_px, max_radius=MODEL_CHECK_RADIUS)
     assert (rms_open < 0.85*rms) and (change_open < 0.85*change)
     assert transferPointing(truth, far_off, max_rms=None, usable_px=usable_px)[1] == pytest.approx(rms_open/np.sqrt(2))
-    assert mappingDifference(truth, far_off, usable_px=np.zeros((720, 1280), dtype=bool)) == (rms, change)
+    assert mappingDifference(truth, far_off, usable_px=np.zeros((720, 1280), dtype=bool),
+                             max_radius=MODEL_CHECK_RADIUS) == (rms, change)
 
     # The limit of the change between the two
     limits = dict(QC_DEFAULTS, judge=False)
     limits.update(SMALL_QC, max_model_change_diag=(change + change_open)/2/np.hypot(1280, 720))
     for mask_img, failed in ((None, ['change from the starting platepar']), (mask, [])):
         assert qualityControl(truth, far_off, report, config, limits, mask=mask_img)['failed'] == failed
+
+
+def test_change_in_the_outermost_corners_does_not_count(nights, fit_held_chunks):
+    """ A first platepar from a few images can be far off in the outermost corners, where it had no stars: the quality
+        control accepts a fit which changed the mapping a lot only there, and refuses one which changed it by more
+        than the limit in the rest of the image. """
+
+    config, truth, start, dirs, pointings = nights
+    fitted, report = fit_held_chunks
+    far_off = wrongDistortion(truth, corner_px=FAR_OFF_PX)
+
+    # The change is the largest in the corners
+    _, change = mappingDifference(truth, far_off)
+    _, change_inner = mappingDifference(truth, far_off, max_radius=MODEL_CHECK_RADIUS)
+    assert change_inner < 0.85*change
+
+    # If only the outermost corners are open, they are compared
+    y, x = np.mgrid[0:720, 0:1280]
+    corners_px = np.hypot(x - 640, y - 360) > MODEL_CHECK_RADIUS*np.hypot(640, 360)
+    assert mappingDifference(truth, far_off, usable_px=corners_px, max_radius=MODEL_CHECK_RADIUS) \
+        == mappingDifference(truth, far_off, usable_px=corners_px)
+
+    # A limit between the two, and a limit below both
+    limits = dict(QC_DEFAULTS, judge=False)
+    limits.update(SMALL_QC)
+    for limit, failed in (((change + change_inner)/2, []), (0.9*change_inner, ['change from the starting platepar'])):
+        limits['max_model_change_diag'] = limit/np.hypot(1280, 720)
+        assert qualityControl(truth, far_off, report, config, limits)['failed'] == failed
 
 
 def test_camera_with_a_masked_corner_is_refitted(nights, monkeypatch):
