@@ -1798,6 +1798,14 @@ MIN_CLEAR_CHUNKS = 8
 # Maximum number of held-out chunks a platepar is judged on
 MAX_HELD_OUT = 12
 
+# A platepar whose astrometry was judged good is judged again after this many minutes of data. The judgement on the
+#   chunks of the window takes longer than the detection of a short file, and the window hardly changes from one such
+#   file to the next
+JUDGE_MINUTES = 5
+
+# The action of the files in between, which have the verdict of the last judgement
+RECENTLY_JUDGED = 'the platepar was judged shortly before'
+
 # Minutes of data between the attempts to fit a candidate: without a platepar or when it fails, and otherwise
 #   (the periodic check whether a better platepar can be fitted)
 RETRY_MINUTES = 10
@@ -1883,8 +1891,8 @@ def readState(output_dir):
         [dict] The state, a new state if there is none or it is damaged.
     """
 
-    state = {'files': [], 'star_counts': [], 'last_attempt_jd': None, 'pending': None, 'trial': None,
-             'installs': [], 'history': [], 'sky_night': None, 'sky_nights': []}
+    state = {'files': [], 'star_counts': [], 'judged': None, 'last_attempt_jd': None, 'pending': None,
+             'trial': None, 'installs': [], 'history': [], 'sky_night': None, 'sky_nights': []}
 
     # The saved state replaces the defaults
     path = statePath(output_dir)
@@ -2171,9 +2179,10 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
         [dict] The judgement of the file, also saved to its results directory: whether the sky was clear, the
             score of the platepar with its verdict and the measured sky ('current', see judgeSky), the
             candidate and what was done ('action'), and 'installed' with the path of a newly installed
-            platepar. In a dry run 'current' may be the saved candidate, and 'in_use' is the judgement of the
-            platepar the workers use (see plateparVerdict); while it fails an alarm is kept in the state of the
-            camera ('dry_run_alarm', see _dryRunAlarm).
+            platepar. A platepar whose astrometry is good is judged every JUDGE_MINUTES, the files in between have its
+            last verdict (without the score, and with the action RECENTLY_JUDGED). In a dry run 'current' may be the
+            saved candidate, and 'in_use' is the judgement of the platepar the workers use (see plateparVerdict);
+            while it fails an alarm is kept in the state of the camera ('dry_run_alarm', see _dryRunAlarm).
     """
 
     # The chunks of the file, without them there is nothing to judge
@@ -2209,6 +2218,17 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
         state['files'].append({'results_dir': results_dir, 'start_jd': chunks[0][1], 'end_jd': end_jd,
                                'clear': clear_names, 'chunks': len(chunks)})
         state['files'] = sorted(state['files'], key=lambda entry: entry['end_jd'])[-MAX_HISTORY:]
+        result['clear_chunks'] = len(clear_names)
+
+        # A platepar whose astrometry is good is not judged on every short file, its last verdict holds for the files in
+        #   between. Their chunks are in the window of the next judgement
+        if not dry_run:
+            in_use_path = _plateparInUse(output_dir, config, platepar_path, False)
+            verdict = _recentVerdict(state, in_use_path, end_jd)
+            if verdict is not None:
+                result.update({'judged_platepar': in_use_path, 'current': verdict, 'action': RECENTLY_JUDGED})
+                writeState(output_dir, state)
+                return _saveFileResult(results_dir, result)
 
         # The share of the chunks of the window which are clear (of the files whose number of chunks is known,
         #   the state of an older version doesn't have it)
@@ -2232,7 +2252,6 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
                     window.append(chunk)
                     chunk_dirs[chunk[0]] = entry['results_dir']
 
-        result['clear_chunks'] = len(clear_names)
         result['window_clear_chunks'] = len(window)
 
         # Without enough clear sky, nothing is judged or fitted
@@ -2281,6 +2300,14 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
             result['current']['sky'] = judgeSky(current_score, current, config=config,
                                                 clear_share=clear_share)
             _addNightSky(state, result['current']['sky'], result['current']['photometry_ok'], end_jd, config)
+
+            # The verdict of a platepar whose astrometry is good holds for the next files (see JUDGE_MINUTES)
+            if not dry_run:
+                state['judged'] = None
+                if result['current']['astrometry_ok']:
+                    verdict = {key: value for key, value in result['current'].items() if key not in ('score', 'sky')}
+                    state['judged'] = {'jd': end_jd, 'path': os.path.abspath(platepar_path),
+                                       'mtime': _mtime(platepar_path), 'verdict': verdict}
 
         # In a dry run the platepar which the workers really use is judged too, on the same chunks (it is the
         #   judged one unless a candidate was saved), and an alarm is raised while it fails
@@ -2597,6 +2624,34 @@ def _plateparInUse(output_dir, config, platepar_path, dry_run):
         return installed_path
 
     return platepar_path
+
+
+def _recentVerdict(state, platepar_path, end_jd):
+    """ The verdict of the platepar in use if it was judged on a file within JUDGE_MINUTES of this one and its
+        astrometry was good, so that it doesn't have to be judged again.
+
+    Arguments:
+        state: [dict] The state of the camera (see readState).
+        platepar_path: [str] Path of the platepar in use, None if there is none.
+        end_jd: [float] Julian date of the end of the file.
+
+    Return:
+        [dict] The verdict (see judgeScoreSplit), None if the platepar has to be judged. Always None for a platepar on
+            trial, which is tested as soon as possible, and once a candidate which waits can be confirmed.
+    """
+
+    # The same version of the platepar has to be in use
+    judged = state.get('judged')
+    if (not judged) or (platepar_path is None) or (judged['path'] != os.path.abspath(platepar_path)) \
+            or (judged['mtime'] != _mtime(platepar_path)):
+        return None
+
+    # Nothing may wait for a judgement
+    pending = state.get('pending')
+    if state.get('trial') or (pending and (end_jd - pending['fitted_jd'] >= CONFIRM_MINUTES/1440.0)):
+        return None
+
+    return judged['verdict'] if (abs(end_jd - judged['jd']) < JUDGE_MINUTES/1440.0) else None
 
 
 def _inUseVerdict(path, verdict):
