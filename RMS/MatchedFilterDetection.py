@@ -79,6 +79,7 @@ from RMS.Logger import getLogger, LoggingManager
 from RMS.Routines import Image
 from RMS.Routines import MaskImage
 from RMS.Routines import RollingShutterCorrection
+from RMS.Routines.CameraMotion import CameraMotion
 from RMS.Routines.DynamicFTPCompressionCy import sampleMedianMAD
 from RMS.Routines.SkyQuality import CalibrationError, SkyQualityMap, SkyReference, chunkFirstFrames, chunkStarts
 from RMS.Routines.MatchedFilterKernels import (DeviceFrames, VelocityStacker, fitMovingPSF, forcedTrackSignal,
@@ -864,6 +865,8 @@ class MatchedFilterDetector(object):
         # Number of the detections rejected as wandering from a smooth path (see removeDeviatingDetections)
         self.deviation_rejected = 0
 
+        # Summary of the motion of the camera during the detections (see correctCameraMotion), None if not measured
+        self.camera_motion = None
 
         # The persistence counts of the segments of the input before this one, {(run, bin): (counts, runs)} (see
         #   removePersistent), and the counts to carry to the next segment: those before the frame where it begins
@@ -3575,6 +3578,7 @@ class MatchedFilterDetector(object):
             'linear_structure_rejected': int(sum(bool(s[-1]) for s in self.significances)),
             'deviation_rejected': int(self.deviation_rejected),
             'faint_measured': int(self.faint_measured),
+            'camera_motion': self.camera_motion,
         }
 
 
@@ -5755,6 +5759,93 @@ def skyQuality(img_handle, config, star_list, platepar, reference_dir=None, inpu
 
 
 
+def newCameraMotion(img_handle, config, platepar):
+    """ The motion of the camera of an input (see RMS.Routines.CameraMotion), to correct its detections for it, with
+        mf_camera_motion.
+
+    Arguments:
+        img_handle: [FrameInterface] Image handle of the input.
+        config: [Config] Configuration object.
+        platepar: [Platepar] Platepar of the camera, or None.
+
+    Return:
+        [CameraMotion] The motion, nothing measured yet. None if the detections are not corrected: without the platepar
+            or the chunks of the stars, or with positions which are smoothed over many frames (mf_smooth_frames), in
+            which the motion is averaged already.
+    """
+
+    if (not config.mf_camera_motion) or (platepar is None) or (config.mf_smooth_frames > 0) \
+            or (not hasattr(img_handle, 'chunk_frames')):
+        return None
+
+    return CameraMotion(platepar, img_handle.chunk_frames, binning=config.detection_binning_factor)
+
+
+def measureCameraMotion(motion, detections, detector, star_list, first_frames, references=None, begin=None):
+    """ Measure the motion of the camera in the frames of the detections (see CameraMotion.measure), while they are in
+        memory. A failure is logged and doesn't fail the input, whose detections are then not corrected.
+
+    Arguments:
+        motion: [CameraMotion] The motion of the camera, None if the detections are not corrected.
+        detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the measurements.
+        detector: [MatchedFilterDetector] The detector of the detections.
+        star_list: [list] Stars of the chunks so far.
+        first_frames: [list] First frames of the chunks (see chunkFirstFrames).
+
+    Keyword arguments:
+        references, begin: The chunks and the first frame which are saved (see CameraMotion.referenceChunk). None by
+            default (all).
+    """
+
+    if (motion is None) or (not detections) or (detector is None):
+        return
+
+    t0 = time()
+    try:
+        motion.addStars(star_list, first_frames)
+        motion.measure(detections, detector, references=references, begin=begin)
+    except Exception:
+        log.warning('Matched filter: the motion of the camera could not be measured:\n' + traceback.format_exc())
+    motion.seconds += time() - t0
+
+
+def correctCameraMotion(motion, detections, references=None, begin=None):
+    """ Correct the positions of the detections for the motion of the camera from frame to frame, which was measured
+        with measureCameraMotion (see CameraMotion.correct). Applied once to the detections of an input, before their
+        rows are made final (see outputRows).
+
+    Arguments:
+        motion: [CameraMotion] The motion of the camera, None if the detections are not corrected.
+        detections: [list] Detections as [rho, theta, centroids], the centroids with the columns of the measurements.
+
+    Keyword arguments:
+        references, begin: As for measureCameraMotion.
+
+    Return:
+        [list] The detections, as they were if the correction failed.
+    """
+
+    if (motion is None) or (not detections):
+        return detections
+
+    t0 = time()
+    try:
+        detections = motion.correct(detections, references=references, begin=begin)
+    except Exception:
+        log.warning('Matched filter: the detections could not be corrected for the motion of the camera:\n'
+                    + traceback.format_exc())
+    motion.seconds += time() - t0
+
+    # The motion of the camera, for the log
+    summary = motion.summary()
+    if summary is not None:
+        log.info('Matched filter: the camera moved by {:.2f} px in x and {:.2f} px in y (RMS), {:d} of {:d} detections '
+                 'corrected, {:.1f} s'.format(summary['rms_px'][0], summary['rms_px'][1], summary['corrected'],
+                                              len(detections), motion.seconds))
+
+    return detections
+
+
 def correctRollingShutter(detections, img_handle, config):
     """ Correct the frames of the centroids for a rolling shutter (deinterlace_order -1): a point at the row y is
         recorded later than the top row of its frame by y/rows of the readout time of the sensor (see
@@ -5881,10 +5972,16 @@ def detectMatchedFilter(img_handle, config, mask=None, dark=None, flat_struct=No
                                            persistence_prior_frames=persistence_prior_frames,
                                            track_deviation=track_deviation, update_sky=(frame_range is None))
 
-    # The rows as reported (one per measurement, or one per frame), and the times of the detections of the whole
-    #   input corrected for a rolling shutter (the detections of the segments of an input are made final together,
-    #   see detectMatchedFilterSegments)
+    # The positions of the detections of the whole input corrected for the motion of the camera, the rows as reported
+    #   (one per measurement, or one per frame), and their times corrected for a rolling shutter (the detections of the
+    #   segments of an input are made final together, see detectMatchedFilterSegments)
     if frame_range is None:
+        motion = newCameraMotion(img_handle, config, platepar) if star_list else None
+        if (motion is not None) and detections:
+            measureCameraMotion(motion, detections, detector, star_list, chunkFirstFrames(star_list, img_handle))
+            detections = correctCameraMotion(motion, detections)
+            detector.camera_motion = motion.summary()
+            detector.timing['camera_motion'] += motion.seconds
         detections = outputRows(detections, config.mf_per_frame_rows)
         detections = correctRollingShutter(detections, img_handle, config)
 
@@ -6054,6 +6151,7 @@ class GapPieces(object):
 
         # Set after the parts are searched (see detectAcrossGaps)
         self.aperture_correction = None
+        self.camera_motion = None
         self.sky_map = self.primary.sky_map
         self.persistence_carry, self.persistence_carry_frames = None, 0
         self.persistence_full, self.persistence_full_frames = None, 0
@@ -6099,6 +6197,7 @@ class GapPieces(object):
             'linear_structure_rejected': sum(int(track.get('linear_structure', False)) for track in tracks),
             'deviation_rejected': int(self.deviation_rejected),
             'faint_measured': int(self.faint_measured),
+            'camera_motion': self.camera_motion,
             'time_gaps': [{'frame': int(f), 'gap_s': round(float(g), 3)}
                           for f, g in zip(self.gaps, self.gap_seconds)],
         })
@@ -6645,7 +6744,7 @@ def stitchSegments(segment_detections, cuts, overlaps, detector, tolerance, sear
 
 class SegmentedRun(object):
     def __init__(self, img_handle, ranges, detectors, cuts, sky_map, buffer, timing, removed_rows=(),
-                 removed_first=(), deviation_rejected=0):
+                 removed_first=(), deviation_rejected=0, camera_motion=None):
         """ The matched filter of an input in segments (see detectMatchedFilterSegments), with the summary of the
             whole input in the form of MatchedFilterDetector.summary.
 
@@ -6664,6 +6763,7 @@ class SegmentedRun(object):
             removed_first: [list] First frames of the detections removed then. Empty by default.
             deviation_rejected: [int] Number of the detections rejected as wandering from a smooth path (see
                 removeDeviatingDetections). 0 by default.
+            camera_motion: [dict] Summary of the motion of the camera (see CameraMotion.summary). None by default.
         """
 
         self.img_handle = img_handle
@@ -6678,6 +6778,7 @@ class SegmentedRun(object):
         self.removed_rows = list(removed_rows)
         self.removed_first = list(removed_first)
         self.deviation_rejected = int(deviation_rejected)
+        self.camera_motion = camera_motion
 
 
     def summary(self):
@@ -6739,6 +6840,7 @@ class SegmentedRun(object):
             'linear_structure_rejected': sum(int(track.get('linear_structure', False)) for track in tracks),
             'deviation_rejected': self.deviation_rejected,
             'faint_measured': int(sum(det.faint_measured for _, det in run)),
+            'camera_motion': self.camera_motion,
             'segments': [{'first_frame': int(f), 'end_frame': int(e), 'searched': det is not None}
                          for (f, e), det in zip(self.ranges, self.detectors)],
             'frames_read': int(self.buffer.frames_read),
@@ -6869,6 +6971,9 @@ class MatchedFilterRunner(object):
         self.persistence, self.persistence_frames = {}, 0
         self.next_segment = 0
 
+        # The motion of the camera, measured in every segment and corrected in the detections of the whole input
+        self.motion = newCameraMotion(img_handle, config, platepar)
+
 
     def addFrames(self, end):
         """ Search the segments which end at or before the given frame (their frames are there).
@@ -6954,6 +7059,10 @@ class MatchedFilterRunner(object):
         if (detector is not None) and (detector.persistence_carry is not None):
             self.persistence, self.persistence_frames = detector.persistence_carry, detector.persistence_carry_frames
         self.segment_detections.append(detections)
+
+        # The motion of the camera during the detections, while the frames of the segment are in memory
+        measureCameraMotion(self.motion, detections, detector, star_list, self.star_firsts)
+
         log.info('Matched filter: segment {:d}/{:d} ({:d}-{:d}): {:d} detections'.format(k + 1, len(ranges), first,
                                                                                        end, len(detections)))
 
@@ -7044,6 +7153,11 @@ class MatchedFilterRunner(object):
         detections, deviating = removeDeviatingDetections(detections, segmentFWHM, config.mf_track_deviation_fwhm,
                                                           config.mf_track_deviation_length)
 
+        # The positions corrected for the motion of the camera, which was measured in the segments
+        detections = correctCameraMotion(self.motion, detections)
+        if self.motion is not None:
+            timing['camera_motion'] += self.motion.seconds
+
         buffer = self.buffer
         timing['segments_total'] = time() - self.t0
         log.info('Matched filter: {:d} detections in {:d} segments, {:d} frames read once ({:d} outside the '
@@ -7051,7 +7165,8 @@ class MatchedFilterRunner(object):
                                                 buffer.frames_outside, timing['segments_total']/60.0))
 
         run = SegmentedRun(img_handle, self.ranges, detectors, cuts, sky_map, buffer, timing,
-                           removed_rows=removed_rows, removed_first=removed_first, deviation_rejected=len(deviating))
+                           removed_rows=removed_rows, removed_first=removed_first, deviation_rejected=len(deviating),
+                           camera_motion=(self.motion.summary() if self.motion is not None else None))
 
         # The rows as reported (one per measurement, or one per frame), and the times of the detections of the whole
         #   input corrected for a rolling shutter
@@ -7305,6 +7420,9 @@ class LiveMatchedFilterRunner(object):
         # The star catalog and the recalibrated platepar of the sky quality, kept from its first time (see
         #   SkyQualityMap)
         self.sky_calibration = {}
+
+        # The motion of the camera, which the positions of the detections are corrected for
+        self.motion = newCameraMotion(img_handle, config, platepar)
 
         # The detector of the whole input (made with the first frames), the backgrounds of the blocks alone by block
         #   index, the numbers of the blocks whose backgrounds are smoothed and which are searched, and the hits and
@@ -7879,6 +7997,13 @@ class LiveMatchedFilterRunner(object):
         max_stars = max([len(entry[1]) for entry in window_stars] + [0])
         searched = max_stars >= config.ff_min_stars
 
+        # The chunks which begin in the piece, whose stars are saved with it for its calibration. A piece in which no
+        #   chunk begins (a short piece at the end of an input) gets the stars of the chunk it is in
+        piece_chunks = [(f, entry) for entry, f in zip(self.star_list, self.star_firsts) if first <= f < end]
+        if not piece_chunks:
+            before = [(f, entry) for entry, f in zip(self.star_list, self.star_firsts) if 0 <= f < first]
+            piece_chunks = [max(before, key=lambda item: item[0])] if before else []
+
         # The tracks of the window, from the hits of its blocks (without those at persistent pixels so far)
         detections = []
         factor = None
@@ -7906,6 +8031,13 @@ class LiveMatchedFilterRunner(object):
             persistence = {key: (counts, det.persistence_runs[key]*scale)
                            for key, counts in det.persistence_counts.items()}
             detections = removePersistentDetections(detections, persistence, config.mf_persistence, det.det_bin)
+
+            # The positions corrected for the motion of the camera, relative to the chunk of the piece whose platepar
+            #   the published rows get
+            references = [f for f, entry in piece_chunks if len(entry[1])]
+            measureCameraMotion(self.motion, detections, view, self.star_list, self.star_firsts,
+                                references=references, begin=first)
+            detections = correctCameraMotion(self.motion, detections, references=references, begin=first)
 
             # The rows as reported, and the times corrected for a rolling shutter
             detections = correctRollingShutter(outputRows(detections, config.mf_per_frame_rows), self.buffer,
@@ -7969,13 +8101,8 @@ class LiveMatchedFilterRunner(object):
         self.open_tracks = open_tracks
         self.last_window = [d[2] for d in detections]
 
-        # The stars of the chunks which begin in the piece; a piece in which no chunk begins (a short piece at the end
-        #   of an input) gets the stars of the chunk it is in, for its calibration
-        stars = [entry for entry, f in zip(self.star_list, self.star_firsts) if first <= f < end]
-        if not stars:
-            before = [(f, entry) for entry, f in zip(self.star_list, self.star_firsts) if 0 <= f < first]
-            if before:
-                stars = [max(before, key=lambda item: item[0])[1]]
+        # The stars of its chunks, for its calibration
+        stars = [entry for _, entry in piece_chunks]
 
         # The summary of the piece, with the processing time since the last piece
         self.timing['publish'] += time() - t0
@@ -7987,6 +8114,7 @@ class LiveMatchedFilterRunner(object):
             'detections': len(published), 'deferred': int(deferred), 'psf_sigma': view.psf_sigma,
             'aperture_correction': (round(factor, 4) if factor is not None else None),
             'gpu': bool(det.opts.use_gpu), 'tracks': view.summary()['tracks'] if searched else [],
+            'camera_motion': self.motion.summary() if self.motion is not None else None,
             'timing_s': timing,
             'window_timing_s': {k: round(v, 2) for k, v in view.timing.items()},
         }

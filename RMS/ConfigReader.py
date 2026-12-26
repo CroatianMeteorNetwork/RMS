@@ -1183,6 +1183,11 @@ class Config:
         #   clouded sky is not excluded
         self.mf_cloud_min_matched = 30
 
+        # Correct the positions of the detections for the motion of the camera from frame to frame (e.g. a mount which
+        #   sways in the wind), measured on the stars (see RMS.Routines.CameraMotion). It needs the stars and the
+        #   platepar. The detections of a camera which stands still are left as they were measured
+        self.mf_camera_motion = True
+
 
         #### Shower association
 
@@ -2763,7 +2768,7 @@ def parseMatchedFilter(config, parser):
         return
 
     for name in ("mf_enable", "mf_velocity_search", "mf_replace_detection", "mf_cloud_filter", "mf_streak_search",
-                 "mf_per_frame_rows", "mf_noise_sky_floor"):
+                 "mf_per_frame_rows", "mf_noise_sky_floor", "mf_camera_motion"):
         if parser.has_option(section, name):
             setattr(config, name, parser.getboolean(section, name))
 
