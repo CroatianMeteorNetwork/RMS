@@ -164,9 +164,11 @@ QC_DEFAULTS = {
     'max_start_roundtrip_px': 5.0,
 }
 
-# The two directions of the mapping are compared within this share of the distance from the centre to the corners:
-#   in the outermost corners, where there are few stars, they disagree by a pixel or more also for good platepars
-ROUNDTRIP_RADIUS = 0.9
+# The mapping of a fit is compared with the one of the starting platepar, and its two directions with each other,
+#   within this share of the distance from the centre to the corners. In the outermost corners, where there are few
+#   stars, the two directions disagree by a pixel or more also for good platepars, and a first platepar from a few
+#   images can be tens of pixels off. The residuals of the stars are checked in the corners too.
+MODEL_CHECK_RADIUS = 0.9
 
 
 
@@ -330,7 +332,23 @@ def transferPointing(platepar, pointing_platepar, n_grid=TRANSFER_GRID, margin=T
     return transferred, rms
 
 
-def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MARGIN, usable_px=None):
+def _radiusShare(x, y, platepar):
+    """ Distance of image positions from the centre of the image as a share of the distance to the corners.
+
+    Arguments:
+        x: [ndarray] Image X coordinates (px).
+        y: [ndarray] Image Y coordinates (px).
+        platepar: [Platepar] Platepar with the size of the image.
+
+    Return:
+        [ndarray] 0 in the centre, 1 in the corners.
+    """
+
+    return np.hypot(x - platepar.X_res/2.0, y - platepar.Y_res/2.0)/np.hypot(platepar.X_res/2.0, platepar.Y_res/2.0)
+
+
+def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MARGIN, usable_px=None,
+                      max_radius=None):
     """ How differently two platepars of the same camera map the image apart from the pointing: the pointing of the
         other platepar is carried over to the first one (transferPointing), and the image positions of the sky
         positions of a grid with the two are compared.
@@ -344,6 +362,9 @@ def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MAR
         margin: [float] Distance of the grid from the edges of the image (px). TRANSFER_MARGIN by default.
         usable_px: [ndarray] Boolean image of the pixels which aren't masked (AutoCalibration._usableArea). The
             masked points of the grid are left out. None by default (no mask).
+        max_radius: [float] The points farther from the centre than this share of the distance to the corners are
+            left out of the comparison, if any point is nearer (the pointing is carried over with all of them).
+            None by default (all points).
 
     Return:
         (rms, max): [tuple] The rms and the largest distance (px) between the image positions.
@@ -354,6 +375,13 @@ def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MAR
     # The sky positions of a grid with the other platepar, and their image positions with both
     jd = other.JD
     grid_x, grid_y = _comparisonGrid(other.X_res, other.Y_res, n_grid, margin, usable_px=usable_px)
+
+    # Without the outermost corners if asked for
+    if max_radius is not None:
+        inner = _radiusShare(grid_x, grid_y, other) <= max_radius
+        if np.any(inner):
+            grid_x, grid_y = grid_x[inner], grid_y[inner]
+
     _, ra, dec, _ = xyToRaDecPP(len(grid_x)*[jd], grid_x, grid_y, len(grid_x)*[1], other,
                                 extinction_correction=False, jd_time=True)
     ra, dec = np.array(ra), np.array(dec)
@@ -367,7 +395,7 @@ def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MAR
 def modelSanity(platepar, n_grid=25):
     """ Whether the mapping of a platepar is usable over the whole image, also where it had no stars: it must not
         fold over (the sky direction of a grid of image positions turns the same way everywhere) and its two
-        directions must agree (image to sky and back gives the same image position) within ROUNDTRIP_RADIUS.
+        directions must agree (image to sky and back gives the same image position) within MODEL_CHECK_RADIUS.
 
     Arguments:
         platepar: [Platepar] Platepar.
@@ -377,7 +405,7 @@ def modelSanity(platepar, n_grid=25):
 
     Return:
         (folds, roundtrip): [tuple] The number of grid cells which fold over, and the largest distance (px) between
-            an image position within ROUNDTRIP_RADIUS and the image position of its sky position.
+            an image position within MODEL_CHECK_RADIUS and the image position of its sky position.
     """
 
     # The sky directions of a grid of image positions, edge to edge
@@ -398,9 +426,7 @@ def modelSanity(platepar, n_grid=25):
 
     # Back from the sky to the image
     x_back, y_back = raDecToXYPP(np.degrees(ra), np.degrees(dec), jd, platepar)
-    radius = np.hypot(xs.ravel() - platepar.X_res/2.0, ys.ravel() - platepar.Y_res/2.0) \
-        /np.hypot(platepar.X_res/2.0, platepar.Y_res/2.0)
-    inner = radius <= ROUNDTRIP_RADIUS
+    inner = _radiusShare(xs.ravel(), ys.ravel(), platepar) <= MODEL_CHECK_RADIUS
     roundtrip = float(np.nanmax(np.hypot(x_back - xs.ravel(), y_back - ys.ravel())[inner]))
     if not np.isfinite(roundtrip):
         roundtrip = np.inf
@@ -1782,10 +1808,10 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
     _check('few outlier chunks', outlier_share <= options['max_outlier_share'],
            '{:.0f}% (max {:.0f}%)'.format(100*outlier_share, 100*options['max_outlier_share']))
 
-    # A sane model: not too far from the starting platepar where the image isn't masked, and without a fold-over and
-    #   with directions which agree over the whole image
+    # A sane model: not too far from the starting platepar (apart from the masked part and the outermost corners), no
+    #   fold-over in the whole image, and directions which agree
     try:
-        _, change_max = mappingDifference(fitted, start, usable_px=usable_px)
+        _, change_max = mappingDifference(fitted, start, usable_px=usable_px, max_radius=MODEL_CHECK_RADIUS)
     except ValueError:
         change_max = np.inf
     limit = options['max_model_change_diag']*np.hypot(fitted.X_res, fitted.Y_res)
