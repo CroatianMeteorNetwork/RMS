@@ -77,8 +77,10 @@ END_MIN_SPAN_SHARE = 0.5
 STABLE_MINUTES = 5.0
 STABLE_GROWTH = 1.1
 
-# Number of fits of the distortion in a joint fit
+# Number of fits of the distortion in a joint fit, and the largest number if the mapping still changes after them. A
+#   platepar which is a few pixels off in the corners needs 4 to 6 fits, a better one converges in the first three
 JOINT_ITERATIONS = 3
+JOINT_MAX_ITERATIONS = 8
 
 # Minimum SNR of the stars of a joint fit, for the CALSTARS files with the S/N against the sky (version 2). The S/N
 #   of the older files is not used (JOINT_SNR_MIN_V1 = 0): it is on another scale, and the clear chunks and the
@@ -264,12 +266,16 @@ def skyStable(chunks, now_jd):
     return np.median(recent) <= STABLE_GROWTH*max(np.median(before), 1)
 
 
-def _mask(config, night_dir):
+def _mask(config, night_dir, default_as_backup=True):
     """ The mask of the camera.
 
     Arguments:
         config: [Config] Configuration.
         night_dir: [str] Night directory, where the mask is looked for first (then in the config directory).
+
+    Keyword arguments:
+        default_as_backup: [bool] Whether the mask of the config directory is used if the night has none. True by
+            default.
 
     Return:
         [MaskStructure] The mask, None without one.
@@ -278,7 +284,7 @@ def _mask(config, night_dir):
     # A mask which can't be loaded is no mask
     try:
         from RMS.Routines.MaskImage import getMaskFile
-        return getMaskFile(night_dir, config, default_as_backup=True)
+        return getMaskFile(night_dir, config, default_as_backup=default_as_backup)
 
     except Exception as e:
         log.warning("Automatic calibration: the mask can't be loaded ({:s})".format(repr(e)))
@@ -306,6 +312,9 @@ def _quietJointFit(dir_paths, platepar, config, **kwargs):
 
     # The fit record of the fitted platepar names the night calibration
     kwargs.setdefault('fit_by', 'NightCalibration')
+
+    # More fits than asked for if they are needed to converge
+    kwargs.setdefault('max_iter', JOINT_MAX_ITERATIONS)
 
     try:
         return jointDistortionFit(dir_paths, platepar, config, snr_min=JOINT_SNR_MIN, snr_min_v1=JOINT_SNR_MIN_V1,
@@ -1375,8 +1384,10 @@ def _refitDistortion(selected, platepar, config, mask_img, nproc):
     if gain < needed:
         return None, report, 'not clearly better (worst zone {:+.2f}", needed {:.2f}")'.format(gain, needed)
 
-    # The fitted distortion with the pointing of the platepar of the camera
-    fitted, _ = transferPointing(fitted, platepar)
+    # The fitted distortion with the pointing of the platepar of the camera, whose distortion may be off by any
+    #   amount (the quality control limits the change of the model)
+    fitted, _ = transferPointing(fitted, platepar, max_rms=None,
+                                 usable_px=ac._usableArea(mask_img, platepar, 0))
 
     return fitted, report, 'the worst zone {:.2f}" better on {:d} nights'.format(gain, len(selected))
 

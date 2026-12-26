@@ -30,6 +30,9 @@ JD0 = 2461000.0
 # A vignetting coefficient with which the stand-in photometry fails
 BAD_VIGNETTING = 0.0012
 
+# The mask image of the stand-in camera, without a masked part
+MASK_IMG = np.full((720, 1280), 255, dtype=np.uint8)
+
 
 class _Score(object):
     """ A stand-in score: whether its astrometry and its photometry are good, a value which compares
@@ -828,7 +831,7 @@ def refit(tmp_path, monkeypatch):
 
     plan['masks'] = []
     monkeypatch.setattr(ac, 'clearChunks', _clearChunks)
-    monkeypatch.setattr(nc, '_mask', lambda config, night_dir: type('Mask', (), {'img': 'mask image'})())
+    monkeypatch.setattr(nc, '_mask', lambda config, night_dir: type('Mask', (), {'img': MASK_IMG})())
     monkeypatch.setattr(nc, '_quietJointFit', _jointFit)
     monkeypatch.setattr(nc, 'writeChunks', lambda chunks, dir_path, *args, **kwargs: os.makedirs(dir_path,
                                                                                                  exist_ok=True))
@@ -839,6 +842,28 @@ def refit(tmp_path, monkeypatch):
     _vignettingStandIn(monkeypatch, plan)
 
     return config, plan
+
+
+def test_joint_fits_go_on_until_they_converge(monkeypatch):
+    """ The joint fits of the night calibration make more fits than usual if the mapping still changes, which a
+        platepar far off needs (an explicit number is kept); their errors are logged and give no platepar. """
+
+    import RMS.Astrometry.JointDistortionFit as jdf
+
+    calls = []
+    monkeypatch.setattr(jdf, 'jointDistortionFit', lambda *args, **kwargs: calls.append(kwargs) or ('fitted', {}))
+
+    assert nc._quietJointFit(['night'], None, None, n_iter=nc.JOINT_ITERATIONS) == ('fitted', {})
+    assert nc._quietJointFit(['night'], None, None, n_iter=1, max_iter=2) == ('fitted', {})
+    assert [(call['n_iter'], call['max_iter']) for call in calls] == [(nc.JOINT_ITERATIONS, nc.JOINT_MAX_ITERATIONS),
+                                                                      (1, 2)]
+    assert nc.JOINT_MAX_ITERATIONS > nc.JOINT_ITERATIONS
+
+    def _fails(*args, **kwargs):
+        raise ValueError("no stars")
+
+    monkeypatch.setattr(jdf, 'jointDistortionFit', _fails)
+    assert nc._quietJointFit(['night'], None, None) == (None, None)
 
 
 def test_refit_on_the_newest_clear_nights(refit):
@@ -863,8 +888,8 @@ def test_refit_on_the_newest_clear_nights(refit):
     assert baseline == 'start'
 
     # The clear chunks are judged with the mask, also in the quality control of the fit
-    assert plan['masks'] and all(mask == 'mask image' for mask in plan['masks'])
-    assert plan['qc_mask'] == 'mask image'
+    assert plan['masks'] and all(mask is MASK_IMG for mask in plan['masks'])
+    assert plan['qc_mask'] is MASK_IMG
 
     # Not again within the interval, again after it
     assert nc.periodicRefit(config, nproc=1, now=now + datetime.timedelta(days=3)) is None

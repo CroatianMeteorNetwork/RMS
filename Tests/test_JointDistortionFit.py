@@ -17,6 +17,7 @@ import logging
 import os
 import shutil
 
+import cv2
 import numpy as np
 import pytest
 
@@ -30,9 +31,10 @@ from RMS.Astrometry import JointDistortionFit
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP, xyToRaDecPP
 from RMS.Astrometry.AutoPlatepar import loadCatalogStars
 from RMS.Astrometry.Conversions import date2JD, jd2Date, JD2HourAngle
-from RMS.Astrometry.JointDistortionFit import (QC_DEFAULTS, heldOutNights, jointDistortionFit, mappingDifference,
-                                               matchStars, modelSanity, qualityControl, readNights, readPlatepar,
-                                               residualStats, transferPointing)
+from RMS.Astrometry.JointDistortionFit import (CORNER_NAMES, QC_DEFAULTS, TRANSFER_MAX_RMS, ZONE_GRID,
+                                               heldOutNights, jointDistortionFit, mappingDifference, matchStars,
+                                               modelSanity, qualityControl, readNights, readPlatepar, residualStats,
+                                               transferPointing)
 from RMS.Formats import CALSTARS
 from RMS.Formats.FFfile import getMiddleTimeFF
 from RMS.Formats.Platepar import Platepar
@@ -51,6 +53,10 @@ HELD_OUT = 2
 
 # The wrong distortion of the platepars of the nights: stars moved outwards by this much (px) at the corners
 WRONG_DISTORTION_PX = 1.0
+
+# The distortion of a platepar which is far off: more than the limit of the transfer of a pointing between two
+#   platepars of the same camera (TRANSFER_MAX_RMS), which is an rms over the image after the pointing is fitted
+FAR_OFF_PX = 9.0
 
 # The photometry of the starting platepar, which the fit has to keep (a vignetting coefficient which the fit must
 #   neither fit nor reset)
@@ -133,9 +139,9 @@ def gridDifference(pa, pb):
     return np.max(np.hypot(xb - xa, yb - ya))
 
 
-def wrongDistortion(pp):
-    """ A platepar of the same type whose stars are moved outwards by up to WRONG_DISTORTION_PX at the corners:
-        fitted on a grid of the platepar's stars with their image positions moved. """
+def wrongDistortion(pp, corner_px=WRONG_DISTORTION_PX):
+    """ A platepar of the same type whose stars are moved outwards by up to corner_px at the corners: fitted on a
+        grid of the platepar's stars with their image positions moved. """
 
     x, y = grid(pp, n=40)
     _, ra, dec, _ = xyToRaDecPP(np.full(x.size, pp.JD), x, y, np.ones(x.size), pp, extinction_correction=False,
@@ -143,7 +149,7 @@ def wrongDistortion(pp):
 
     # The stars moved outwards by a share of the radius which grows with its square
     cx, cy = pp.X_res/2.0, pp.Y_res/2.0
-    share = WRONG_DISTORTION_PX/np.hypot(cx, cy)*((x - cx)**2 + (y - cy)**2)/(cx**2 + cy**2)
+    share = corner_px/np.hypot(cx, cy)*((x - cx)**2 + (y - cy)**2)/(cx**2 + cy**2)
     x_moved, y_moved = x + (x - cx)*share, y + (y - cy)*share
 
     wrong = copy.deepcopy(pp)
@@ -227,7 +233,7 @@ def makeNights(tmp_path_factory, config, truth, start, prefix, n_nights=N_NIGHTS
         (dirs, pointings): the directories and the true platepar of every night.
     """
 
-    catalog_stars = loadCatalogStars(config, LIM_MAG, jd=truth.JD)
+    catalog_stars = loadCatalogStars(config, config.catalog_mag_limit, jd=truth.JD)
     rng = np.random.default_rng(0)
 
     dirs, pointings = [], []
@@ -248,7 +254,7 @@ def makeNights(tmp_path_factory, config, truth, start, prefix, n_nights=N_NIGHTS
         # The directory of the night, with the night's pointing on the starting distortion
         dir_path = str(tmp_path_factory.mktemp("{:s}_{:d}".format(prefix, n)))
         CALSTARS.writeCALSTARS(star_list, dir_path, "CALSTARS_XX0001.txt", "XX0001", truth.Y_res, truth.X_res)
-        transferPointing(start, pointing)[0].write(os.path.join(dir_path, config.platepar_name))
+        transferPointing(start, pointing, max_rms=None)[0].write(os.path.join(dir_path, config.platepar_name))
 
         dirs.append(dir_path)
         pointings.append(pointing)
@@ -856,8 +862,8 @@ def fit_held_chunks(nights):
     start.vignetting_coeff = 0.0
     start.extinction_scale = 0.0
 
-    return jointDistortionFit(dirs, start, config, distortion_type="radial7-odd", n_iter=3, chunk_step=1, nproc=4,
-                              holdout_chunks=N_CHUNKS, qc_options=SMALL_QC)
+    return jointDistortionFit(dirs, start, config, distortion_type="radial7-odd", n_iter=3, max_iter=8,
+                              chunk_step=1, nproc=4, holdout_chunks=N_CHUNKS, qc_options=SMALL_QC)
 
 
 def test_held_out_chunks_of_the_nights_of_the_fit(nights, fit_held_chunks):
@@ -923,7 +929,7 @@ def test_chunks_held_out_by_name(nights):
 
 def test_quality_control_accepts_a_good_fit(fit_held_chunks):
     """ A fit which recovers the distortion meets every check of the quality control, and the report lists them;
-        the mapping converged. """
+        the mapping converged, without more fits than asked for. """
 
     fitted, report = fit_held_chunks
 
@@ -936,6 +942,7 @@ def test_quality_control_accepts_a_good_fit(fit_held_chunks):
                  'change from the starting platepar', 'no fold-over', 'forward and reverse agree'):
         assert name in names
     assert report['iterations'][-2]['change_px'][0] < QC_DEFAULTS['max_change_px']
+    assert len(report['iterations']) == 3 + 1
     assert 'Quality control: OK' in JointDistortionFit.formatReport(report)
 
 
@@ -994,6 +1001,145 @@ def test_quality_control_failures(nights, fit_held_chunks):
 
     # A mapping far from the starting platepar's
     assert _failed(fitted, start, report, config, max_model_change_diag=1e-6) == ['change from the starting platepar']
+
+
+def test_start_far_off_is_refitted(tmp_path_factory):
+    """ A camera whose platepar is far off gets the right distortion: the fitted distortion differs from the
+        platepars of the nights by more than the limit of the transfer of a pointing, which doesn't stop the fit
+        (such a platepar needs the fit the most). At first only the stars near the centre match, so it takes more
+        fits than usual, which are made because the mapping still changes. """
+
+    # Fewer stars than in the other nights, for the time of the test
+    config, truth = makeConfig(), makePlatepar()
+    config.catalog_mag_limit = 5.0
+    start = wrongDistortion(truth, corner_px=FAR_OFF_PX)
+    start.vignetting_coeff = 0.0
+    start.extinction_scale = 0.0
+    dirs, pointings = makeNights(tmp_path_factory, config, truth, start, "far_off", n_nights=3)
+
+    # The true distortion is too far from the platepars for a transfer with the limit
+    assert transferPointing(truth, start, max_rms=None)[1] > TRANSFER_MAX_RMS
+    with pytest.raises(ValueError):
+        transferPointing(truth, start)
+
+    fitted, report = jointDistortionFit(dirs, start, config, n_iter=3, max_iter=8, chunk_step=1, nproc=4,
+                                        holdout_chunks=N_CHUNKS, qc_options=SMALL_QC)
+
+    # The last round only recalibrates the chunks with the final distortion
+    assert 3 < len(report['iterations']) - 1 <= 8
+    assert report['qc']['ok'], report['qc']
+    for pointing in pointings:
+        assert gridDifference(pointing, transferPointing(fitted, pointing)[0]) < 2*NOISE_PX
+
+
+def cornerMask(*corners):
+    """ A mask image of the camera with the given corners (names of CORNER_NAMES) masked, a little more than the
+        corners of the statistics of the residuals. """
+
+    mask = np.full((720, 1280), 255, dtype=np.uint8)
+    for name in corners:
+        rows = slice(0, 150) if name[0] == 'T' else slice(-150, None)
+        columns = slice(0, 250) if name[1] == 'L' else slice(-250, None)
+        mask[rows, columns] = 0
+
+    return mask
+
+
+def test_open_zones():
+    """ The zones and corners which can have stars: all of them without a mask or with a mask of another size, not
+        the corner behind a tree (the zone of the grid around it is still mostly open), none of a masked image. """
+
+    pp = makePlatepar()
+    n_zones = ZONE_GRID**2
+
+    def _opened(mask):
+        return JointDistortionFit._openZones(ac._usableArea(mask, pp, 0))
+
+    everything = [True]*(n_zones + len(CORNER_NAMES))
+    assert _opened(None) == everything
+    assert _opened(cornerMask()) == everything
+    assert _opened(np.zeros((576, 720), dtype=np.uint8)) == everything
+
+    for name in CORNER_NAMES:
+        opened = _opened(cornerMask(name))
+        assert opened[:n_zones] == everything[:n_zones]
+        assert opened[n_zones:] == [corner != name for corner in CORNER_NAMES]
+
+    assert not any(_opened(np.zeros((720, 1280), dtype=np.uint8)))
+
+
+def test_masked_corner_needs_no_stars(nights, fit_held_chunks):
+    """ A corner without stars fails the quality control if it is open, and doesn't if it is masked: a camera with a
+        tree in a corner can be refitted. """
+
+    config, truth, start, dirs, pointings = nights
+    fitted, report = fit_held_chunks
+
+    # No stars in the bottom right corner
+    report = copy.deepcopy(report)
+    report['iterations'][-1]['stats']['corners']['BR'] = (np.nan, np.nan, 0)
+
+    limits = dict(QC_DEFAULTS, judge=False)
+    limits.update(SMALL_QC, min_zone_stars=1)
+    for mask, failed in ((None, True), (cornerMask('TL'), True), (cornerMask('BR'), False),
+                         (np.zeros((720, 1280), dtype=np.uint8), True)):
+        qc = qualityControl(fitted, start, report, config, limits, mask=mask)
+        assert ('stars in every zone and corner' in qc['failed']) == failed, qc
+
+
+def test_change_behind_the_mask_does_not_count(nights, fit_held_chunks):
+    """ Platepars are compared only where the image isn't masked: a starting platepar which is wrong in the corners
+        differs less from the right one if they are masked, so the quality control accepts a fit which changed the
+        mapping a lot only behind the mask. An image which is masked almost completely is compared as a whole. """
+
+    config, truth, start, dirs, pointings = nights
+    fitted, report = fit_held_chunks
+    far_off = wrongDistortion(truth, corner_px=FAR_OFF_PX)
+    mask = cornerMask(*CORNER_NAMES)
+    usable_px = ac._usableArea(mask, truth, 0)
+
+    rms, change = mappingDifference(truth, far_off)
+    rms_open, change_open = mappingDifference(truth, far_off, usable_px=usable_px)
+    assert (rms_open < 0.85*rms) and (change_open < 0.85*change)
+    assert transferPointing(truth, far_off, max_rms=None, usable_px=usable_px)[1] == pytest.approx(rms_open/np.sqrt(2))
+    assert mappingDifference(truth, far_off, usable_px=np.zeros((720, 1280), dtype=bool)) == (rms, change)
+
+    # The limit of the change between the two
+    limits = dict(QC_DEFAULTS, judge=False)
+    limits.update(SMALL_QC, max_model_change_diag=(change + change_open)/2/np.hypot(1280, 720))
+    for mask_img, failed in ((None, ['change from the starting platepar']), (mask, [])):
+        assert qualityControl(truth, far_off, report, config, limits, mask=mask_img)['failed'] == failed
+
+
+def test_cli_uses_the_mask_of_the_newest_night(nights, tmp_path, monkeypatch):
+    """ The command line gives the mask of the newest night to the fit, and none if that night has no mask (not the
+        one of the RMS directory, which can be of another camera). """
+
+    config, truth, start, dirs, pointings = nights
+    monkeypatch.setattr(cr, "loadConfigFromDirectory", lambda *args: config)
+    start_path = str(tmp_path/"start.cal")
+    start.write(start_path)
+
+    # The fit is replaced by one which keeps the mask it gets and fails
+    masks = []
+
+    def _fit(*args, **kwargs):
+        masks.append(kwargs['mask'])
+        raise ValueError("no fit in this test")
+
+    monkeypatch.setattr(JointDistortionFit, "jointDistortionFit", _fit)
+
+    # Two nights, only the newer one with a mask
+    old, new = tmp_path/"XX0001_20261201_000000_000000", tmp_path/"XX0001_20261202_000000_000000"
+    old.mkdir()
+    new.mkdir()
+    cv2.imwrite(str(new/config.mask_file), cornerMask('BR'))
+
+    arguments = ['-p', start_path, '-o', str(tmp_path/"joint.cal")]
+    assert JointDistortionFit.main([str(new) + os.sep, str(old)] + arguments) == 1
+    assert JointDistortionFit.main([str(old)] + arguments) == 1
+    assert np.array_equal(masks[0], cornerMask('BR'))
+    assert masks[1] is None
 
 
 def test_model_sanity():
@@ -1077,12 +1223,13 @@ def test_quality_control_selects_clear_chunks_with_the_mask(nights, fit_held_chu
     fitted, report = fit_held_chunks
 
     masks = []
+    mask_img = cornerMask()
     monkeypatch.setattr(ac, 'clearChunks', lambda chunks, width, height, mask=None, **kwargs:
                         masks.append(mask) or [])
     qc = qualityControl(fitted, start, report, config, dict(QC_DEFAULTS, **SMALL_QC),
                         judge_groups=[('night', fitted, start, [('FF', 0.0, np.zeros((3, 8)), 256)])],
-                        mask='mask image')
-    assert masks == ['mask image']
+                        mask=mask_img)
+    assert (len(masks) == 1) and (masks[0] is mask_img)
     assert 'judged on the held-out chunks' in qc['failed']
 
 

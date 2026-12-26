@@ -82,6 +82,9 @@ TRANSFER_GRID = 15
 TRANSFER_MARGIN = 12
 TRANSFER_MAX_RMS = 1.0
 
+# With a mask only the grid points which aren't masked are used, if there are at least this many of them
+TRANSFER_MIN_POINTS = 10
+
 # Catalog stars are matched only within this distance (px) from the edges of the image, and only if no other
 #   catalog star is within this many match radii (a blended pair has no clean position)
 MATCH_EDGE_MARGIN = 5
@@ -128,7 +131,7 @@ OUTLIER_NIGHT_FACTOR = 2.0
 
 # The quality control of the fit (see qualityControl). It accepts the fit only if all of its checks are met:
 #   - enough data: chunks recalibrated in the fit, held-out chunks, and stars of the fit in every zone of the grid
-#       and in every corner (and the hours of clear sky and their span if asked for);
+#       and in every corner which isn't mostly masked (and the hours of clear sky and their span if asked for);
 #   - better on the held-out stars: their median and rms residual no larger than with the starting platepars (by
 #       at most a share), the mean residual of no zone or corner larger by more than a fraction of a pixel, and the
 #       largest mean residual of the zones and corners not larger;
@@ -136,8 +139,9 @@ OUTLIER_NIGHT_FACTOR = 2.0
 #       held-out chunks (the fit keeps the photometry of its start, which is judged and refitted separately);
 #   - converged: the mapping of the image changed by less than a fraction of a pixel (rms) in the last fit, and
 #       few chunks were left out as outliers;
-#   - a sane model: the mapping changed from the starting platepar's by less than a share of the image diagonal,
-#       it doesn't fold over anywhere in the image, and its forward and reverse directions agree.
+#   - a sane model: where the image isn't masked, the mapping changed from the starting platepar's by less than a
+#       share of the image diagonal, it doesn't fold over anywhere in the image, and its forward and reverse
+#       directions agree.
 QC_DEFAULTS = {
     'min_chunks': 20,
     'min_held_chunks': 5,
@@ -197,8 +201,39 @@ def readPlatepar(path, use_flat):
     return platepar
 
 
+def _comparisonGrid(width, height, n_grid, margin, usable_px=None):
+    """ The image points on which two platepars of a camera are compared: a grid over the image without its masked
+        part. A platepar has no stars behind the mask, where it only extrapolates, so two good platepars can
+        differ there by many pixels.
+
+    Arguments:
+        width: [int] Image width (px).
+        height: [int] Image height (px).
+        n_grid: [int] Number of grid points along each axis.
+        margin: [float] Distance of the grid from the edges of the image (px).
+
+    Keyword arguments:
+        usable_px: [ndarray] Boolean image of the pixels which aren't masked (AutoCalibration._usableArea). None by
+            default (no mask).
+
+    Return:
+        (x, y): [tuple] Image positions of the points (px).
+    """
+
+    x, y = np.meshgrid(np.linspace(margin, width - margin, n_grid), np.linspace(margin, height - margin, n_grid))
+    x, y = x.ravel(), y.ravel()
+
+    # The points which aren't masked, or the whole grid if almost everything is masked
+    if usable_px is not None:
+        is_open = usable_px[y.astype(int), x.astype(int)]
+        if np.count_nonzero(is_open) >= TRANSFER_MIN_POINTS:
+            x, y = x[is_open], y[is_open]
+
+    return x, y
+
+
 def transferPointing(platepar, pointing_platepar, n_grid=TRANSFER_GRID, margin=TRANSFER_MARGIN,
-                     max_rms=TRANSFER_MAX_RMS):
+                     max_rms=TRANSFER_MAX_RMS, usable_px=None):
     """ Carry the pointing of a platepar over to the distortion of another platepar of the same camera.
 
         Copying the pointing parameters is not enough: every distortion model has its own centre and offset terms,
@@ -218,6 +253,8 @@ def transferPointing(platepar, pointing_platepar, n_grid=TRANSFER_GRID, margin=T
         margin: [float] Distance of the grid from the edges of the image (px). TRANSFER_MARGIN by default.
         max_rms: [float] Largest rms difference of the two platepars on the grid (px) after the fit; a larger one
             raises a ValueError. TRANSFER_MAX_RMS by default, None not to check it.
+        usable_px: [ndarray] Boolean image of the pixels which aren't masked (AutoCalibration._usableArea). The
+            masked points of the grid are left out. None by default (no mask).
 
     Return:
         (platepar, rms): [tuple] The platepar with the pointing carried over, and the rms distance (px) between
@@ -239,9 +276,7 @@ def transferPointing(platepar, pointing_platepar, n_grid=TRANSFER_GRID, margin=T
     # Sky positions over the whole image: those of a grid of image points with the pointing platepar at its
     #   reference time, and their image positions with it
     jd = pointing_platepar.JD
-    grid_x, grid_y = np.meshgrid(np.linspace(margin, platepar.X_res - margin, n_grid),
-                                 np.linspace(margin, platepar.Y_res - margin, n_grid))
-    grid_x, grid_y = grid_x.ravel(), grid_y.ravel()
+    grid_x, grid_y = _comparisonGrid(platepar.X_res, platepar.Y_res, n_grid, margin, usable_px=usable_px)
     _, ra, dec, _ = xyToRaDecPP(len(grid_x)*[jd], grid_x, grid_y, len(grid_x)*[1], pointing_platepar,
                                 extinction_correction=False, jd_time=True)
     ra, dec = np.array(ra), np.array(dec)
@@ -291,7 +326,7 @@ def transferPointing(platepar, pointing_platepar, n_grid=TRANSFER_GRID, margin=T
     return transferred, rms
 
 
-def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MARGIN):
+def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MARGIN, usable_px=None):
     """ How differently two platepars of the same camera map the image apart from the pointing: the pointing of the
         other platepar is carried over to the first one (transferPointing), and the image positions of the sky
         positions of a grid with the two are compared.
@@ -303,18 +338,18 @@ def mappingDifference(platepar, other, n_grid=TRANSFER_GRID, margin=TRANSFER_MAR
     Keyword arguments:
         n_grid: [int] Number of grid points along each axis. TRANSFER_GRID by default.
         margin: [float] Distance of the grid from the edges of the image (px). TRANSFER_MARGIN by default.
+        usable_px: [ndarray] Boolean image of the pixels which aren't masked (AutoCalibration._usableArea). The
+            masked points of the grid are left out. None by default (no mask).
 
     Return:
         (rms, max): [tuple] The rms and the largest distance (px) between the image positions.
     """
 
-    transferred, _ = transferPointing(platepar, other, n_grid=n_grid, margin=margin, max_rms=None)
+    transferred, _ = transferPointing(platepar, other, n_grid=n_grid, margin=margin, max_rms=None, usable_px=usable_px)
 
     # The sky positions of a grid with the other platepar, and their image positions with both
     jd = other.JD
-    grid_x, grid_y = np.meshgrid(np.linspace(margin, other.X_res - margin, n_grid),
-                                 np.linspace(margin, other.Y_res - margin, n_grid))
-    grid_x, grid_y = grid_x.ravel(), grid_y.ravel()
+    grid_x, grid_y = _comparisonGrid(other.X_res, other.Y_res, n_grid, margin, usable_px=usable_px)
     _, ra, dec, _ = xyToRaDecPP(len(grid_x)*[jd], grid_x, grid_y, len(grid_x)*[1], other,
                                 extinction_correction=False, jd_time=True)
     ra, dec = np.array(ra), np.array(dec)
@@ -727,6 +762,35 @@ def recalibrateChunks(tasks, pool=None):
     return {key: (platepar, matched) for key, platepar, matched in results}
 
 
+def _zoneSelections(x, y, width, height):
+    """ The zones of the statistics of the residuals in which image positions are: a grid of ZONE_GRID x ZONE_GRID
+        zones, and the four corners.
+
+    Arguments:
+        x: [ndarray] Image X positions (px).
+        y: [ndarray] Image Y positions (px).
+        width: [int] Image width (px).
+        height: [int] Image height (px).
+
+    Return:
+        (grid, corners): [tuple] Boolean selections of the positions, those of the zones of the grid as a list of
+            rows from the top, and those of the corners as a dictionary (name -> selection).
+    """
+
+    # The zones of the grid, rows from the top
+    grid = []
+    for j in range(ZONE_GRID):
+        in_row = (y >= j*height/ZONE_GRID) & (y < (j + 1)*height/ZONE_GRID)
+        grid.append([in_row & (x >= i*width/ZONE_GRID) & (x < (i + 1)*width/ZONE_GRID) for i in range(ZONE_GRID)])
+
+    # The corners, in the outer share of the image along both axes
+    left, right = x < CORNER_SHARE*width, x > (1 - CORNER_SHARE)*width
+    top, bottom = y < CORNER_SHARE*height, y > (1 - CORNER_SHARE)*height
+    corners = dict(zip(CORNER_NAMES, (top & left, top & right, bottom & left, bottom & right)))
+
+    return grid, corners
+
+
 def residualStats(matched, scale, width, height):
     """ Statistics of the residuals of matched stars, in arcseconds.
 
@@ -774,21 +838,12 @@ def residualStats(matched, scale, width, height):
         in_ring = (r >= inner) & (r < outer)
         rings.append((float(inner), float(outer), _mean(radial, in_ring), int(np.count_nonzero(in_ring))))
 
-    # The mean residual in the zones of a grid, rows from the top
-    zones = []
-    for j in range(ZONE_GRID):
-        row = []
-        for i in range(ZONE_GRID):
-            in_zone = (x >= i*width/ZONE_GRID) & (x < (i + 1)*width/ZONE_GRID) & (y >= j*height/ZONE_GRID) \
-                & (y < (j + 1)*height/ZONE_GRID)
-            row.append((_mean(dx, in_zone), _mean(dy, in_zone), int(np.count_nonzero(in_zone))))
-        zones.append(row)
-
-    # The mean residual in the corners
-    left, right = x < CORNER_SHARE*width, x > (1 - CORNER_SHARE)*width
-    top, bottom = y < CORNER_SHARE*height, y > (1 - CORNER_SHARE)*height
+    # The mean residual in the zones of a grid, rows from the top, and in the corners
+    grid, in_corners = _zoneSelections(x, y, width, height)
+    zones = [[(_mean(dx, in_zone), _mean(dy, in_zone), int(np.count_nonzero(in_zone))) for in_zone in row]
+             for row in grid]
     corners = {}
-    for name, in_corner in zip(CORNER_NAMES, (top & left, top & right, bottom & left, bottom & right)):
+    for name, in_corner in in_corners.items():
         corners[name] = (_mean(dx, in_corner), _mean(dy, in_corner), int(np.count_nonzero(in_corner)))
 
     return {'n': len(matched), 'median': float(np.median(dist)), 'rms': float(np.sqrt(np.mean(dist**2))),
@@ -992,7 +1047,7 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
                        max_stars=20000, chunk_step=2, match_radius=None, lim_mag=None, nproc=None, decentering=None,
                        holdout_chunks=None, holdout_names=None, max_chunks=None, qc=True, qc_options=None,
                        holdout_baseline='night', mask=None, fit_by='JointDistortionFit', bright_mag=None,
-                       snr_min_v1=SNR_MIN_V1):
+                       snr_min_v1=SNR_MIN_V1, max_iter=None):
     """ Fit one distortion on the stars of many nights, with the pointing of every chunk fitted separately (see
         the description of the module).
 
@@ -1033,8 +1088,9 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             and the quality control): 'night' for the platepar of every night as it is (the starting platepar for a
             night without one), 'start' for the starting distortion with the pointing of every night carried over
             (e.g. to decide whether the fit should replace the starting platepar). 'night' by default.
-        mask: [ndarray] Mask image of the camera (0 is masked), with which the quality control selects the clear
-            held-out chunks it judges. None by default (no mask).
+        mask: [ndarray] Mask image of the camera (0 is masked). The masked part of the image is left out of the
+            comparisons of platepars, and the quality control selects the clear held-out chunks it judges and the
+            zones which need stars with it. None by default (no mask).
         fit_by: [str] Short label of what made the fit, for the fit record of the fitted platepar.
             'JointDistortionFit' by default.
         bright_mag: [float] Stars brighter than this catalog magnitude are left out of the fit and of its
@@ -1044,6 +1100,8 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             raised.
         snr_min_v1: [float] Minimum SNR of the stars of the older CALSTARS files (version 1, the S/N of the CCD
             equation, several times lower). SNR_MIN_V1 by default.
+        max_iter: [int] Largest number of fits. After n_iter fits, more are made while the last one changed the
+            mapping by more than the quality control allows (max_change_px). None by default (only n_iter fits).
 
     Return:
         (platepar, report): [tuple] The fitted platepar (the distortion of the last fit with the pointing of the
@@ -1057,6 +1115,11 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
 
     if n_iter < 1:
         raise ValueError("At least one fit of the distortion is needed (n_iter = {:d})".format(n_iter))
+
+    # The limits of the quality control, and the largest number of fits if they don't converge earlier
+    options = dict(QC_DEFAULTS)
+    options.update(qc_options or {})
+    last_iteration = n_iter if max_iter is None else max(n_iter, max_iter)
     if holdout_baseline not in ('night', 'start'):
         raise ValueError("The held-out baseline must be 'night' or 'start', not {:s}".format(str(holdout_baseline)))
 
@@ -1116,12 +1179,16 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
     # The minimum SNR of the stars of every night, on the scale of its CALSTARS files
     snr_min_nights = {n: night['snr_min'] for n, night in enumerate(nights)}
 
+    # The part of the image which isn't masked, on which platepars are compared
+    from RMS.Astrometry.AutoCalibration import _usableArea
+    usable_px = _usableArea(mask, platepar, 0)
+
     # The platepars of the nights whose pointing can't be carried over to the starting distortion (another camera,
     #   or a broken platepar) are not used
     for night in nights:
         if night['platepar'] is not None:
             try:
-                transferPointing(platepar, night['platepar'])
+                transferPointing(platepar, night['platepar'], usable_px=usable_px)
             except ValueError as e:
                 log.warning("The platepar of {:s} is not used: {:s}".format(night['dir'], str(e)))
                 night['platepar'] = None
@@ -1178,7 +1245,7 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
 
     def _startOf(night, distortion):
         """ The start of the recalibration of the chunks of a night: the distortion with the pointing of the
-            platepar of the night, or of the starting platepar (also if the night's can't be carried over).
+            platepar of the night, or of the starting platepar if the night has none.
 
         Arguments:
             night: [dict] Night (see readNights).
@@ -1188,14 +1255,12 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             [Platepar] The start of the recalibration.
         """
 
-        if night['platepar'] is not None:
-            try:
-                return transferPointing(distortion, night['platepar'])[0]
-            except ValueError as e:
-                log.warning("The pointing of the platepar of {:s} can't be carried over to the current distortion, "
-                            "the starting platepar's is used: {:s}".format(night['dir'], str(e)))
+        pointing_platepar = night['platepar'] if night['platepar'] is not None else platepar
 
-        return transferPointing(distortion, platepar)[0]
+        # The platepars of the nights describe the same camera as the starting platepar (checked above). The
+        #   distortion fitted on their stars may differ from them by any amount: it does so the more, the worse the
+        #   starting platepar is. The quality control limits the change of the model
+        return transferPointing(distortion, pointing_platepar, max_rms=None, usable_px=usable_px)[0]
 
     def _tasks(keys, starts):
         """ The recalibration tasks of chunks, each starting from the platepar of its night.
@@ -1233,7 +1298,7 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
         # Recalibrate the chunks with the current distortion and fit the distortion on their stars, in turn. The
         #   last round only recalibrates, for the residuals of the final distortion
         distortion = copy.deepcopy(platepar)
-        for iteration in range(n_iter + 1):
+        for iteration in range(last_iteration + 1):
 
             # Every chunk recalibrated from the pointing of its night carried over to the current distortion
             starts = {n: _startOf(nights[n], distortion) for n in set(key[0] for key in train_keys)}
@@ -1251,7 +1316,11 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
             if iteration == 0:
                 _warnNightsWithoutStars(nights, train_keys, results, snr_min_nights)
 
-            if iteration == n_iter:
+            # After n_iter fits, more are made only while the mapping still changes. From a platepar which is far
+            #   off, only the stars near the centre match at first, and every fit matches more of those further out
+            last_change = report['iterations'][-2]['change_px'][0] if iteration > 0 else np.inf
+            if (iteration == last_iteration) or ((iteration >= n_iter)
+                                                 and (last_change <= options['max_change_px'])):
                 break
 
             # The chunks and nights whose residuals are far larger than the others' are left out of this fit
@@ -1281,7 +1350,7 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
 
             # How much the mapping of the image changed in this fit (px), which shows whether the fit converged
             try:
-                entry['change_px'] = mappingDifference(distortion, previous)
+                entry['change_px'] = mappingDifference(distortion, previous, usable_px=usable_px)
             except ValueError:
                 entry['change_px'] = (np.inf, np.inf)
             report['reference'] = (nights[reference_key[0]]['dir'], _chunk(reference_key)[0])
@@ -1332,8 +1401,6 @@ def jointDistortionFit(dir_paths, platepar, config, distortion_type=None, holdou
         # The quality control of the fit. The judgement of the automatic calibration is made on the held-out
         #   chunks of every night, from the fitted distortion with the pointing of the night
         if qc:
-            options = dict(QC_DEFAULTS)
-            options.update(qc_options or {})
             judge_groups = []
             if options['judge'] and held_keys:
                 for n in sorted(set(key[0] for key in held_keys)):
@@ -1414,6 +1481,35 @@ def _outliers(results, keys, snr_min):
     return outliers
 
 
+def _openZones(usable_px):
+    """ Whether the zones and corners of the statistics of the residuals have enough area which isn't masked to
+        have stars. The same share of the area is needed as in the judgement of the automatic calibration
+        (AutoCalibration.MIN_ZONE_USABLE).
+
+    Arguments:
+        usable_px: [ndarray] Boolean image of the pixels which aren't masked (AutoCalibration._usableArea), None
+            without a mask.
+
+    Return:
+        [list] A boolean for every zone of the grid (rows from the top) and then for every corner (in the order of
+            CORNER_NAMES), all True without a mask.
+    """
+
+    from RMS.Astrometry import AutoCalibration
+
+    # Without a mask the whole image is open
+    if usable_px is None:
+        return [True]*(ZONE_GRID**2 + len(CORNER_NAMES))
+
+    # The share of the pixels of every zone which can be used
+    height, width = usable_px.shape
+    y, x = np.mgrid[0:height, 0:width]
+    grid, corners = _zoneSelections(x, y, width, height)
+    zones = [zone for row in grid for zone in row] + [corners[name] for name in CORNER_NAMES]
+
+    return [bool(np.mean(usable_px[zone]) >= AutoCalibration.MIN_ZONE_USABLE) for zone in zones]
+
+
 def qualityControl(fitted, start, report, config, options, judge_groups=(), clear_hours=None,
                    longest_span_hours=None, mask=None):
     """ The quality control of a joint fit: whether the fitted distortion can be installed (see QC_DEFAULTS for
@@ -1435,8 +1531,9 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
             starting platepar is good; one on which both fail isn't judged. Empty by default (not judged).
         clear_hours: [float] Hours of the chunks of the nights. None by default.
         longest_span_hours: [float] Hours from the first to the last chunk of the longest night. None by default.
-        mask: [ndarray] Mask image of the camera (0 is masked) for the selection of the clear chunks. None by
-            default.
+        mask: [ndarray] Mask image of the camera (0 is masked): for the selection of the clear chunks, the zones and
+            corners which are mostly masked need no stars, and the mapping may change by any amount where the image
+            is masked. None by default.
 
     Return:
         [dict] 'ok' (True if all checks are met), 'checks' (list of dictionaries with the 'name' of the check, whether
@@ -1456,9 +1553,14 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
 
         checks.append({'name': name, 'ok': bool(ok), 'value': value})
 
+    from RMS.Astrometry import AutoCalibration
+
     last = report['iterations'][-1]
     stats = last['stats']
     scale = 3600.0/fitted.F_scale
+
+    # The part of the image which isn't masked
+    usable_px = AutoCalibration._usableArea(mask, fitted, 0)
 
     # Enough data: chunks of the fit and held out, stars in every zone and corner, clear sky
     _check('chunks of the fit', last['recalibrated'] >= options['min_chunks'],
@@ -1472,9 +1574,16 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
     else:
         zone_counts = [zone[2] for row in stats['zones'] for zone in row]
         corner_counts = [stats['corners'][name][2] for name in CORNER_NAMES]
-        fewest = min(zone_counts + corner_counts)
-        _check('stars in every zone and corner', fewest >= options['min_zone_stars'],
-               'fewest {:d} (min {:d})'.format(fewest, options['min_zone_stars']))
+
+        # A zone behind a tree or a building has no stars, and nothing is measured there: the zones and corners
+        #   which are mostly masked are left out, else a camera with one masked corner could never be refitted
+        counts = zone_counts + corner_counts
+        open_counts = [count for count, is_open in zip(counts, _openZones(usable_px)) if is_open]
+        fewest = min(open_counts) if open_counts else 0
+        value = 'fewest {:d} (min {:d})'.format(fewest, options['min_zone_stars'])
+        if len(open_counts) < len(counts):
+            value += ', {:d} mostly masked left out'.format(len(counts) - len(open_counts))
+        _check('stars in every zone and corner', fewest >= options['min_zone_stars'], value)
     if options['min_hours'] is not None:
         _check('hours of clear sky', (clear_hours or 0) >= options['min_hours'],
                '{:.1f} h (min {:.1f} h)'.format(clear_hours or 0, options['min_hours']))
@@ -1523,8 +1632,6 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
 
     # The judgement of the automatic calibration on the held-out chunks of every night
     if options['judge']:
-        from RMS.Astrometry import AutoCalibration
-
         good_groups, failed, not_judged = [], [], []
         for name, platepar, start_platepar, group_chunks in judge_groups:
             label = os.path.basename(os.path.normpath(name))
@@ -1568,9 +1675,10 @@ def qualityControl(fitted, start, report, config, options, judge_groups=(), clea
     _check('few outlier chunks', outlier_share <= options['max_outlier_share'],
            '{:.0f}% (max {:.0f}%)'.format(100*outlier_share, 100*options['max_outlier_share']))
 
-    # A sane model over the whole image
+    # A sane model: not too far from the starting platepar where the image isn't masked, and without a fold-over and
+    #   with directions which agree over the whole image
     try:
-        _, change_max = mappingDifference(fitted, start)
+        _, change_max = mappingDifference(fitted, start, usable_px=usable_px)
     except ValueError:
         change_max = np.inf
     limit = options['max_model_change_diag']*np.hypot(fitted.X_res, fitted.Y_res)
@@ -1955,6 +2063,12 @@ def main(argv=None):
             log.error("The platepar of the pointing {:s} can't be read".format(cml_args.pointing))
             return 1
 
+    # The mask of the newest night, with which the quality control leaves out the masked parts of the image. The
+    #   mask of the RMS directory isn't used, the nights may be those of another camera
+    from RMS.Astrometry.NightCalibration import _mask
+    newest_dir = max(cml_args.dir_paths, key=lambda dir_path: os.path.basename(os.path.normpath(dir_path)))
+    mask = _mask(config, newest_dir, default_as_backup=False)
+
     # The fit, whose errors (e.g. no usable stars) end the program with a message
     try:
         fitted, fit_report = jointDistortionFit(cml_args.dir_paths, platepar, config,
@@ -1969,7 +2083,8 @@ def main(argv=None):
                                                 decentering=(None if cml_args.decentering is None
                                                              else cml_args.decentering == 'on'),
                                                 holdout_chunks=cml_args.holdoutchunks,
-                                                max_chunks=cml_args.maxchunks, qc=(not cml_args.noqc))
+                                                max_chunks=cml_args.maxchunks, qc=(not cml_args.noqc),
+                                                mask=getattr(mask, 'img', None))
 
         # The fitted distortion with the pointing of the given platepar
         if pointing is not None:
