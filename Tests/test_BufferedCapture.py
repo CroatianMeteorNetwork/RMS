@@ -508,6 +508,45 @@ def testFrameTimeWithoutStartDelay(monkeypatch):
     assert abs(np.median(errors) + 0.09) < 0.1, errors
 
 
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testRawVideoSegmentHasTheTimeOfItsFirstFrame(tmp_path):
+    """ A raw video segment is named by the time of its first frame, also if the frames are read late. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    bc = _makeGstCapture()
+    bc.config.stationID, bc.config.data_dir, bc.config.video_dir = 'XX0001', str(tmp_path), 'VideoFiles'
+    bc.start_timestamp = 1.8e9
+
+    # The smoothing moves the frames by 3 ms
+    bc.smoothPTS = lambda pts: pts + 3000000
+
+    bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
+        "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    bc.device = bc.pipeline.get_by_name("appsink")
+    bc.pipeline.set_state(Gst.State.PLAYING)
+
+    try:
+        buf = Gst.Buffer.new_wrapped(b"\x10"*(64*48*3))
+        buf.pts = Gst.SECOND//100
+        bc.pipeline.get_by_name("src").emit("push-buffer", buf)
+
+        # The frame waits before it is read
+        time.sleep(0.5)
+        ret, _, timestamp = bc.read()
+        assert ret
+
+    finally:
+        bc.pipeline.set_state(Gst.State.NULL)
+
+    first_sample = types.SimpleNamespace(get_buffer=lambda: buf, get_segment=lambda: None)
+    bc.moveSegment(None, 0, first_sample)
+
+    assert timestamp == pytest.approx(1.8e9 + 0.013, abs=1e-5)
+    assert bc.last_segment_savetime == pytest.approx(timestamp, abs=1e-5)
+
+
 ### GStreamer messages in the log ###
 
 def _runGstLogging(gst_python):

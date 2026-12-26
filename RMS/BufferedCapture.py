@@ -282,7 +282,7 @@ class BufferedCapture(Process):
         self.last_sync_tick = -1
         self.sync_tick_reference = 0  # reference epoch for sync ticks
 
-        # Timestamp correction between smoothed PTS and pipeline running time
+        # Difference between the smoothed and the raw PTS, and the raw PTS, of the last frame read
         self.last_pts_correction_ns = 0
         self.last_running_time_ns = None
 
@@ -688,29 +688,12 @@ class BufferedCapture(Process):
 
                     # Smooth raw pts and calculate actual timestamp
                     smoothed_pts = self.smoothPTS(gst_timestamp_ns)
-                    running_time_ns = None
+                    timestamp = self.start_timestamp + (smoothed_pts/1e9)
 
-                    if self.pipeline is not None:
-                        try:
-                            clock = self.pipeline.get_clock()
-                            base_time = self.pipeline.get_base_time()
-
-                            if clock is not None and base_time != Gst.CLOCK_TIME_NONE:
-                                clock_time = clock.get_time()
-                                if clock_time != Gst.CLOCK_TIME_NONE and clock_time >= base_time:
-                                    running_time_ns = clock_time - base_time
-                        except Exception as clock_exc:
-                            log.debug("Failed to query pipeline clock/base time: %s", clock_exc)
-
-                    if running_time_ns is not None:
-                        self.last_running_time_ns = running_time_ns
-                        self.last_pts_correction_ns = smoothed_pts - running_time_ns
-                        corrected_running_time_ns = running_time_ns + self.last_pts_correction_ns
-                        timestamp = self.start_timestamp + (corrected_running_time_ns/1e9)
-                    else:
-                        self.last_running_time_ns = None
-                        self.last_pts_correction_ns = 0
-                        timestamp = self.start_timestamp + (smoothed_pts/1e9)
+                    # The raw video segments are named by the raw PTS of their first frame. Keep what the smoothing
+                    #   changes, so the names have the same time as the frames
+                    self.last_running_time_ns = gst_timestamp_ns
+                    self.last_pts_correction_ns = smoothed_pts - gst_timestamp_ns
 
                 finally:
                     # Always unmap buffer to prevent memory leaks
