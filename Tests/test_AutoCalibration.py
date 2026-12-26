@@ -373,6 +373,103 @@ def test_good_platepar_is_kept_and_checked_periodically(camera, tmp_path):
     assert state['fits'] == 2
 
 
+@pytest.fixture
+def shortFiles(camera, monkeypatch):
+    """ The camera with files of a minute, and the number of judgements of platepars (scores['n']). """
+
+    config, output_dir, state, process = camera
+    scores = {'n': 0}
+    score = ac.scorePlatepar
+
+    def _count(*args, **kwargs):
+        """ The scoring of a platepar, counted. """
+        scores['n'] += 1
+        return score(*args, **kwargs)
+
+    monkeypatch.setattr(ac, 'scorePlatepar', _count)
+
+    def _short(name, platepar_path=None, **kwargs):
+        """ Process a file, the next one begins slightly more than a minute later. """
+        result = process(name, platepar_path, **kwargs)
+        state['jd'] -= 8.99/1440.0
+        return result
+
+    return config, output_dir, state, scores, _short
+
+
+def test_good_platepar_is_not_judged_on_every_short_file(shortFiles, tmp_path):
+    """ The judgement takes longer than the detection of a file of 30 s: a platepar whose astrometry is good is judged
+        every JUDGE_MINUTES, and at once if another version is in use. The last verdict holds for the files in between,
+        so they are not calibrated again when a better platepar is installed (see
+        MonitorProcessFrameInterface._needsCalibration). """
+
+    config, output_dir, state, scores, process = shortFiles
+    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+
+    # Judged on the first file (with the periodic fit), and again 5 minutes later
+    actions, judged = [], []
+    for i in range(12):
+        before = scores['n']
+        result = process('file{:d}'.format(i), good)
+        actions.append(result['action'])
+        judged.append(scores['n'] > before)
+        assert ('score' in result['current']) is judged[-1]
+        assert ac.plateparVerdict(result)['ok'] is True
+        assert result['judged_platepar'] == good
+        assert result['clear_chunks'] == 10
+    assert [i for i, value in enumerate(judged) if value] == [0, 5, 10]
+    assert actions[1] == ac.RECENTLY_JUDGED and actions[5] == 'judged'
+
+    # The saved judgement of a file in between
+    with open(os.path.join(os.path.dirname(output_dir), 'file1', ac.FILE_RESULT_NAME)) as f:
+        assert ac.plateparVerdict(json.load(f))['ok'] is True
+
+    # The files in between are in the window
+    assert len(ac.readState(output_dir)['files']) == 12
+
+    # A file finished late, older than the last judged one by less than 5 minutes
+    state['jd'] -= 5/1440.0
+    assert process('late', good)['action'] == ac.RECENTLY_JUDGED
+    state['jd'] += 4/1440.0
+
+    # Another version of the platepar at the same path is judged at once
+    _writePlatepar(good, 0.95)
+    os.utime(good, (1.8e9, 1.8e9))
+    assert 'score' in process('new_version', good)['current']
+
+
+def test_failing_platepar_is_judged_on_every_file(shortFiles, tmp_path):
+    """ A platepar whose astrometry fails is judged on every file until it is replaced, and the one on trial until its
+        test. """
+
+    config, output_dir, state, scores, process = shortFiles
+    state['candidate_share'] = 0.3
+    bad = _writePlatepar(str(tmp_path/'bad.cal'), 0.4)
+    for i in range(4):
+        verdict = process('file{:d}'.format(i), bad)['current']
+        assert (verdict['astrometry_ok'] is False) and ('score' in verdict)
+    assert ac.readState(output_dir)['judged'] is None
+
+
+def test_candidate_is_confirmed_in_time_with_short_files(shortFiles, tmp_path):
+    """ A candidate which waits for its confirmation is judged as soon as the later chunks span CONFIRM_MINUTES, also
+        if the platepar in use was judged a minute before. """
+
+    config, output_dir, state, scores, process = shortFiles
+    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+    assert process('file0', good)['action'] == 'candidate not better'
+
+    # A candidate fitted on the chunks up to now
+    pending = _writePlatepar(os.path.join(output_dir, 'auto_pending_' + config.platepar_name), 0.95)
+    saved = ac.readState(output_dir)
+    saved['pending'] = {'path': pending, 'fitted_jd': saved['judged']['jd'], 'reason': 'test'}
+    ac.writeState(output_dir, saved)
+
+    results = [process('file{:d}'.format(i), good) for i in range(1, 17)]
+    assert [i for i, result in enumerate(results, 1) if 'pending' in result] == [15]
+    assert [i for i, result in enumerate(results, 1) if 'score' in result['current']] == [5, 10, 15]
+
+
 def test_failing_platepar_is_replaced_after_confirmation(camera, tmp_path):
     """ A failing platepar which is not far worse than the candidate is replaced by it once it is confirmed on
         later chunks. """
