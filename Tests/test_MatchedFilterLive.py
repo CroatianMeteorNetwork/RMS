@@ -68,7 +68,7 @@ def noStars(monkeypatch):
     monkeypatch.setattr(mfd, 'chunkFirstFrames', lambda *args, **kwargs: [])
 
 
-def runLive(handle, config, step=128, piece_frames=1024):
+def runLive(handle, config, step=128, piece_frames=1024, platepar=None):
     """ Process a growing input as its frames are written in steps, publishing every piece which can be
         published, then finish it.
 
@@ -79,14 +79,17 @@ def runLive(handle, config, step=128, piece_frames=1024):
     Keyword arguments:
         step: [int] Frames written at a time. 128 by default.
         piece_frames: [int] Frames of a piece. 1024 by default.
+        platepar: [Platepar] Platepar of the camera. None by default.
 
     Return:
         (runner, pieces): The runner and the published pieces.
     """
 
     # The runner of the input, searched without stars
-    config.ff_min_stars = 0
-    runner = LiveMatchedFilterRunner(handle, config, piece_frames=piece_frames, track_prefix='T')
+    if platepar is None:
+        config.ff_min_stars = 0
+    runner = LiveMatchedFilterRunner(handle, config, piece_frames=piece_frames, track_prefix='T', platepar=platepar)
+
     # The frames written step by step, every piece published as soon as it can be, and the last pieces at the end
     pieces = []
     for n in range(step, handle.final_frames + step, step):

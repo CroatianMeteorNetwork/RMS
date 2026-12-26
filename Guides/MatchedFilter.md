@@ -330,6 +330,31 @@ background-subtracted pixels within 3 PSF sigmas of the segment the object moved
   the frame counts as saturated.
 
 
+### 10. Motion of the camera
+
+A camera whose mount sways in the wind moves by up to a pixel or more from one frame to the next. The platepar is
+recalibrated on the mean of a chunk of frames, in which this motion averages out, but an object is measured in single
+frames (or in the mean of a few), so its positions follow the motion. With `mf_camera_motion` (on) it is measured on the
+stars and subtracted ([`RMS/Routines/CameraMotion.py`](../RMS/Routines/CameraMotion.py)):
+
+- **Offsets.** Up to 40 bright stars of every chunk are followed through its frames, with a fit of the PSF in every frame.
+  The motion of the sky (from the platepar) is taken off, and the weighted mean offset of the stars in a frame is the
+  offset of the camera from its mean pointing during the chunk. At least 8 stars are needed.
+- **From chunk to chunk.** All positions of a detection are relative to the pointing during one chunk: the one whose
+  platepar the detection gets in the recalibration (the chunk nearest to its first row). The shift of the pointing
+  between it and another chunk is the mean shift of the stars which both have in common, compared directly and not from
+  chunk to chunk, so that the errors don't add up along a long detection.
+- **A steady camera.** The motion along an axis is only subtracted if it is at least twice as large as its error (RMS over
+  the detection), so the positions of a camera which stands still are left as they were measured.
+
+On 148 recordings of four cameras whose mount swayed in a wind of 25 km/h with gusts of 40 km/h (0.2 px RMS, peaks of
+1.3 px), the scatter of positions averaged over 1 s decreased from 0.057–0.083 to 0.026–0.040 px. Only the frames of the
+chunks with detections are read again (0.7 s for a recording of 30 s).
+
+The columns and rows in the FTPdetectinfo are then the positions in the mean pointing of the chunk: in a single raw frame
+the object is up to the motion of the camera away from them. The motion is in the done file (`camera_motion`).
+
+
 ## Clear sky
 
 The positions and magnitudes of the measurements made through clouds can't be trusted, so the matched filter
@@ -466,7 +491,9 @@ The detections are written as an FTPdetectinfo (the suffix `mf`) with a row for 
 aperture correction of the intensities, the number of candidate tracks which were not measured
 (`tracks_dropped`, see `mf_max_tracks`), the clear fraction of the sky (`clear_sky_fraction`), the rows of the
 detections (one per frame of a detection) and the detections removed on clouded sky (`cloud_frames_removed`,
-`cloud_detections_removed`), the processing time of every step, and how the rows of the detections were made
+`cloud_detections_removed`), the motion of the camera (`camera_motion`: its RMS along x and y in px and the number of
+corrected detections, null if it was not measured), the processing time of every step, and how the rows of the detections
+were made
 (`row_model`: the values of `mf_smooth_frames`, `mf_per_frame_rows` and `mf_max_measure_frames`, e.g. raw rows of
 every measurement with the defaults, or smoothed rows of every frame).
 
@@ -623,6 +650,7 @@ All settings are in the `[MatchedFilter]` section, see the comments in `.config`
 | `mf_cloud_filter` | true | Leave out the clouded sky (needs the stars and the platepar) |
 | `mf_cloud_max_offset` | 0.15 | Largest local dimming of the stars on clear sky (mag) |
 | `mf_cloud_min_matched` | 30 | Smallest number of matched stars of the chunk the platepar is fitted on, for the sky quality |
+| `mf_camera_motion` | true | Correct the positions for the motion of the camera from frame to frame, measured on the stars (needs the platepar) |
 | `mf_psf_sigma` | 0 | PSF sigma (px), 0 measures it on the stars |
 | `mf_saturation_level` | 0 | Saturation level of the raw frames (ADU), 0 = 98% of the bit range |
 | `mf_gpu` | auto | Use the GPU: auto, on, off |
