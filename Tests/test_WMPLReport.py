@@ -2,9 +2,11 @@
 
 from __future__ import print_function, division, absolute_import
 
+import numpy as np
 import pytest
 
 from RMS.Formats.WMPLReport import readWMPLReportPoints
+from RMS.GeoidHeightEGM96 import mslToWGS84Height
 
 
 # Points as (station, latitude, longitude, height in m)
@@ -51,6 +53,21 @@ def test_geocentric_report(tmp_path):
     path = writeReport(tmp_path/"a_report.txt", "Points",
         " No,  Station ID,  Ignore, X (km), Latitude (deg), Longitude (deg), Height (km), Speed (km/s)",
         [["0", st, "0", "1.0", "%.6f" % lat, "%+.6f" % lon, "%.5f" % (ht/1000), "7"] for st, lat, lon, ht in POINTS])
+
+    checkPoints(readWMPLReportPoints(path))
+
+
+def test_heights_above_ellipsoid(tmp_path):
+    """ Heights above the WGS84 ellipsoid are converted to heights above sea level (36 m apart here). """
+
+    rows = []
+    for station, lat, lon, ht in POINTS:
+        ht_wgs84 = mslToWGS84Height(np.radians(lat), np.radians(lon), ht)
+        assert ht_wgs84 - ht == pytest.approx(-36, abs=1)
+        rows.append([station, "%.6f" % lat, "%+.6f" % lon, "%.9f" % (ht_wgs84/1000)])
+
+    path = writeReport(tmp_path/"a_report.txt", "Points",
+        "Station ID, Latitude (deg), Longitude (deg), Height WGS84 (km)", rows)
 
     checkPoints(readWMPLReportPoints(path))
 
