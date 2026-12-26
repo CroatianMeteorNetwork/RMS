@@ -4424,15 +4424,8 @@ class PlateTool(QtWidgets.QMainWindow):
         # If the file is being loaded, detect the input type
         if loaded_file:
 
-            if not hasattr(self, "img_handle"):
-                detect_input_type = True
-
-            else:
-                if self.img_handle is None:
-                    detect_input_type = True
-
-
-            if detect_input_type:
+            # The states saved by the earlier versions on a folder of images still have their image handle
+            if getattr(self, "img_handle", None) is None:
 
                 if hasattr(self, "beginning_time"):
                     beginning_time = self.beginning_time
