@@ -1028,8 +1028,9 @@ N_SECTIONS = 4
 #   fails on the held-out chunks and is dropped, so two independent sections which are good and agree are enough
 MIN_SECTIONS = 2
 
-# Minimum number of stars matched in the fit of a section
-MIN_SECTION_STARS = 40
+# Minimum number of stars matched in the fit of a section. Many cameras only see 30 to 40 stars at a time. A fit can go
+#   wrong with so few stars, but then it fails on the held-out chunks
+MIN_SECTION_STARS = 20
 
 # The plate solver stops at the first solution with a log odds ratio above this (its default of 60 makes it search on
 #   through all index files after a correct solution of 30-40 on a sparse chunk; a wrong solution is caught by the

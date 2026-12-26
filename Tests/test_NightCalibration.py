@@ -113,6 +113,9 @@ def setup(tmp_path, monkeypatch):
             return None, {'reason': 'no fit'}
         platepar = _platepar(value)
         platepar.vignetting_coeff = plan.get('first_vignetting', platepar.vignetting_coeff)
+        if (kwargs.get('judge_photometry', True) and plan['photometry_fails']
+                and (platepar.vignetting_coeff == BAD_VIGNETTING)):
+            return None, {'reason': 'only 0 sections are good on the held-out chunks'}
         return platepar, {}
 
     def _jointFit(dir_paths, platepar, config, **kwargs):
@@ -799,6 +802,50 @@ def test_photometry_alone_failing_during_the_night_refits_only_the_photometry(se
     assert (platepar.mag_lev == 2.0) and (platepar.vignetting_coeff == pytest.approx(0.0005))
     entry = calibration.state['history'][-1]
     assert entry['verdict']['photometry_ok'] and entry['photometry']['reliable']
+
+
+def test_first_platepar_with_a_failing_photometry(setup):
+    """ A camera without a platepar gets the first one whose astrometry is good. A photometry which fails is written
+        to the log, and refitted by the next attempt. """
+
+    config, night_dir, plan = setup
+    plan['first'] = [2.0]
+    plan['first_vignetting'] = BAD_VIGNETTING
+    plan['good_above'] = 1.5
+    plan['photometry_fails'] = True
+
+    calibration = nc.NightCalibration(config, night_dir)
+    actions = _run(calibration, 120)
+
+    # Installed by the first attempt
+    assert actions[0][0] == ac.MIN_CLEAR_CHUNKS
+    assert 'installed the first platepar' in actions[0][1] and 'photometry is not reliable yet' in actions[0][1]
+    first = calibration.state['history'][0]
+    assert first['verdict']['astrometry_ok'] and (not first['verdict']['photometry_ok'])
+
+    # The next one only refits the photometry, and the platepar is good then
+    assert 'installed the refitted photometry' in actions[1][1] and 'done for the night' in actions[1][1]
+    platepar = ac._platepar(nc.installPath(config), False)
+    assert (platepar.mag_lev == 2.0) and (platepar.vignetting_coeff == pytest.approx(0.0005))
+
+
+@pytest.mark.parametrize("photometric", [True, False])
+def test_first_platepar_at_the_end_of_the_night_with_a_failing_photometry(setup, monkeypatch, photometric):
+    """ A platepar fitted from scratch at the end of the night only needs a good astrometry too. Its photometry is
+        refitted after the joint fit, or recorded as not reliable if there was haze. """
+
+    config, night_dir, plan = setup
+    plan['first'] = [2.0]
+    plan['first_vignetting'] = BAD_VIGNETTING
+    plan['refit'] = 3.0
+    plan['good_above'] = 1.5
+    plan['photometry_fails'] = True
+    plan['sky_photometric'] = photometric
+
+    result, _, _ = _endOfNight(setup, monkeypatch, None, False)
+    assert result.mag_lev == 3.0
+    assert result.vignetting_coeff == pytest.approx(0.0005 if photometric else BAD_VIGNETTING)
+    assert nc.readState(night_dir)['end_of_night']['photometry']['reliable'] is photometric
 
 
 def test_photometry_failing_on_haze_during_the_night_is_recorded(setup):

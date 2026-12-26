@@ -845,6 +845,28 @@ def test_sections_which_fail_on_held_out_chunks_are_dropped(monkeypatch):
     assert sum(1 for s in info['sections'] if s.get('held_out_ok') is False) == 2
 
 
+@pytest.mark.parametrize("matched, fitted", [(28, True), (15, False)])
+def test_first_fit_on_few_stars(monkeypatch, matched, fitted):
+    """ Many cameras only see 30 to 40 stars at a time. Their fits are used if they are good on the held-out chunks,
+        and only those which matched very few stars aren't. """
+
+    import RMS.Astrometry.AutoPlatepar as ap
+
+    config = cr.parse(REPO_CONFIG)
+    chunks = [('FF_XX0001_20251225_0100{:02d}_000_0000000.fits'.format(i), 2461000.5 + i/1440.0,
+               _stars(np.linspace(10, 500, 32), np.linspace(10, 500, 32))) for i in range(8)]
+
+    monkeypatch.setattr(ap, 'autoFitPlatepar', lambda dir_path, config, catalog_stars, ff_name=None, **kwargs: (
+        _platepar(), list(range(matched)), ff_name))
+    monkeypatch.setattr(ac, 'scorePlatepar', lambda *args, **kwargs: _score([0.95]*8))
+    monkeypatch.setattr(ac, 'sectionDifference', lambda a, b, jd, fwhm: (0.0, 0.0))
+    monkeypatch.setattr(ac, 'fitPhotometry', lambda *args, **kwargs: {})
+
+    candidate, info = ac.fitCandidate({c[0]: '.' for c in chunks}, chunks, chunks[:2], None, config)
+
+    assert (candidate is not None) == fitted, info
+
+
 def test_sections_are_judged_with_their_own_photometry(monkeypatch):
     """ A new camera: the sections come from the plate solver with the default vignetting coefficient, which can be
         far from the camera's (e.g. a wide 1080p camera without a flat). Every section's photometry, with its
