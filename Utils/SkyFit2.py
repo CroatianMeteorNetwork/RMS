@@ -697,6 +697,8 @@ from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySky
     snrTotal, magnitudeError, snrMagnitudeError, footprintSkyNoise, ffFootprintSkyNoise, \
     regionBackgroundSNR, robustStd, FLUX_FLOOR_FF, FLUX_FLOOR_FRAME
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
+from RMS.Routines.NightArchive import isNightArchive, openNightArchive, findOpenArchive, closeArchives, \
+    NightArchiveError
 from RMS.Routines import RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
 from Utils.KalmanFilter import KalmanFilter
@@ -1743,7 +1745,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
         station_vlayout.addWidget(folder_label)
 
         if self.plate_tool.hasData():
-            path_text = self._shortenPath(self.plate_tool.dir_path)
+            path_text = self._dataFolderText()
         else:
             path_text = "(no data loaded)"
         self._station_path_label = QtWidgets.QLabel(path_text)
@@ -1792,25 +1794,23 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
 
     def _onOpenFolder(self):
         """Prompt to select a folder, warn about unsaved changes, and reload."""
-        pt = self.plate_tool
 
         # Pick folder
         dir_path = str(QtWidgets.QFileDialog.getExistingDirectory(
             self, "Select folder with FF/image files",
-            pt.dir_path, QtWidgets.QFileDialog.Option.ShowDirsOnly))
+            self._openStartDir(), QtWidgets.QFileDialog.Option.ShowDirsOnly))
         if not dir_path:
             return
 
         self._openPath(dir_path)
 
     def _onOpenFile(self):
-        """Prompt to select a video file, warn about unsaved changes, and reload."""
-        pt = self.plate_tool
+        """Prompt to select a video file or a night archive, warn about unsaved changes, and reload."""
 
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Select video file",
-            pt.dir_path,
-            "Video files (*.mp4 *.avi *.mkv *.mov);;"
+            self, "Select video file or night archive",
+            self._openStartDir(),
+            "Video files and night archives (*.mp4 *.avi *.mkv *.mov *.tar.bz2);;"
             "All files (*)")
         if not path:
             return
@@ -1838,10 +1838,46 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
         # Reload via changeStation
         success = pt.changeStation(path)
 
+        # Close the archive which was left, or the new one if it could not be loaded
+        errors = closeArchives(keep_dir=pt.dir_path)
+        if errors:
+            qmessagebox(title="Files not copied", message="\n".join(errors), message_type="error")
+
         if success:
             self._buildLocationList()
-            self._station_path_label.setText(self._shortenPath(pt.dir_path))
+            self._station_path_label.setText(self._dataFolderText())
             self._refreshAll()
+
+    def _openStartDir(self):
+        """ Folder in which the open dialogs start: the data folder, or the folder of the opened archive.
+
+        Return:
+            [str] Folder path.
+        """
+
+        archive = findOpenArchive(self.plate_tool.dir_path)
+
+        return self.plate_tool.dir_path if archive is None else os.path.dirname(archive.archive_path)
+
+    def _dataFolderText(self):
+        """ Text which tells what is loaded: the data folder, or the archive and where the saved files go.
+
+        Return:
+            [str] The text.
+        """
+
+        archive = findOpenArchive(self.plate_tool.dir_path)
+        if archive is None:
+            return self._shortenPath(self.plate_tool.dir_path)
+
+        # The folder for the saved files is only made when the first one is saved
+        if archive.results_dir is None:
+            saved_text = "Files saved into the data folder will be copied into a new folder next to the archive"
+        else:
+            saved_text = "Files saved into the data folder are copied to {:s}".format(
+                self._shortenPath(archive.results_dir))
+
+        return "{:s}\n{:s}".format(self._shortenPath(archive.archive_path), saved_text)
 
     # --- Location helpers ---
 
@@ -2025,7 +2061,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
 
         if hasattr(self, '_station_path_label'):
             if pt.hasData():
-                self._station_path_label.setText(self._shortenPath(pt.dir_path))
+                self._station_path_label.setText(self._dataFolderText())
             else:
                 self._station_path_label.setText("(no data loaded)")
 
@@ -3290,7 +3326,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         Arguments:
             input_path: [str] Absolute path to the directory containing FF or image files, or a path to a
-                video file. None to start empty.
+                video file. None to start empty. The directory can be an extracted archive (see openArchive).
             config: [Config struct] None to use default config.
 
         Keyword arguments:
@@ -3344,6 +3380,10 @@ class PlateTool(QtWidgets.QMainWindow):
             self.dir_path = rms_data_dir if os.path.isdir(rms_data_dir) else os.path.expanduser("~")
 
         self.config = config
+
+        # Copy the saved files out of the temporary folder if an archive was opened
+        if findOpenArchive(self.dir_path) is not None:
+            self.watchArchive()
 
         # Store original catalog file and band ratios for "Config Default" option.
         # When the user switches catalogs via the dropdown, onCatalogChanged()
@@ -3739,8 +3779,80 @@ class PlateTool(QtWidgets.QMainWindow):
 
     def closeEvent(self, event):
         """ Handle window close event to properly exit application. """
+
+        # Tell the user if the files saved from an archive could not be copied
+        errors = closeArchives()
+        if errors:
+            qmessagebox(title="Files not copied", message="\n".join(errors), message_type="error")
+
         event.accept()
         QtWidgets.QApplication.quit()
+
+
+    def openArchive(self, archive_path):
+        """ Extract a night archive, and copy everything saved from it next to the archive from now on.
+
+        Arguments:
+            archive_path: [str] Path to the archive.
+
+        Return:
+            [str] The folder with the extracted files, None if the archive could not be opened (the user is told).
+        """
+
+        self.watchArchive()
+
+        # Extracting a large archive takes a while
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            dir_path = openNightArchive(archive_path).dir_path
+        except NightArchiveError as e:
+            dir_path, message = None, str(e)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        if dir_path is None:
+            print(message)
+            qmessagebox(title="Archive not opened", message=message, message_type="error")
+
+        return dir_path
+
+
+    def watchArchive(self):
+        """ Start copying the files saved into the folder of an opened archive, every 2 seconds.
+
+        Started before the data is loaded: Python only handles a signal to end the program (see
+        NightArchive.openNightArchive) when some Python code runs, which this ensures also while a dialog is open.
+        """
+
+        if getattr(self, 'archive_timer', None) is None:
+            self.archive_timer = QtCore.QTimer(self)
+            self.archive_timer.timeout.connect(self.keepArchiveFiles)
+            self.archive_timer.start(2000)
+
+
+    def keepArchiveFiles(self):
+        """ Copy the files which were just saved into the folder of an opened archive, and tell where they are. """
+
+        archive = findOpenArchive(self.dir_path)
+        if archive is None:
+            return
+
+        copied, errors = archive.keepSavedFiles()
+
+        # The files which could not be copied are tried again, so only the status bar tells about them for now
+        if errors:
+            message = "Not copied next to the archive: {:s}".format("; ".join(errors))
+
+        elif copied:
+            message = "Saved to {:s}: {:s}".format(archive.results_dir, ", ".join(copied))
+            print(message)
+
+        else:
+            return
+
+        # There is no status bar yet while the data is being loaded
+        if hasattr(self, 'status_bar'):
+            self.status_bar.showMessage(message)
 
 
     def setFPS(self):
@@ -4831,7 +4943,8 @@ class PlateTool(QtWidgets.QMainWindow):
         Returns True on success, False on cancellation or failure.
 
         Arguments:
-            dir_path: [str] Path to data folder or file. If a file, uses its parent directory.
+            dir_path: [str] Path to data folder or file. If a file, uses its parent directory, except for a
+                night archive (*.tar.bz2), which is extracted into a temporary folder.
             config_override: [str or list] Config path override, passed to loadConfigFromDirectory.
         """
         if dir_path is None:
@@ -4841,6 +4954,12 @@ class PlateTool(QtWidgets.QMainWindow):
 
         if not dir_path:
             return False
+
+        # Extract an archive and go on with its folder
+        if isNightArchive(dir_path):
+            dir_path = self.openArchive(dir_path)
+            if dir_path is None:
+                return False
 
         # If a file path was given, use the parent directory
         if os.path.isfile(dir_path):
@@ -21252,7 +21371,9 @@ if __name__ == '__main__':
     arg_parser = argparse.ArgumentParser(description="Tool for fitting astrometry plates and photometric calibration.")
 
     arg_parser.add_argument('input_path', metavar='INPUT_PATH', type=str, nargs='?', default=None,
-                            help='Path to the folder with FF or image files, path to a video file, or to a state file.'
+                            help='Path to the folder with FF or image files, path to a video file, to a night archive'
+                                 ' (*_detected.tar.bz2, or *_imgdata.tar.bz2 with *_metadata.tar.bz2 next to it),'
+                                 ' or to a state file. Files saved from an archive are put in a folder next to it.'
                                  ' If images or videos are given, their names must be in the format: YYYYMMDD_hhmmss.uuuuuu'
                                  ' If not provided, a dialog will prompt for selection.')
 
@@ -21403,6 +21524,14 @@ if __name__ == '__main__':
 
         # CLI provided an input path — load directly
         input_path = cml_args.input_path.replace('"', '')
+
+        # Extract an archive and go on with its folder
+        if isNightArchive(input_path):
+            try:
+                input_path = openNightArchive(input_path).dir_path
+            except NightArchiveError as e:
+                sys.exit(str(e))
+
         if os.path.isfile(input_path):
             dir_path = os.path.dirname(input_path)
         else:
