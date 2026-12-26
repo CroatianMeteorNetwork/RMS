@@ -2050,18 +2050,22 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
 
 
 # Colours of the main fragment (0, the colour of the normal picks) and of the additional fragments 1-8. The first six
-#   are also told apart with the common kinds of colour blindness, and all are visible on the dark sky
+#   of those are also told apart with the common kinds of colour blindness, and all are visible on the dark sky.
+#   Yellow is not among them, as it is the colour of the cursor which picks the main fragment
 FRAGMENT_COLORS = [
     (255, 0, 0),      # Red
     (0, 255, 255),    # Cyan
-    (255, 255, 0),    # Yellow
+    (150, 205, 0),    # Lime
     (170, 60, 255),   # Violet
     (100, 160, 210),  # Steel blue
     (255, 160, 150),  # Salmon
-    (255, 200, 90),   # Light orange
     (225, 130, 255),  # Pink
-    (150, 205, 0),    # Lime
+    (0, 150, 90),     # Green
+    (255, 200, 90),   # Light orange
 ]
+
+# Colour of the cursor which picks the main fragment
+MAIN_CURSOR_COLOR = (255, 255, 0)
 
 
 class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
@@ -2088,13 +2092,18 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
             "picks are shown after their number.")
         for fragment_id, color in enumerate(FRAGMENT_COLORS):
 
-            # Show the marker color of the fragment as a dot next to its name
+            # Show the marker color of the fragment as a dot next to its name. The main fragment is picked with a
+            #   yellow cursor, so its dot also has a yellow ring
             dot = QtGui.QPixmap(12, 12)
             dot.fill(QtCore.Qt.GlobalColor.transparent)
             painter = QtGui.QPainter(dot)
             painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-            painter.setBrush(QtGui.QColor(*color))
+            painter.setBrush(QtGui.QColor(*(color if fragment_id else MAIN_CURSOR_COLOR)))
             painter.drawEllipse(1, 1, 10, 10)
+            if fragment_id == 0:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor(*color))
+                painter.drawEllipse(QtCore.QRectF(3.25, 3.25, 5.5, 5.5))
             painter.end()
 
             self.fragment.addItem(QtGui.QIcon(dot), '')
