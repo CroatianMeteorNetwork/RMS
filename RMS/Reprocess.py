@@ -164,7 +164,8 @@ def getPlatepar(config, night_data_dir):
 
 
 
-def processNight(night_data_dir, config, detection_results=None, nodetect=False):
+def processNight(night_data_dir, config, detection_results=None, nodetect=False, recording_follows=False,
+        stopped=None):
     """ Given the directory with FF files, run detection and archiving.  
     
     Arguments:  
@@ -175,6 +176,10 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
         detection_results: [list] An optional list of detection. If None (default), detection will be done
             on the the files in the folder.  
         nodetect: [bool] True if detection should be skipped. False by default.  
+        recording_follows: [bool] True if this computer records the next night after the processing, so the automatic
+            calibration makes no long fit if that starts soon. False by default.  
+        stopped: [function] Tells whether the program is asked to stop, then a long fit of the automatic calibration
+            is given up. None by default.  
 
     Return:  
         night_archive_dir: [str] Path to the night directory in ArchivedFiles.  
@@ -249,7 +254,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
             try:
                 from RMS.Astrometry.NightCalibration import endOfNightCalibration
                 platepar, platepar_path, platepar_fmt = endOfNightCalibration(config, night_data_dir, calstars_name,
-                                                                              platepar, platepar_path, platepar_fmt)
+                    platepar, platepar_path, platepar_fmt, recording_follows=recording_follows, stopped=stopped)
             except Exception:
                 log.warning("The automatic calibration at the end of the night failed", exc_info=True)
 
@@ -708,15 +713,6 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False)
     # Processing is complete. Nothing after this point can leave the night needing a reprocess
     updateProcessingStatus(config, night_data_dir, archiving='completed',
         completed_utc=RmsDateTime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
-
-    # Automatic calibration: the periodic refit of the lens distortion on the recent archived nights (see
-    #   RMS.Astrometry.NightCalibration.periodicRefit). It never stops the processing of the night
-    if config.auto_calibration:
-        try:
-            from RMS.Astrometry.NightCalibration import periodicRefit
-            periodicRefit(config)
-        except Exception as e:
-            log.warning("The periodic refit of the automatic calibration failed: {:s}".format(repr(e)))
 
 
     return night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, detector

@@ -4,7 +4,9 @@
 
 from __future__ import print_function, division, absolute_import
 
+import socket
 import struct
+import threading
 import zlib
 
 import numpy as np
@@ -219,3 +221,40 @@ def testUnreadableCatalogIsNotDeleted(monkeypatch, tmp_path):
     assert calls['result'] == 'fallback'
     assert calls['downloads'] == 0
     assert (tmp_path/full_name).exists()
+
+
+@pytest.mark.parametrize("reply", [b'', b'HTTP/1.0 200 OK\r\nContent-Length: 1000\r\n\r\nfirst bytes'])
+def testDownloadFromASilentServerIsGivenUp(monkeypatch, tmp_path, reply):
+    """ A server which takes the connection and doesn't answer, or stops in the middle of the file, can't block the
+        program forever. """
+
+    timeouts, connections = [], []
+    urlopen = StarCatalog.urlopen
+
+    def _urlopen(url, timeout=None):
+        """ The request with its time limit recorded, and given one if it has none, so the test ends. """
+        timeouts.append(timeout)
+        return urlopen(url, timeout=5 if timeout is None else timeout)
+
+    def _answer(server):
+        """ Send the reply and keep the connection open. """
+        connections.append(server.accept()[0])
+        connections[0].sendall(reply)
+
+    monkeypatch.setattr(StarCatalog, 'urlopen', _urlopen)
+    monkeypatch.setattr(StarCatalog, 'DOWNLOAD_TIMEOUT', 0.5, raising=False)
+
+    server = socket.socket()
+    try:
+        server.bind(('127.0.0.1', 0))
+        server.listen(1)
+        threading.Thread(target=_answer, args=(server,), daemon=True).start()
+        url = 'http://127.0.0.1:{:d}/catalog.bin'.format(server.getsockname()[1])
+        assert StarCatalog.downloadCatalog(url, str(tmp_path), 'catalog.bin') is False
+    finally:
+        for connection in connections + [server]:
+            connection.close()
+
+    # The time limit was used, and nothing is left of the download
+    assert timeouts == [0.5]
+    assert list(tmp_path.iterdir()) == []

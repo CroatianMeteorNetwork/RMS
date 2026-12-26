@@ -3,12 +3,14 @@ stars across the whole image.
 
 A platepar is judged on chunks of frames recorded under a clear sky. Each chunk is recalibrated with the platepar
 as in the processing (only the pointing is refitted), then the detected stars are matched to the catalog. The
-share of the detected stars which are matched and their distance from the catalog positions are measured in zones
-of the image: rings of the distance from the centre (as a share of the distance to the corners), and the four sides
-of the outer frame of the image. A platepar which only fits a part of the image (e.g. the distortion is wrong near
-the edges) matches the stars there poorly, even if the matched stars elsewhere fit well, which the overall match
+share of the detected stars which are matched (to a deeper catalog than the one of the fits, as the camera can
+see fainter stars) and the distance of the stars from their catalog positions are measured in zones of the image:
+rings of the distance from the centre (as a share of the distance to the corners), and the four sides of the
+outer frame of the image. A platepar which only fits a part of the image (e.g. the distortion is wrong near the
+edges) matches the stars there poorly, even if the matched stars elsewhere fit well, which the overall match
 statistics of the recalibration don't show. The photometric offset is fitted on the matched stars of every chunk,
-and its residuals are measured in the same zones (e.g. a wrong vignetting coefficient makes the edges too bright).
+and its residuals are measured in the same zones (e.g. a wrong vignetting coefficient makes the edges too
+bright).
 
 A platepar is fitted from scratch (see AutoPlatepar) independently on several sections (chunks spread in time),
 which have to agree with each other apart from the pointing, and the photometry (with the vignetting coefficient
@@ -35,6 +37,7 @@ import copy
 import json
 import logging
 import os
+import time
 
 import numpy as np
 
@@ -72,6 +75,17 @@ MASK_EDGE_MIN_PX = 3.0
 
 # A detected star is matched if a catalog star is within this many FWHMs of it (at least 1 px)
 MATCH_RADIUS_FWHM = 1.0
+
+# The share of the detected stars which are matched is measured with a catalog this much deeper (mag) than the limit
+#   of the config. The centre of the image sees fainter stars than the edges (vignetting), so with a limit brighter
+#   than the faintest detected stars more stars of the centre than of the edges are missing in the catalog, and a
+#   good platepar fails there. A 1280x720 camera with the limit at mag 4.0 matched 0.51 of the stars in its centre
+#   and 0.79 in the median zone, with a catalog 1 mag deeper 0.99 or more in all of them
+SHARE_EXTRA_MAG = 1.5
+
+# The deeper catalog isn't deeper than this magnitude: beyond it the full catalog would be downloaded (almost 300 MB).
+#   A camera whose own limit is less than 1 mag brighter needs that catalog, else its good platepars would fail
+SHARE_MAX_MAG = 9.0
 
 # Columns of the stars of a chunk (CALSTARS)
 STAR_Y, STAR_X, STAR_INTENSITY, STAR_AMPLITUDE, STAR_FWHM, STAR_BACKGROUND, STAR_SNR, STAR_SATURATED = range(8)
@@ -491,7 +505,8 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
         ff_frames: [int] Number of frames of a chunk. 256 by default.
         recalibrate: [bool] Recalibrate the platepar on every chunk first, as in the processing. True by
             default.
-        lim_mag: [float] Limiting magnitude of the catalog stars, config.catalog_mag_limit if None.
+        lim_mag: [float] Limiting magnitude of the catalog stars, config.catalog_mag_limit if None. The share of
+            the matched stars is measured with a catalog which is deeper by SHARE_EXTRA_MAG.
         fit_vignetting: [bool] Fit the vignetting coefficient in the photometry of every chunk, otherwise the
             coefficient of the platepar is used. False by default.
         mask: [ndarray] Mask image (0 is masked), None if there is none. The detections next to the mask are not
@@ -538,8 +553,15 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
         return usable_px[np.clip(stars[:, STAR_Y].astype(int), 0, h - 1), np.clip(stars[:, STAR_X].astype(int), 0,
                                                                                   w - 1)]
 
+    # The deeper catalog of the share of the matched stars (see SHARE_EXTRA_MAG)
+    share_lim_mag = lim_mag + SHARE_EXTRA_MAG
+    if lim_mag <= SHARE_MAX_MAG - 1:
+        share_lim_mag = min(share_lim_mag, SHARE_MAX_MAG)
+    share_catalog_stars = _loadCatalog(config, chunks[0][1], lim_mag=share_lim_mag) if len(chunks) else None
+
     # Positions, matches, distances (FWHM) and photometric residuals of the stars of all chunks, and the
-    #   photometry of every chunk
+    #   photometry of every chunk. A star which is only in the deeper catalog counts as matched in the share, its
+    #   distance and photometry are not used
     xs, ys, matched, dists, mag_residuals = [], [], [], [], []
     mag_levs, mag_lev_stddevs = [], []
     for name, jd, stars in chunks:
@@ -558,11 +580,18 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
         dist, cat_ra, cat_dec, cat_mag = matchChunk(pp, jd, stars, catalog_stars, lim_mag, match_radius)
         is_matched = dist <= match_radius
 
-        # The stars of the chunk, whether they are matched, and their distance from the catalog (FWHM)
+        # The faint stars, which are only in the deeper catalog
+        in_catalog = is_matched
+        if share_catalog_stars is not None:
+            share_dist, _, _, _ = matchChunk(pp, jd, stars, share_catalog_stars, share_lim_mag, match_radius)
+            in_catalog = is_matched | (share_dist <= match_radius)
+
+        # The stars of the chunk, whether they are matched, and their distance from the catalog (FWHM), which is
+        #   not a number for the faint stars
         xs.append(stars[:, STAR_X])
         ys.append(stars[:, STAR_Y])
-        matched.append(is_matched)
-        dists.append(dist/fwhm)
+        matched.append(in_catalog)
+        dists.append(np.where(is_matched, dist/fwhm, np.nan))
 
         # Photometry on the matched, not saturated stars
         residual = np.full(len(stars), np.nan)
@@ -613,8 +642,8 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
     score.n_stars = len(xs)
     score.n_matched = int(np.sum(matched))
     score.share = float(np.mean(matched))
-    if np.any(matched):
-        score.dist = float(np.median(dists[matched]))
+    if np.any(np.isfinite(dists)):
+        score.dist = float(np.nanmedian(dists))
 
     # Per zone
     membership = zoneMembership(xs, ys, platepar.X_res, platepar.Y_res)
@@ -625,8 +654,8 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
 
         # Share of the stars of the zone which are matched, and the distance of the matched ones
         score.zone_share[i] = float(np.mean(matched[in_zone]))
-        if np.any(matched[in_zone]):
-            score.zone_dist[i] = float(np.median(dists[in_zone & matched]))
+        if np.any(np.isfinite(dists[in_zone])):
+            score.zone_dist[i] = float(np.nanmedian(dists[in_zone]))
 
         # Median photometric residual of the stars of the zone
         zone_residuals = mag_residuals[in_zone & np.isfinite(mag_residuals)]
@@ -645,7 +674,7 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
 MIN_RECALIBRATED_SHARE = 0.9
 
 # The match share of the worst zone relative to the median zone (a platepar which is wrong in a part of the image
-#   matches the stars there poorly, while stars which are not in the catalog lower all zones alike)
+#   matches the stars there poorly, while false detections lower all zones alike)
 MIN_WORST_ZONE_RATIO = 0.8
 
 # Maximum median distance of the matched stars from the catalog (FWHM)
@@ -1002,6 +1031,21 @@ MIN_SECTIONS = 2
 
 # Minimum number of stars matched in the fit of a section
 MIN_SECTION_STARS = 40
+
+# A camera without a platepar gets more tries, because the plate solver can fail on many of its chunks (e.g. if it
+#   only sees few stars): up to this many sections, N_SECTIONS at a time, and no more of them after this many minutes
+FIRST_MAX_SECTIONS = 12
+FIRST_MAX_MINUTES = 30
+
+# Fewer matched stars are enough for the first platepar, because many cameras only see 30 to 40 stars at a time. A fit
+#   can go wrong with so few stars, but then it fails on the held-out chunks
+FIRST_MIN_STARS = 20
+
+# A first platepar which isn't good yet (e.g. in the corners, where one chunk has few stars) can start a joint fit if
+#   its pointing is recalibrated on this share of the held-out chunks, and the median zone matches this share of its
+#   stars
+START_MIN_RECALIBRATED_SHARE = 0.5
+START_MIN_ZONE_SHARE = 0.5
 
 # The plate solver stops at the first solution with a log odds ratio above this (its default of 60 makes it search on
 #   through all index files after a correct solution of 30-40 on a sparse chunk; a wrong solution is caught by the
@@ -1614,9 +1658,86 @@ def candidateModels(platepar, config):
     return [model, None]
 
 
+def _fitSection(chunk, dir_path, config, catalog_stars, min_stars=MIN_SECTION_STARS, **kwargs):
+    """ Fit a platepar from scratch on the stars of one chunk (blind plate solve and distortion fit, see AutoPlatepar).
+
+    Arguments:
+        chunk: [tuple] The chunk (name, jd, stars).
+        dir_path: [str] Directory with the CALSTARS file of the chunk.
+        config: [Config] Configuration.
+        catalog_stars: [ndarray] Catalog stars (ra, dec, mag).
+
+    Keyword arguments:
+        min_stars: [int] Minimum number of stars the fit has to match. MIN_SECTION_STARS by default.
+        Others are passed to AutoPlatepar.autoFitPlatepar.
+
+    Return:
+        (platepar, section): [tuple] The platepar (None if it could not be fitted or matched too few stars), and a
+            dictionary which describes the fit.
+    """
+
+    import contextlib
+    import io
+
+    from RMS.Astrometry.AutoPlatepar import autoFitPlatepar
+
+    name, _, stars = chunk
+    section = {'chunk': name, 'stars': len(stars)}
+
+    # The plate solver prints its progress, which is not logged
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            platepar, paired_stars, _ = autoFitPlatepar(dir_path, config, catalog_stars, ff_name=name, verbose=False,
+                                                        **kwargs)
+
+    except Exception as e:
+
+        # A section which fails is recorded, the other sections are still fitted
+        platepar, paired_stars = None, None
+        section['error'] = repr(e)
+
+    # The section is used only if its fit matched enough stars
+    section['matched'] = len(paired_stars) if paired_stars else 0
+    section['fitted'] = (platepar is not None) and (section['matched'] >= min_stars)
+
+    return (platepar if section['fitted'] else None), section
+
+
+def _canStartJointFit(score):
+    """ Whether a platepar which isn't good yet is close enough to start a joint fit: its pointing can be recalibrated
+        on the held-out chunks, and most zones match their stars.
+
+    Arguments:
+        score: [CalibrationScore] Score of the platepar.
+
+    Return:
+        [bool] True if a joint fit can start from the platepar.
+    """
+
+    judged = score.judged()
+    if (score.chunks == 0) or (not np.any(judged)):
+        return False
+
+    return ((score.recalibrated >= START_MIN_RECALIBRATED_SHARE*score.chunks)
+            and (np.nanmedian(score.zone_share[judged]) >= START_MIN_ZONE_SHARE))
+
+
+def _sectionQuality(score):
+    """ Sorting key of the sections, the best one has the largest: the worst zone, then the distance from the catalog.
+
+    Arguments:
+        score: [CalibrationScore] Score of the section on the held-out chunks.
+
+    Return:
+        [tuple] The sorting key.
+    """
+
+    return (np.nan_to_num(score.worstZoneShare(), nan=-1), -np.nan_to_num(score.dist, nan=99))
+
+
 def fitCandidate(chunk_dirs, section_chunks, held_out, catalog_stars, config, mask=None, use_flat=False,
                  fit_vignetting=False, vignetting_coeff=None, ff_frames=256, position_hint=None, model=None,
-                 judge_photometry=True, fit_by='AutoCalibration'):
+                 judge_photometry=True, first_fit=False, for_joint_fit=False, fit_by='AutoCalibration'):
     """ Fit a platepar from scratch (blind plate solve and distortion fit, see AutoPlatepar) independently on
         several sections (chunks spread in time), keep the sections which agree with each other apart from the
         pointing, take the one which scores best on the held-out chunks, and fit its photometry.
@@ -1645,6 +1766,10 @@ def fitCandidate(chunk_dirs, section_chunks, held_out, catalog_stars, config, ma
             default; False when the photometry of the platepar in use fails as well (e.g. haze), which is then
             refitted separately (see refitFailingPhotometry), so only the astrometry of the sections is
             judged.
+        first_fit: [bool] The camera has no platepar yet, so nothing can get worse: more sections are tried until one
+            is good on the held-out chunks (see FIRST_MAX_SECTIONS), and one is enough. False by default.
+        for_joint_fit: [bool] The platepar is only the start of a joint fit. If no section is good, the best one
+            which is close enough is returned (see _canStartJointFit). False by default.
         fit_by: [str] Short label of what made the fit, for the fit record of the candidate.
             'AutoCalibration' by default.
 
@@ -1653,78 +1778,76 @@ def fitCandidate(chunk_dirs, section_chunks, held_out, catalog_stars, config, ma
             describes the fit (sections, their agreement and scores, photometry, the reason of a failure).
     """
 
-    import contextlib
-    import io
     import itertools
-
-    from RMS.Astrometry.AutoPlatepar import autoFitPlatepar
 
     info = {'sections': [], 'model': model}
 
-    # Fit every section independently. The plate solver prints its progress, which is not logged
     # Flat fielded stars have no vignetting left: the coefficient is 0 and it is not fitted
     if use_flat:
         fit_vignetting, vignetting_coeff = False, 0.0
 
-    fits = []
-    for name, jd, stars in spreadChunks(section_chunks, N_SECTIONS):
+    # Several sections are needed to compare them. For the first platepar of a camera one is enough, and more of them
+    #   are tried until one is good
+    if first_fit:
+        n_rounds, min_sections, min_stars = FIRST_MAX_SECTIONS//N_SECTIONS, 1, FIRST_MIN_STARS
+    else:
+        n_rounds, min_sections, min_stars = 1, MIN_SECTIONS, MIN_SECTION_STARS
+    sections = spreadChunks(section_chunks, n_rounds*N_SECTIONS)
 
-        # Fit the section from scratch, in the given model (the config's if none is given)
-        section = {'chunk': name, 'stars': len(stars)}
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                platepar, paired_stars, _ = autoFitPlatepar(chunk_dirs[name], config, catalog_stars, ff_name=name,
-                                                            mask=mask, use_flat=use_flat,
-                                                            position_hint=position_hint,
-                                                            stop_logodds=SOLVE_STOP_LOGODDS, verbose=False,
-                                                            **(model or {}))
-
-        except Exception as e:
-
-            # A section which fails is recorded, the other sections are still fitted
-            platepar, paired_stars = None, None
-            section['error'] = repr(e)
-
-        # The section is used only if its fit matched enough stars
-        section['matched'] = len(paired_stars) if paired_stars else 0
-        section['fitted'] = (platepar is not None) and (section['matched'] >= MIN_SECTION_STARS)
-        info['sections'].append(section)
-
-        if section['fitted']:
-            fits.append((name, jd, platepar, section))
-
-    # Enough sections are needed to compare them
-    if len(fits) < MIN_SECTIONS:
-        info['reason'] = 'only {:d} sections could be fitted'.format(len(fits))
-        return None, info
-
-    # Every section is judged on the held-out chunks: a section fitted to a wrong solution fails there and is
-    #   dropped. Its photometry is fitted first on the chunks of the sections, as the candidate's is (below):
-    #   the plate solver gives the default vignetting coefficient, which can be far from the camera's (e.g. a
-    #   wide camera without a flat), and every section would fail on the photometry alone. Only the astrometry
-    #   is judged if asked (the photometry of the platepar in use fails too, e.g. haze)
+    # Every section is fitted independently, and judged on the held-out chunks: a section fitted to a wrong solution
+    #   fails there and is dropped. Its photometry is fitted first on the chunks of the sections, as the candidate's
+    #   is (below): the plate solver gives the default vignetting coefficient, which can be far from the camera's
+    #   (e.g. a wide camera without a flat), and every section would fail on the photometry alone. Only the
+    #   astrometry is judged if asked (the photometry of the platepar in use fails too, e.g. haze)
     photometry_chunks = spreadChunks(section_chunks, 2*N_SECTIONS)
     judge = judgeScore if judge_photometry else judgeAstrometry
     scores = {}
-    good = []
-    for name, jd, platepar, section in fits:
-        if vignetting_coeff is not None:
-            platepar.vignetting_coeff = vignetting_coeff
-        section['photometry'] = fitPhotometry(platepar, photometry_chunks, catalog_stars, config,
-                                              ff_frames=ff_frames, fit_vignetting=fit_vignetting)
-        score = scorePlatepar(platepar, held_out, catalog_stars, config, ff_frames=ff_frames,
-                              mask=getattr(mask, 'img', None))
-        ok, reasons = judge(score)
-        section['held_out_ok'] = ok
-        section['held_out_worst_zone'] = score.worstZoneShare()
-        if not ok:
-            section['held_out_reasons'] = reasons
-            continue
-        scores[name] = score
-        good.append((name, jd, platepar, section))
+    good, close = [], []
+    time_start = time.time()
+    for i in range(n_rounds):
 
-    if len(good) < MIN_SECTIONS:
-        info['reason'] = 'only {:d} sections are good on the held-out chunks'.format(len(good))
+        # The sections of every round are spread in time
+        for chunk in sections[i::n_rounds]:
+
+            # Fitted from scratch, in the given model (the config's if none is given)
+            name, jd, _ = chunk
+            platepar, section = _fitSection(chunk, chunk_dirs[name], config, catalog_stars, min_stars=min_stars,
+                                            mask=mask, use_flat=use_flat, position_hint=position_hint,
+                                            stop_logodds=SOLVE_STOP_LOGODDS, **(model or {}))
+            info['sections'].append(section)
+            if platepar is None:
+                continue
+
+            # The photometry of the section
+            if vignetting_coeff is not None:
+                platepar.vignetting_coeff = vignetting_coeff
+            section['photometry'] = fitPhotometry(platepar, photometry_chunks, catalog_stars, config,
+                                                  ff_frames=ff_frames, fit_vignetting=fit_vignetting)
+
+            # The judgement on the held-out chunks
+            scores[name] = scorePlatepar(platepar, held_out, catalog_stars, config, ff_frames=ff_frames,
+                                         mask=getattr(mask, 'img', None))
+            section['held_out_ok'], reasons = judge(scores[name])
+            section['held_out_worst_zone'] = scores[name].worstZoneShare()
+            if section['held_out_ok']:
+                good.append((name, jd, platepar, section))
+            else:
+                section['held_out_reasons'] = reasons
+                if _canStartJointFit(scores[name]):
+                    close.append((name, jd, platepar, section))
+
+        # The other rounds are only for a camera on which nothing worked so far
+        if (len(good) >= min_sections) or (time.time() - time_start > 60*FIRST_MAX_MINUTES):
+            break
+
+    # A joint fit can start from the best section which is close enough
+    if (len(good) == 0) and for_joint_fit and close:
+        good = [max(close, key=lambda fit: _sectionQuality(scores[fit[0]]))]
+
+    if len(good) < min_sections:
+        n_fitted = sum(1 for section in info['sections'] if section['fitted'])
+        info['reason'] = ('only {:d} sections could be fitted'.format(n_fitted) if n_fitted < min_sections else
+                          'only {:d} sections are good on the held-out chunks'.format(len(good)))
         return None, info
 
     # Only sections that treat the annual aberration the same way can be compared (see sectionDifference). The
@@ -1735,7 +1858,7 @@ def fitCandidate(chunk_dirs, section_chunks, held_out, catalog_stars, config, ma
     if len(fits) < len(good):
         log.warning("Auto calibration: {:d} sections left out, they treat the aberration differently from "
                     "the others".format(len(good) - len(fits)))
-    if len(fits) < MIN_SECTIONS:
+    if len(fits) < min_sections:
         info['reason'] = 'only {:d} sections treat the aberration the same way'.format(len(fits))
         return None, info
 
@@ -1752,19 +1875,17 @@ def fitCandidate(chunk_dirs, section_chunks, held_out, catalog_stars, config, ma
     # The largest group of sections which agree with each other
     subset = _agreeingSubset(len(fits), agree)
     info['agreeing_sections'] = [fits[i][0] for i in subset]
-    if len(subset) < MIN_SECTIONS:
+    if len(subset) < min_sections:
         info['reason'] = 'only {:d} sections agree'.format(len(subset))
         return None, info
 
-    # The section which scores best on the held-out chunks (the worst zone, then the distance from the catalog)
-    best = None
-    for i in subset:
-        score = scores[fits[i][0]]
-        key = (np.nan_to_num(score.worstZoneShare(), nan=-1), -np.nan_to_num(score.dist, nan=99))
-        if (best is None) or (key > best[0]):
-            best = (key, i)
+    # If no two sections agree (they can differ in the corners, where one chunk has few stars), the first platepar is
+    #   the best one of all
+    if len(subset) < MIN_SECTIONS:
+        subset = range(len(fits))
 
-    name, jd, platepar, section = fits[best[1]]
+    # The section which scores best on the held-out chunks
+    name, jd, platepar, section = max((fits[i] for i in subset), key=lambda fit: _sectionQuality(scores[fit[0]]))
     info['chosen_section'] = name
 
     # The photometry was fitted on the chunks of the sections (the held-out chunks are kept for the judgement)
@@ -2596,12 +2717,15 @@ def _removeFile(path):
         log.warning("Automatic calibration: {:s} can't be removed: {:s}".format(path, repr(e)))
 
 
-def _loadCatalog(config, jd):
-    """ The catalog stars down to the limiting magnitude of the config, with the proper motion at the given time.
+def _loadCatalog(config, jd, lim_mag=None):
+    """ The catalog stars down to a limiting magnitude, with the proper motion at the given time.
 
     Arguments:
         config: [Config] Configuration.
         jd: [float] Julian date.
+
+    Keyword arguments:
+        lim_mag: [float] Limiting magnitude. None by default, in which case the limit of the config is used.
 
     Return:
         [ndarray] Catalog stars (ra, dec, mag).
@@ -2609,7 +2733,7 @@ def _loadCatalog(config, jd):
 
     from RMS.Astrometry.AutoPlatepar import loadCatalogStars
 
-    return loadCatalogStars(config, config.catalog_mag_limit, jd=jd)
+    return loadCatalogStars(config, config.catalog_mag_limit if lim_mag is None else lim_mag, jd=jd)
 
 
 def _saveFileResult(results_dir, result):
