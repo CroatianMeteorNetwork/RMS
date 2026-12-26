@@ -2830,7 +2830,12 @@ def _plotActivityPanel(ax, fbr, groups, rate, rate_limits, model, title, ylabel)
     # Long error bars of a few meteors would hide the activity
     ax.set_ylim(0, 1.2*highest)
     ax.set_ylabel(ylabel)
-    ax.legend(title=title, alignment='left')
+    legend = ax.legend(title=title)
+
+    # Matplotlib versions before 3.6 always centre the title above the legend
+    if hasattr(legend, 'set_alignment'):
+        legend.set_alignment('left')
+
     ax.grid(color='0.9')
 
 

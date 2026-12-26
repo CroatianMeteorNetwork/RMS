@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from matplotlib.legend import Legend
 
 from RMS.ConfigReader import Config
 from RMS.Formats.Platepar import Platepar
@@ -454,8 +455,23 @@ def test_smallest_exposure(monkeypatch, tmp_path):
     assert np.all(results[1].comb_min_tap > results[0].comb_min_tap)
 
 
-def test_only_points_in_the_graphs():
+@pytest.mark.parametrize("old_matplotlib", [False, True])
+def test_only_points_in_the_graphs(old_matplotlib, monkeypatch):
     """ The graphs show the measured points with their error bars, and no curve which was fitted to them. """
+
+    # The title of a legend can only be aligned since Matplotlib 3.6
+    if old_matplotlib:
+
+        def initOldLegend(legend, *args, **kwargs):
+            """ Refuse the argument which older versions don't have. """
+
+            if 'alignment' in kwargs:
+                raise TypeError("__init__() got an unexpected keyword argument 'alignment'")
+            init(legend, *args, **kwargs)
+
+        init = Legend.__init__
+        monkeypatch.setattr(Legend, '__init__', initOldLegend)
+        monkeypatch.delattr(Legend, 'set_alignment', raising=False)
 
     sol = np.arange(358., 362., 0.05)
     rate, ones = 2 + np.exp(-(sol - 360)**2), np.ones(len(sol))
@@ -1086,8 +1102,8 @@ def test_curve_through_short_outburst(monkeypatch, tmp_path):
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='SPE'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel', lambda *a, **k: ([], rows, [], [2.]*6))
-    fbr = FluxBatch.fluxBatch(Config(), 'SPE', Flux.calculateMassIndex(2.), [], block_geometry=True, measure_index=False,
-        metadata_dir=str(tmp_path))
+    fbr = FluxBatch.fluxBatch(Config(), 'SPE', Flux.calculateMassIndex(2.), [], block_geometry=True,
+        measure_index=False, metadata_dir=str(tmp_path))
 
     # The bins of the graph hold at least 50 meteors
     assert np.min(fbr.comb_num_meteors) >= 50 and np.sum(fbr.comb_flux > 0.5*np.max(fbr.comb_flux)) < 4
@@ -1382,7 +1398,7 @@ def test_grey_masks(monkeypatch):
 
 
 def test_picture_as_mask():
-    """ The detector uses the whole image if a picture of the sky was saved as the mask. Only black pixels are masked. """
+    """ The detector uses the whole image if a picture of the sky was saved as the mask. Only black is masked. """
 
     # Sky glow which gets brighter towards the horizon, below it there is a black border
     picture = np.repeat(np.linspace(40, 200, 720).astype(np.uint8)[:, None], 1280, axis=1)
