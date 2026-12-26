@@ -95,7 +95,9 @@ def setup(tmp_path, monkeypatch):
             'calls' records the fits.
     """
 
+    # The chunks of _chunks are a minute long
     config = cr.Config()
+    config.fps = 256/60.0
     config.config_file_path = str(tmp_path/"config")
     os.makedirs(config.config_file_path)
     night_dir = str(tmp_path/"night")
@@ -483,6 +485,35 @@ def test_end_of_night_without_time_for_the_fit(setup, monkeypatch):
     hours['left'] = nc.REFIT_MIN_FREE_HOURS + 0.1
     assert _night(True) == (3.0, 1)
     assert callable(plan['joint_kwargs']['stop_check'])
+
+
+def test_end_of_night_without_enough_clear_sky_for_the_fit(setup, monkeypatch):
+    """ A joint fit which can't meet its quality control, as the sky was clear for too short, isn't made at all. For
+        an existing platepar it doesn't count as the fit of the next days, so the next clear night gets one. """
+
+    config, night_dir, plan = setup
+    plan['refit'] = 3.0
+    plan['good_above'] = 2.0
+
+    def _night(minutes, clear_minutes, fitted_tonight=False):
+        """ The value of the platepar and the number of joint fits after a night with clear sky at its start. """
+
+        monkeypatch.setattr(ac, 'clearChunks', lambda chunks, *args, **kwargs: list(chunks)[:clear_minutes])
+        plan['calls'] = []
+        platepar, _, _ = _endOfNight(setup, monkeypatch, _platepar(1.0), fitted_tonight, chunks=minutes)
+        return platepar.mag_lev, len([call for call in plan['calls'] if call[0] == 'refit'])
+
+    # Clear for less than 2 h, then for less than half of a longer night
+    assert _night(120, 110) == (1.0, 0)
+    assert _night(600, 290) == (1.0, 0)
+    assert nc._readRefitState(config) == {}
+
+    # The next night is clear for long enough
+    assert _night(600, 310) == (3.0, 1)
+
+    # The same for a platepar which was installed during the night
+    assert _night(600, 290, fitted_tonight=True) == (1.0, 0)
+    assert _night(600, 310, fitted_tonight=True) == (3.0, 1)
 
 
 def test_failing_platepar_is_not_fitted_every_night(setup, monkeypatch):

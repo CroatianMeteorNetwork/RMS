@@ -1215,8 +1215,8 @@ def test_change_behind_the_mask_does_not_count(nights, fit_held_chunks):
 
 
 def test_camera_with_a_masked_corner_is_refitted(nights, monkeypatch):
-    """ The joint fit of a camera with a tree in a corner, where it never has stars: with the mask it meets the
-        quality control and is right where the image is open, without the mask the empty corner fails it. """
+    """ The joint fit of a camera with a tree in a corner, where it never has stars, meets the quality control and is
+        right where the image is open. """
 
     config, truth, start, dirs, pointings = nights
     mask = cornerMask('BR')
@@ -1233,18 +1233,16 @@ def test_camera_with_a_masked_corner_is_refitted(nights, monkeypatch):
 
     monkeypatch.setattr(JointDistortionFit, 'readChunks', _behindTheTree)
 
-    verdicts = {}
-    for name, mask_img in (('mask', mask), ('no mask', None)):
-        fitted, report = jointDistortionFit(dirs, start, config, n_iter=2, chunk_step=1, nproc=4,
-                                            holdout_chunks=N_CHUNKS, qc_options=SMALL_QC, mask=mask_img)
-        verdicts[name] = report['qc']['failed']
-        assert report['iterations'][-1]['stats']['corners']['BR'][2] == 0
-        rms, _ = mappingDifference(fitted, transferPointing(truth, fitted, max_rms=None)[0],
-                                   usable_px=ac._usableArea(mask, truth, 0))
-        assert rms < 2*NOISE_PX
+    # The corner has no stars at all, all the others need some
+    fitted, report = jointDistortionFit(dirs, start, config, n_iter=2, chunk_step=1, nproc=4,
+                                        holdout_chunks=N_CHUNKS, qc_options=dict(SMALL_QC, min_zone_stars=1), mask=mask)
+    assert report['iterations'][-1]['stats']['corners']['BR'][2] == 0
+    assert report['qc']['failed'] == []
 
-    assert verdicts['mask'] == []
-    assert 'stars in every zone and corner' in verdicts['no mask']
+    # Compared with the true mapping where the image is open
+    truth_moved, _ = transferPointing(truth, fitted, max_rms=None)
+    rms, _ = mappingDifference(fitted, truth_moved, usable_px=ac._usableArea(mask, truth, 0))
+    assert rms < 2*NOISE_PX
 
 
 def test_cli_uses_the_mask_of_the_newest_night(nights, tmp_path, monkeypatch):

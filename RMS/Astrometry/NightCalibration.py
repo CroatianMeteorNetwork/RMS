@@ -1009,16 +1009,20 @@ def summarizeNightSky(night_dir, config, report_path=None):
     return summary
 
 
-def _nightFitReason(config, existing, recording_follows, now=None):
-    """ Why there is no joint fit at the end of a night: the next recording starts soon, or the platepar of the camera
-        was fitted a few days ago already (a platepar whose astrometry keeps failing would be fitted every night).
+def _nightFitReason(config, clear, night_hours, existing, recording_follows, ff_frames=256, now=None):
+    """ Why there is no joint fit at the end of a night: it couldn't meet its quality control as there is too little
+        clear sky, the next recording starts soon, or the platepar of the camera was fitted a few days ago already (a
+        platepar whose astrometry keeps failing would be fitted every night).
 
     Arguments:
         config: [Config] Configuration.
+        clear: [list] Clear chunks of the night as (name, jd, stars).
+        night_hours: [float] Hours from the first to the last chunk of the night.
         existing: [bool] The camera had its platepar before this night.
         recording_follows: [bool] This computer records the next night after the processing.
 
     Keyword arguments:
+        ff_frames: [int] Number of frames of a chunk. 256 by default.
         now: [datetime] The time now (UTC). None by default (the clock).
 
     Return:
@@ -1026,6 +1030,13 @@ def _nightFitReason(config, existing, recording_follows, now=None):
     """
 
     now = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+
+    # The clear sky which the quality control of jointFitNight asks for
+    clear_hours = len(clear)*ff_frames/chunksFps(clear, config, ff_frames=ff_frames)/3600.0
+    span_hours = (clear[-1][1] - clear[0][1])*24.0
+    if (clear_hours < END_MIN_HOURS) or (span_hours < END_MIN_SPAN_SHARE*night_hours):
+        return '{:.1f} h of clear sky over {:.1f} h, at least {:.1f} h over {:.1f} h are needed'.format(
+            clear_hours, span_hours, END_MIN_HOURS, END_MIN_SPAN_SHARE*night_hours)
 
     if recording_follows:
         hours_left = _hoursToRecording(config, now)
@@ -1176,17 +1187,18 @@ def _endOfNightCalibration(config, night_dir, calstars_name, platepar, platepar_
         log.info("Automatic calibration at the end of the night: {:s} the refitted vignetting ({:s})".format(
             'kept' if info['kept'] else 'did not keep', info['reason']))
 
-    # The joint fit of the whole night, if there is time for it. The time of the fit of an existing platepar is saved
-    #   before it: if the computer can't do it (e.g. it runs out of memory), it isn't tried again every night
+    # The joint fit of the whole night, if there is enough clear sky and time for it. The time of the fit of an
+    #   existing platepar is saved before it: if the computer can't do it (e.g. it runs out of memory), it isn't tried
+    #   again every night
     fitted, report = None, None
     existing = (platepar is not None) and (not fitted_tonight)
-    not_made = _nightFitReason(config, existing, recording_follows)
+    night_hours = (chunks[-1][1] - chunks[0][1])*24.0
+    not_made = _nightFitReason(config, clear, night_hours, existing, recording_follows, ff_frames=ff_frames)
     if not_made is None:
         if existing:
             _writeRefitState(config, dict(_readRefitState(config), last_night_fit_utc=_timeText()))
-        fitted, report = jointFitNight(clear, start, config, night_dir, (chunks[-1][1] - chunks[0][1])*24.0,
-                                       ff_frames=ff_frames, nproc=nproc, mask=mask_img,
-                                       stop_check=fitLimit(END_MAX_FIT_HOURS))
+        fitted, report = jointFitNight(clear, start, config, night_dir, night_hours, ff_frames=ff_frames,
+                                       nproc=nproc, mask=mask_img, stop_check=fitLimit(END_MAX_FIT_HOURS))
 
     # Installed if it meets the quality control; otherwise the start is installed if it isn't yet (it was good on
     #   held-out chunks)
