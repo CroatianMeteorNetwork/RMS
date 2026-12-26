@@ -653,6 +653,8 @@ def _topic_mask(gui):
         "<ul>"
         "<li><b>Draw mode</b>: click to lay down polygon vertices; the enclosed area is masked.</li>"
         "<li><b>Brush mode</b>: paint / erase the mask freehand; adjust the brush size.</li>"
+        "<li><b>ML Mask</b>: make a draft of the mask from the flat of the night. Use a clear night, and "
+        "check and correct the draft: small objects are often missed.</li>"
         "<li>Undo strokes (" + _key(_ctrl(gui) + " + Z") + ", redo with " + _key(_ctrl(gui) + " + SHIFT + Z")
         + "), clear polygons, invert, and toggle the overlay from the same tab.</li>"
         "</ul>"

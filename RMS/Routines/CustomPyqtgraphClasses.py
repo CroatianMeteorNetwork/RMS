@@ -4005,6 +4005,7 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigClearBrushStrokes = QtCore.pyqtSignal()
     sigBrushSizeChanged = QtCore.pyqtSignal(int)
     sigUndoBrushStroke = QtCore.pyqtSignal()
+    sigAutoMask = QtCore.pyqtSignal()
 
     def __init__(self, gui):
         QtWidgets.QWidget.__init__(self)
@@ -4098,6 +4099,12 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.invert_button = QtWidgets.QPushButton('Invert Mask')
         self.invert_button.clicked.connect(self.sigInvertMask.emit)
         layout.addWidget(self.invert_button)
+
+        self.auto_mask_button = QtWidgets.QPushButton('ML Mask')
+        self.auto_mask_button.setToolTip('Make a draft of the mask from flat.bmp, to be checked and corrected.\n'
+            'It replaces the current mask.')
+        self.auto_mask_button.clicked.connect(self.sigAutoMask.emit)
+        layout.addWidget(self.auto_mask_button)
 
         clear_layout = QtWidgets.QHBoxLayout()
         clear_layout.setSpacing(self.scaledSpacing(0.25))
