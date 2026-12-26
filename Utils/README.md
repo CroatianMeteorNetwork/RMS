@@ -71,11 +71,31 @@ Detailed atmospheric and orbital analysis tools, particularly for computing mete
 - **`Flux.py`**: Computes single-station meteor shower flux and mass indexes.
 - **`FluxAuto.py`**: Automatically runs flux calculations and produces graphs based on available data from multiple stations.
 - **`FluxBatch.py`**: Batch runs the flux scripts using a defined batch configuration file.
+- **`FluxIndex.py`**: Measures the population index of a shower from the numbers of meteors seen by different cameras.
+- **`FluxCameras.py`**: Compares the numbers of meteors which the cameras record, for the factors of the cameras.
+- **`FluxMass.py`**: Converts magnitudes to masses with the values of every shower in `share/flux_masses.csv`.
+- **`FluxCache.py`**: Optional local database which speeds up repeated FluxBatch runs (`--flux-cache`).
 - **`FluxFitActivityCurve.py`**: Provides functions for fitting the flux activity curve of a meteor shower based on the standard double-exponential profile.
 - **`ShowerAssociation.py`**: Calculates single-station shower associations using astrometric data.
 - **`SaturationCorrection.py`**: Corrects meteor magnitudes and levels in detection files, accounting for sensor saturation.
 - **`SaturationSimulation.py`**: Simulates pixel saturation given a moving Gaussian meteor profile.
 - **`RecomputeCollectionAreas.py`**: Recomputes the atmospheric collection area (`.json` files) across directories.
+
+FluxBatch and FluxAuto use the original calculation by default. Add `--block-geometry` for the new one, which uses the
+measured sensitivity of the cameras to meteors and measures the population index. See
+[the guide](../Guides/FluxGeometry.md) for the method, the results and what remains open.
+
+For repeated analyses, add `--flux-cache /path/to/flux.sqlite` to a FluxBatch or FluxAuto command.
+Choose a dedicated file on local storage in an existing writable directory. The first run decodes
+the fixed-bin ECSV tables and fills the database. Subsequent runs check each source file's identity,
+size and timestamps before reusing its decoded columns. The default is to read ECSV directly.
+Workers open short-lived connections and read the ECSV if the database is unavailable.
+
+The database is disposable. Stop jobs using it before rebuilding it. Deleting it does not recompute
+any scientific products. For an independent recomputation from station inputs, use `--metadir`
+with a new empty directory. In particular, an old empty fixed-bin table can represent either an
+intentional rejection or an interval missed by an older grid calculation. Keep the original
+tables and compare the two sets before replacing any archived results.
 
 ## 🗃️ File & Log Management
 

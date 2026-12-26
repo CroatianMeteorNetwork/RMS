@@ -16,11 +16,11 @@
 
 from __future__ import absolute_import, division, print_function
 
+import io
 import os
 import zipfile
 
 import numpy as np
-import cv2
 
 from RMS.Logger import getLogger
 from RMS.Routines.Image import loadImage
@@ -169,9 +169,10 @@ def loadMask(mask_file):
         if mask_file.endswith('.zip'):
 
             with zipfile.ZipFile(mask_file, 'r') as archive:
-                
-                data = archive.read('mask.bmp')
-                mask = cv2.imdecode(np.frombuffer(data, np.uint8), 1)
+
+                # Decode the image with the same reader as the file which wasn't zipped. OpenCV reads some files
+                #   differently, e.g. if the palette of the image is incomplete
+                mask = loadImage(io.BytesIO(archive.read('mask.bmp')), flatten=0)
 
         else:
                 

@@ -10,9 +10,11 @@ from __future__ import print_function, division, absolute_import
 import argparse
 import collections
 import datetime
+import functools
 import json
 import os
 import sys
+import zlib
 
 if sys.version_info[0] >= 3:
     import astropy.table
@@ -38,15 +40,15 @@ from RMS.Astrometry.ApplyAstrometry import (
     xyToRaDecPP,
 )
 from RMS.Astrometry.ApplyRecalibrate import applyRecalibrate, loadRecalibratedPlatepar, recalibrateSelectedFF
-from RMS.Astrometry.Conversions import J2000_JD, areaGeoPolygon, date2JD, datetime2JD, jd2Date, raDec2AltAz, \
-    trueRaDec2ApparentAltAz
+from RMS.Astrometry.Conversions import AEH2Range, J2000_JD, areaGeoPolygon, date2JD, datetime2JD, jd2Date, \
+    raDec2AltAz, trueRaDec2ApparentAltAz
 from RMS.ExtractStars import extractStarsAndSave
 from RMS.Formats import FFfile, Platepar, StarCatalog
 from RMS.Formats.CALSTARS import readCALSTARS
 import RMS.Formats.CALSTARS as CALSTARS
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile, readFTPdetectinfo
 from RMS.Formats.Showers import FluxShowers, loadRadiantShowers
-from RMS.Math import angularSeparation, pointInsideConvexPolygonSphere
+from RMS.Math import angularSeparation, angularSeparationDeg, pointInsideConvexPolygonSphere
 from RMS.Routines.FOVArea import fovArea, xyHt2Geo
 from RMS.Routines.MaskImage import MaskStructure, getMaskFile
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert, unwrapSol
@@ -67,6 +69,53 @@ FIXED_BINS_NAME = "flux_fixed_bins"
 FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 #
+
+
+# Version of the per-block geometry. It names the folders and is written in the tables of the flux products
+#   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
+BLOCK_GEOMETRY = 'block-v6'
+
+# Elevations of the Moon (deg) between which its light in the sky grows from nothing to its full strength, and elevation
+#   of the Sun (deg) at which the twilight is as bright as the dark sky. Both are measured with the background level of
+#   the images from 2400 nights of the GMN.
+MOON_RISE_ELEVATION = (-2, 6)
+TWILIGHT_SUN_ELEVATION = -14
+
+# How much fainter visual observers see the meteors than the cameras (mag), for meteors with the reference speed (km/s).
+#   It's only needed to convert the flux of the per-block geometry to the ZHR. The ZHR is defined by what visual
+#   observers see, so this number is calibrated with published visual ZHRs of 8 showers between 2020 and 2025, seen
+#   without strong moonlight. Its uncertainty is 0.1 mag, i.e. 7% in the ZHR. The ZHRs of the single showers agree with
+#   the visual ones within 20%. The fluxes don't depend on it. The data and the fit are described in
+#   Guides/FluxGeometry.md.
+VISUAL_MAG_OFFSET = 1.95
+VISUAL_REFERENCE_SPEED = 50.0
+
+# Population indices for which the ZHR can be computed from a flux
+VISUAL_INDEX_RANGE = (1.2, 6.0)
+
+# Field of view of a visual observer, used to convert a flux to the ZHR: radius and elevation of its center (deg),
+#   height of the meteors (km) and extinction (mag per air mass). They reproduce the area given by Koschack & Rendtel
+#   (1990, WGN 18, 44) within 2% for population indices between 1.8 and 3.5.
+VISUAL_FOV_RADIUS = 52.5
+VISUAL_FOV_ELEVATION = 50.0
+VISUAL_METEOR_HEIGHT = 100.0
+VISUAL_EXTINCTION = 0.2
+
+# Probability that a visual observer notices a meteor (Koschack & Rendtel 1990, WGN 18, 119), as fitted in the R package
+#   vismeteor by J. Richter. It's 1 - exp(-z), where z is this polynomial of the magnitude difference between the star
+#   limit and the meteor plus 0.5, starting with the linear term.
+VISUAL_PERCEPTION = (0.0037, 0.0019, 0.00271, 0.0009)
+
+# The magnitudes of shower meteors don't follow a single power law. The population index is given for +1.5, where most
+#   cameras have their limit, and ln(r) increases by this much per magnitude toward brighter meteors. The value (0.12 +-
+#   0.03) comes from the numbers of meteors recorded by cameras with different limits at the same time. Fainter meteors
+#   are assumed to follow a power law with the same index as at +1.5. See Guides/FluxGeometry.md.
+INDEX_REFERENCE_MAG = 1.5
+INDEX_CURVATURE = 0.12
+
+# Visual rate for a flux of 1 meteor / 1000 km^2 h at +6.5, tabulated at the first use: ln(r) and ln(rate) for every
+#   pair of the visual magnitude offset and the curvature of the magnitude distribution
+_visual_rate_tables = {}
 
 
 class FluxConfig(object):
@@ -94,7 +143,52 @@ class FluxConfig(object):
 
         # Radiant elevation correction exponent
         # See: Molau & Barentsen (2013) - Meteoroid stream flux densities and the zenith exponent
+        # The per-block geometry uses entry_angle_loss instead.
         self.gamma = 1.5
+
+        # Opt in only when using a separate set of flux products.
+        self.block_geometry = False
+
+        # Limiting magnitude of the meteor detector, used by the per-block geometry. Its numbers come from 116,000
+        #   views of meteors by 481 cameras, where the brightness of the meteor is known from at least two other
+        #   sites. They are not adjusted to any published rates.
+
+        # Difference between the limiting magnitude and the photometric zero point, for a meteor at 100 km which
+        #   leaves no trail during a frame. The faintest detected meteors have a sum of about 720 levels per frame. The
+        #   focal length of the lens makes no difference if the zero point is the same.
+        self.meteor_limit_offset = -7.15
+
+        # Loss (mag) per unit of min_patch_intensity_multiplier, which rejects faint meteors by their peak
+        #   brightness. It's taken from the rates of cameras which observed at the same time with different
+        #   settings. The triangulated meteors fix the limit of the cameras with a multiplier of 2.5. The
+        #   multiplier itself is read from the configuration of the station.
+        self.brightness_cut_loss = 0.124
+        self.min_patch_intensity_multiplier = 0.0
+
+        # Loss (mag) per factor of 10 in the distance, on top of the inverse square law
+        self.distance_loss = 0.65
+
+        # Trails longer than this number of star widths (FWHM) per frame are harder to detect. The loss is only
+        #   a share of the drop in the surface brightness, because a longer trail is easier to find.
+        self.trail_loss_start = 2.5
+        self.trail_loss_share = 0.5
+
+        # A meteoroid which enters the atmosphere at a low angle produces a longer and fainter meteor. This is the loss
+        #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors is
+        #   thus 1 + entry_angle_loss*log10(r), where r is the index at the limiting magnitude of the camera. The value
+        #   was measured with 1.5 million meteors of nine showers (1.40 +/- 0.05). Photographic meteors gave 1.53
+        #   (Bellot Rubio 1995, A&A 301, 602).
+        self.entry_angle_loss = 1.4
+
+        # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
+        #   the number under the bright sky. It was measured with cameras which observed at the same time under skies
+        #   of different brightness. The loss grows with the brightness up to these values, and half of it is reached
+        #   when the additional light is as many times brighter than the dark sky as the scale says. The changes of
+        #   the photometric zero point are not included.
+        self.moonlight_loss = 0.40
+        self.moonlight_scale = 5.0
+        self.twilight_loss = 0.72
+        self.twilight_scale = 8.0
 
         # Minimum distance of the end of the meteor to the radiant (deg)
         self.rad_dist_min = 15
@@ -116,6 +210,37 @@ class FluxConfig(object):
         # Filter out nights which have too many detections - it is assumed that the false positives are
         #   present if there are too many sporadic meteors
         self.max_sporadics_per_hr = 20
+
+
+    def meteorLimitSettings(self):
+        """ Settings of the limiting magnitude of the meteor detector, to be stored with the results. Results computed
+            with different settings are kept apart.
+
+        Return:
+            [dict] Names and values of the settings.
+        """
+
+        names = ('meteor_limit_offset', 'brightness_cut_loss', 'min_patch_intensity_multiplier', 'distance_loss',
+            'trail_loss_start', 'trail_loss_share', 'entry_angle_loss', 'moonlight_loss', 'moonlight_scale',
+            'twilight_loss', 'twilight_scale')
+        return {name: float(getattr(self, name)) for name in names}
+
+
+    def zenithExponent(self, population_index):
+        """ Exponent of the sine of the radiant elevation, by which the number of meteors falls when the radiant is lower.
+
+        Arguments:
+            population_index: [float] Population index.
+
+        Return:
+            [float] The same value for all showers with the earlier geometry. With the per-block geometry it follows from
+                the entry angle.
+        """
+
+        if self.block_geometry:
+            return 1 + self.entry_angle_loss*np.log10(population_index)
+
+        return self.gamma
 
 
 class FluxMeasurements(object):
@@ -168,6 +293,7 @@ class FluxMeasurements(object):
         self.time_bin_data = []
         self.stellar_lm_data = []
         self.meteor_lm_data = []
+        self.reference_mag_data = []
         self.flux_meteor_lm_data = []
         self.flux_6_5_lm_data = []
         self.flux_6_5_lm_ci_lower_data = []
@@ -176,8 +302,31 @@ class FluxMeasurements(object):
 
     def addEntry(self, sol_lon, times, meteors, rad_elev, rad_dist, ang_vel, v_init, total_corrections, \
         eff_col_area, eff_col_area_6_5_lm, time_bin, stellar_lm, meteor_lm, flux_meteor_lm, flux_6_5_lm, \
-        flux_6_5_lm_ci_lower, flux_6_5_lm_ci_upper):
-        """ Add entry to the flux data. """
+        flux_6_5_lm_ci_lower, flux_6_5_lm_ci_upper, reference_mag=np.nan):
+        """ Append one observation, keeping the field-centre limit and reference magnitude separate.
+
+        Arguments:
+            sol_lon: [float] Solar longitude in degrees.
+            times: [datetime] UTC time of the observation.
+            meteors: [int] Number of detections.
+            rad_elev: [float] Radiant elevation in degrees.
+            rad_dist: [float] Radiant distance from the field centre in degrees.
+            ang_vel: [float] Angular speed in degrees per second.
+            v_init: [float] Initial speed in km/s.
+            total_corrections: [float] Median block correction.
+            eff_col_area: [float] Effective collecting area in square kilometres.
+            eff_col_area_6_5_lm: [float] Area at magnitude +6.5 in square kilometres.
+            time_bin: [float] Duration in hours.
+            stellar_lm: [float] Stellar limiting magnitude.
+            meteor_lm: [float] Meteor limiting magnitude at the field centre.
+            flux_meteor_lm: [float] Rate per 1000 square kilometre hours at the meteor limit.
+            flux_6_5_lm: [float] Rate per 1000 square kilometre hours at +6.5.
+            flux_6_5_lm_ci_lower: [float] Lower confidence limit on the rate at +6.5.
+            flux_6_5_lm_ci_upper: [float] Upper confidence limit on the rate at +6.5.
+
+        Keyword arguments:
+            reference_mag: [float] Exposure-weighted reference magnitude for per-block geometry.
+        """
 
 
         self.sol_lon_data.append(sol_lon)
@@ -193,6 +342,7 @@ class FluxMeasurements(object):
         self.time_bin_data.append(time_bin)
         self.stellar_lm_data.append(stellar_lm)
         self.meteor_lm_data.append(meteor_lm)
+        self.reference_mag_data.append(reference_mag)
         self.flux_meteor_lm_data.append(flux_meteor_lm)
         self.flux_6_5_lm_data.append(flux_6_5_lm)
         self.flux_6_5_lm_ci_lower_data.append(flux_6_5_lm_ci_lower)
@@ -303,6 +453,16 @@ class FluxMeasurements(object):
         self.table['meteor_lm'] = meteor_lm_col
         formats['meteor_lm'] = "%.3f"
 
+        # The reference magnitude includes the index dependence of the entire collecting area.
+        #   Retain the field centre limit separately for diagnostics and the area conversion.
+        if self.table.meta.get('geometry') == BLOCK_GEOMETRY:
+            self.table.meta['format_version'] = "1.002 ({:s})".format(BLOCK_GEOMETRY)
+            self.table['reference_mag'] = astropy.units.Quantity(self.reference_mag_data,
+                unit=astropy.units.mag)
+            self.table['reference_mag'].info.description = "Magnitude of least local index dependence"
+            for name in ('meteor_lm', 'reference_mag', 'time_bin', 'eff_col_area', 'eff_col_area_6_5_lm'):
+                formats[name] = "%.16g"
+
         # Flux at meteor magnitude
         flux_meteor_lm_col = astropy.units.Quantity(self.flux_meteor_lm_data, \
             unit=1.0/((1000*astropy.units.km**2)*astropy.units.h))
@@ -350,65 +510,28 @@ class FluxMeasurements(object):
 
 
     def stripNans(self):
-        """ Trims entries with NaN values for meteor meteor LM from the top and bottom of the table to 
-            conserve memory. 
-        """
+        """ Trim missing limiting magnitudes at the ends, keeping gaps inside the observation. """
 
-        # Make a copy of the table and empty it
-        table_filtered = self.table.copy()
-        table_filtered.remove_rows(range(len(table_filtered)))
+        # Slice once. Building an Astropy table one row at a time copies the accumulated columns.
+        valid = np.flatnonzero(~np.isnan(self.table['meteor_lm']))
+        if not len(valid):
+            self.table = self.table[:0]
+            return
 
-        # Go though all rows of the original table
-        data_hit = False
-        for row in self.table:
+        first, stop = valid[0], valid[-1] + 1
+        if first == 0 and stop == len(self.table):
+            return
 
-            # Skip rows from the beginning that have a NaN meteor_lm magnitude
-            if np.isnan(row['meteor_lm']) and (not data_hit):
-                continue
+        # The first removed trailing row supplies the right edge of the last retained bin.
+        trimmed = self.table[first:stop]
+        if stop < len(self.table):
+            last_dt = self.table['time'][stop]
+            if not isinstance(last_dt, datetime.datetime) and last_dt is not None:
+                last_dt = last_dt.datetime
+            trimmed.meta['time_range'] = [self.table.meta['time_range'][0], last_dt]
+            trimmed.meta['sol_range'] = [self.table.meta['sol_range'][0], self.table['sol'][stop]]
 
-            else:
-                # Add the row to the new table
-                table_filtered.add_row(row)
-                data_hit = True
-
-
-        # Keep track of the bin edges
-        first_sol = self.table.meta['sol_range'][0]
-        last_sol = self.table.meta['sol_range'][1]
-        first_dt = self.table.meta['time_range'][0]
-        last_dt  = self.table.meta['time_range'][1]
-
-        # Go though all rows of the table in reverse order
-        for row_index in reversed(range(len(table_filtered))):
-
-            # Get the row
-            row = table_filtered[row_index]
-            
-            # Skip rows from the end that have a NaN meteor_lm magnitude
-            if np.isnan(row['meteor_lm']):
-
-                # Keep track of the edge of the time bin
-                last_sol = row['sol']
-                last_dt  = row['time']
-
-                # Remove the nan row
-                table_filtered.remove_row(row_index)
-
-            else:
-                break
-
-        # Update the sol range in the metadata
-        table_filtered.meta['sol_range'] = [first_sol, last_sol]
-
-        # Update the time range in the metadata
-        if (not isinstance(last_dt, datetime.datetime)) and (last_dt is not None):
-            last_dt = last_dt.datetime
-        table_filtered.meta['time_range'] = [first_dt, last_dt]
-
-        # Replace the table with the filtered table
-        self.table = table_filtered
-
-        
+        self.table = trimmed
 
 
 
@@ -418,8 +541,11 @@ def saveEmptyECSVTable(ecsv_file_path, shower_code, mass_index, flux_config, con
 
     # Save empty flux files
     flux_table = FluxMeasurements()
+    if flux_config.block_geometry:
+        flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
+        flux_table.table.meta['meteor_limit'] = flux_config.meteorLimitSettings()
     flux_table.initMetadata(shower_code, mass_index, calculatePopulationIndex(mass_index), \
-        flux_config.gamma, 0, 0, 0, 0, 0, 0, confidence_interval)
+        flux_config.zenithExponent(calculatePopulationIndex(mass_index)), 0, 0, 0, 0, 0, 0, confidence_interval)
 
     flux_table.table.meta['fixed_bins'] = fixed_bins
     flux_table.table.meta['sol_range'] = [0, 0]
@@ -429,13 +555,15 @@ def saveEmptyECSVTable(ecsv_file_path, shower_code, mass_index, flux_config, con
 
 
 def calculatePopulationIndex(mass_index):
-    """ Compute the population index given the mass index. """
+    """ Compute the population index given the mass index, for masses which are proportional to the peak brightness. The
+        relation of a shower to the real masses is given by loadMassRelation in Utils/FluxMass.py.
+    """
 
     return 10**((mass_index - 1)/2.5)
 
 
 def calculateMassIndex(population_index):
-    """ Compute the mass index given the population index. """
+    """ Compute the mass index given the population index, for masses which are proportional to the peak brightness. """
 
     return 2.5*np.log10(population_index) + 1
 
@@ -446,19 +574,161 @@ def calculateZHR(flux_lm_6_5, population_index):
 
     Arguments:
         flux_lm_6_5: [float or ndarray] Flux at +6.5M in meteors / 1000 km^2 h.
-        population_index: [float] Population index.
+        population_index: [float or ndarray] Population index, either one for all fluxes or one per flux.
 
     Return:
         zhr: [float or ndarray]
     """
 
-    if isinstance(flux_lm_6_5, list):
-        flux_lm_6_5 = np.array(flux_lm_6_5)
+    flux_lm_6_5 = np.asarray(flux_lm_6_5, dtype=float)
+    population_index = np.asarray(population_index, dtype=float)
 
-    # Compute ZHR (Rentdel & Koschak, 1990 paper 2 method)
+    # The visual conversion is undefined at and below the fractional power's singularity.
+    #   Keep the optical measurements available even when no ZHR can be reported.
+    population_index = np.where(population_index > 1.3, population_index, np.nan)
+
+    # Compute ZHR (Koschack & Rendtel, 1990 paper 2 method)
     zhr = flux_lm_6_5*37.2/((13.1*population_index - 16.5)*(population_index - 1.3)**0.748)
 
     return zhr
+
+
+def cumulativeFluxRatio(mag, population_index, curvature=INDEX_CURVATURE):
+    """ Compute the flux of all meteors brighter than a magnitude relative to the flux at +6.5.
+
+    The population index is the ratio of the fluxes at two limiting magnitudes one magnitude apart. It's constant for
+    meteors fainter than INDEX_REFERENCE_MAG and increases toward brighter ones, i.e. there are fewer bright meteors
+    than a power law predicts.
+
+    Arguments:
+        mag: [float or ndarray] Limiting magnitude in the magnitudes of the cameras.
+        population_index: [float or ndarray] Population index at INDEX_REFERENCE_MAG and at all fainter magnitudes.
+
+    Keyword arguments:
+        curvature: [float] Increase of the logarithm of the index per magnitude toward bright meteors. Zero gives a
+            power law.
+
+    Return:
+        [float or ndarray]
+    """
+
+    mag = np.asarray(mag, dtype=float)
+    brighter = np.maximum(INDEX_REFERENCE_MAG - mag, 0)
+
+    return np.exp(np.log(population_index)*(mag - 6.5) - curvature*brighter**2/2)
+
+
+def visualObserverArea(mag):
+    """ Compute the area in which a visual observer notices meteors of the given brightness. The limiting magnitude of
+        the sky is +6.5 and the radiant is in the zenith.
+
+    The observer notices most bright but only few faint meteors, and the meteors low above the horizon are farther away
+    and dimmed by the atmosphere.
+
+    Arguments:
+        mag: [ndarray] Visual magnitudes of the meteors at a distance of 100 km.
+
+    Return:
+        [ndarray] Area in 1000 km^2.
+    """
+
+    # Divide the field of view into small cells
+    distance_step = np.radians(0.25)
+    azimuth_step = np.radians(1.0)
+    distance = np.arange(distance_step/2, np.radians(VISUAL_FOV_RADIUS), distance_step)
+    distance, azimuth = np.meshgrid(distance, np.arange(0, 2*np.pi, azimuth_step))
+
+    # Only use the part of the field above the horizon
+    center = np.radians(VISUAL_FOV_ELEVATION)
+    sin_elevation = np.sin(center)*np.cos(distance) + np.cos(center)*np.sin(distance)*np.cos(azimuth)
+    visible = sin_elevation > 0.02
+    distance, sin_elevation = distance[visible], sin_elevation[visible]
+
+    # Compute the distance to the meteor layer and the area of each cell on it
+    earth_radius = 6371.0
+    layer_radius = earth_radius + VISUAL_METEOR_HEIGHT
+    meteor_range = np.sqrt((earth_radius*sin_elevation)**2 + layer_radius**2 - earth_radius**2) \
+        - earth_radius*sin_elevation
+    cos_incidence = (earth_radius*sin_elevation + meteor_range)/layer_radius
+    area = np.sin(distance)*distance_step*azimuth_step*meteor_range**2/cos_incidence/1000
+
+    # Collect the area in bins of the brightness which the meteors lose due to their distance and the extinction
+    loss = 5*np.log10(meteor_range/100) + VISUAL_EXTINCTION*(1/sin_elevation - 1)
+    loss_step = 0.02
+    loss_area = np.bincount((loss/loss_step).astype(int), area)
+    loss = loss_step*(np.arange(len(loss_area)) + 0.5)
+
+    # Add up the area where the meteors are noticed
+    margin = np.maximum(6.5 - np.subtract.outer(np.asarray(mag, dtype=float), -loss) + 0.5, 0)
+    perception = 1 - np.exp(-sum(c*margin**(i + 1) for i, c in enumerate(VISUAL_PERCEPTION)))
+
+    return perception.dot(loss_area)
+
+
+def visualMagOffset(v_init):
+    """ Compute how much fainter visual observers see the meteors of a shower than the cameras.
+
+    The visual ZHRs show that the difference is larger for fast showers. It's described well if the brightness seen by
+    the eye, relative to the cameras, is inversely proportional to the speed. Observers are known to estimate moving
+    lights too faint (Davis 1963, MNRAS 126, 445). The near infrared light of fast meteors only explains a small part.
+
+    Arguments:
+        v_init: [float] Apparent speed of the shower in metres per second.
+
+    Return:
+        [float] Difference between the visual and the camera magnitudes.
+    """
+
+    return VISUAL_MAG_OFFSET + 2.5*np.log10(v_init/1000/VISUAL_REFERENCE_SPEED)
+
+
+def describeVisualZHR(visual_offset):
+    """ Describe on graphs how the ZHR was computed, because its scale is not measured by the cameras.
+
+    Arguments:
+        visual_offset: [float] How much fainter the visual observers see the meteors than the cameras (mag).
+
+    Return:
+        [str]
+    """
+
+    return "meteors {:.1f} mag fainter for the eye\nthan for the cameras, calibrated with visual ZHRs".format(
+        visual_offset)
+
+
+def calculateVisualZHR(flux_lm_6_5, population_index, visual_offset, curvature=INDEX_CURVATURE):
+    """ Compute the ZHR from a flux measured in the magnitudes of the cameras.
+
+    The ZHR is defined by what a visual observer sees, so the difference between visual and camera magnitudes is taken
+    into account. The meteors are counted magnitude by magnitude instead of using the fit in calculateZHR, which is
+    only valid for a power law with a population index above about 1.8.
+
+    Arguments:
+        flux_lm_6_5: [float or ndarray] Flux at +6.5M in meteors / 1000 km^2 h.
+        population_index: [float or ndarray] Population index, either one for all fluxes or one per flux.
+        visual_offset: [float] How much fainter the visual observers see the meteors than the cameras (mag), given by
+            visualMagOffset.
+
+    Keyword arguments:
+        curvature: [float] Increase of the logarithm of the index per magnitude toward bright meteors.
+
+    Return:
+        zhr: [float or ndarray] NaN if the index is outside of VISUAL_INDEX_RANGE.
+    """
+
+    # Tabulate the rate as a function of the index
+    if (visual_offset, curvature) not in _visual_rate_tables:
+
+        log_index = np.linspace(*np.log(VISUAL_INDEX_RANGE), 100)
+        edges = np.arange(-40, 8.01, 0.05)
+        area = visualObserverArea((edges[:-1] + edges[1:])/2 + visual_offset)
+        rate = [np.diff(cumulativeFluxRatio(edges, np.exp(x), curvature)).dot(area) for x in log_index]
+        _visual_rate_tables[(visual_offset, curvature)] = (log_index, np.log(rate))
+
+    log_index = np.log(np.asarray(population_index, dtype=float))
+    rate = np.exp(np.interp(log_index, *_visual_rate_tables[(visual_offset, curvature)], left=np.nan, right=np.nan))
+
+    return np.asarray(flux_lm_6_5, dtype=float)*rate
 
 
 def massVerniani(mag, vel):
@@ -672,7 +942,8 @@ def loadShower(config, shower_code, mass_index, force_flux_list=False):
 
 
 
-def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration=5, metadata_dir=None):
+def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration=5, metadata_dir=None,
+    cache_path=None):
     """
     Function to calculate the bins that any amount of stations over any number of years for one shower
     can be put into.
@@ -685,6 +956,7 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
     Keyword arguments:
         atomic_bin_duration: [float] Bin duration in minutes (this is only an approximation since the bins are
             fixed to solar longitude)
+        cache_path: [str] Optional local SQLite file for decoded fixed-bin tables.
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
 
@@ -710,24 +982,21 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
     sol_beg = np.array([jd2SolLonSteyaert(datetime2JD(beg)) for beg, _ in all_time_intervals])
     sol_end = np.array([jd2SolLonSteyaert(datetime2JD(end)) for _, end in all_time_intervals])
 
-    # Even if the solar longitude wrapped around 0/360, make sure that you know what the smallest sol are
-    # The assumption here is that the interval is never longer than 180 deg sol
-    if ((np.max(sol_beg) - np.min(sol_beg)) > np.pi) or ((np.max(sol_end) - np.min(sol_end)) > np.pi):
-        start_idx = np.argmin(np.where(sol_beg > np.pi, sol_beg, 2*np.pi))
-        end_idx = np.argmax(np.where(sol_end <= np.pi, sol_beg, 0))
+    # Express the shower on one continuous arc, even if it straddles zero longitude.
+    #   The observing season is assumed to span less than half a year.
+    if np.ptp(np.concatenate((sol_beg, sol_end))) > np.pi:
+        sol_beg = np.where(sol_beg < np.pi, sol_beg + 2*np.pi, sol_beg)
+        sol_end = np.where(sol_end < np.pi, sol_end + 2*np.pi, sol_end)
 
-    else:
-        start_idx = np.argmin(sol_beg)
-        end_idx = np.argmax(sol_end)
-
+    start_idx = np.argmin(sol_beg)
     min_sol = sol_beg[start_idx]
-    max_sol = sol_end[end_idx] if sol_beg[start_idx] < sol_end[end_idx] else sol_end[end_idx] + 2*np.pi
+    max_sol = np.max(sol_end)
 
-    # Make fixed subdivisions of the solar longitude (so the time range doesn't matter, and it's fixed every
-    #   year)
-    sol_bins_all = np.arange(0, 2*np.pi, sol_delta)
-    sol_bins = sol_bins_all[(sol_bins_all >= min_sol) & (sol_bins_all <= max_sol)]
-    sol_bins = np.append(sol_bins, sol_bins[-1] + sol_delta)  # all events should be within the bins
+    # Include the bin containing the first observation, even for intervals shorter than one bin.
+    #   Keep the same fixed origin for every night without allocating a full year of edges.
+    first_bin = int(np.floor(min_sol/sol_delta))
+    last_bin = int(np.floor(max_sol/sol_delta))
+    sol_bins = np.arange(first_bin, last_bin + 2)*sol_delta
 
     # Make sure that fixed bins fit with already existing bins saved
     existing_sol = []
@@ -748,7 +1017,7 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
             if checkFluxFixedBinsName(file_name, shower.name, shower.mass_index):
 
                 # Load the solar longitude edges
-                sol_bins_loaded = loadForcedBinFluxData(dir_name, file_name)[0]
+                sol_bins_loaded = loadForcedBinFluxData(dir_name, file_name, cache_path)[0]
 
                 if len(sol_bins_loaded):
 
@@ -807,12 +1076,15 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
             # filter only sol values that are inside the solar longitude
             starting_sol = comparison_sol
 
-        # adjust bins to fit existing bins
-        length = min(len(starting_sol), len(sol_bins))
-        sol_bins += np.mean(starting_sol[:length] - sol_bins[:length])%sol_delta
-
-        # make sure that sol_bins satisfies the range even with the fit
-        sol_bins = np.append(sol_bins[0] - sol_delta, sol_bins)  # assume that it doesn't wrap around
+        # Match a legacy grid phase, ignoring ECSV rounding at eight decimal places in degrees.
+        #   A tiny negative roundoff must not add an extra bin on every reload.
+        offset = (starting_sol[0] - sol_bins[0] + sol_delta/2)%sol_delta - sol_delta/2
+        if abs(offset) > 1e-10:
+            sol_bins += offset
+            if sol_bins[0] > min_sol:
+                sol_bins = np.insert(sol_bins, 0, sol_bins[0] - sol_delta)
+            if sol_bins[-1] < max_sol:
+                sol_bins = np.append(sol_bins, sol_bins[-1] + sol_delta)
 
     ## calculating datetime corresponding to sol_bins for each year
     bin_datetime_yearly = []
@@ -831,11 +1103,9 @@ def calculateFixedBins(all_time_intervals, dir_list, shower, atomic_bin_duration
                 for (year_start, year_end), _ in bin_datetime_yearly
             ]
         ):
-            delta_years = int(
-                np.floor(
-                    (start_time - all_time_intervals[start_idx][0]).total_seconds()/(365.24219*24*60*60)
-                )
-            )
+            # Match the nearest season. A 365-day separation can be slightly under a tropical year.
+            elapsed = start_time - all_time_intervals[start_idx][0]
+            delta_years = int(round(elapsed.total_seconds()/(365.24219*24*60*60)))
             bin_datetime = [
                 jd2Date(solLon2jdSteyaert(dt.year + delta_years, dt.month, sol), dt_obj=True)
                 for sol, dt in zip(sol_bins, bin_datetime_yearly[0][1])
@@ -914,16 +1184,37 @@ def loadFluxData(dir_path, file_name):
         meteor_num_data, population_index
 
 
-def loadForcedBinFluxData(dir_path, file_name):
-    """Load solar longitude, number of meteors, collecting area and time values for fixed bins
+def loadForcedBinFluxData(dir_path, file_name, cache_path=None):
+    """ Load fixed bins from ECSV, optionally caching decoded values in a local SQLite database.
+
+    Arguments:
+        dir_path: [str] Station metadata directory.
+        file_name: [str] Fixed-bin ECSV filename.
+
+    Keyword arguments:
+        cache_path: [str] Optional SQLite cache filename.
 
     Return:
-        [tuple] sol, meteor_list, area_list, time_list, meteor_lm_list
-            - sol: [ndarray] Array of solar longitude bin edges (length is one more than other arrays)
-            - meteor_list: [ndarray] Number of meteors in bin
-            - area_list: [ndarray] Effective collecting area corresponding to bin
-            - time_list: [ndarray] Duration of bin (in hours)
-            - meteor_lm_list: [ndarray] Meteor limiting magnitude corresponding to bin
+        [tuple] The fixed-bin columns from _readForcedBinFluxData.
+    """
+
+    if cache_path is None:
+        return _readForcedBinFluxData(dir_path, file_name)
+
+    from Utils.FluxCache import loadCachedBins
+    return loadCachedBins(cache_path, dir_path, file_name, _readForcedBinFluxData)
+
+
+def _readForcedBinFluxData(dir_path, file_name):
+    """ Load the fixed-bin columns and restore the closing edges from ECSV metadata.
+
+    Arguments:
+        dir_path: [str] Station metadata directory.
+        file_name: [str] Fixed-bin ECSV filename.
+
+    Return:
+        [tuple] Solar and UTC edges, counts, area in square metres, duration in hours, meteor limit,
+            radiant elevation and distance, angular and initial speeds and optional reference magnitude.
     """
 
     # Load previously computed collection areas and flux metadata
@@ -970,12 +1261,15 @@ def loadForcedBinFluxData(dir_path, file_name):
     # time_list = data[:-1, 3]
     # meteor_lm_list = data[:-1, 4]
 
-    return sol_bins, dt_bins, meteor_list, area_list, time_list, meteor_lm_list, rad_elev_list, \
-        rad_dist_list, ang_vel_list, v_init_list
+    data = (sol_bins, dt_bins, meteor_list, area_list, time_list, meteor_lm_list, rad_elev_list,
+        rad_dist_list, ang_vel_list, v_init_list)
+    if flux_table.table.meta.get('geometry') == BLOCK_GEOMETRY:
+        return data + (flux_table.table['reference_mag'].data.tolist(),)
+    return data
 
 
 
-def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap_threshold=15, clearing_threshold=90):
+def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap_threshold=15, clearing_threshold=60):
     """ Calculate sets of time intervals using the detected to predicted star ratios.
 
     Arguments:
@@ -986,7 +1280,8 @@ def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap
             can be because there are clouds in between. And to not risk this affecting flux values
             this is cut out.
         clearing_threshold: [float] Minimum time (in minutes) required for the ratio to be above the
-            threshold before it will be considered.
+            threshold before it will be considered. It's the same for all intervals of the night, also for
+            the last one, which is ended by dawn and not by clouds.
 
     Return:
         intervals: [list of tuple of datetime] Structured like [(start_datetime, end_datetime), ...]
@@ -1008,10 +1303,10 @@ def computeClearSkyTimeIntervals(cloud_ratio_dict, ratio_threshold=0.5, time_gap
         if start_interval is None and ratio >= ratio_threshold:
             start_interval = date
 
-        # Make an interval if FF has a >10 min gap (suggests clouds in between) or if the ratio is too low.
-        # However the interval must be at least an hour to be kept.
+        # Make an interval if there is a long gap between the FF files (suggests clouds in between) or if the
+        #   ratio is too low. However the interval must be longer than the clearing threshold to be kept.
         if (date - prev_date).total_seconds()/60 > time_gap_threshold or ratio < ratio_threshold:
-            if start_interval is not None and (prev_date - start_interval).total_seconds()/60 > 60:
+            if start_interval is not None and (prev_date - start_interval).total_seconds()/60 > clearing_threshold:
                 intervals.append((start_interval, prev_date))
 
             # If ratio is less than threshold, you want to discard so it shouldn't be the start of an interval
@@ -1199,7 +1494,12 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
     recorded_files = []
     bin_used = -1
     for ff_file_name, _ in calstars_list:
-        date = FFfile.filenameToDatetime(ff_file_name)
+                
+        try:
+            date = FFfile.filenameToDatetime(ff_file_name)
+        except IndexError:
+            continue
+        
         if starting_time is None:
             starting_time = date
 
@@ -1442,6 +1742,28 @@ def detectClouds(config, dir_path, N=5, mask=None, show_plots=True, save_plots=F
 
 
 
+def visiblePixels(mask_img):
+    """ Find the part of the image in which the detector looks for meteors.
+
+    Arguments:
+        mask_img: [2D ndarray] Image of the mask.
+
+    Return:
+        [2D ndarray] True for the pixels which aren't masked.
+    """
+
+    # Masked areas are black (0) and unmasked areas white (255), but some masks were painted with a dark or a light
+    #   grey, e.g. 15 or 254
+    visible = mask_img > 127
+
+    # A few stations have a picture of the sky instead of a mask. The detector only leaves out the pixels which are
+    #   exactly black, so it uses the whole picture.
+    if np.mean((mask_img > 30) & (mask_img < 225)) > 0.5:
+        visible = mask_img > 0
+
+    return visible
+
+
 def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config, mask=None, show_plot=True):
     """ Predicts the number of stars that should be in the FOV, considering limiting magnitude,
         FOV and mask, and returns a dictionary mapping FF files to the number of predicted stars
@@ -1470,6 +1792,8 @@ def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config
             mask = MaskStructure(None)
             mask.resetEmpty(recalibrated_platepars[ff_files[0]].X_res, \
                 recalibrated_platepars[ff_files[0]].Y_res)
+
+        visible = visiblePixels(mask.img)
 
 
         # Go through all FF files and compute the number of predicted stars
@@ -1550,7 +1874,7 @@ def predictStarNumberInFOV(recalibrated_platepars, ff_limiting_magnitude, config
 
             # Filter stars with mask
             mask_filter = np.take(
-                np.floor(mask.img/255),
+                visible,
                 np.ravel_multi_index(
                     np.floor(np.array([y_filtered, x_filtered])).astype(int), (platepar.Y_res, platepar.X_res)
                 ),
@@ -1590,6 +1914,8 @@ def collectingArea(platepar, mask=None, side_points=20, ht_min=60, ht_max=130, d
     if mask is None:
         mask = MaskStructure(None)
         mask.resetEmpty(platepar.X_res, platepar.Y_res)
+
+    visible = visiblePixels(mask.img)
 
     # Compute the number of samples for every image axis
     longer_side_points = side_points
@@ -1650,16 +1976,14 @@ def collectingArea(platepar, mask=None, side_points=20, ht_min=60, ht_max=130, d
                 ### Apply sensitivity corrections to the area ###
 
                 # Get the relevant mask segment
-                mask_segment = mask.img[y0:ye, x0:xe]
+                mask_segment = visible[y0:ye, x0:xe]
 
                 # If the mask segment is empty, skip this segment
                 if mask_segment.size == 0:
                     continue
 
-                # Compute ratio of masked portion of the segment. Assume that a masked area has a black pixel
-                #   and an unmasked area has a white pixel (0 and 255, respectively)
-                mask_thresholded = mask_segment > 0
-                unmasked_ratio = np.count_nonzero(mask_thresholded)/mask_segment.size
+                # Compute ratio of masked portion of the segment
+                unmasked_ratio = np.count_nonzero(mask_segment)/mask_segment.size
 
                 # Compute the pointing direction and the vignetting and extinction loss for the mean location
 
@@ -1827,6 +2151,43 @@ def sensorCharacterization(config, flux_config, dir_path, meteor_data, default_f
 
 
 
+def collectingAreasAgree(stored, computed, tolerance=0.02):
+    """ Check if stored collecting areas of the image blocks agree with newly computed ones.
+
+    Arguments:
+        stored: [dict] Stored blocks at one height, see collectingArea.
+        computed: [dict] Blocks at the same height, computed with the mask and the platepar of the night.
+
+    Keyword arguments:
+        tolerance: [float] Largest relative difference of the areas and of the sensitivities. 2% by default.
+
+    Return:
+        [bool] True if the stored areas can be used.
+    """
+
+    # Put the blocks into the same order. Those which are missing in one of the two have no area there
+    blocks = sorted(set(stored) | set(computed))
+    old, new = [np.array([areas.get(block, np.zeros(5)) for block in blocks], dtype=float).reshape(-1, 5) \
+        for areas in (stored, computed)]
+
+    # Compare the areas block by block, as a part of the image can be missing. Areas which aren't a number don't agree
+    difference = np.sum(np.abs(old[:, 0] - new[:, 0]))
+    if not difference <= tolerance*np.sum(new[:, 0]):
+        return False
+
+    # If there is no area at all (everything is masked), there is nothing else to compare
+    used = (old[:, 0] > 0) & (new[:, 0] > 0)
+    if not np.any(used):
+        return True
+
+    # Compare the sensitivity and the direction of the blocks, on average over the area
+    old, new = old[used], new[used]
+    sensitivity = np.average(np.abs(old[:, 3]/new[:, 3] - 1), weights=new[:, 0])
+    direction = np.average(angularSeparationDeg(old[:, 1], old[:, 2], new[:, 1], new[:, 2]), weights=new[:, 0])
+
+    return bool((sensitivity < tolerance) and (direction < 0.5))
+
+
 def getCollectingArea(dir_path, config, flux_config, platepar, mask, overwrite=False):
     """ Generate collection areas and save to file, or load from file if available. 
     
@@ -1849,22 +2210,31 @@ def getCollectingArea(dir_path, config, flux_config, platepar, mask, overwrite=F
         flux_config.ht_min, flux_config.ht_max, flux_config.dht, flux_config.elev_limit,
     )
 
-    # Check if the collection area file exists. If yes, load the data. If not, generate collection areas
-    if (col_areas_file_name in os.listdir(dir_path)) and (not overwrite):
+    cached = not overwrite and os.path.isfile(os.path.join(dir_path, col_areas_file_name))
+    rebuild = not cached
+    if cached:
         col_areas_ht = loadRawCollectionAreas(dir_path, col_areas_file_name)
         log.info("Loaded collection areas from: {}".format(col_areas_file_name))
 
-    else:
+        # The stored areas can be wrong. Before June 2022 they covered only a part of the image if there was no
+        #   mask, and the mask or the platepar may have changed since. Compare them at one height with the
+        #   current files, and if they don't agree, compute them again but leave the stored file as it is
+        check = collectingArea(platepar, mask=mask, side_points=flux_config.side_points, ht_min=100, \
+            ht_max=100, dht=flux_config.dht, elev_limit=flux_config.elev_limit)
+        if not collectingAreasAgree(col_areas_ht[100000.0], check[100000.0]):
+            log.warning("The stored collecting areas don't agree with the mask and the platepar, computing " \
+                "them again: {}".format(dir_path))
+            rebuild = True
 
+    if rebuild:
         # Compute the collecting areas segments per height
         col_areas_ht = collectingArea(platepar, mask=mask, side_points=flux_config.side_points, \
             ht_min=flux_config.ht_min, ht_max=flux_config.ht_max, dht=flux_config.dht, \
             elev_limit=flux_config.elev_limit)
 
-        # Save the collection areas to file
-        saveRawCollectionAreas(dir_path, col_areas_file_name, col_areas_ht)
-
-        log.info("Saved raw collection areas to: {}".format(col_areas_file_name))
+        if not cached:
+            saveRawCollectionAreas(dir_path, col_areas_file_name, col_areas_ht)
+            log.info("Saved raw collection areas to: {}".format(col_areas_file_name))
 
     ### ###
 
@@ -1894,24 +2264,37 @@ def getSensorCharacterization(dir_path, config, flux_config, meteor_data, defaul
             data = " ".join(f.readlines())
             sensor_data = json.loads(data)
 
-            # Remove the info entry
-            if '-1' in sensor_data:
-                del sensor_data['-1']
-
-            # The FWHM of files saved before the definition of the FWHM was stored is the FWHM of older CALSTARS
-            #   files, larger by sqrt(2) (see CALSTARS.writeCALSTARS): it is converted, so the flux doesn't
-            #   depend on whether this file existed
+            # Remove the metadata before looking up FF times or measuring widths. Some stations
+            #   record the round-star FWHM with a version number instead of its definition.
+            sensor_data.pop('-1', None)
+            version_info = sensor_data.pop('-2', {})
             fwhm_definition = sensor_data.pop('fwhm_definition', None)
-            if fwhm_definition is None:
-                for key in sensor_data:
-                    if sensor_data[key][0] > 0:
-                        sensor_data[key][0] /= np.sqrt(2)
+            try:
+                version = int(version_info['version'][0])
+            except (KeyError, IndexError, TypeError, ValueError):
+                version = 1
 
-            # If file FWHM is -1 and the default FWHM is not, override it
-            for key in sensor_data:
-                fwhm = sensor_data[key][0]
-                if (fwhm < 0) and (default_fwhm is not None) and (default_fwhm > 0):
-                    sensor_data[key][0] = default_fwhm
+            # Match readCALSTARS for the older widths, which are larger by sqrt(2).
+            legacy_fwhm = fwhm_definition is None and version < 2
+
+            # Some archives store strings or missing widths. Convert only measured widths, since
+            #   the fallback is already expressed in the current definition.
+            # Discard unknown metadata and empty rows before looking up the nearest FF.
+            for key in list(sensor_data):
+                if not isinstance(sensor_data[key], list) or not sensor_data[key]:
+                    del sensor_data[key]
+                    continue
+                try:
+                    fwhm = float(sensor_data[key][0])
+                except (ValueError, TypeError):
+                    fwhm = -1
+
+                if not np.isfinite(fwhm) or fwhm <= 0:
+                    fwhm = default_fwhm if default_fwhm is not None and default_fwhm > 0 else -1
+                elif legacy_fwhm:
+                    fwhm /= np.sqrt(2)
+
+                sensor_data[key][0] = fwhm
 
 
     else:
@@ -1956,6 +2339,360 @@ def stellarLMModel(p0):
     lm_s = 0.832*p0 - 2.585  # on Nov 4 2021, with 17 measured points
 
     return lm_s
+
+
+def meteorLMModel(p0, flux_config):
+    """ Limiting magnitude of the meteor detector for a meteor at 100 km which leaves no trail during a frame.
+
+    The stellar limiting magnitude is judged on averages of 256 frames, which have much less noise than the few
+    frames with the meteor. It's thus about 2.5 mag too faint for meteors. The faintest detected meteors have a
+    fixed brightness on the image, so the limit follows the photometric zero point one to one.
+
+    Arguments:
+        p0: [float] Photometric zeropoint.
+        flux_config: [FluxConfig]
+
+    Return:
+        lm: [float] Limiting magnitude in the band of the camera.
+    """
+
+    lm = p0 + flux_config.meteor_limit_offset
+
+    # Some detector settings reject the faintest meteors by their peak brightness
+    lm -= flux_config.brightness_cut_loss*flux_config.min_patch_intensity_multiplier
+
+    return lm
+
+
+def meteorLMLoss(distance, trail, flux_config):
+    """ Loss of the limiting magnitude of the meteor detector due to the distance and the motion of the meteor.
+
+    Arguments:
+        distance: [float or ndarray] Distance of the meteor in metres.
+        trail: [float or ndarray] Length of the trail during one frame in star widths (FWHM).
+        flux_config: [FluxConfig]
+
+    Return:
+        [tuple] Losses in magnitudes due to the distance (zero at 100 km) and due to the trail.
+    """
+
+    # The inverse square law and the additional loss of distant meteors
+    distance_loss = (5 + flux_config.distance_loss)*np.log10(distance/1e5)
+
+    # A short trail costs nothing, a longer one a part of the drop in its surface brightness
+    trail_loss = 2.5*flux_config.trail_loss_share*np.log10(np.maximum(1., trail/flux_config.trail_loss_start))
+
+    return distance_loss, trail_loss
+
+
+def entryAngleLoss(radiant_elev, flux_config):
+    """ Loss of brightness of a meteor whose radiant isn't at the zenith. It spreads its light over a longer path.
+
+    Arguments:
+        radiant_elev: [float or ndarray] Elevation of the radiant in degrees.
+        flux_config: [FluxConfig]
+
+    Return:
+        [float or ndarray] Loss in magnitudes. NaN if the elevation isn't known or if the radiant is below the horizon.
+    """
+
+    sin_elev = np.sin(np.radians(radiant_elev))
+
+    return -flux_config.entry_angle_loss*np.log10(np.where(sin_elev > 0, sin_elev, np.nan))
+
+
+def moonBrightness(moon_elev, phase_angle, distance, elev):
+    """ Compute how much the Moon brightens the sky.
+        Source: Krisciunas & Schaefer (1991, PASP 103, 1033), with an extinction of 0.3 mag per air mass. The images of
+        the GMN confirm how the brightness depends on the phase and on the distance from the Moon.
+
+    Arguments:
+        moon_elev: [float] Elevation of the Moon in degrees.
+        phase_angle: [float] Phase angle of the Moon in degrees, 0 for the full Moon.
+        distance: [float] Angle between the Moon and the observed part of the sky in degrees.
+        elev: [float] Elevation of the observed part of the sky in degrees.
+
+    Return:
+        [float] Brightness of the scattered moonlight, relative to the dark sky.
+    """
+
+    # The light of a rising Moon grows evenly in the images. The published model isn't made for such a low Moon
+    rise_beg, rise_end = MOON_RISE_ELEVATION
+    risen = np.clip((moon_elev - rise_beg)/(rise_end - rise_beg), 0, 1)
+
+    # Paths of the moonlight and of the line of sight through the atmosphere
+    moon_air_mass, air_mass = [1/np.sqrt(1 - 0.96*np.cos(np.radians(max(value, 0)))**2) for value in (moon_elev, elev)]
+
+    # Light of the Moon which gets into the atmosphere
+    moon_mag = 3.84 + 0.026*phase_angle + 4e-9*phase_angle**4 + 0.3*moon_air_mass
+
+    # Scattering by the air and by dust, which is strongest close to the Moon
+    distance = max(distance, 15)
+    scattering = 10**5.36*(1.06 + np.cos(np.radians(distance))**2) + 10**(6.15 - distance/40)
+
+    # Brightness of the moonlight and of the dark sky in nanolamberts
+    moonlight = scattering*10**(-0.4*moon_mag)*(1 - 10**(-0.4*0.3*air_mass))
+    dark_sky = 79*air_mass*10**(-0.4*0.3*(air_mass - 1))
+
+    return risen*moonlight/dark_sky
+
+
+def skyBrightness(jd, lat, lon, azim, elev):
+    """ Compute how much the Moon and the twilight brighten the sky in the field of view.
+
+    Arguments:
+        jd: [float] Julian date.
+        lat: [float] Latitude +N in degrees.
+        lon: [float] Longitude +E in degrees.
+        azim: [float] Azimuth (+E of due N) of the middle of the field of view in degrees.
+        elev: [float] Elevation of the middle of the field of view in degrees.
+
+    Return:
+        (moonlight, twilight): [tuple of floats] Brightness of the additional light, relative to the dark sky.
+    """
+
+    # Compute the positions of the Moon and the Sun without refraction (ephem counts the days from JD 2415020)
+    observer = ephem.Observer()
+    observer.lat, observer.lon = np.radians(lat), np.radians(lon)
+    observer.pressure = 0
+    observer.date = jd - 2415020
+    moon, sun = ephem.Moon(observer), ephem.Sun(observer)
+    moon_elev, sun_elev = np.degrees(moon.alt), np.degrees(sun.alt)
+
+    # Light of the Moon in the middle of the field of view
+    distance = angularSeparationDeg(np.degrees(moon.az), moon_elev, azim, elev)
+    phase_angle = 180 - abs(np.degrees(moon.elong))
+    moonlight = moonBrightness(moon_elev, phase_angle, distance, elev)
+
+    # In the images the twilight gets twice as bright with every degree of the elevation of the Sun
+    twilight = 2**(sun_elev - TWILIGHT_SUN_ELEVATION)
+
+    return moonlight, twilight
+
+
+def brightSkyEfficiency(moonlight, twilight, flux_config):
+    """ Compute which share of the meteors is still detected under a bright sky.
+
+    Arguments:
+        moonlight: [float] Brightness of the moonlight relative to the dark sky, see skyBrightness.
+        twilight: [float] Brightness of the twilight relative to the dark sky.
+        flux_config: [FluxConfig]
+
+    Return:
+        [float] Number of detected meteors relative to the number under a dark sky.
+    """
+
+    moonlight_loss = flux_config.moonlight_loss*moonlight/(moonlight + flux_config.moonlight_scale)
+    twilight_loss = flux_config.twilight_loss*twilight/(twilight + flux_config.twilight_scale)
+
+    # When the Moon shines during the twilight, the larger loss counts most
+    return np.exp(-np.hypot(moonlight_loss, twilight_loss))
+
+
+def _referenceHeight(height):
+    """ Map the batch model sentinel to None and validate an explicit layer height in km.
+
+    Arguments:
+        height: [float] Height in km, or -1 or None for the velocity model.
+
+    Return:
+        [float] Height in km or None.
+    """
+
+    if height is None or height == -1:
+        return None
+    if not np.isfinite(height) or height <= 0:
+        raise ValueError("Reference height must be positive or -1 for the velocity model")
+    return height
+
+
+def poissonCountBounds(count, confidence):
+    """ Return equal-tailed Poisson bounds for a count, including the zero-count case.
+
+    Arguments:
+        count: [int] Observed number of meteors.
+        confidence: [float] Central probability between zero and one.
+
+    Return:
+        [tuple] Lower and upper limits on the expected count.
+    """
+
+    # Invert the two Poisson tails using the corresponding chi-square quantiles.
+    tail = (1 - confidence)/2
+    lower = scipy.stats.chi2.ppf(tail, 2*count)/2 if count else 0.0
+    upper = scipy.stats.chi2.ppf(1 - tail, 2*(count + 1))/2
+    return lower, upper
+
+
+class _BinCalibration(object):
+    """ Match the measured widths and photometry to each bin without reparsing FF times per bin. """
+
+    def __init__(self, sensor, meteor, flux):
+        """ Use flux calibrations for empty bins, falling back to archived meteor photometry.
+
+        Arguments:
+            sensor: [dict] Star widths in pixels indexed by FF filename.
+            meteor: [dict] Meteor platepars indexed by FF filename.
+            flux: [dict] Optional clear-interval platepars indexed by FF filename.
+        """
+
+        self.widths = {key: row[0] for key, row in sensor.items() if np.isfinite(row[0]) and row[0] > 0}
+        self.photometry = self._zeroPoints(meteor)
+        self.nearby = self._zeroPoints(flux)
+        if not self.nearby:
+            log.warning("Missing flux photometry, using the nearest calibrated meteor FF")
+            self.nearby = self.photometry
+        self.width_times = None
+        self.mag_times = None
+
+    @staticmethod
+    def _zeroPoints(platepars):
+        """ Select finite photometric zero points from an optional calibration dictionary.
+
+        Arguments:
+            platepars: [dict] Platepars indexed by FF filename, or None.
+
+        Return:
+            [dict] Finite photometric zero points indexed by FF filename.
+        """
+
+        return {key: pp.mag_lev for key, pp in (platepars or {}).items() if np.isfinite(pp.mag_lev)}
+
+    @staticmethod
+    def _times(samples):
+        """ Preserve file order to break ties in the same way as the original nearest-FF lookup.
+
+        Arguments:
+            samples: [dict] Measurements indexed by FF filename.
+
+        Return:
+            [tuple] Julian dates and measurements in matching order.
+        """
+
+        epochs = [datetime2JD(FFfile.filenameToDatetime(name)) for name in samples]
+        return np.asarray(epochs), np.asarray(list(samples.values()))
+
+    def measure(self, names, jd):
+        """ Average matching FFs, using the nearest observation for each unmatched quantity.
+
+        Arguments:
+            names: [list] FF filenames in the current bin.
+            jd: [float] Julian date at the middle of the bin.
+
+        Return:
+            [tuple] Mean stellar FWHM in pixels and photometric zero point in magnitudes.
+        """
+
+        widths = [self.widths[name] for name in names if name in self.widths]
+        magnitudes = [self.photometry[name] for name in names if name in self.photometry]
+        # Cache the timestamps only if a bin needs a nearest measurement.
+        if not widths:
+            if self.width_times is None:
+                self.width_times = self._times(self.widths)
+            times, values = self.width_times
+            widths = [values[np.argmin(np.abs(times - jd))]]
+        if not magnitudes:
+            if self.mag_times is None:
+                self.mag_times = self._times(self.nearby)
+            times, values = self.mag_times
+            magnitudes = [values[np.argmin(np.abs(times - jd))]]
+        return np.mean(widths), np.mean(magnitudes)
+
+
+def _areaBlocks(col_areas_ht):
+    """ Flatten the fixed camera geometry once, retaining the height index for each block.
+
+    Arguments:
+        col_areas_ht: [dict] Camera blocks grouped by meteor height in metres.
+
+    Return:
+        [tuple] Heights, layer indices, areas in square metres, azimuths and elevations in radians,
+            relative sensitivities and ranges in metres.
+    """
+
+    # A masked image can have different numbers of usable blocks at different heights.
+    heights = np.asarray(list(col_areas_ht), dtype=float)
+    counts = [len(blocks) for blocks in col_areas_ht.values()]
+    layer = np.repeat(np.arange(len(heights)), counts)
+    rows = [row for blocks in col_areas_ht.values() for row in blocks.values()]
+    area, azim, elev, sensitivity, distance = np.asarray(rows, dtype=float).reshape(-1, 5).T
+    return heights, layer, area, np.radians(azim), np.radians(elev), sensitivity, distance
+
+
+def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_mid, mass_index, flux_config,
+    centre_range=None, trail_scale=None):
+    """ Compute the effective area and the legacy correction diagnostics for one time bin.
+
+    Arguments:
+        blocks: [tuple] Arrays from _areaBlocks, with angles in radians and ranges in metres.
+        weights: [ndarray] Normalized height weights, in the same order as the layers.
+        radiant_azim: [float] Apparent radiant azimuth in degrees.
+        radiant_elev: [float] Apparent radiant elevation in degrees.
+        v_init: [float] Apparent speed in metres per second.
+        ang_vel_mid: [float] Angular speed at the field centre in radians per second.
+        mass_index: [float] Differential mass index.
+        flux_config: [FluxConfig] Thresholds and zenith exponent.
+
+    Keyword arguments:
+        centre_range: [float] Centre range in metres for per-block geometry, None for legacy geometry.
+        trail_scale: [float] Trail widths per degree/second, from plate scale, FPS and stellar FWHM.
+
+    Return:
+        [tuple] Area in square metres, mean sensitivity, range, elevation and angular speed
+            corrections, and median total correction. In block mode the final, additional value
+            is the reference magnitude relative to the limiting magnitude of the meteor detector for a
+            meteor at 100 km without a trail.
+    """
+
+    # Only layers inside the height distribution enter the diagnostic averages.
+    _, layer, area, azim, elev, sensitivity, distance = blocks
+    active = weights[layer] != 0
+    distance = distance[active]
+    sensitivity = sensitivity[active]
+    rad_dist = angularSeparation(np.radians(radiant_azim), np.radians(radiant_elev),
+        azim[active], elev[active])
+    ang_vel = v_init*np.sin(rad_dist)/distance
+
+    # Excluded blocks have zero area but still contribute to the historical diagnostics.
+    excluded = (np.degrees(rad_dist) < flux_config.rad_dist_min) | (
+        np.degrees(ang_vel) < flux_config.ang_vel_min)
+    weighted_area = weights[layer[active]]*np.where(excluded, 0.0, area[active])
+
+    sin_elev = np.sin(np.radians(radiant_elev))
+    if centre_range is None:
+        # Preserve the existing convention for published products.
+        elevation_corr = sin_elev**flux_config.gamma
+        range_corr = (1e5/distance)**2
+        speed_corr = ang_vel/ang_vel_mid
+        total = (sensitivity*range_corr*elevation_corr*speed_corr)**(mass_index - 1)
+    else:
+        # The centre limiting magnitude already includes the losses due to the distance and the trail.
+        #   Replace them by the local ones.
+        centre_loss = meteorLMLoss(centre_range, trail_scale*np.degrees(ang_vel_mid), flux_config)
+        local_loss = meteorLMLoss(distance, trail_scale*np.degrees(ang_vel), flux_config)
+        range_corr, speed_corr = [10**(0.4*(centre - local)) for centre, local in zip(centre_loss, local_loss)]
+
+        # The sensitivity, range and trailing change the limiting magnitude, so their effect on the number of
+        #   meteors depends on the mass index. When the radiant is low, fewer meteoroids cross a horizontal area, and
+        #   their meteors are fainter.
+        elevation_corr = sin_elev*10**(-0.4*(mass_index - 1)*entryAngleLoss(radiant_elev, flux_config))
+        total = elevation_corr*(sensitivity*range_corr*speed_corr)**(mass_index - 1)
+
+    contributions = weighted_area*total
+    result = (np.sum(contributions), np.mean(sensitivity), np.mean(range_corr),
+        elevation_corr, np.mean(speed_corr), np.median(total))
+    if centre_range is None:
+        return result
+
+    # r = 10**((s - 1)/2.5). Differentiating log exposure with respect to log r gives
+    #   the exposure-weighted magnitude offset. Exclude zero throughput before taking logs.
+    #   The radiant elevation is left out, so that it has no influence on the measurement of the population index.
+    offset = np.nan
+    if result[0] > 0:
+        valid = contributions > 0
+        relative = sensitivity[valid]*range_corr[valid]*speed_corr[valid]
+        offset = 2.5*np.dot(contributions[valid], np.log10(relative))/result[0] - sum(centre_loss)
+    return result + (offset,)
 
 
 def computeFluxCorrectionsOnBins(
@@ -2034,16 +2771,26 @@ def computeFluxCorrectionsOnBins(
     for _, bin_ffs in bin_meteor_information:
         all_ff_files += bin_ffs
 
-    fwhm_mean = np.mean([sensor_data[ff_name][0] for ff_name in all_ff_files])
+    calibration = _BinCalibration(sensor_data, recalibrated_platepars, recalibrated_flux_platepars)
+    widths = [calibration.widths[name] for name in all_ff_files if name in calibration.widths]
+    fwhm_mean = np.mean(widths or list(calibration.widths.values()))
 
     # Init the flux measurement table (sensitivity and the raw collection area are set to None, they have to
     #   the computed below)
     flux_table = FluxMeasurements()
-    flux_table.initMetadata(shower.name, mass_index, population_index, flux_config.gamma, v_init/1000, 
-        meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
+    if flux_config.block_geometry:
+        flux_table.table.meta['geometry'] = BLOCK_GEOMETRY
+        flux_table.table.meta['meteor_limit'] = flux_config.meteorLimitSettings()
+    flux_table.initMetadata(shower.name, mass_index, population_index, flux_config.zenithExponent(population_index), \
+        v_init/1000, meteor_ht/1000, fwhm_mean, None, r_mid/1000, None, confidence_interval)
 
 
-    ### ###
+    ### Prepare the fixed camera geometry ###
+
+    # Camera geometry stays fixed as the radiant moves through the night.
+    blocks = _areaBlocks(col_areas_ht)
+    heights, layer, areas = blocks[:3]
+    area_per_height = np.bincount(layer, weights=areas, minlength=len(heights))
 
     # Compute corrections and flux in all given bins
     for ((bin_meteor_list, bin_ffs), (bin_dt_beg, bin_dt_end)) in zip(bin_meteor_information, bin_intervals):
@@ -2221,35 +2968,15 @@ def computeFluxCorrectionsOnBins(
 
             ### Weight collection area by meteor height distribution ###
 
-            # Determine weights for each height, but skip very small weights
-            weight_sum = 0
-            weights = {}
-            for ht in col_areas_ht:
-                wt = meteor_ht_gauss.pdf(float(ht))
-
-                # Skip weights outside 3 sigma to speed up calculation
-                if (ht < meteor_ht - 3*meteor_ht_std) or (ht > meteor_ht + 3*meteor_ht_std):
-                    wt = 0
-
-                weight_sum += wt
-                weights[ht] = wt
-
-            # Normalize the weights so that the sum is 1
-            for ht in weights:
-                weights[ht] /= weight_sum
-
-            ### ###
-
-
-            # Compute the raw collection area at the height meteors of of the given shower
-            col_area_meteor_ht_raw = 0
-            for ht in col_areas_ht:
-
-                if weights[ht] == 0:
-                    continue
-
-                for block in col_areas_ht[ht]:
-                    col_area_meteor_ht_raw += weights[ht]*col_areas_ht[ht][block][0]
+            # Normalize the discrete Gaussian over the layers within three standard deviations.
+            weights = meteor_ht_gauss.pdf(heights)
+            weights[(heights < meteor_ht - 3*meteor_ht_std) | (heights > meteor_ht + 3*meteor_ht_std)] = 0
+            weight_sum = np.sum(weights)
+            if not np.isfinite(weight_sum) or weight_sum <= 0:
+                message = "No collecting areas within three sigma of {:.2f} km"
+                raise ValueError(message.format(meteor_ht/1000))
+            weights /= weight_sum
+            col_area_meteor_ht_raw = np.sum(weights*area_per_height)
 
             if verbose:
                 log.info("Raw collection area at meteor heights: {:.2f} km^2".format(col_area_meteor_ht_raw/1e6))
@@ -2286,35 +3013,18 @@ def computeFluxCorrectionsOnBins(
 
             ### Compute the limiting magnitude ###
 
-            # Compute the mean star FWHM in the given bin
-            if bin_ffs:
-                fwhm_bin_mean = np.mean([sensor_data[ff_name][0] for ff_name in bin_ffs])
-                mag_lev_bin = np.mean(
-                    [
-                        recalibrated_platepars[ff_name].mag_lev
-                        for ff_name in bin_ffs
-                        if ff_name in recalibrated_platepars
-                    ]
-                )
-            else:
-                fwhm_bin_mean = min(
-                    sensor_data.items(),
-                    key=lambda x: np.abs(datetime2JD(FFfile.filenameToDatetime(x[0])) - jd_mean),
-                )[1][0]
-                # Compute the mean photometric zero point in the given bin
-                mag_lev_bin = min(
-                    recalibrated_flux_platepars.items(),
-                    key=lambda x: np.abs(datetime2JD(FFfile.filenameToDatetime(x[0])) - jd_mean),
-                )[1].mag_lev
-
-
-
+            fwhm_bin_mean, mag_lev_bin = calibration.measure(bin_ffs, jd_mean)
 
             # Use empirical LM calculation
             lm_s = stellarLMModel(mag_lev_bin)
 
             # Add a loss due to minimum number of frames used
             lm_s += frame_min_loss
+
+            # The per-block geometry uses the measured limit of the meteor detector instead of the one for stars
+            lm_detector = lm_s
+            if flux_config.block_geometry:
+                lm_detector = meteorLMModel(mag_lev_bin, flux_config)
 
 
 
@@ -2342,157 +3052,49 @@ def computeFluxCorrectionsOnBins(
             if d_m_ang_vel_loss > 0:
                 d_m_ang_vel_loss = 0
 
+            # The per-block geometry uses the losses which the meteor detector really has
+            geometry = {}
+            if flux_config.block_geometry:
+                geometry = dict(centre_range=r_mid, trail_scale=platepar.F_scale/(config.fps*fwhm_bin_mean))
+                losses = meteorLMLoss(r_mid, geometry['trail_scale']*np.degrees(ang_vel_mid), flux_config)
+                d_m_range, d_m_ang_vel_loss = [-loss for loss in losses]
+
 
             # Add all magnitude losses and compute the apparent magnitude
-            lm_m = lm_s + d_m_range + d_m_ang_vel_loss
+            lm_m = lm_detector + d_m_range + d_m_ang_vel_loss
 
 
-            ## ##
+            # Sum the contributions of all active heights and field positions.
+            area_result = _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init,
+                ang_vel_mid, mass_index, flux_config, **geometry)
+            (collection_area, sensitivity_corr_avg, range_corr_avg, radiant_elev_corr_avg,
+                ang_vel_corr_avg, total_corr_avg) = area_result[:6]
+            reference_mag = lm_detector + area_result[6] if geometry else np.nan
 
-
-
-
-            ### ###
-
-            # Final correction area value (height-weighted)
-            collection_area = 0
-
-            # Keep track of the corrections
-            sensitivity_corr_arr = []
-            range_corr_arr = []
-            radiant_elev_corr_arr = []
-            ang_vel_corr_arr = []
-            total_corr_arr = []
-            col_area_raw_arr = []
-            col_area_eff_arr = []
-            col_area_eff_block_dict = {}
-
-            # Go through all heights and segment blocks
-            for ht in col_areas_ht:
-
-                # Skip heights for which the weights are zero
-                if weights[ht] == 0:
-                    continue
-
-                for img_coords in col_areas_ht[ht]:
-
-                    # Unpack precomputed values
-                    area, azim, elev, sensitivity_ratio, r = col_areas_ht[ht][img_coords]
-
-                    # Compute the angular velocity (rad/s) in the middle of this block
-                    rad_dist = angularSeparation(
-                        np.radians(radiant_azim), np.radians(radiant_elev), np.radians(azim), np.radians(elev)
-                    )
-                    ang_vel = v_init*np.sin(rad_dist)/r
-
-                    # If the angular distance from the radiant is less than 15 deg, don't use the block
-                    #   in the effective collection area
-                    if np.degrees(rad_dist) < flux_config.rad_dist_min:
-                        area = 0.0
-
-                    # If the angular velocity of the block is too low, don't the use block
-                    if np.degrees(ang_vel) < flux_config.ang_vel_min:
-                        area = 0.0
-
-                    # Compute the range correction
-                    range_correction = (1e5/r)**2
-
-                    # Compute angular velocity correction relative to the nightly mean
-                    ang_vel_correction = ang_vel/ang_vel_mid
-
-                    # Apply corrections
-
-                    correction_ratio = 1.0
-
-                    # Correct the area for vignetting and extinction
-                    sensitivity_corr_arr.append(sensitivity_ratio)
-                    correction_ratio *= sensitivity_ratio
-
-                    # Correct for the range (cap to an order of magnitude correction)
-                    # range_correction = max(range_correction, 0.1)
-                    range_corr_arr.append(range_correction)
-                    correction_ratio *= range_correction
-
-                    # Correct for the radiant elevation (cap to an order of magnitude correction)
-                    #   Apply the zenith exponent gamma
-                    radiant_elev_correction = np.sin(np.radians(radiant_elev))**flux_config.gamma
-                    # radiant_elev_correction = max(radiant_elev_correction, 0.1)
-                    radiant_elev_corr_arr.append(radiant_elev_correction)
-                    correction_ratio *= radiant_elev_correction
-
-                    # Correct for angular velocity (cap to an order of magnitude correction)
-                    # ang_vel_correction = min(max(ang_vel_correction, 0.1), 10)
-                    correction_ratio *= ang_vel_correction
-                    ang_vel_corr_arr.append(ang_vel_correction)
-
-                    # Add the collection area to the final estimate with the height weight
-                    #   Raise the correction to the mass index power
-                    total_correction = correction_ratio**(mass_index - 1)
-                    collection_area += weights[ht]*area*total_correction
-                    total_corr_arr.append(total_correction)
-
-                    col_area_raw_arr.append(weights[ht]*area)
-                    col_area_eff_arr.append(weights[ht]*area*total_correction)
-
-                    if img_coords not in col_area_eff_block_dict:
-                        col_area_eff_block_dict[img_coords] = []
-
-                    col_area_eff_block_dict[img_coords].append(weights[ht]*area*total_correction)
-                    
-
-            # Compute mean corrections
-            sensitivity_corr_avg = np.mean(sensitivity_corr_arr)
-            range_corr_avg = np.mean(range_corr_arr)
-            radiant_elev_corr_avg = np.mean(radiant_elev_corr_arr)
-            ang_vel_corr_avg = np.mean(ang_vel_corr_arr)
-            total_corr_avg = np.median(total_corr_arr)
-            col_area_raw_sum = np.sum(col_area_raw_arr)
-            col_area_eff_sum = np.sum(col_area_eff_arr)
+            # A part of the meteors is lost when the Moon or the twilight light up the sky, as if the area was smaller
+            if flux_config.block_geometry:
+                moonlight, twilight = skyBrightness(jd_mean, platepar.lat, platepar.lon, azim_mid, elev_mid)
+                efficiency = brightSkyEfficiency(moonlight, twilight, flux_config)
+                collection_area *= efficiency
+                total_corr_avg *= efficiency
 
             if verbose:
-                log.info("Raw collection area at meteor heights (CHECK): {:.2f} km^2".format(col_area_raw_sum/1e6))
-                log.info("Eff collection area at meteor heights (CHECK): {:.2f} km^2".format(col_area_eff_sum/1e6))
-
-            # ### PLOT HOW THE CORRECTION VARIES ACROSS THE FOV
-            # x_arr = []
-            # y_arr = []
-            # col_area_eff_block_arr = []
-
-            # for img_coords in col_area_eff_block_dict:
-
-            #     x_mean, y_mean = img_coords
-
-            #     #if x_mean not in x_arr:
-            #     x_arr.append(x_mean)
-            #     #if y_mean not in y_arr:
-            #     y_arr.append(y_mean)
-
-            #     col_area_eff_block_arr.append(np.sum(col_area_eff_block_dict[img_coords]))
-
-            # x_unique = np.unique(x_arr)
-            # y_unique = np.unique(y_arr)
-            # # plt.pcolormesh(x_arr, y_arr, np.array(col_area_eff_block_arr).reshape(len(x_unique), len(y_unique)).T, shading='auto')
-            # plt.title("TOTAL = " + str(np.sum(col_area_eff_block_arr)/1e6))
-            # plt.scatter(x_arr, y_arr, c=np.array(col_area_eff_block_arr)/1e6)
-            # #plt.pcolor(np.array(x_arr).reshape(len(x_unique), len(y_unique)), np.array(y_arr).reshape(len(x_unique), len(y_unique)), np.array(col_area_eff_block_arr).reshape(len(x_unique), len(y_unique))/1e6)
-            # plt.colorbar(label="km^2")
-            # plt.gca().invert_yaxis()
-            # plt.show()
-
-            # ###
+                log.info("Effective collection area: {:.2f} km^2".format(collection_area/1e6))
 
             # Compute the nominal flux at the bin LM (meteors/1000km^2/h)
             collection_area_lm_6_5 = collection_area/population_index**(6.5 - lm_m)
 
-            flux = 1e9*len(bin_meteor_list)/collection_area/bin_hours
-            flux_lm_6_5 = 1e9*len(bin_meteor_list)/collection_area_lm_6_5/bin_hours
+            # Count limits remain defined for logging even when the mask removes all exposure.
+            num_ci_lower, num_ci_upper = poissonCountBounds(len(bin_meteor_list), confidence_interval)
 
-            # Compute confidence interval of the flux
-            ci = 1.0 - confidence_interval
-            num_ci_lower = scipy.stats.chi2.ppf(ci/2, 2*len(bin_meteor_list))/2
-            num_ci_upper = scipy.stats.chi2.ppf(1 - ci/2, 2*(len(bin_meteor_list) + 1))/2
-            flux_lm_6_5_ci_lower = 1e9*num_ci_lower/collection_area_lm_6_5/bin_hours
-            flux_lm_6_5_ci_upper = 1e9*num_ci_upper/collection_area_lm_6_5/bin_hours
+            # A fully masked field has no measurable flux, including when the count is zero.
+            if collection_area_lm_6_5 > 0 and bin_hours > 0:
+                flux = 1e9*len(bin_meteor_list)/collection_area/bin_hours
+                flux_lm_6_5 = 1e9*len(bin_meteor_list)/collection_area_lm_6_5/bin_hours
+                flux_lm_6_5_ci_lower = 1e9*num_ci_lower/collection_area_lm_6_5/bin_hours
+                flux_lm_6_5_ci_upper = 1e9*num_ci_upper/collection_area_lm_6_5/bin_hours
+            else:
+                flux = flux_lm_6_5 = flux_lm_6_5_ci_lower = flux_lm_6_5_ci_upper = np.nan
 
             mag_bin_median = (
                 np.median([np.min(meteor.mag_array) for meteor in bin_meteor_list])
@@ -2560,7 +3162,7 @@ def computeFluxCorrectionsOnBins(
             flux_table.addEntry(sol_entry, dt_entry, len(bin_meteor_list), radiant_elev, \
                 np.degrees(rad_dist_mid), np.degrees(ang_vel_mid), v_init/1000, total_corr_avg, \
                 collection_area/1e6, collection_area_6_5_lm/1e6, bin_hours, lm_s, lm_m, flux, flux_lm_6_5, 
-                flux_lm_6_5_ci_lower, flux_lm_6_5_ci_upper)
+                flux_lm_6_5_ci_lower, flux_lm_6_5_ci_upper, reference_mag)
 
 
         elif verbose:
@@ -2623,10 +3225,107 @@ def createMetadataDir(dir_path, metadata_dir):
     return metadata_dir
 
 
+def _durationBinIndices(meteor_date, start, step, sub_bins):
+    """ Indices of overlapping duration bins containing a meteor in the observing interval.
+
+    Use the grid step so that a meteor on an edge enters the window starting there.
+
+    Arguments:
+        meteor_date: [datetime] Meteor time in UTC.
+        start: [datetime] Start of the observing interval in UTC.
+        step: [timedelta] Time between successive window starts.
+        sub_bins: [int] Number of steps spanned by a complete window.
+
+    Return:
+        [range] Zero-based indices of all windows containing the meteor.
+    """
+
+    latest = (meteor_date - start)//step
+    return range(max(0, latest - sub_bins + 1), latest + 1)
+
+
+def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced_bins, flux_config):
+    """ Separate block products even when the legacy filename rounds different indices together.
+
+    Arguments:
+        mass_index: [float] Differential mass index.
+        ref_height: [float] Reference height in km, or None for the velocity model.
+        ht_std_percent: [float] Height dispersion as a percentage of the reference height.
+        default_fwhm: [float] Fallback star width in pixels.
+        forced_bins: [tuple] UTC and solar longitude edges, or None.
+        flux_config: [FluxConfig] Settings of the limiting magnitude of the meteor detector.
+
+    Return:
+        [str] Subdirectory for this geometry, bin grid and detector.
+    """
+
+    # The batch grid is anchored at zero solar longitude. Record its phase and spacing for callers with other grids. The
+    #   mean spacing of all bins has a much smaller rounding error than a single one, so the name is the same for all
+    #   parts of the grid.
+    spacing = phase = 0.
+    if forced_bins and len(forced_bins[1]) >= 2:
+        edges = forced_bins[1]
+        spacing = float(edges[-1] - edges[0])/(len(edges) - 1)
+        if spacing <= 0:
+            raise ValueError("Expected increasing solar longitude edges")
+        phase = round(float(edges[0]/spacing)%1, 3)%1
+        spacing = "{:.6e}".format(spacing)
+
+    # A change of the settings of the detector limit has to give new tables. The settings are written in the tables.
+    settings = json.dumps(flux_config.meteorLimitSettings(), sort_keys=True)
+    limit = zlib.crc32(settings.encode('utf-8')) & 0xffffffff
+
+    return "{:s}_s={}_h={}_sd={}_w={}_step={}_phase={}_limit={:08x}".format(
+        BLOCK_GEOMETRY, float(mass_index), ref_height, ht_std_percent, default_fwhm, spacing, phase, limit)
+
+
+def _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, platepar, flux_config):
+    """ Check that the middle of a meteor is inside the limits of the collecting area.
+
+    The area leaves out the parts of the field of view which are close to the horizon or the radiant, or where
+    the meteors move too slowly. The meteors have to be selected in the same way, otherwise they are counted
+    over a different part of the sky than the one the flux is computed for.
+
+    Arguments:
+        meteor: [MeteorSingleStation object] Meteor with the apparent begin and end coordinates.
+        radiant_azim: [float] Apparent radiant azimuth in degrees.
+        radiant_elev: [float] Apparent radiant elevation in degrees.
+        v_init: [float] Apparent speed in metres per second.
+        meteor_ht: [float] Reference meteor height in metres.
+        platepar: [Platepar object] Used for the location of the station.
+        flux_config: [FluxConfig] Limits of the collecting area.
+
+    Return:
+        [bool] True if the meteor should be counted.
+    """
+
+    # Average the unit vectors of the begin and the end point to get the direction of the middle
+    azim = np.radians([meteor.beg_azim, meteor.end_azim])
+    elev = np.radians([meteor.beg_alt, meteor.end_alt])
+    east = np.sum(np.cos(elev)*np.sin(azim))
+    north = np.sum(np.cos(elev)*np.cos(azim))
+    azim_mid = np.arctan2(east, north)
+    elev_mid = np.arctan2(np.sum(np.sin(elev)), np.hypot(east, north))
+
+    if np.degrees(elev_mid) <= flux_config.elev_limit:
+        return False
+
+    # Compute the angular speed in the same way as for the blocks, from the shower and not from the noisy
+    #   measured positions
+    rad_dist = angularSeparation(np.radians(radiant_azim), np.radians(radiant_elev), azim_mid, elev_mid)
+    distance = AEH2Range(np.degrees(azim_mid), np.degrees(elev_mid), meteor_ht, platepar.lat, platepar.lon, \
+        platepar.elev)
+    ang_vel = v_init*np.sin(rad_dist)/distance
+
+    return bool((np.degrees(rad_dist) >= flux_config.rad_dist_min)
+        and (np.degrees(ang_vel) >= flux_config.ang_vel_min))
+
+
 def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_end, mass_index, \
     binduration=None, binmeteors=None, timebin_intdt=0.25, ref_height=None, ht_std_percent=5.0, mask=None, \
     show_plots=True, show_mags=False, save_plots=False, confidence_interval=0.95, default_fwhm=None, \
-    forced_bins=None, compute_single=True, metadata_dir=None, verbose=False):
+    forced_bins=None, compute_single=True, metadata_dir=None, verbose=False, cache_path=None,
+    block_geometry=False):
     """Compute flux using measurements in the given FTPdetectinfo file.
 
     Arguments:
@@ -2665,9 +3364,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             are independent of the binduration and binmeteors parameters
         compute_single: [bool] Only considered if forced bins are given. If False, single station flux will
             not be computed. True by default.
+        cache_path: [str] Optional local SQLite file for decoded fixed-bin tables.
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         verbose: [bool] Print additional debug information. False by default.
+        block_geometry: [bool] Use local range and trailing losses. Append a reference magnitude
+            vector to the fixed bin information and keep the output tables in their own folder.
 
     Return:
         [tuple] sol_data, flux_lm_6_5_data, flux_lm_6_5_ci_lower_data, flux_lm_6_5_ci_upper_data, bin_information
@@ -2696,6 +3398,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
     # Init the flux configuration
     flux_config = FluxConfig()
+    flux_config.block_geometry = block_geometry
+    flux_config.min_patch_intensity_multiplier = config.min_patch_intensity_multiplier
 
     # If the default FWHM is not given, use the value from the config file
     if default_fwhm is None:
@@ -2707,10 +3411,11 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
     if not isinstance(shower_code, str):
         shower_code = shower_code.name
 
-    # Otherwise, get the shower object
+    # Otherwise, get the shower object. The meteors are assigned with the flux list, so the collecting area needs the
+    #   same radiant and speed, also when a mass index is given.
     else:   
 
-        shower = loadShower(config, shower_code, mass_index)
+        shower = loadShower(config, shower_code, mass_index, force_flux_list=True)
 
 
     # If the mass index is not given, read if from the default list
@@ -2724,9 +3429,16 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             return None
 
 
+    ref_height = _referenceHeight(ref_height)
     if ref_height is not None:
         log.info("Using a manually specified reference height: {:.2f} km".format(ref_height))
 
+
+    # Keep existing ECSV and SQLite products isolated from the opt-in response.
+    if block_geometry:
+        metadata_dir = os.path.join(metadata_dir, _blockDirectory(mass_index, ref_height,
+            ht_std_percent, default_fwhm, forced_bins, flux_config))
+        mkdirP(metadata_dir)
 
     ### Generate 5 minute bins ###
     loaded_forced_bins = False
@@ -2743,17 +3455,27 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
         log.info("Forced bins file: {}".format(forced_bins_ecsv_file_name))
 
+        # The calculation grid may extend past 2*pi. Keep the historical cache names above.
+        if starting_sol < sol_bins_all[0] - np.pi:
+            starting_sol += 2*np.pi
+        if ending_sol < sol_bins_all[0] - np.pi:
+            ending_sol += 2*np.pi
+
         # Load previous computed bins, if available
         if os.path.exists(os.path.join(metadata_dir, forced_bins_ecsv_file_name)):
 
             # Load previously computed collection areas and flux metadata
+            saved = loadForcedBinFluxData(metadata_dir, forced_bins_ecsv_file_name, cache_path)
+            if len(saved) != 10 + int(block_geometry):
+                raise ValueError("Incompatible flux geometry in " + forced_bins_ecsv_file_name)
+            forced_reference = saved[10:]
             (
-                sol_bins, dt_bins, 
+                sol_bins, dt_bins,
                 forced_bins_meteor_num, forced_bins_area, forced_bins_time,
                 forced_bins_lm_m, 
                 forced_radiant_elev, forced_radiant_dist,
                 forced_ang_vel, forced_v_init
-                ) = loadForcedBinFluxData(metadata_dir, forced_bins_ecsv_file_name)
+                ) = saved[:10]
 
             log.info("    ... loaded!")
 
@@ -2772,23 +3494,6 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             dt_bins = bin_datetime_all[bin_filter_min:bin_filter_max]
 
 
-            # Time calculated as fraction of bin time that the starting_sol end ending_sol is
-            forced_bins_time = np.array(
-                [
-                    min(
-                        max(
-                            min(sol_bins[i + 1] - starting_sol, ending_sol - sol_bins[i])
-                           /(sol_bins[i + 1] - sol_bins[i]),
-                            0,
-                        ),
-                        1,
-                    )
-                   *(dt_bins[i + 1] - dt_bins[i]).total_seconds()/3600
-                    for i in range(len(sol_bins[:-1]))
-                ]
-            )
-
-            
             forced_bin_meteor_information = [[[], []] for _ in sol_bins[:-1]]
 
             # Compute datetime intervals of forced bins
@@ -2801,6 +3506,10 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             if len(forced_bin_intervals):
                 forced_bin_intervals[0][0] = dt_beg
                 forced_bin_intervals[-1][-1] = dt_end
+
+            # Use the same clipped UTC durations here and in the saved table.
+            forced_bins_time = np.array([(end - start).total_seconds()/3600
+                                         for start, end in forced_bin_intervals])
 
 
 
@@ -2829,19 +3538,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         loaded_flux_computations = True
 
 
-    # If there are no bins to process, skip
-    if forced_bins:
-        if len(sol_bins) < 2:
-
-            # Save empty tables so this is not attempted again
-            saveEmptyECSVTable(os.path.join(metadata_dir, flux_ecsv_file_name), shower_code, mass_index, \
-                flux_config, confidence_interval, fixed_bins=False)
-
-            saveEmptyECSVTable(os.path.join(metadata_dir, forced_bins_ecsv_file_name), shower_code, \
-                mass_index, flux_config, confidence_interval, fixed_bins=True)
-
-            return None
-
+    # An empty fixed table may describe an earlier rejection. Do not overwrite a valid single
+    #   station measurement or create a persistent empty result for a grid error.
+    if forced_bins and len(sol_bins) < 2:
+        if not loaded_forced_bins:
+            log.warning("Fixed grid does not cover the observing interval")
+        return None
 
     # Compute the flux
     if (compute_single and not loaded_flux_computations) or (forced_bins and not loaded_forced_bins):
@@ -2870,6 +3572,10 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             log.info("Recalibrating...")
             recalibrated_platepars = applyRecalibrate(ftpdetectinfo_path, config)
 
+        if not _BinCalibration._zeroPoints(recalibrated_platepars):
+            log.warning("No calibrated meteor photometry available in {}".format(dir_path))
+            return None
+
         # Compute nightly mean of the photometric zero point
         mag_lev_nightly_mean = np.mean(
             [recalibrated_platepars[ff_name].mag_lev for ff_name in recalibrated_platepars]
@@ -2891,8 +3597,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         sensor_data = getSensorCharacterization(dir_path, config, flux_config, meteor_data, \
             default_fwhm=default_fwhm)
 
-        if sensor_data is None:
-            log.warning("No sensor characterization could be loaded!")
+        if not sensor_data or not any(np.isfinite(row[0]) and row[0] > 0 for row in sensor_data.values()):
+            log.warning("No valid stellar widths available in {}".format(dir_path))
             return None
 
         # # Compute the nightly mean FWHM
@@ -2906,7 +3612,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         # Associate all showers
         log.info("Checking the number of sporadics...")
         associations_check, _ = showerAssociation(config, [ftpdetectinfo_path], \
-            show_plot=False, save_plot=False, plot_activity=False, flux_showers=True)
+            show_plot=False, save_plot=False, plot_activity=False, flux_showers=True, target_shower=shower)
 
         # Keep track of the actual shower members
         associations = {}
@@ -2952,13 +3658,14 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         ### ###
 
 
-        # Remove all meteors which begin below the limit height
+        # Remove all meteors which begin below the limit height. The per-block geometry selects the meteors by
+        #   their middle instead, together with the other limits of the area.
         filtered_associations = {}
         for key in associations:
-            meteor, shower = associations[key]
+            meteor, _ = associations[key]
 
-            if meteor.beg_alt > flux_config.elev_limit:
-                filtered_associations[key] = (meteor, shower)
+            if block_geometry or (meteor.beg_alt > flux_config.elev_limit):
+                filtered_associations[key] = associations[key]
 
         associations = filtered_associations
 
@@ -2990,6 +3697,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
             curr_bin_start = dt_beg
             dt = datetime.timedelta(hours=(binduration/flux_config.sub_time_bins))
+            if dt <= datetime.timedelta(0):
+                raise ValueError("Bin duration must give a positive time step")
 
             while curr_bin_start < dt_end:
 
@@ -3012,34 +3721,36 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         else:
             meteor_ht = 1000*ref_height
 
+        # The earlier geometry computes the collecting area at the height of the velocity model, also if a height is given
+        area_height = ref_height if block_geometry else None
+
 
         ### Sort meteors into bins ###
 
-        for meteor, shower in associations.values():
+        for meteor, _ in associations.values():
             meteor_date = jd2Date(meteor.jdt_ref, dt_obj=True)
 
-            # Filter out meteors ending too close to the radiant
-            ra, dec, _ = shower.computeApparentRadiant(platepar.lat, platepar.lon, meteor.jdt_ref, \
+            # Skip meteors which are outside of the bin
+            if (meteor_date < dt_beg) or (meteor_date > dt_end):
+                continue
+
+            # Get the apparent radiant at the time of the meteor
+            ra, dec, v_init = shower.computeApparentRadiant(platepar.lat, platepar.lon, meteor.jdt_ref, \
                 meteor_fixed_ht=meteor_ht)
             radiant_azim, radiant_elev = trueRaDec2ApparentAltAz(ra, dec, meteor.jdt_ref, platepar.lat, \
                 platepar.lon, refraction=False)
 
-            # Skip meteors don't belonging to the shower, outside the bin, and too close to the radiant
-            if (
-                shower is None
-                or (shower.name != shower_code)
-                or (meteor_date < dt_beg)
-                or (meteor_date > dt_end)
-                or np.degrees(
-                    angularSeparation(
-                        np.radians(radiant_azim),
-                        np.radians(radiant_elev),
-                        np.radians(meteor.end_azim),
-                        np.radians(meteor.end_alt),
-                    )
-                )
-                < flux_config.rad_dist_min
-            ):
+            # Count the meteors over the same part of the sky as the collecting area
+            if block_geometry:
+                counted = _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, platepar, \
+                    flux_config)
+
+            # The earlier geometry only filters out the meteors which end too close to the radiant
+            else:
+                counted = np.degrees(angularSeparation(np.radians(radiant_azim), np.radians(radiant_elev), \
+                    np.radians(meteor.end_azim), np.radians(meteor.end_alt))) >= flux_config.rad_dist_min
+
+            if not counted:
                 continue
 
             num_meteors += 1
@@ -3047,6 +3758,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             if forced_bins and not loaded_forced_bins:
 
                 sol = unwrapSol(jd2SolLonSteyaert(meteor.jdt_ref), sol_bins[0], sol_bins[-1])
+                if sol < sol_bins[0] - np.pi:
+                    sol += 2*np.pi
                 indx = min(np.searchsorted(sol_bins, sol, side='right') - 1, len(sol_bins) - 2)
                 forced_bin_meteor_information[indx][0].append(meteor)
                 forced_bin_meteor_information[indx][1].append(meteor.ff_name)
@@ -3055,15 +3768,9 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             # Sort meteors into bins by bin duration
             if binduration is not None:
 
-                bin_num = min(
-                    int(
-                        ((meteor_date - dt_beg).total_seconds()/3600)/binduration*flux_config.sub_time_bins
-                    ),
-                    len(bin_intervals) - 1,
-                )
-                for i in range(min(flux_config.sub_time_bins, bin_num)):
-                    bin_meteor_information[bin_num - i][0].append(meteor)
-                    bin_meteor_information[bin_num - i][1].append(meteor.ff_name)
+                for i in _durationBinIndices(meteor_date, dt_beg, dt, flux_config.sub_time_bins):
+                    bin_meteor_information[i][0].append(meteor)
+                    bin_meteor_information[i][1].append(meteor.ff_name)
 
             # Sort meteors into bins by meteor count
             else: 
@@ -3099,12 +3806,12 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
         # Print the list of used meteors
         peak_mags = []
-        for meteor, shower in associations.values():
-            if shower is not None:
-                # Compute peak magnitude
-                peak_mag = np.min(meteor.mag_array)
-                peak_mags.append(peak_mag)
-                log.info("{:.6f}, {:3s}, {:+.2f}".format(meteor.jdt_ref, shower.name, peak_mag))
+        for meteor, _ in associations.values():
+
+            # Compute peak magnitude
+            peak_mag = np.min(meteor.mag_array)
+            peak_mags.append(peak_mag)
+            log.info("{:.6f}, {:3s}, {:+.2f}".format(meteor.jdt_ref, shower_code, peak_mag))
 
 
 
@@ -3133,7 +3840,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             elev_limit=flux_config.elev_limit,
         )
 
-        log.info("Range at 100 km in the middle of the image: {:.2f} km".format(r_mid/1000))
+        log.info("Range to the meteor layer in the middle of the image: {:.2f} km".format(r_mid/1000))
 
 
 
@@ -3235,6 +3942,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 platepar,
                 frame_min_loss,
                 sensor_data,
+                ref_height=area_height,
                 confidence_interval=confidence_interval,
                 binduration=binduration,
                 verbose=verbose
@@ -3303,6 +4011,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 platepar,
                 frame_min_loss,
                 sensor_data,
+                ref_height=area_height,
                 confidence_interval=confidence_interval,
                 fixed_bins=True,
                 verbose=verbose
@@ -3323,6 +4032,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
             # Save the fixed bin as an ECSV table
             forced_flux_table.saveECSV(os.path.join(metadata_dir, forced_bins_ecsv_file_name))
+            forced_reference = (forced_flux_table.reference_mag_data,) if block_geometry else ()
 
             # Strip NaN values from the flux table to make it smaller
             forced_flux_table.stripNans()
@@ -3357,21 +4067,20 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
 
             corrected_peak_mags = []
-            for meteor, shower in associations.values():
-                if shower is not None:
+            for meteor, _ in associations.values():
 
-                    # Compute peak magnitude
-                    peak_mag = np.min(meteor.mag_array)
+                # Compute peak magnitude
+                peak_mag = np.min(meteor.mag_array)
 
 
-                    # Get the closest meteor LM measurement
-                    meteor_sol = jd2SolLonSteyaert(meteor.jdt_ref)
-                    closest_lm_m = lm_m_data[np.argmin(np.abs(sol_data - meteor_sol))]
+                # Get the closest meteor LM measurement
+                meteor_sol = jd2SolLonSteyaert(meteor.jdt_ref)
+                closest_lm_m = lm_m_data[np.argmin(np.abs(sol_data - meteor_sol))]
 
-                    # Compute the corrected peak magnitude
-                    corr_peak_mag = peak_mag + (lm_m_mean - closest_lm_m)
+                # Compute the corrected peak magnitude
+                corr_peak_mag = peak_mag + (lm_m_mean - closest_lm_m)
 
-                    corrected_peak_mags.append(corr_peak_mag)
+                corrected_peak_mags.append(corr_peak_mag)
 
             
 
@@ -3436,7 +4145,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
 
         fig.suptitle("{:s}, s = {:.2f}, r = {:.2f}, $\\gamma = {:.2f}$".format(shower_code, mass_index, \
-            population_index, flux_config.gamma))
+            population_index, flux_config.zenithExponent(population_index)))
 
 
 
@@ -3570,19 +4279,26 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
 
         ### Plot the ZHR on another axis ###
 
-        # Create the right axis
-        zhr_ax = ax_flux.twinx()
+        if population_index > 1.3:
+            # Create the right axis
+            zhr_ax = ax_flux.twinx()
 
-        # Set the same range on the Y axis
-        y_min, y_max = ax_flux.get_ylim()
-        zhr_min, zhr_max = calculateZHR([y_min, y_max], population_index)
-        zhr_ax.set_ylim(zhr_min, zhr_max)
+            # The per-block geometry measures the flux on the magnitude scale of the cameras
+            fluxToZHR = calculateZHR
+            if block_geometry:
+                visual_offset = visualMagOffset(v_init)
+                fluxToZHR = functools.partial(calculateVisualZHR, visual_offset=visual_offset)
+                ax_flux.text(0.02, 0.97, "ZHR: {:s}".format(describeVisualZHR(visual_offset)), fontsize=6,
+                    verticalalignment='top', transform=ax_flux.transAxes)
 
-        # Get the flux ticks and set them to the zhr axis
-        flux_ticks = ax_flux.get_yticks()
-        zhr_ax.set_yscale('segmented', points=calculateZHR(flux_ticks, population_index))
+            # Set the same range on the Y axis
+            zhr_ax.set_ylim(*fluxToZHR(np.array(ax_flux.get_ylim()), population_index))
 
-        zhr_ax.set_ylabel("ZHR")
+            # Get the flux ticks and set them to the zhr axis
+            flux_ticks = ax_flux.get_yticks()
+            zhr_ax.set_yscale('segmented', points=fluxToZHR(flux_ticks, population_index))
+
+            zhr_ax.set_ylabel("ZHR")
 
         ### ###
 
@@ -3623,7 +4339,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
             meteor_num_data,
             population_index,
             (sol_bins, dt_bins, forced_bins_meteor_num, forced_bins_area, forced_bins_time, \
-                forced_bins_lm_m, forced_radiant_elev, forced_radiant_dist, forced_ang_vel, forced_v_init),
+                forced_bins_lm_m, forced_radiant_elev, forced_radiant_dist, forced_ang_vel, forced_v_init)
+                + forced_reference,
         )
     return (
         sol_data,

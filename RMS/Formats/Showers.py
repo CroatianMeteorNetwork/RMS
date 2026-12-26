@@ -14,7 +14,7 @@ import matplotlib.cm as cm
 
 from random import Random
 
-from RMS.Astrometry.Conversions import datetime2JD, geocentricToApparentRadiantAndVelocity
+from RMS.Astrometry.Conversions import datetime2JD, jd2Date, geocentricToApparentRadiantAndVelocity
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert
 
 
@@ -198,6 +198,45 @@ class Shower(object):
         return True
 
 
+    def seasonYear(self, dt):
+        """ Year of the maximum of the shower which is closest to the given time. All of the activity around one
+            maximum is one season, also if it continues after New Year.
+
+        Arguments:
+            dt: [datetime] Time of the observation.
+
+        Return:
+            [int] Year of the closest maximum.
+        """
+
+        # Go to the closest maximum in a few steps. The Earth moves at an almost constant rate, so the first step is
+        #   within two days of the maximum and the following ones converge to it
+        jd_max = datetime2JD(dt)
+        for _ in range(4):
+            sol_diff = self.lasun_max - np.degrees(jd2SolLonSteyaert(jd_max))
+            jd_max += ((sol_diff + 180)%360 - 180)*365.25/360
+
+        return jd2Date(jd_max)[0]
+
+
+    def isActiveSeason(self, dt_beg, dt_end):
+        """ Check if the shower returned in the season of the given time range. This is always the case for annual
+            showers, while the outbursts are only valid for the year given in the table.
+
+        Arguments:
+            dt_beg: [datetime] Beginning of the time range.
+            dt_end: [datetime] End of the time range.
+
+        Return:
+            [bool] True if the table entry can be used in this time range.
+        """
+
+        if self.isAnnual():
+            return True
+
+        return self.seasonYear(dt_beg) <= int(self.flux_year) <= self.seasonYear(dt_end)
+
+
 def loadShowers(dir_path, file_name):
     """ Loads the given shower CSV file. """
 
@@ -290,14 +329,8 @@ class FluxShowers(object):
 
         for shower in self.showers:
 
-            # Only take the shower if it's annual, or the year the correct
-            if not shower.isAnnual():
-                if not (int(shower.flux_year) == dt_beg.year) and not (int(shower.flux_year) == dt_end.year):
-                    continue
-
-
-            # If the classification will be determined by the ZHR threshold
-            if use_zhr_threshold:
+            # If the classification will be determined by the ZHR threshold, only take the showers of this season
+            if use_zhr_threshold and shower.isActiveSeason(dt_beg, dt_end):
 
                 # Compute the ZHR profile
                 zhr_arr = shower.computeZHR(sol_array)
@@ -337,18 +370,14 @@ class FluxShowers(object):
                 # Use shower activity as specified in the shower table
                 else:
 
-                    shower_lasun_beg = shower.lasun_beg
-                    shower_lasun_end = shower.lasun_end
+                    # Check if there are any solar longitudes within the activity period. They are counted from its
+                    #   beginning, so that the period can include the solar longitude of 0 deg
+                    activity_within_bounds = (sol_array - shower.lasun_beg)%360 \
+                        <= (shower.lasun_end - shower.lasun_beg)%360
 
-                    if shower_lasun_beg > shower_lasun_end:
-                        shower_lasun_beg -= 360
-
-                    # Check if there are any solar longitudes within the activity period
-                    activity_within_bounds = sol_array[
-                        (sol_array >= shower_lasun_beg) & (sol_array <= shower_lasun_end)]
-
-                    # Add shower to active list if any activity is covered by the period
-                    if np.any(activity_within_bounds):
+                    # Add shower to active list if any activity is covered by the period. The outbursts are only
+                    #   taken in their year
+                    if np.any(activity_within_bounds) and shower.isActiveSeason(dt_beg, dt_end):
                         active_showers.append(shower)
 
 

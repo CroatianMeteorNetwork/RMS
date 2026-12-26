@@ -1,0 +1,51 @@
+# Conversion of the peak magnitudes of shower meteors to masses, and of the population index r to the mass index s:
+#
+#     log10(m) = log10(m0) - (M - 1.5)/c        s = 1 + c*log10(r)
+#
+# M  - Absolute peak magnitude measured by the GMN cameras, for a radiant at the zenith.
+# m0 - Mass of a meteoroid which makes a meteor of +1.5 mag, in milligrams.
+# c  - Change of the magnitude if the mass changes by a factor of 10.
+# T  - Duration for which a meteor of +1.5 mag would have to shine at its peak brightness to radiate the same energy.
+# v  - Initial speed in the atmosphere.
+#
+# The mass is m0 = 2*945 W*T/(0.007*v^2)*10^(-0.4*(1.5 + 0.2)). The 0.2 mag are the difference between the cameras which
+# recorded the light curves and the GMN cameras, which measure the peaks brighter.
+#
+# Measured with light curves of the showers from cameras which record meteors down to about +7 mag, for peaks between
+# +1.5 and +5.5 mag. The masses are for a luminous efficiency of 0.7 % and scale with its inverse. The errors don't
+# include this uncertainty. See Guides/FluxGeometry.md for the method.
+#
+# Showers which aren't in the table have the mean values c = 2.47 +/- 0.21 and m0 = 6.7 mg (v/40 km/s)^-2.89, with an
+# error of 18 % (see Utils/FluxMass.py).
+#
+# IAU |Shower                   |v     |Light |c    |Error|T     |m0    |Error
+# Code|Name                     |(km/s)|curves|     |     |(s)   |(mg)  |(mg)
+QUA   |Quadrantids              | 42.2 |    9 |2.45 | 0.15|0.178 | 5.63 | 0.66
+LYR   |April Lyrids             | 47.9 |   28 |2.35 | 0.12|0.170 | 4.18 | 0.40
+ETA   |eta Aquariids            | 66.6 |   36 |2.61 | 0.19|0.110 | 1.40 | 0.15
+SDA   |Southern delta Aquariids | 41.9 |  206 |2.87 | 0.14|0.173 | 5.55 | 0.41
+PER   |Perseids                 | 60.2 |  641 |2.54 | 0.04|0.119 | 1.86 | 0.08
+ORI   |Orionids                 | 66.5 |  316 |2.61 | 0.07|0.146 | 1.86 | 0.10
+LEO   |Leonids                  | 71.1 |   23 |2.36 | 0.13|0.153 | 1.71 | 0.23
+GEM   |Geminids                 | 35.6 |  325 |2.73 | 0.06|0.209 | 9.30 | 0.43
+URS   |Ursids                   | 34.9 |   31 |2.46 | 0.11|0.201 | 9.30 | 0.83
+AND   |Andromedids              | 19.8 |   12 |2.42 | 0.14|0.329 | 47.3 |  5.5
+CAN   |c-Andromedids            | 58.2 |   14 |2.46 | 0.17|0.137 | 2.28 | 0.26
+CAP   |alpha Capricornids       | 24.8 |  109 |2.50 | 0.09|0.280 | 25.6 |  1.9
+COM   |Comae Berenicids         | 63.8 |   14 |2.35 | 0.16|0.133 | 1.85 | 0.23
+DRA   |October Draconids        | 23.5 |    9 |2.42 | 0.15|0.389 | 39.8 |  5.2
+ELY   |eta-Lyrids               | 45.4 |    6 |2.44 | 0.16|0.163 | 4.46 | 0.57
+ERI   |eta Eridanids            | 65.0 |   13 |2.43 | 0.17|0.097 | 1.30 | 0.15
+GDR   |July gamma Draconids     | 29.7 |    8 |2.35 | 0.17|0.251 | 16.1 |  2.5
+HYD   |sigma Hydrids            | 59.7 |   13 |2.51 | 0.18|0.135 | 2.13 | 0.25
+JPE   |July Pegasids            | 65.0 |   10 |2.42 | 0.18|0.125 | 1.67 | 0.21
+KCG   |kappa Cygnids            | 26.1 |   17 |2.46 | 0.15|0.254 | 21.1 |  2.8
+MON   |December Monocerotids    | 42.9 |    7 |2.52 | 0.18|0.190 | 5.84 | 0.78
+NOO   |November Orionids        | 44.1 |   33 |2.29 | 0.14|0.217 | 6.29 | 0.71
+NTA   |Northern Taurids         | 30.1 |  143 |2.22 | 0.07|0.384 | 23.9 |  1.7
+NZC   |Northern June Aquilids   | 40.5 |   66 |2.72 | 0.14|0.181 | 6.23 | 0.57
+PAU   |Piscis Austrinids        | 45.2 |    5 |2.43 | 0.19|0.156 | 4.32 | 1.06
+PPS   |phi-Piscids              | 67.3 |   61 |2.65 | 0.17|0.123 | 1.53 | 0.15
+SPE   |September epsilon Perseids| 64.8 |   30 |2.64 | 0.14|0.121 | 1.62 | 0.15
+STA   |Southern Taurids         | 29.7 |  351 |2.20 | 0.04|0.370 | 23.8 |  1.3
+SZC   |Southern June Aquilids   | 41.0 |    7 |2.59 | 0.21|0.195 | 6.53 | 0.96

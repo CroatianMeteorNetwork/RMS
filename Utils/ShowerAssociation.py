@@ -432,7 +432,7 @@ def showerMatchScore(radiant_distance, height_difference):
 
 
 def showerAssociation(config, ftpdetectinfo_list, shower_code=None, show_plot=False, save_plot=False, 
-        plot_activity=False, flux_showers=False, color_map='viridis', sporadic_color='gray'):
+        plot_activity=False, flux_showers=False, color_map='viridis', sporadic_color='gray', target_shower=None):
     """ Do single station shower association based on radiant direction and height. 
     
     Arguments:
@@ -447,6 +447,9 @@ def showerAssociation(config, ftpdetectinfo_list, shower_code=None, show_plot=Fa
         save_plot: [bool] Save the plot in the folder with FTPdetectinfos. False by default.
         plot_activity: [bool] Whether to plot the shower activity plot of not. False by default.
         flux_showers: [bool] Use the set of showers for flux, not the default list. False by default.
+        target_shower: [Shower] Shower whose meteors are counted. An outburst is listed in addition to the annual shower
+            or other outbursts of the same shower, and these other entries don't take meteors from this one. None by
+            default, in which case all entries are used.
 
     Return:
         associations, shower_counts: [tuple]
@@ -465,6 +468,11 @@ def showerAssociation(config, ftpdetectinfo_list, shower_code=None, show_plot=Fa
             shower_table = loadShowers(config.shower_path, config.shower_file_name)
 
         shower_list = [Shower(shower_entry) for shower_entry in shower_table]
+
+        # Only keep the target out of all entries with its IAU number
+        if target_shower is not None:
+            shower_list = [shower for shower in shower_list if (shower.name == target_shower.name)
+                or (shower.iau_code_int != target_shower.iau_code_int)]
 
     # If the the Shower object was given, use it
     else:
@@ -528,6 +536,7 @@ def showerAssociation(config, ftpdetectinfo_list, shower_code=None, show_plot=Fa
 
         
         # Go through all showers in the list and find the best match
+        meteor_date = jd2Date(meteor_obj.jdt_ref, dt_obj=True)
         best_match_shower = None
         # best_match_dist = np.inf
         best_match_score = np.inf
@@ -554,6 +563,12 @@ def showerAssociation(config, ftpdetectinfo_list, shower_code=None, show_plot=Fa
             if not isAngleBetween(np.radians(shower.lasun_beg), np.radians(meteor_obj.lasun), 
                     np.radians(shower.lasun_end)):
 
+                continue
+
+            # An outburst only happened in the year which is given in the list. The target is always used, so that it can
+            #   be looked for in other years.
+            is_target = (target_shower is not None) and (shower.name == target_shower.name)
+            if not (is_target or shower.isActiveSeason(meteor_date, meteor_date)):
                 continue
 
             ### ###

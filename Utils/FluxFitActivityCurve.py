@@ -4,11 +4,13 @@ import os
 import json
 import datetime
 import calendar
+import functools
 from collections import OrderedDict
 
 from astropy.io import ascii
 import numpy as np
 import scipy.optimize
+import scipy.stats
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import ephem
@@ -18,10 +20,19 @@ from RMS.Formats.Showers import FluxShowers
 from RMS.Misc import formatScientific, RmsDateTime
 from RMS.Math import lineFunc
 from RMS.Routines.SolarLongitude import jd2SolLonSteyaert, solLon2jdSteyaert
-from Utils.Flux import calculateZHR, massVerniani
+from Utils.Flux import BLOCK_GEOMETRY, calculateVisualZHR, calculateZHR, describeVisualZHR
+
+
+# Color of the measurements in the graphs which compare them to the activity model
+MEASURED_COLOR = "#d95f02"
+
 
 def showerActivity(sol, sol_peak, background_flux, peak_flux, bp, bm):
-    """ Shower activity model described with a double exponential. 
+    """ Shower activity model described with an exponential rise and fall which meet in a rounded maximum.
+
+    Far from the maximum, the flux changes by a factor of 10^Bp and 10^Bm per degree, like in the double exponential
+    by Jenniskens (1994). The observed activity doesn't have its sharp tip, so the rise and the fall are combined
+    as 1/flux = 1/rise + 1/fall.
 
     Arguments:
         sol: [float or ndarray] Solar longitude (deg), independent variable.
@@ -35,29 +46,24 @@ def showerActivity(sol, sol_peak, background_flux, peak_flux, bp, bm):
         flux: [float or ndarray]
     """
 
-    # Determine if the given solar longitude is before or after the peak
-    angle_diff = (sol%360 - sol_peak + 180)%360 - 180
+    # Determine the distance from the peak
+    angle_diff = (np.asarray(sol)%360 - sol_peak + 180)%360 - 180
 
-    if angle_diff <= 0:
-        b = bp
-        sign = 1
+    # Handle symmetric activity which is defined as Bm being zero and thus Bp should be used too
+    if bm == 0:
+        bm = bp
 
-    else:
-        b = bm
-        sign = -1
+    # A fit may try a constant activity
+    bp, bm = max(bp, 1e-6), max(bm, 1e-6)
 
-        # Handle symmetric activity which is defined as Bm being zero and thus Bp should be used too
-        if bm == 0:
-            b = bp
+    # The peak is not where the rise and the fall are equal if one of them is steeper
+    peak_diff = np.log10(bp/bm)/(bp + bm)
+
+    # Logarithm of 1/rise + 1/fall, which can be large far from the peak
+    logInverse = lambda diff: np.logaddexp(-np.log(10)*bp*diff, np.log(10)*bm*diff)
 
     # Compute the flux
-    flux = background_flux + peak_flux*10**(sign*b*angle_diff)
-
-    return flux
-
-# Vectorize the shower activity function
-showerActivityVect = np.vectorize(showerActivity, \
-    excluded=['sol_peak', 'background_flux', 'peak_flux', 'bp', 'bm'])
+    return background_flux + peak_flux*np.exp(logInverse(peak_diff) - logInverse(angle_diff + peak_diff))
 
 
 def showerActivityNoBackground(sol, sol_peak, peak_flux, bp, bm):
@@ -74,7 +80,7 @@ def showerActivityNoBackground(sol, sol_peak, peak_flux, bp, bm):
     Return:
         flux: [float or ndarray]
     """
-    return showerActivityVect(sol, sol_peak, 0, peak_flux, bp, bm)
+    return showerActivity(sol, sol_peak, 0, peak_flux, bp, bm)
 
 
 def showerActivityCombined(sol, all_models):
@@ -90,7 +96,7 @@ def showerActivityCombined(sol, all_models):
     """
 
     # Compute base model component
-    flux_modelled = showerActivityVect(sol, *all_models[:5])
+    flux_modelled = showerActivity(sol, *all_models[:5])
 
     # Compute the remaining residuals using the additional peaks
     if len(all_models) > 5:
@@ -122,7 +128,7 @@ def showerActivityResiduals(model_fit, sol, flux, fit_background, weights):
 
     # Compute the residuals
     if fit_background:
-        residuals = flux - showerActivityVect(sol, *model_fit)
+        residuals = flux - showerActivity(sol, *model_fit)
     else:
         residuals = flux - showerActivityNoBackground(sol, *model_fit)
 
@@ -177,14 +183,21 @@ class ShowerActivityParameters(object):
         self.peak_zhr = None
 
 
-    def computeZHR(self, population_index):
-        """ Compute the background and peak ZHR. """
+    def computeZHR(self, population_index, flux_to_zhr=calculateZHR):
+        """ Compute the background and peak ZHR.
+
+        Arguments:
+            population_index: [float] Shower population index.
+
+        Keyword arguments:
+            flux_to_zhr: [function] Function of the flux and the population index which computes the ZHR.
+        """
 
         # Compute the background ZHR
-        self.background_zhr = calculateZHR(self.background_flux, population_index)
+        self.background_zhr = flux_to_zhr(self.background_flux, population_index)
 
         # Compute the peak ZHR
-        self.peak_zhr = calculateZHR(self.peak_flux, population_index)
+        self.peak_zhr = flux_to_zhr(self.peak_flux, population_index)
 
 
     def fluxParameters(self, no_bg=False):
@@ -408,7 +421,7 @@ class ShowerActivityModel(object):
 
 
     def monteCarloErrorEstimation(self, sol_data, flux_data, base_fit, additional_fits, weights, 
-        population_index, mc_runs=100):
+        population_index, mc_runs=100, flux_to_zhr=calculateZHR):
         """ Estimate the errors on the fit parameters by performing a Monte Carlo simulation.
 
         Arguments:
@@ -421,6 +434,7 @@ class ShowerActivityModel(object):
 
         Keyword arguments:
             mc_runs: [int] Number of Monte Carlo runs. 100 by default.
+            flux_to_zhr: [function] Function of the flux and the population index which computes the ZHR.
 
         Return:
             base_fit_std: [list] List of the standard deviations of the base fit parameters.
@@ -455,14 +469,14 @@ class ShowerActivityModel(object):
         base_fit_std, additional_fits_std = self.splitFitParameters(fit_results_std)
 
         # Compute the standard deviations of the ZHR
-        base_fit_std.computeZHR(population_index)
+        base_fit_std.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
         for peak in additional_fits_std:
-            peak.computeZHR(population_index)
+            peak.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
 
         return base_fit_std, additional_fits_std
 
 
-    def fit(self, sol_data, flux_data, population_index, weights=None):
+    def fit(self, sol_data, flux_data, population_index, weights=None, flux_to_zhr=calculateZHR):
         """ Fit the activity model to the given data.
         
         Arguments:
@@ -472,6 +486,7 @@ class ShowerActivityModel(object):
 
         Keyword arguments:
             weights: [ndarray] Weights for the data points. If None, all points are weighted equally.
+            flux_to_zhr: [function] Function of the flux and the population index which computes the ZHR.
         """
 
         # Save the fit data
@@ -505,7 +520,7 @@ class ShowerActivityModel(object):
             self.base_fit = ShowerActivityParameters(*res.x)
 
             # Compute the flux without the base peak
-            flux_data_add = flux_data.copy() - showerActivityVect(sol_data, *self.base_fit.fluxParameters())
+            flux_data_add = flux_data.copy() - showerActivity(sol_data, *self.base_fit.fluxParameters())
             
             # Fit additional peaks
             for peak in self.additional_peaks:
@@ -527,7 +542,7 @@ class ShowerActivityModel(object):
                 self.additional_fits.append(peak_params)
 
                 # Subtract the fitted peak from the flux
-                flux_data_add -= showerActivityVect(sol_data, *peak_params.fluxParameters())
+                flux_data_add -= showerActivity(sol_data, *peak_params.fluxParameters())
 
         else:
             self.base_fit = self.initial_base_parameters
@@ -541,9 +556,9 @@ class ShowerActivityModel(object):
         self.base_fit, self.additional_fits = self.splitFitParameters(fit_results)
 
         # Compute the ZHR of the fitted peaks
-        self.base_fit.computeZHR(population_index)
+        self.base_fit.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
         for peak in self.additional_fits:
-            peak.computeZHR(population_index)
+            peak.computeZHR(population_index, flux_to_zhr=flux_to_zhr)
 
         # Set the standard deviation of all parameters to None, until they get computed
         self.base_fit_std = ShowerActivityParameters(None, None, None, None, None)
@@ -553,7 +568,8 @@ class ShowerActivityModel(object):
         # Compute the standard deviations of the fit parameters using Monte Carlo
         if self.mc_error_estimation:
             self.base_fit_std, self.additional_fits_std = self.monteCarloErrorEstimation(sol_data, flux_data,\
-                self.base_fit, self.additional_fits, weights, population_index, mc_runs=self.mc_runs)
+                self.base_fit, self.additional_fits, weights, population_index, mc_runs=self.mc_runs,
+                flux_to_zhr=flux_to_zhr)
 
 
 
@@ -638,7 +654,7 @@ class ShowerActivityModel(object):
         if plot_individual_models and (len(self.additional_fits) > 0):
 
             # Plot the base peak
-            base_arr = showerActivityVect(sol_arr, *self.base_fit.fluxParameters())
+            base_arr = showerActivity(sol_arr, *self.base_fit.fluxParameters())
             plt.plot(sol_arr, base_arr, linestyle='dotted', color='0.5', alpha=0.5)
 
             # Plot the background flux
@@ -647,7 +663,7 @@ class ShowerActivityModel(object):
 
             # Plot the additional peaks
             for peak in self.additional_fits:
-                peak_arr = showerActivityVect(sol_arr, *peak.fluxParameters())
+                peak_arr = showerActivity(sol_arr, *peak.fluxParameters())
                 plt.plot(sol_arr, peak_arr, linestyle='dotted', color='k', alpha=0.5)
 
         ###
@@ -748,7 +764,7 @@ class ShowerActivityModel(object):
         if plot_individual_models and (len(self.additional_fits) > 0):
                 
             # Plot the base peak
-            zhr_arr = showerActivityVect(sol_arr, *self.base_fit.zhrParameters())
+            zhr_arr = showerActivity(sol_arr, *self.base_fit.zhrParameters())
             plt.plot(sol_arr, zhr_arr, linestyle='dotted', color='0.5', alpha=0.5)
 
             # Plot the background ZHR
@@ -757,7 +773,7 @@ class ShowerActivityModel(object):
 
             # Plot the additional peaks
             for peak in self.additional_fits:
-                zhr_arr = showerActivityVect(sol_arr, *peak.zhrParameters())
+                zhr_arr = showerActivity(sol_arr, *peak.zhrParameters())
                 plt.plot(sol_arr, zhr_arr, linestyle='dotted', color='k', alpha=0.5)
 
         ###
@@ -953,9 +969,9 @@ class ShowerActivityModel(object):
             # If there are additional peaks, evaluate each peak individually, including the base peak
             flux_individual_models = []
             if len(self.additional_fits) > 0:
-                flux_individual_models.append(showerActivityVect(sol_arr, *self.base_fit.fluxParameters()))
+                flux_individual_models.append(showerActivity(sol_arr, *self.base_fit.fluxParameters()))
                 for peak in self.additional_fits:
-                    flux_individual_models.append(showerActivityVect(sol_arr, *peak.fluxParameters()))
+                    flux_individual_models.append(showerActivity(sol_arr, *peak.fluxParameters()))
 
             # Write the header
             f.write("Solar longitude (deg), Combined model flux")
@@ -1074,7 +1090,7 @@ class ShowerActivityModel(object):
         self.loadFromDict(model_dict)    
 
 
-def computeCurrentPeakZHR(shower_models, dt=None, time_window=24, sporadic_zhr=25):
+def computeCurrentPeakZHR(shower_models, dt=None, time_window=24, sporadic_zhr=10):
     """ Compute the peak ZHR at the current time (or at the given datetime) in the given time window (24 hrs 
         by default). 
     
@@ -1084,7 +1100,7 @@ def computeCurrentPeakZHR(shower_models, dt=None, time_window=24, sporadic_zhr=2
     Keyword arguments:
         dt: [datetime.datetime] Datetime object. If None, the current time is used.
         time_window: [float] Time window in hours. Default is 24 hours.
-        sporadic_zhr: [float] A fixed sporadic ZHR. Default is 25.
+        sporadic_zhr: [float] A fixed sporadic ZHR. Default is 10.
 
     Return:
         [float] Peak ZHR at the given time and time window.
@@ -1126,9 +1142,6 @@ def computeCurrentPeakZHR(shower_models, dt=None, time_window=24, sporadic_zhr=2
 def loadFluxActivity(config):
     """ Load the flux activity file into ShowerActivityModel objects. """
 
-    # Init the flux shower object
-    flux_showers = FluxShowers(config)
-
     flux_activity_path = os.path.join(config.shower_path, config.shower_activity_file_name)
 
     shower_models = {}
@@ -1160,12 +1173,9 @@ def loadFluxActivity(config):
             # Create a parameter container
             params = ShowerActivityParameters(sol_peak, flux_bg, flux_peak, bp, bm)
 
-            # Find the shower in the flux shower list and get its population index
-            shw_obj = flux_showers.showerObjectFromCode(shower)
-            population_index = shw_obj.population_index
-
-            # Compute the ZHR parameters based on the population index
-            params.computeZHR(population_index)
+            # Use the ZHR from the file, because its relation to the flux depends on how the flux was computed
+            params.background_zhr = zhr_bg
+            params.peak_zhr = zhr_peak
 
             # If the shower is not in the list, create a new model and set the parameters as the base model
             if shower not in shower_models:
@@ -1175,6 +1185,22 @@ def loadFluxActivity(config):
                 shower_models[shower].additional_fits.append(params)
 
     return shower_models
+
+
+def _activityFiles(csv_path):
+    """ List the main flux tables available for activity fitting.
+
+    Arguments:
+        csv_path: [str] Directory containing batch products.
+
+    Return:
+        [list] Sorted absolute paths to CSV and ECSV tables.
+    """
+
+    # Reference magnitudes have a different schema and can outlive the main table.
+    directory = os.path.abspath(csv_path)
+    return [os.path.join(directory, name) for name in sorted(os.listdir(directory))
+        if name.lower().endswith(('.csv', '.ecsv')) and not name.lower().endswith('_reference.csv')]
 
 
 def loadFluxCSV(file_path):
@@ -1224,10 +1250,18 @@ def loadFluxCSV(file_path):
     if header_line is None:
         raise ValueError("Could not find header line starting with '# Sol bin start'")
 
-    # Read data
-    # We pass the list of lines starting from data_start_line
-    # and provide column names manually
-    table = ascii.read(lines[data_start_line:], format='csv', names=col_names)
+    # The commented header has already been removed. The first remaining line is a measurement.
+    rows = lines[data_start_line:]
+    table = ascii.read(rows, format='csv', names=col_names, data_start=0)
+
+    # The older batch writer interchanged the two longitude values. Identify its files by
+    #   both the old exposure unit and the closing edge one field shorter than the header.
+    old_tap = 'Time-area product (corrected to +6.5M) (1000 km^2/h)'
+    mean, weighted = 'Mean Sol (deg)', 'TAP-weighted Sol (deg)'
+    if old_tap in col_names and mean in col_names and weighted in col_names:
+        edge = rows[-1].strip().split(',')
+        if len(edge) == len(col_names) - 1 and not any(edge[1:]):
+            table[mean], table[weighted] = table[weighted].copy(), table[mean].copy()
     
     # Assign metadata
     table.meta = meta
@@ -1235,7 +1269,75 @@ def loadFluxCSV(file_path):
     return table
 
 
-def plotYearlyZHR(config, plot_path, sporadic_zhr=25, dt_ref=None, plot_current_time=True):
+def loadMeasuredZHR(csv_path):
+    """ Load the ZHRs which were measured in all years together.
+
+    Arguments:
+        csv_path: [str] Directory with the tables of the batch flux.
+
+    Return:
+        measured_zhr: [dict] Solar longitudes (deg), ZHRs and their standard errors for every shower code.
+    """
+
+    measured_zhr = {}
+
+    for file_path in _activityFiles(csv_path):
+
+        if "_all_years" not in os.path.basename(file_path):
+            continue
+
+        # The ZHRs of the original geometry have a different scale than the activity model
+        table = loadFluxCSV(file_path)
+        if table.meta.get('Geometry') != BLOCK_GEOMETRY:
+            continue
+
+        # The last row only has the end of the last bin
+        sol, zhr, zhr_low, zhr_high = [np.ma.filled(table[name].astype(float), np.nan) for name in
+            ('TAP-weighted Sol (deg)', 'ZHR', 'ZHR CI low', 'ZHR CI high')]
+        valid = np.isfinite(sol + zhr + zhr_low + zhr_high)
+
+        # Convert the confidence interval to a standard error
+        sigma = scipy.stats.norm.ppf(0.5 + float(table.meta.get('CI int.', 95))/200)
+        error = (zhr_high - zhr_low)/(2*sigma)
+
+        measured_zhr[table.meta['Shower']] = (sol[valid]%360, zhr[valid], error[valid])
+
+    return measured_zhr
+
+
+def averageMeasuredZHR(sol, zhr, error, shower_model):
+    """ Average the measured ZHR of a shower in steps in which its activity doesn't change much.
+
+    Arguments:
+        sol: [ndarray] Solar longitudes (deg).
+        zhr: [ndarray] ZHR.
+        error: [ndarray] Standard errors of the ZHR.
+        shower_model: [ShowerActivityModel] Activity of the shower.
+
+    Return:
+        (sol_mean, zhr_mean): [tuple of ndarrays]
+    """
+
+    # Steps between 0.15 and 1 degree, short if the shower has a sharp peak
+    steepest = max([max(fit.bp, fit.bm) for fit in [shower_model.base_fit] + shower_model.additional_fits])
+    step = np.clip(0.3/steepest, 0.15, 1.0)
+
+    # Count the steps from the peak, so showers active at 0 deg are not divided
+    peak = shower_model.base_fit.sol_peak
+    diff = (sol - peak + 180)%360 - 180
+    steps = np.round(diff/step)
+
+    # The errors of the bins are at least 10%, because the cameras differ by more than the statistical errors
+    weights = 1/(error**2 + (0.1*zhr)**2 + 1e-6)
+
+    averages = [[np.average(values[steps == i], weights=weights[steps == i]) for values in (diff, zhr)]
+        for i in np.unique(steps)]
+    diff_mean, zhr_mean = np.reshape(averages, (-1, 2)).T
+
+    return (peak + diff_mean)%360, zhr_mean
+
+
+def plotYearlyZHR(config, plot_path, sporadic_zhr=10, dt_ref=None, plot_current_time=True, measured_zhr=None):
     """ Load the flux activity file and plot the variation of the ZHR throughout the year. 
     
     Arguments:
@@ -1246,6 +1348,7 @@ def plotYearlyZHR(config, plot_path, sporadic_zhr=25, dt_ref=None, plot_current_
         sporadic_zhr: [float] Sporadic ZHR.
         dt_ref: [datetime] Reference datetime. If not provided, the current time is used.
         plot_current_time: [bool] Plot the current time as a vertical line.
+        measured_zhr: [dict] Measured ZHRs which are compared to the model, see loadMeasuredZHR. None by default.
 
     """
 
@@ -1288,6 +1391,23 @@ def plotYearlyZHR(config, plot_path, sporadic_zhr=25, dt_ref=None, plot_current_
     
     # Plot the total ZHR
     total_zhr_plot = plt.plot(sol_lon_points, zhr_total, linewidth=1, color="black")
+
+
+    # Show the sporadic background, which is also marked on the dial
+    sporadic_plot = plt.fill_between([0, 360], 0, sporadic_zhr, color="0.85", linewidth=0, zorder=0)
+
+    # Compare the model to the measured activity. The measurements are of a single shower, so the model of all others
+    #   is added to them.
+    measured_plot = None
+    for shower, (sol, zhr, error) in (measured_zhr or {}).items():
+
+        if (shower not in shower_models) or not len(sol):
+            continue
+
+        sol_mean, zhr_mean = averageMeasuredZHR(sol, zhr, error, shower_models[shower])
+        others_zhr = np.interp(sol_mean, sol_lon_points, zhr_total) - shower_models[shower].evaluateZHR(sol_mean)
+        measured_plot = plt.plot(sol_mean, zhr_mean + others_zhr, linestyle="none", marker="o", markersize=3,
+            markeredgewidth=0, color=MEASURED_COLOR, zorder=5)
 
 
     # Vary the text ZHR in steps from the nominal value, to avoid overlapping text
@@ -1357,8 +1477,8 @@ def plotYearlyZHR(config, plot_path, sporadic_zhr=25, dt_ref=None, plot_current_
         plt.plot([shower_ref_sol, shower_ref_sol],
                  [text_zhr_shower, -200], linewidth=0.5, linestyle="dotted", color="black")
     
-    # Get the plot Y limits
-    _, y_max = plt.gca().get_ylim()
+    # Get the plot Y limits, with the highest shower name just below the top
+    y_max = text_zhr + np.max(text_zhr_steps) + 15
 
     # Shift the plot minimum to accommodate the lower text
     y_min = -0.25*y_max
@@ -1525,11 +1645,13 @@ def plotYearlyZHR(config, plot_path, sporadic_zhr=25, dt_ref=None, plot_current_
     plt.ylabel("ZHR")
 
     # Add a legend
-    plt.legend(
-        [total_zhr_plot[0], shower_zhr_plot[0], current_time_line[0]],
-        ["Total ZHR", "Per-shower ZHR", "Current time"],
-        framealpha=1.0, frameon=True
-        )
+    legend = [(total_zhr_plot[0], "Total ZHR, model"), (shower_zhr_plot[0], "Per-shower ZHR, model"),
+        (sporadic_plot, "Sporadic background")]
+    if measured_plot is not None:
+        legend.insert(1, (measured_plot[0], "Total ZHR, measured"))
+    if plot_current_time:
+        legend.append((current_time_line[0], "Current time"))
+    plt.legend(*zip(*legend), framealpha=1.0, frameon=True)
 
     # Set the reference year in the title
     plt.title("Years {:d}/{:d} (does not include possible outbursts)".format(
@@ -1893,8 +2015,7 @@ if __name__ == "__main__":
 
 
     # Load files in the CSV directory
-    csv_files = [os.path.join(os.path.abspath(csv_path), file_name) 
-        for file_name in sorted(os.listdir(csv_path)) if (file_name.lower().endswith('.ecsv') or file_name.lower().endswith('.csv'))]
+    csv_files = _activityFiles(csv_path)
 
 
     # Go through all shower codes
@@ -1931,13 +2052,8 @@ if __name__ == "__main__":
             elif 'r' in data.meta:
                 population_index = float(data.meta['r'])
 
-            # Calculate m_lim_6_5m
-            m_lim_6_5m = 0.0
-            if 'shower_velocity' in data.meta:
-                v_inf = data.meta['shower_velocity']
-                if hasattr(v_inf, 'value'):
-                    v_inf = v_inf.value
-                m_lim_6_5m = massVerniani(6.5, v_inf)
+            # Read the limiting mass at +6.5 magnitude, in kg
+            m_lim_6_5m = data.meta.get('m_lim @ +6.5M', np.nan)
 
             # Prune the first and the last point (some points are outliers)
             if len(data) > 2:
@@ -1958,7 +2074,18 @@ if __name__ == "__main__":
             flux_data = data[flux_column].value if hasattr(data[flux_column], 'value') else data[flux_column]
             
             # Calculate ZHR
+            flux_to_zhr = calculateZHR
             zhr_data = calculateZHR(flux_data, population_index)
+            zhr_label = "ZHR"
+
+            # The tables of the per-block geometry give the index and the ZHR of every bin. The model gets the
+            #   index at the peak and the same scale of the ZHR.
+            if str(data.meta.get('Geometry', '')).startswith('block'):
+                visual_offset = data.meta['Visual mag offset']
+                flux_to_zhr = functools.partial(calculateVisualZHR, visual_offset=visual_offset)
+                zhr_label += " ({:s})".format(describeVisualZHR(visual_offset))
+                zhr_data = np.array(data['ZHR'])
+                population_index = float(data['Population index'][np.argmax(flux_data)])
 
 
             ### Compute the fit weights ###
@@ -1983,7 +2110,8 @@ if __name__ == "__main__":
             flux_label = r"Flux at ${:s}$ kg (meteoroids / 1000 $\cdot$ km$^2$ $\cdot$ h)".format(formatScientific(m_lim_6_5m, 0))
 
             # Fit the model
-            shower_model.fit(sol_data, flux_data, population_index, weights=flux_weights)
+            shower_model.fit(sol_data, flux_data, population_index, weights=flux_weights,
+                flux_to_zhr=flux_to_zhr)
 
             # Save the fitted model to a text file
             shower_model.saveModelFluxAndFitParameters(plot_dir, shower_code, year_str)
@@ -2000,7 +2128,7 @@ if __name__ == "__main__":
                 plot_individual_models=True, flux_log_scale=True, plot_data=False, show_plots=False)
 
             # Plot the ZHR
-            shower_model.plotZHRAndModel(sol_data, zhr_data, plot_dir, shower_code, year_str, "ZHR",
+            shower_model.plotZHRAndModel(sol_data, zhr_data, plot_dir, shower_code, year_str, zhr_label,
                 plot_individual_models=True, plot_data=True, show_plots=False)
 
 
