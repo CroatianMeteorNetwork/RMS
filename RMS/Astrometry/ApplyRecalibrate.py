@@ -24,8 +24,10 @@ import Utils.CalibrationReport
 import Utils.RMS2UFO
 from RMS.Astrometry import CheckFit
 from RMS.Astrometry.ApplyAstrometry import (
+    CALIB_ERROR_KEYS,
     applyAstrometryFTPdetectinfo,
     applyPlateparToCentroids,
+    calibrationErrorMeta,
     extinctionCorrectionTrueToApparent,
     getFOVSelectionRadius,
     photometryFitRobust,
@@ -1596,6 +1598,9 @@ def recalibrateIndividualFFsAndApplyAstrometry(
 
     recalibrated_platepars_all = {}
 
+    # Error of the calibration at the meteors, for every recalibrated FF file with a meteor
+    calib_errors = {}
+
     # Go through every FTPdetectinfo file and recalibrate the platepars
     for ftpdetectinfo_file in ftpdetectinfo_file_list:
 
@@ -1713,6 +1718,13 @@ def recalibrateIndividualFFsAndApplyAstrometry(
 
             meteor_output_list.append([ff_name, meteor_No, rho, phi, meteor_picks])
 
+            # Compute the error of the calibration at the meteor, and keep the largest one of the FF file
+            if (not used_as_is) and len(meteor_picks):
+                calib_error = calibrationErrorMeta(working_platepar, meteor_picks[:, 1], meteor_picks[:, 2])
+                prev_error = calib_errors.get(closest_calstars_ff_name, {})
+                if calib_error.get(CALIB_ERROR_KEYS[0], 0) > prev_error.get(CALIB_ERROR_KEYS[0], 0):
+                    calib_errors[closest_calstars_ff_name] = calib_error
+
         # Calibration string to be written to the FTPdetectinfo file
         calib_str = 'Recalibrated with RMS on: ' + str(RmsDateTime.utcnow()) + ' UTC'
 
@@ -1763,6 +1775,9 @@ def recalibrateIndividualFFsAndApplyAstrometry(
         json_str = recalibrated_platepars_all[ff_name].jsonStr()
 
         all_pps[ff_name] = json.loads(json_str)
+
+        # Add the error of the calibration at the meteors, for the trajectory solver
+        all_pps[ff_name].update(calib_errors.get(ff_name, {}))
 
     with open(os.path.join(dir_path, config.platepars_recalibrated_name), 'w') as f:
 

@@ -10,7 +10,7 @@ from astropy.table import QTable
 import RMS.Formats.Platepar
 from RMS.Astrometry.Conversions import trueRaDec2ApparentAltAz, trueOfDateRaDec2ApparentAltAz
 from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, computeFOVSize, rotationWrtHorizon, \
-    refractionMeta
+    refractionMeta, calibrationErrorMeta, CALIB_ERROR_KEYS
 
 
 ECSV_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
@@ -113,6 +113,11 @@ def applyAstrometryECSV(dir_path, ecsv_file, platepar_file, platepar=None, time_
     # Extract image coordinates
     x_picks = np.array(data['x_image'])
     y_picks = np.array(data['y_image'])
+
+    # The error of the calibration at the meteor (arcsec), without the one of the earlier platepar
+    for key in CALIB_ERROR_KEYS:
+        data.meta.pop(key, None)
+    data.meta.update(calibrationErrorMeta(platepar, x_picks, y_picks))
 
     # Check if the raw pixel values are given for magnitude computation
     mag_write = True
