@@ -190,8 +190,19 @@ def testUnreadableFileWithGStreamerStopsCapture(tmp_path):
     assert "RESULT False True True" in out, out
 
 
-def _writeGstTestVideo(dir_path, n_frames):
-    """ Encode a short noise video to H.264 in a Matroska file, as the capture saves raw video. """
+def _writeGstTestVideo(dir_path, n_frames, framerate="25/1"):
+    """ Encode a short noise video to H.264 in a Matroska file, as the capture saves raw video.
+
+    Arguments:
+        dir_path: [str] Directory where the video is saved.
+        n_frames: [int] Number of frames.
+
+    Keyword arguments:
+        framerate: [str] Frame rate as a fraction. 25/1 by default.
+
+    Return:
+        path: [str] Path to the video.
+    """
 
     from gi.repository import Gst
     Gst.init(None)
@@ -199,8 +210,8 @@ def _writeGstTestVideo(dir_path, n_frames):
     path = os.path.join(str(dir_path), "XX0001_20240713_052714_473898.mkv")
     try:
         pipeline = Gst.parse_launch("videotestsrc num-buffers={} pattern=snow ! "
-            "video/x-raw,width=64,height=48,framerate=25/1 ! x264enc ! h264parse ! matroskamux ! "
-            "filesink location=\"{}\"".format(n_frames, path))
+            "video/x-raw,width=64,height=48,framerate={} ! x264enc ! h264parse ! matroskamux ! "
+            "filesink location=\"{}\"".format(n_frames, framerate, path))
     except Exception as e:
         pytest.skip("GStreamer can't encode the test video: {}".format(e))
 
@@ -287,6 +298,61 @@ def testVideoFileOpensWithGStreamer(tmp_path):
         pytest.fail("Reading the video file with GStreamer blocked")
 
     assert "RESULT True gst (48, 64) 300 300 False" in out, out
+
+
+def _seekGstVideoFile(path, n_frames):
+    """ Jump to several frames of a video read with GStreamer, and print which frames were returned (run in a
+        subprocess by testVideoFileSeek).
+    """
+
+    from RMS.Routines.GstreamerCapture import GstVideoFile
+
+    video = GstVideoFile(path, video_format='BGR')
+
+    # Every noise frame is different, so the frames are recognized by their content
+    numbers = {video.read()[1].tobytes(): i for i in range(n_frames)}
+
+    # Read two frames after every jump, forwards and backwards
+    returned = []
+    for frame_no in [0, 1, 32, 33, 64, 97, 150, 10, n_frames - 2]:
+
+        video.set(1, frame_no)
+
+        for i in range(2):
+            ret, frame = video.read()
+            returned.append(numbers.get(frame.tobytes()) if ret else None)
+
+    video.release()
+
+    print("RESULT", len(numbers), returned)
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('framerate', ["25/1", "30000/1001"])
+def testVideoFileSeek(tmp_path, framerate):
+    """ After a jump to a frame of a video, that frame and the following ones are returned. The file is read in a
+        subprocess, so a decoder deadlock fails the test instead of hanging the test run.
+    """
+
+    if not _gstH264DecoderAvailable():
+        pytest.skip("GStreamer has no H.264 decoder")
+
+    n_frames = 200
+    path = _writeGstTestVideo(tmp_path, n_frames, framerate=framerate)
+
+    # Run from the repository root, so the subprocess imports the same RMS and Tests packages
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = "import Tests.test_BufferedCapture as t; t._seekGstVideoFile({!r}, {:d})".format(path, n_frames)
+
+    try:
+        out = subprocess.run([sys.executable, "-c", code], cwd=repo_root, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
+
+    except subprocess.TimeoutExpired:
+        pytest.fail("Jumping in the video file with GStreamer blocked")
+
+    expected = [0, 1, 1, 2, 32, 33, 33, 34, 64, 65, 97, 98, 150, 151, 10, 11, n_frames - 2, n_frames - 1]
+    assert "RESULT {:d} {}".format(n_frames, expected) in out, out
 
 
 ### Reading a live GStreamer pipeline ###
