@@ -343,6 +343,66 @@ def testQueuedPoolZeroJobClose():
     qp.shutdownManager()
 
 
+@posix_only
+def testQueuedPoolCloseDuringStartDelay(monkeypatch):
+    """ Workers which wait for the start delay to pass are not idle. They were taken for idle and the pool was
+        shut down after 100 s with all the jobs lost, now closePool waits for them.
+    """
+
+    import RMS.QueuedPool as QP
+
+    qp = QP.QueuedPool(_double, cores=1, log=None, delay_start=8, backup_dir=None, print_state=False)
+    qp.startPool()
+    for i in range(3):
+        qp.addJob([i])
+
+    # Make the clock of closePool run 50 times faster than the one of the workers and of the start delay, so
+    #   the 100 s of idling pass within the delay
+    t_beg = time.time()
+    real_time = time.time
+    fast_clock = type('Clock', (), {'time': staticmethod(lambda: t_beg + 50*(real_time() - t_beg)),
+        'sleep': staticmethod(time.sleep)})
+    delay_left = getattr(qp, 'startDelayLeft', None)
+    if delay_left is not None:
+        qp.startDelayLeft = lambda: max(0.0, qp.start_time + qp.delay_start.value - real_time())
+    monkeypatch.setattr(QP, 'time', fast_clock)
+
+    qp.closePool()
+    assert sorted(qp.getResults()) == [0, 2, 4]
+    qp.shutdownManager()
+
+
+@posix_only
+@pytest.mark.parametrize('cores', [1, 2])
+def testQueuedPoolLimitStartDelay(cores):
+    """ A capture stopped early shortens the start delay of the detector, and the queued files are processed right
+        away, also after the number of workers was changed as at the end of a night. A shorter delay is kept.
+    """
+
+    from RMS.QueuedPool import QueuedPool
+
+    qp = QueuedPool(_double, cores=1, log=None, delay_start=3600, backup_dir=None, print_state=False)
+    qp.startPool()
+    for i in range(5):
+        qp.addJob([i])
+    assert 3590 < qp.startDelayLeft() <= 3600
+
+    # The delay is only ever shortened
+    qp.limitStartDelay(2)
+    qp.limitStartDelay(1000)
+    assert qp.startDelayLeft() <= 3
+
+    t_beg = time.monotonic()
+    if cores > 1:
+        qp.updateCoreNumber(cores=cores)
+    qp.closePool()
+    assert (time.monotonic() - t_beg) < 60
+
+    assert sorted(qp.getResults()) == [2*i for i in range(5)]
+    assert qp.startDelayLeft() == 0
+    qp.shutdownManager()
+
+
 # ---------------------------------------------------------------------------
 # Logging stall detection
 

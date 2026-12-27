@@ -18,6 +18,7 @@ from __future__ import print_function, absolute_import
 
 import os
 import sys
+import atexit
 import argparse
 import time
 import datetime
@@ -51,6 +52,7 @@ def _takeStationLock(station_id):
             Exits the process if the lock cannot be acquired.
     """
 
+    import errno
     import fcntl
     import tempfile
     from multiprocessing import util as mp_util
@@ -59,10 +61,26 @@ def _takeStationLock(station_id):
         'rms_startcapture_{:s}.lock'.format(station_id))
 
     try:
-        # 'a+' never truncates, so on refusal the holder's recorded PID survives for
-        # diagnostics; everything sits in the try so a stale lock file owned by another
-        # user (sticky /tmp) refuses cleanly instead of raising a raw PermissionError
-        lock_file = open(lock_path, 'a+')
+        # 'a+' never truncates, so on refusal the holder's recorded PID survives for diagnostics
+        try:
+            lock_file = open(lock_path, 'a+')
+
+        # A stale lock file left by another user (e.g. a run under another account) cannot be
+        #   opened for writing in the sticky /tmp, or with O_CREAT at all under
+        #   fs.protected_regular. flock() works on a read-only descriptor, so take the lock
+        #   through one instead of reporting a running instance forever. The holder PID in the
+        #   file cannot be updated then
+        except (IOError, OSError) as e:
+            if e.errno not in (errno.EACCES, errno.EPERM):
+                raise
+
+            try:
+                lock_file = open(lock_path, 'r')
+            except (IOError, OSError) as read_err:
+                if read_err.errno == errno.ENOENT:
+                    raise e
+                raise
+
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     except (IOError, OSError) as e:
@@ -153,12 +171,16 @@ def _earlyStationLock():
     return _takeStationLock(station_id)
 
 
-# Keep a reference for the process lifetime - the kernel releases the flock on process death
+# Taken at import time on purpose, and only when run as a script (see _earlyStationLock): a second
+#   instance for the same station is refused before the heavy imports below cost hundreds of MB and
+#   seconds of start-up. -h/--help is let through. Keep a reference for the process lifetime - the
+#   kernel releases the flock on process death
 _early_station_lock = _earlyStationLock()
 
 
 import git
-from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict
+from RMS.Formats.ObservationSummary import addObsParam, getObservationSummaryDict, \
+    OBSERVATION_SUMMARY_NAME_JSON, OBSERVATION_SUMMARY_WORKING_NAME_JSON
 
 import numpy as np
 
@@ -169,25 +191,36 @@ import RMS.ConfigReader as cr
 from RMS.Logger import LoggingManager, getLogger, checkLoggingHealth
 from RMS.BufferedCapture import BufferedCapture
 from RMS.CaptureDuration import captureDuration
-from RMS.CaptureModeSwitcher import captureModeSwitcher
+from RMS.CaptureModeSwitcher import captureModeSwitcher, captureModeAt
 from RMS.Compression import Compressor
 from RMS.DeleteOldObservations import deleteOldObservations
 from RMS.DetectStarsAndMeteors import detectStarsAndMeteors
 from RMS.Formats.FFfile import validFFName
 from RMS.Misc import mkdirP, RmsDateTime, UTCFromTimestamp, setMultiprocessingStartMethod, frameBufferShape, \
-    disableGitPrompts
+    disableGitPrompts, getRMSStyleFileName
 from RMS.QueuedPool import QueuedPool
 from RMS.Reprocess import getPlatepar, processNight, processFramesFiles, nightProcessingState, \
     readProcessingStatus, updateProcessingStatus, NIGHT_PROCESSED, NIGHT_LEGACY_PROCESSED
 from RMS.RunExternalScript import runExternalScript
-from RMS.UploadManager import UploadManager
-from RMS.EventMonitor import EventMonitor
+from RMS.FrameRequests import startFrameRequests, stopFrameRequests, finishFrameRequests, \
+    captureStoppedFrameRequests, flushEndedWindows, keepFramesFrom, frameRequestsActive, \
+    frameRequestsUploadEnabled
+from RMS.UploadManager import SupervisedUploadManager
+from RMS.EventMonitor import SupervisedEventMonitor
 from RMS.DownloadMask import downloadNewMask
 from RMS.Formats.ObservationSummary import startObservationSummaryReport
 from Utils.AuditConfig import compareConfigs
 
 # Flag indicating that capturing should be stopped
 STOP_CAPTURE = False
+
+# Continuous mode with a reboot after the processing: (BufferedCapture, night_data_dir) of the daytime capture
+#   which runCapture leaves running while the main loop waits to reboot, None if there is none (see
+#   stopPendingCapture)
+REBOOT_PENDING_CAPTURE = None
+
+# True once stopPendingCapture is registered to run at the program exit
+_pending_capture_atexit = False
 
 def breakHandler(signum, frame):
     """ Handles what happens when Ctrl+C is pressed. """
@@ -280,7 +313,8 @@ def takeSessionCut(session_cut, session_cut_time):
 
 
 def processAndUploadTimelapses(config, upload_manager, cutoff_utc=None):
-    """ Make timelapses from the saved frames, archive them and put them up for upload.
+    """ Make timelapses from the saved frames, archive them and put them up for upload. The frames of the ended
+        requested windows are packed first, as making the timelapses can delete the frames.
 
     Arguments:
         config: [Config] Configuration object.
@@ -294,12 +328,21 @@ def processAndUploadTimelapses(config, upload_manager, cutoff_utc=None):
         archive_paths: [list[str] | None] Archives put up for upload, None if nothing was made.
     """
 
+    # Pack the frames of the ended requested windows before the frame cleanup can delete them. At the end of the
+    #   night all their frames are on the disk; at a session split the capture goes on, so only the windows whose
+    #   frames are all on the disk are packed (does nothing if the frame requests are off, never raises)
+    flushEndedWindows(config, upload_manager, force=(cutoff_utc is None))
+
     if not config.timelapse_generate_from_frames:
         return None
 
     try:
         log.info("Processing frame files...")
-        archive_paths = processFramesFiles(config, cutoff_utc=cutoff_utc)          # may return None
+
+        # The frames of the requested windows not packed yet are kept for the next cleanup
+        keep_from_utc = keepFramesFrom(config)
+
+        archive_paths = processFramesFiles(config, cutoff_utc=cutoff_utc, keep_from_utc=keep_from_utc)  # may be None
         log.info("Processing frame files done.")
 
     except Exception:
@@ -307,7 +350,7 @@ def processAndUploadTimelapses(config, upload_manager, cutoff_utc=None):
         archive_paths = None
 
     # -- enqueue & upload -----------------------------------------
-    if archive_paths and upload_manager:
+    if archive_paths and upload_manager and getattr(config, 'upload_enabled', True):
         try:
             log.info("Adding file to upload list: %s", archive_paths)
             upload_manager.addFiles(archive_paths)
@@ -458,7 +501,25 @@ def wait(duration, compressor, buffered_capture, video_file, daytime_mode=None, 
                 exit_was_set = False
 
             if not exit_was_set:
-                log.warning('WATCHDOG: BufferedCapture process died unexpectedly! Signaling for restart...')
+
+                # Report how it died. A negative exit code is minus the signal that killed it: -11
+                # SIGSEGV and -6 SIGABRT are crashes in native code, -9 SIGKILL is an outside kill
+                # (most likely the OOM killer). A positive code means run() returned without the exit
+                # flag set.
+                try:
+                    code = buffered_capture.exitcode
+                except Exception:
+                    code = None
+
+                if code is not None and code < 0:
+                    cause = 'killed by signal {:d}{:s}'.format(
+                        -code, {11: ' (SIGSEGV)', 6: ' (SIGABRT)', 9: ' (SIGKILL)',
+                                15: ' (SIGTERM)'}.get(-code, ''))
+                else:
+                    cause = 'exit code {}'.format(code)
+
+                log.warning('WATCHDOG: BufferedCapture process died unexpectedly (%s)! '
+                            'Signaling for restart...', cause)
                 return "capture_died"
             else:
                 log.debug('WATCHDOG: BufferedCapture process exited intentionally (exit flag was set)')
@@ -505,6 +566,65 @@ def wait(duration, compressor, buffered_capture, video_file, daytime_mode=None, 
         if video_file is not None:
             if buffered_capture.exit.is_set():
                 return "normal"
+
+
+
+def findResumeDir(config, current_time=None):
+    """ Find the capture directory which a resumed capture (-r option) has to continue: the latest one of this
+        station, if it was started in the current night. The directory of an earlier night is never continued,
+        as the new data would be archived and uploaded under the date of that night (issue #568).
+
+    Arguments:
+        config: [Config] Configuration object.
+
+    Keyword arguments:
+        current_time: [datetime] Time of the resumed capture (UTC). None by default, the current time is used.
+
+    Return:
+        [str] Full path to the capture directory, None if there is no directory to continue.
+    """
+
+    if current_time is None:
+        current_time = RmsDateTime.utcnow()
+
+    capturedfiles_path = os.path.join(os.path.abspath(config.data_dir), config.captured_dir)
+
+    if not os.path.isdir(capturedfiles_path):
+        return None
+
+    # Take the latest directory by the start time in its name. The modification time is not used, as it changes
+    #   when an older night is reprocessed or cleaned up
+    latest_start, latest_dir = None, None
+    for dir_name in os.listdir(capturedfiles_path):
+
+        try:
+            dir_start = datetime.datetime.strptime(dir_name, str(config.stationID) + "_%Y%m%d_%H%M%S_%f")
+        except ValueError:
+            continue
+
+        dir_path = os.path.join(capturedfiles_path, dir_name)
+        if os.path.isdir(dir_path) and ((latest_start is None) or (dir_start > latest_start)):
+            latest_start, latest_dir = dir_start, dir_path
+
+    if latest_dir is None:
+        return None
+
+    # Find when the night of the directory ends. A capture starts right at the sunset, so look a minute later. A
+    #   capture of a given duration can also start during the day, it is then continued until the sunset
+    night_time = latest_start + datetime.timedelta(minutes=1)
+    next_start, duration = captureDuration(config.latitude, config.longitude, config.elevation,
+        current_time=night_time, continuous_capture=config.continuous_capture)
+
+    if isinstance(next_start, bool):
+        session_end = night_time + datetime.timedelta(seconds=duration)
+    else:
+        session_end = next_start
+
+    if current_time >= session_end:
+        log.info("The latest capture directory {:s} is not from the current night".format(latest_dir))
+        return None
+
+    return latest_dir
 
 
 
@@ -566,12 +686,32 @@ def startNightDetector(config, night_data_dir, duration, nodetect=False, detect_
 
     else:
 
-        if detect_end and (duration is not None):
+        delay_detection = None
+
+        if detect_end:
 
             # Delay detection until the end of the night
-            delay_detection = duration
+            if duration is not None:
+                delay_detection = duration
 
-        else:
+            # Continuous capture has no duration, it switches to daytime mode at the end of the night
+            #   instead, so wait until then. Not during polar day or night, when there is no such switch
+            elif config.continuous_capture:
+
+                now_utc = RmsDateTime.utcnow()
+                daytime, next_change, _ = captureModeAt(config, now_utc)
+
+                if (not daytime) and (next_change is not None):
+                    delay_detection = max(0.0, (next_change - now_utc).total_seconds())
+                    log.info('postprocess_at_end: holding detection for {:.2f} h, until daytime '
+                        'mode'.format(delay_detection/3600))
+
+                else:
+                    log.info('postprocess_at_end: no switch to daytime mode ahead, detecting during '
+                        'capture')
+
+        if delay_detection is None:
+
             # Delay the detection for 2 minutes after capture start (helps stability)
             delay_detection = 120
 
@@ -585,9 +725,10 @@ def startNightDetector(config, night_data_dir, duration, nodetect=False, detect_
         with open(capture_resume_file_path, 'w') as f:
             pass
 
-        # Initialize the detector
+        # Initialize the detector. Giving the config gives the workers the same RMS-only log filter
+        #   as the other children, so third-party DEBUG records stay out of the bounded queue
         detector = QueuedPool(detectStarsAndMeteors, cores=1, log=log, delay_start=delay_detection, \
-            backup_dir=night_data_dir, input_queue_maxsize=None)
+            backup_dir=night_data_dir, input_queue_maxsize=None, config=config)
         detector.startPool()
 
 
@@ -620,7 +761,92 @@ def startNightDetector(config, night_data_dir, duration, nodetect=False, detect_
                 log.error("There was an error during removing the capture resume flag file: " \
                     + capture_resume_file_path)
 
+        # A camera without a platepar calibrates itself on the stars of the detection during the night
+        if not detect_end:
+            startNightCalibration(config, night_data_dir)
+
     return detector
+
+
+# The automatic calibrations of the nights running next to the capture, by night directory
+NIGHT_CALIBRATIONS = {}
+
+
+def startNightCalibration(config, night_data_dir):
+    """ Start the automatic calibration of the night (RMS.Astrometry.NightCalibration) if it is enabled and the
+        camera has no platepar, or the calibration of this night is unfinished (the capture was restarted). It reads
+        the stars of the detection as the detection runs.
+
+    Arguments:
+        config: [Config] Configuration.
+        night_data_dir: [str] Full path to the capture directory of the night.
+
+    Return:
+        None
+    """
+
+    if not config.auto_calibration:
+        return
+
+    from RMS.Astrometry.NightCalibration import NightCalibrationProcess, installPath, readState
+
+    # Only a camera without a platepar, or one whose calibration of this night was started and isn't done (the
+    #   capture was restarted after the first platepar was installed)
+    state = readState(night_data_dir)
+    unfinished = (state.get('installed') is not None) and (not state.get('done'))
+    has_platepar = os.path.isfile(installPath(config)) \
+        or os.path.isfile(os.path.join(night_data_dir, config.platepar_name))
+    if has_platepar and (not unfinished):
+        return
+
+    # The calibration never stops the capture
+    try:
+        NIGHT_CALIBRATIONS[night_data_dir] = NightCalibrationProcess(config, night_data_dir)
+    except Exception as e:
+        log.warning("The automatic calibration of the night could not be started: {:s}".format(repr(e)))
+
+
+def stopNightCalibration(night_data_dir):
+    """ Stop the automatic calibration of a night at the end of its capture, if it runs.
+
+    Arguments:
+        night_data_dir: [str] Full path to the capture directory of the night.
+
+    Return:
+        None
+    """
+
+    calibration = NIGHT_CALIBRATIONS.pop(night_data_dir, None)
+    if calibration is None:
+        return
+
+    try:
+        calibration.stop()
+    except Exception as e:
+        log.warning("The automatic calibration of the night could not be stopped: {:s}".format(repr(e)))
+
+
+
+def refitCalibration(config):
+    """ The periodic refit of the automatic calibration on the recent nights (see
+        RMS.Astrometry.NightCalibration.periodicRefit), if it is enabled. Ctrl+C ends it.
+
+    Arguments:
+        config: [Config] Configuration.
+
+    Return:
+        None
+    """
+
+    if not config.auto_calibration:
+        return
+
+    # The calibration never stops the capture
+    try:
+        from RMS.Astrometry.NightCalibration import periodicRefit
+        periodicRefit(config, stopped=lambda: STOP_CAPTURE)
+    except Exception:
+        log.warning("The periodic refit of the automatic calibration failed", exc_info=True)
 
 
 
@@ -712,6 +938,61 @@ def stopStartedNight(next_night):
 
 
 
+def addCaptureFrameCounts(obs_dict, bc, dropped_frames):
+    """ Record the frame counts of the stopped capture in the observation summary: the dropped frames, and the
+        late frames if the capture measured them (OpenCV backend only, whose frame times are the read times).
+
+    Arguments:
+        obs_dict: [dict] Observation summary dictionary.
+        bc: [BufferedCapture] The stopped capture.
+        dropped_frames: [int] Number of dropped frames, as returned by bc.stopCapture().
+    """
+
+    addObsParam(obs_dict, "dropped_frames", dropped_frames)
+
+    # The late frames are measured only with the OpenCV backend (-1 otherwise)
+    late_frames = bc.late_frames.value
+    if late_frames >= 0:
+        log.info('Total number of late frames: ' + str(late_frames))
+        addObsParam(obs_dict, "late_frames", late_frames)
+
+
+def stopPendingCapture():
+    """ Stop the capture which runCapture left running for the reboot after the processing (continuous
+        mode), if there is one, and record its dropped frame count in the observation summary. Calling it
+        again does nothing.
+    """
+
+    global REBOOT_PENDING_CAPTURE
+
+    # Nothing left running
+    if REBOOT_PENDING_CAPTURE is None:
+        return
+
+    bc, night_data_dir = REBOOT_PENDING_CAPTURE
+    REBOOT_PENDING_CAPTURE = None
+
+    log.info('Ending capture before reboot...')
+
+    try:
+        dropped_frames = bc.stopCapture()
+        log.info('Total number of dropped frames: ' + str(dropped_frames))
+
+        # Record the dropped frame count in the observation summary, same as the normal stop path. Not once
+        #   the night was finalized (final summary written, working one removed): the summary is archived
+        #   already, and the write would only leave an orphaned working summary behind
+        finalized = os.path.isfile(getRMSStyleFileName(night_data_dir, OBSERVATION_SUMMARY_NAME_JSON)) \
+            and (not os.path.isfile(getRMSStyleFileName(night_data_dir, OBSERVATION_SUMMARY_WORKING_NAME_JSON)))
+
+        if not finalized:
+            obs_dict = getObservationSummaryDict(night_data_dir)
+            addCaptureFrameCounts(obs_dict, bc, dropped_frames)
+
+    except Exception:
+        log.exception('Stopping the capture before the reboot failed')
+
+
+
 def runCapture(config, duration=None, video_file=None, nodetect=False, detect_end=False, \
     upload_manager=None, eventmonitor=None, resume_capture=False, daytime_mode=None, camera_mode_switch_trigger=None,
     session_cut=None, session_cut_time=None):
@@ -729,7 +1010,8 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         upload_manager: [UploadManager object] A handle to the UploadManager, which handles uploading files to
             the central server. None by default.
         eventmonitor: [EventMonitor object]. Event monitor object. None by default.
-        resume_capture: [bool] Resume capture in the last data directory in CapturedFiles. False by default.
+        resume_capture: [bool] Resume capture in the last data directory in CapturedFiles, if it is from the
+            current night. False by default.
         daytime_mode: [multiprocessing.Value] shared boolean variable to keep track of camera day/night mode switching. None by default.
         session_cut: [multiprocessing.Value] shared int, incremented by the capture mode switcher when the
             capture session should be split once a day during polar day or night (continuous capture only).
@@ -740,7 +1022,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         night_archive_dir: [str] Path to the archive folder of the processed night.
     """
 
-    global STOP_CAPTURE
+    global STOP_CAPTURE, REBOOT_PENDING_CAPTURE, _pending_capture_atexit
 
 
     # Check if resuming capture to the last capture directory
@@ -749,32 +1031,14 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
         log.info("Resuming capture in the last capture directory...")
 
-        # Find the latest capture directory
-        capturedfiles_path = os.path.join(os.path.abspath(config.data_dir), config.captured_dir)
-        most_recent_dir_time = 0
-        for dir_name in sorted(os.listdir(capturedfiles_path)):
+        # Find the directory of the current night, which was interrupted
+        night_data_dir = findResumeDir(config)
 
-            dir_path_check = os.path.join(capturedfiles_path, dir_name)
-
-            # Check it's a directory
-            if os.path.isdir(dir_path_check):
-
-                # Check if it starts with the correct station code
-                if dir_name.startswith(str(config.stationID)):
-
-                    dir_mod_time = os.path.getmtime(dir_path_check)
-
-                    # Check that it is the most recent directory
-                    if (night_data_dir_name is None) or (dir_mod_time > most_recent_dir_time):
-                        night_data_dir_name = dir_name
-                        night_data_dir = dir_path_check
-                        most_recent_dir_time = dir_mod_time
-
-
-        if night_data_dir_name is None:
-            log.info("Previous capture directory could not be found! Creating a new one...")
+        if night_data_dir is None:
+            log.info("No capture directory of the current night could be found! Creating a new one...")
 
         else:
+            night_data_dir_name = os.path.basename(night_data_dir)
             log.info("Previous capture directory found: {:s}".format(night_data_dir))
 
 
@@ -965,6 +1229,10 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
     # Value of the session split counter when the last split was handled (polar day/night, continuous mode)
     session_cut_handled = session_cut.value if session_cut is not None else None
 
+    # Worker of the frame requests, runs while the night is captured and until the windows of the night
+    #   are handled (None if off)
+    frame_worker = None
+
     # Loop to handle both continuous and standard capture modes
     while True:
 
@@ -1094,6 +1362,12 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                     (sharedArray, startTime, sharedArray2, start_time2), duration, nodetect=nodetect,
                     detect_end=detect_end, resume_capture=resume_capture, video_file=video_file)
 
+            # Ask for the requested windows and send their frames while the night is captured (live capture only,
+            #   nothing is started if the feature is off). A worker still running from before a polar night split
+            #   goes on, a worker finishing the last night is replaced
+            if (video_file is None) and (not frameRequestsActive(frame_worker)):
+                frame_worker = startFrameRequests(config, upload_manager)
+
             # Capture until Ctrl+C is pressed / camera switches modes. A night started at a polar night split is
             #   a night even if the day began while the split night was processed, it then ends at once
             if night_started:
@@ -1176,6 +1450,13 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 else:
                     break
 
+            # The night capture is over: no more schedule requests. The worker stays on to pack the windows of the
+            #   night as soon as their frames are on the disk, and then stops by itself. What is left is packed
+            #   before the frame cleanup (processAndUploadTimelapses). At a polar night split the capture goes on
+            #   into the next night, and so does the worker, unless the capture stops
+            if (session_cut_utc is None) or STOP_CAPTURE or config.reboot_after_processing:
+                finishFrameRequests(frame_worker)
+
             # Polar night split: the next night is started right away, so the capture goes on while the split
             #   night is processed, which can take a long time. Its directory is made and the disk space freed
             #   while this night's compression still runs, so the next compressor starts right after this one
@@ -1251,10 +1532,14 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
             dropped_frames = bc.stopCapture()
             log.debug('Capture stopped')
 
-            log.info('Total number of late or dropped frames: ' + str(dropped_frames))
+            # The capture process has written its last frames before it ended, so the requested windows begun by now
+            #   are packed at once with the frames there are
+            captureStoppedFrameRequests(frame_worker)
+
+            log.info('Total number of dropped frames: ' + str(dropped_frames))
             log.info(f"Starting an observation summary in {night_data_dir}")
             obs_dict = getObservationSummaryDict(night_data_dir)
-            addObsParam(obs_dict, "dropped_frames", dropped_frames)
+            addCaptureFrameCounts(obs_dict, bc, dropped_frames)
 
 
             # Free shared memory after the compressor is done
@@ -1294,6 +1579,15 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
                 try:
 
+                    # The capture is over, so the detection does not wait for the planned end of the night any more.
+                    #   Without this, a capture stopped early would leave the detector waiting for hours
+                    if STOP_CAPTURE:
+                        detector.limitStartDelay(0)
+
+                    elif detect_end:
+                        detector.limitStartDelay(config.postprocess_delay)
+
+
                     # If there are some more files to process, process them on more cores
                     if detector.input_queue.qsize() > 0:
 
@@ -1327,6 +1621,9 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 except KeyboardInterrupt:
 
                     log.info('Ctrl + C pressed, exiting...')
+
+                    # Stop the frame requests
+                    stopFrameRequests(frame_worker)
 
                     if upload_manager is not None:
 
@@ -1379,10 +1676,14 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
             #   kept on failure, so the night is automatically reprocessed on the next startup
             night_archive_dir = None
             night_processed = False
+
+            # The automatic calibration of the night stops before the night is processed
+            stopNightCalibration(night_data_dir)
+
             try:
                 night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, _ =  \
                     processNight(night_data_dir, config, detection_results=detection_results, \
-                        nodetect=nodetect)
+                        nodetect=nodetect, recording_follows=True, stopped=lambda: STOP_CAPTURE)
 
                 night_processed = True
 
@@ -1399,7 +1700,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 files_to_add_list = [f for f in files_to_add_list_unfiltered if f is not None]
 
                 # Put the archive up for upload
-                if upload_manager is not None:
+                if (upload_manager is not None) and getattr(config, 'upload_enabled', True):
                     log.info(f"Adding files to upload list: {files_to_add_list}")
                     upload_manager.addFiles(files_to_add_list)
                     if files_to_add_list:
@@ -1450,6 +1751,12 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                 log.warning("Skipping the external script, the night was not successfully processed!")
 
 
+            # Automatic calibration: every few days the lens distortion is refitted on the recent nights. It comes
+            #   last, as it can take hours on a small computer and the night is already queued for the upload by now
+            if night_processed and (session_cut_utc is None) and (not STOP_CAPTURE) and (not disk_full):
+                refitCalibration(config)
+
+
         # Continuous mode, polar day: the daytime session was split - make and upload the timelapse of the
         #   daytime frames up to the split, and free up disk space as no night starts to do it
         elif config.continuous_capture and daytime_mode_prev and (session_cut_utc is not None) \
@@ -1462,6 +1769,10 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
         # If capture is terminated manually, or the disk is full, exit program
         if STOP_CAPTURE or (disk_full):
+
+            # Stop the frame requests
+            stopFrameRequests(frame_worker)
+            frame_worker = None
 
             # The night started at a polar night split is not captured any further
             stopStartedNight(next_night)
@@ -1486,24 +1797,31 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         # Continuous mode: if the program just got done with nighttime processing and needs to reboot
         elif (not config.continuous_capture) or (not daytime_mode_prev and config.reboot_after_processing):
 
-            # Continuous mode: stop the capture before returning for the reboot. If the reboot
-            # fails, the main loop calls runCapture again - the old capture must not be left
-            # running, or two captures will run in parallel and save every frame twice, with the
-            # old one stamping a stale day/night suffix (it holds the previous daytime_mode)
+            # Continuous mode: hand the capture over to the main loop, which stops it right before the reboot
+            #   command (tryRebootAfterProcessing). Uploads or the reboot lock file can delay the reboot by
+            #   hours, and stopping the capture here lost the daytime capture for all that time. If the reboot
+            #   does not happen, the capture is stopped before runCapture is called again - the old capture must
+            #   not be left running, or two captures will run in parallel and save every frame twice, with the
+            #   old one stamping a stale day/night suffix (it holds the previous daytime_mode)
             if config.continuous_capture:
 
                 # A night started at a polar night split must not keep running either
                 stopStartedNight(next_night)
                 next_night = None
 
-                log.info('Ending capture before reboot...')
-                dropped_frames = bc.stopCapture()
-                log.info('Total number of late or dropped frames: ' + str(dropped_frames))
+                REBOOT_PENDING_CAPTURE = (bc, night_data_dir)
 
-                # Record the dropped frame count in the observation summary, same as the
-                # normal stop path above
-                obs_dict = getObservationSummaryDict(night_data_dir)
-                addObsParam(obs_dict, "dropped_frames", dropped_frames)
+                # Never leave the capture running if the program exits while it waits for the reboot
+                if not _pending_capture_atexit:
+                    atexit.register(stopPendingCapture)
+                    _pending_capture_atexit = True
+
+                # Only a daytime capture is kept running, at night there is no compressor for its frames
+                if daytime_mode.value:
+                    log.info('Leaving the daytime capture running until the reboot...')
+
+                else:
+                    stopPendingCapture()
 
             break
 
@@ -1549,12 +1867,21 @@ def setReprocessAttempts(config, captured_dir_path, attempts):
 
 
 
-def processIncompleteCaptures(config, upload_manager):
+# Processing status key marking a night reprocessed because reprocess_if_archive_missing found no archive
+REPROCESSED_FOR_MISSING_ARCHIVE = 'reprocessed_for_missing_archive'
+
+
+
+def processIncompleteCaptures(config, upload_manager, skip_dir=None):
     """ Reprocess broken capture folders.
     Arguments:
         config: [config object] Configuration read from the .config file.
         upload_manager: [UploadManager object] A handle to the UploadManager, which handles uploading files to
             the central server.
+
+    Keyword arguments:
+        skip_dir: [str] Path to a capture directory which is not to be reprocessed, because the capture will be
+            resumed into it. None by default.
     """
 
     log.debug('Checking for folders containing partially-processed data')
@@ -1565,6 +1892,11 @@ def processIncompleteCaptures(config, upload_manager):
     for captured_dir_name in sorted(os.listdir(captured_data_path)):
 
         captured_dir_path = os.path.join(captured_data_path, captured_dir_name)
+
+        # The night which is about to be resumed is not over yet
+        if (skip_dir is not None) and (os.path.abspath(captured_dir_path) == os.path.abspath(skip_dir)):
+            log.info("Not reprocessing {:s}, the capture will be resumed into it".format(captured_dir_name))
+            continue
 
         # Check that the dir starts with the correct station code, that it really is a directory, and that
         #   there are some FF files inside
@@ -1582,6 +1914,7 @@ def processIncompleteCaptures(config, upload_manager):
     for captured_subdir in captured_dir_list:
 
         captured_dir_path = os.path.join(config.data_dir, config.captured_dir, captured_subdir)
+        archive_missing_reprocess = False
         log.debug("Checking folder: {:s}".format(captured_subdir))
 
         # Work out how far processing got on this night. The observation summary is the marker,
@@ -1611,6 +1944,14 @@ def processIncompleteCaptures(config, upload_manager):
                 log.debug("    ... fully processed!")
                 continue
 
+            # Reprocess such a night only once. Retention and quota management delete the new
+            #   archive again on a space-constrained station, and without this the night would be
+            #   reprocessed, re-archived and re-uploaded on every start, forever
+            if readProcessingStatus(config, captured_dir_path).get(REPROCESSED_FOR_MISSING_ARCHIVE):
+                log.debug("    ... processed, and already reprocessed once for its missing archive")
+                continue
+
+            archive_missing_reprocess = True
             log.warning("Folder {:s} looks processed but has no directory in {:s} - reprocessing "
                 "because reprocess_if_archive_missing is enabled"\
                 .format(captured_subdir, config.archived_dir))
@@ -1635,10 +1976,16 @@ def processIncompleteCaptures(config, upload_manager):
 
             # Reprocess the night
             night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, detector = \
-                                                        processNight(captured_dir_path, config)
+                                                        processNight(captured_dir_path, config,
+                                                            recording_follows=True, stopped=lambda: STOP_CAPTURE)
+
+            # Record at once that the missing archive was recreated, so a failure in the steps
+            #   below cannot trigger another full reprocess
+            if archive_missing_reprocess:
+                updateProcessingStatus(config, captured_dir_path, **{REPROCESSED_FOR_MISSING_ARCHIVE: True})
 
             # Upload the archive, if upload is enabled
-            if upload_manager is not None:
+            if (upload_manager is not None) and getattr(config, 'upload_enabled', True):
                 files_to_add_list_unfiltered = [archive_name, metadata_archive_name, imgdata_archive_name]
                 files_to_add_list = [f for f in files_to_add_list_unfiltered if f is not None]
                 upload_manager.addFiles(files_to_add_list)
@@ -1680,6 +2027,152 @@ def processIncompleteCaptures(config, upload_manager):
 
 
 
+def sleepUnlessStopped(seconds):
+    """ Sleep for the given time, but return within a second once Ctrl+C has set STOP_CAPTURE. The SIGINT
+        handler (breakHandler) only sets the flag, and time.sleep goes on after it, so a plain sleep would not
+        notice it.
+
+    Arguments:
+        seconds: [float] Time to sleep (s).
+    """
+
+    # Sleep in steps of up to a second, until the time is up or the capture is stopped
+    remaining = seconds
+    while (remaining > 0) and (not STOP_CAPTURE):
+
+        step = min(1.0, remaining)
+        time.sleep(step)
+        remaining -= step
+
+
+
+def tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=None):
+    """ Reboot the computer after the night was processed, waiting (up to 4 hours) while an upload is in
+        progress or the reboot lock file exists.
+
+        In continuous mode the daytime capture which runCapture left running (REBOOT_PENDING_CAPTURE) is
+        stopped right before the reboot command, or as soon as the capture mode switcher turns to night mode
+        during the wait. If no reboot happens (the reboot command fails, the retries run out or, in standard
+        mode, the capture should start), it is stopped before returning, so the main loop never starts a
+        second capture next to it.
+
+        Ctrl+C (STOP_CAPTURE) during the wait ends it within a second, without rebooting; the main loop then
+        exits.
+
+    Arguments:
+        config: [Config] Configuration object.
+        upload_manager: [UploadManager] Upload manager whose upload in progress delays the reboot, or None.
+        start_time: [datetime or bool] Start time of the next capture (see captureDuration).
+
+    Keyword arguments:
+        daytime_mode: [multiprocessing.Value] Shared day/night flag of the capture mode switcher, or None.
+            None by default.
+    """
+
+    log.info("Trying to reboot after processing in 30 seconds...")
+    sleepUnlessStopped(30)
+
+    # Try rebooting for 4 hours, stop if capture should run
+    for reboot_try in range(4*60):
+
+        # Ctrl+C: no reboot, and the capture left running for it is stopped below
+        if STOP_CAPTURE:
+            log.info("Ctrl+C pressed while waiting to reboot, not rebooting")
+            break
+
+        # Continuous mode: the daytime capture goes on while the reboot waits, but once the capture mode
+        #   switcher turns to night mode there is no compressor for its frames, so it is stopped then
+        if (daytime_mode is not None) and (not daytime_mode.value) and (REBOOT_PENDING_CAPTURE is not None):
+            log.info("Night mode started while waiting to reboot, stopping the daytime capture")
+            stopPendingCapture()
+
+        reboot_go = True
+
+        # Check if the upload manager is uploading
+        if upload_manager is not None:
+
+            # Prevent rebooting if the upload manager is uploading
+            if upload_manager.upload_in_progress.is_set():
+                log.info("Reboot delayed for 1 minute due to upload...")
+                reboot_go = False
+
+        # Check if the reboot lock file exists
+        reboot_lock_file_path = os.path.join(config.data_dir, config.reboot_lock_file)
+        if os.path.exists(reboot_lock_file_path):
+            log.info("Reboot delayed for 1 minute because the lock file exists: {:s}".format(reboot_lock_file_path))
+            reboot_go = False
+
+
+        # Reboot the computer
+        if reboot_go:
+
+            log.info('Rebooting now!')
+
+            # Continuous mode: the capture only stops now, right before the reboot
+            stopPendingCapture()
+
+            # Stopping the capture can take a minute, Ctrl+C during it must still prevent the reboot
+            if STOP_CAPTURE:
+                log.info("Ctrl+C pressed while stopping the capture, not rebooting")
+                break
+
+            # Reboot the computer (script needs sudo privileges, works only on Linux)
+            try:
+                exit_status = os.system('sudo shutdown -r now')
+
+                if exit_status == 0:
+
+                    # The reboot command was accepted - wait in place for the system to go
+                    # down. Don't re-run the command, as a repeat invocation during the
+                    # shutdown can return non-zero and falsely report a failure
+                    log.info('Reboot command accepted, waiting for the system to go down...')
+                    time.sleep(300)
+                    log.error('System still running 5 minutes after the reboot command '
+                        'succeeded, giving up on rebooting')
+
+                else:
+
+                    # os.system returns a wait status, not the exit code directly
+                    if hasattr(os, 'waitstatus_to_exitcode'):
+                        exit_code = os.waitstatus_to_exitcode(exit_status)
+                    else:
+                        exit_code = exit_status >> 8
+
+                    log.error('Reboot command failed with exit code {}, '
+                        'giving up on rebooting'.format(exit_code))
+
+                break
+
+            except Exception as e:
+                log.debug('Rebooting failed with message:\n' + repr(e))
+                log.debug(repr(traceback.format_exception(*sys.exc_info())))
+
+        else:
+
+            # Wait one more minute and try again to reboot (less if Ctrl+C is pressed)
+            sleepUnlessStopped(60)
+
+
+        ### Stop reboot tries if it's time to capture ###
+        if (not config.continuous_capture):
+            
+            if isinstance(start_time, bool):
+                if start_time:
+                    break
+
+            time_now = RmsDateTime.utcnow()
+            waiting_time = start_time - time_now
+            if waiting_time.total_seconds() <= 0:
+                break
+
+        ### ###
+
+
+    # No reboot: stop the capture left running for it before the capture resumes
+    stopPendingCapture()
+
+
+
 if __name__ == "__main__":
 
     # Pin the multiprocessing start method for consistent behavior across Python versions
@@ -1717,7 +2210,7 @@ if __name__ == "__main__":
         end of the night, after capture finishes. """)
 
     arg_parser.add_argument('-r', '--resume', action="store_true", \
-        help="""Resume capture into the last night directory in CapturedFiles. """)
+        help="""Resume capture into the last night directory in CapturedFiles, if it is from the current night. """)
     
     arg_parser.add_argument('--num_cores', metavar='NUM_CORES', type=int, default=None, \
         help="Number of cores to use for detection. Default is what is specific in the config file. " 
@@ -1814,11 +2307,15 @@ if __name__ == "__main__":
 
 
         upload_manager = None
-        if config.upload_enabled:
+        if config.upload_enabled or frameRequestsUploadEnabled(config):
 
-            # Init the upload manager
-            log.info('Starting the upload manager...')
-            upload_manager = UploadManager(config)
+            # Init the upload manager (for regular uploads, or for frame-request uploads alone)
+            if config.upload_enabled:
+                log.info('Starting the upload manager...')
+            else:
+                log.info('Starting the upload manager for frame requests...')
+            # The upload manager is restarted if its process dies
+            upload_manager = SupervisedUploadManager(config)
             upload_manager.start()
 
 
@@ -1851,6 +2348,9 @@ if __name__ == "__main__":
 
         # Disable continuous capture for video file capture
         config.continuous_capture = False
+
+        # The video may come from another camera, so its stars never change the calibration of this one
+        config.auto_calibration = False
         
         # Capture the video frames from the video file
         runCapture(config, duration=None, video_file=video_file, nodetect=cml_args.nodetect,
@@ -1860,11 +2360,15 @@ if __name__ == "__main__":
         sys.exit()
 
     upload_manager = None
-    if config.upload_enabled:
+    if config.upload_enabled or frameRequestsUploadEnabled(config):
 
-        # Init the upload manager
-        log.info('Starting the upload manager...')
-        upload_manager = UploadManager(config)
+        # Init the upload manager (for regular uploads, or for frame-request uploads alone)
+        if config.upload_enabled:
+            log.info('Starting the upload manager...')
+        else:
+            log.info('Starting the upload manager for frame requests...')
+        # The upload manager is restarted if its process dies
+        upload_manager = SupervisedUploadManager(config)
         upload_manager.start()
 
     eventmonitor = None
@@ -1872,7 +2376,8 @@ if __name__ == "__main__":
     if config.event_monitor_enabled:
         # Init the event monitor
         log.info('Starting the event monitor...')
-        eventmonitor = EventMonitor(config)
+        # The event monitor is restarted if its process dies or hangs
+        eventmonitor = SupervisedEventMonitor(config)
         eventmonitor.start()
 
     # Automatic running and stopping the capture at sunrise and sunset
@@ -1880,6 +2385,9 @@ if __name__ == "__main__":
     slideshow_view = None
     switcher_stop_event = None
     capture_switcher = None
+
+    # Day/night flag of the capture mode switcher (continuous mode), set up before every capture
+    daytime_mode = None
     while True:
 
         if config.continuous_capture:
@@ -1901,86 +2409,14 @@ if __name__ == "__main__":
         # Reboot the computer after processing is done for the previous night
         if ran_once and config.reboot_after_processing:
 
-            log.info("Trying to reboot after processing in 30 seconds...")
-            time.sleep(30)
+            tryRebootAfterProcessing(config, upload_manager, start_time, daytime_mode=daytime_mode)
 
-            # Try rebooting for 4 hours, stop if capture should run
-            for reboot_try in range(4*60):
+            # Ctrl+C during the wait: exit without starting the capture again
+            if STOP_CAPTURE:
+                break
 
-                reboot_go = True
-
-                # Check if the upload manager is uploading
-                if upload_manager is not None:
-
-                    # Prevent rebooting if the upload manager is uploading
-                    if upload_manager.upload_in_progress.is_set():
-                        log.info("Reboot delayed for 1 minute due to upload...")
-                        reboot_go = False
-
-                # Check if the reboot lock file exists
-                reboot_lock_file_path = os.path.join(config.data_dir, config.reboot_lock_file)
-                if os.path.exists(reboot_lock_file_path):
-                    log.info("Reboot delayed for 1 minute because the lock file exists: {:s}".format(reboot_lock_file_path))
-                    reboot_go = False
-
-
-                # Reboot the computer
-                if reboot_go:
-
-                    log.info('Rebooting now!')
-
-                    # Reboot the computer (script needs sudo privileges, works only on Linux)
-                    try:
-                        exit_status = os.system('sudo shutdown -r now')
-
-                        if exit_status == 0:
-
-                            # The reboot command was accepted - wait in place for the system to go
-                            # down. Don't re-run the command, as a repeat invocation during the
-                            # shutdown can return non-zero and falsely report a failure
-                            log.info('Reboot command accepted, waiting for the system to go down...')
-                            time.sleep(300)
-                            log.error('System still running 5 minutes after the reboot command '
-                                'succeeded, giving up on rebooting')
-
-                        else:
-
-                            # os.system returns a wait status, not the exit code directly
-                            if hasattr(os, 'waitstatus_to_exitcode'):
-                                exit_code = os.waitstatus_to_exitcode(exit_status)
-                            else:
-                                exit_code = exit_status >> 8
-
-                            log.error('Reboot command failed with exit code {}, '
-                                'giving up on rebooting'.format(exit_code))
-
-                        break
-
-                    except Exception as e:
-                        log.debug('Rebooting failed with message:\n' + repr(e))
-                        log.debug(repr(traceback.format_exception(*sys.exc_info())))
-
-                else:
-
-                    # Wait one more minute and try again to reboot
-                    time.sleep(60)
-
-
-                ### Stop reboot tries if it's time to capture ###
-                if (not config.continuous_capture):
-                    
-                    if isinstance(start_time, bool):
-                        if start_time:
-                            break
-
-                    time_now = RmsDateTime.utcnow()
-                    waiting_time = start_time - time_now
-                    if waiting_time.total_seconds() <= 0:
-                        break
-
-                ### ###
-
-            # If reboot didn't happen in continuous capture mode, reset so capture resumes normally
+            # If reboot didn't happen in continuous capture mode, reset so capture resumes normally (the old
+            #   capture was stopped by tryRebootAfterProcessing)
             if config.continuous_capture:
                 log.warning("Reboot did not happen, resuming capture")
                 ran_once = False
@@ -2034,7 +2470,9 @@ if __name__ == "__main__":
 
                 # Check if there's a folder containing unprocessed data.
                 # This may happen if the system crashed during processing.
-                processIncompleteCaptures(config, upload_manager)
+                # The night into which the capture will be resumed is left alone.
+                processIncompleteCaptures(config, upload_manager,
+                    skip_dir=(findResumeDir(config) if cml_args.resume else None))
 
 
         # Wait to start capturing and initialize last night's slideshow
@@ -2121,14 +2559,14 @@ if __name__ == "__main__":
                              eventmonitor.stop()
                              del eventmonitor
 
-                        # Stop the slideshow if it was on
-                        if slideshow_view is not None:
+                    # Stop the slideshow if it was on
+                    if slideshow_view is not None:
 
-                            log.info("Stopping slideshow...")
-                            slideshow_view.stop()
-                            slideshow_view.join()
-                            del slideshow_view
-                            slideshow_view = None
+                        log.info("Stopping slideshow...")
+                        slideshow_view.stop()
+                        slideshow_view.join()
+                        del slideshow_view
+                        slideshow_view = None
 
                     sys.exit()
 

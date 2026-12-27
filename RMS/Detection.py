@@ -31,7 +31,7 @@ import matplotlib.gridspec as gridspec
 from mpl_toolkits.mplot3d import Axes3D
 
 # RMS imports
-from RMS.Astrometry.Conversions import jd2Date, raDec2AltAz
+from RMS.Astrometry.Conversions import jd2Date, trueRaDec2ApparentAltAz
 import RMS.ConfigReader as cr
 from RMS.DetectionTools import getThresholdedStripe3DPoints, loadImageCalibration, binImageCalibration, \
     dilateCoordinates
@@ -185,7 +185,7 @@ def mergeLines(line_list, min_distance, img_w, img_h, last_count=0):
 
 
             # Check if the points are close enough
-            if compareLines(rho1, theta1, rho2, theta2, img_w, img_h) < min_distance:
+            if compareLines(rho1, theta1, rho2, theta2, img_h, img_w) < min_distance:
 
                 # Remove old lines
                 paired_indices.append(i)
@@ -276,6 +276,11 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0):
     if len(line_list) < 2:
         return line_list
 
+    # Sort the lines by the frames of their points, so the vector from the first point of a line to the last
+    #   point of a line after it in the list points forward in time (with a later segment first it pointed
+    #   back, about 180 deg from both lines, and the segments of one meteor were never merged)
+    line_list = sorted(line_list, key=lambda l: (l[0][2], l[1][2]))
+
     final_list = []
     paired_indices = []
 
@@ -364,6 +369,50 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0):
 
 
 
+# Windows with more threshold passers than this skip the isolated-pixel count of the early-out and go
+# straight to the morphology: with that many passers a line is likely anyway, and the count would cost
+# more than it saves
+EARLY_OUT_MAX_PASSERS = 5000
+
+
+def countNonIsolated(xs, ys, nrows, ncols):
+    """ Number of threshold passers that survive MorphCy.clean, counted on the passer list instead of
+        the image: a passer is kept if it has at least one bright 8-neighbour. clean never visits row
+        0 or column 0, so passers there are kept regardless. This is exact for clean (a pixel with a
+        neighbour also keeps that neighbour, so there is no cascade), and it is what the 3D stage sees
+        of a window, since it cleans the window image before taking its points.
+
+    Arguments:
+        xs, ys: [ndarray int] Passer coordinates.
+        nrows, ncols: [int] Image size.
+
+    Return:
+        [int] Number of passers kept by clean.
+    """
+
+    if len(xs) == 0:
+        return 0
+
+    xs = np.asarray(xs, dtype=np.intp)
+    ys = np.asarray(ys, dtype=np.intp)
+    keys = np.sort(ys*ncols + xs)
+
+    has_neighbour = np.zeros(len(xs), dtype=bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            ny = ys + dy
+            nx = xs + dx
+            inside = (ny >= 0) & (ny < nrows) & (nx >= 0) & (nx < ncols)
+            nk = ny[inside]*ncols + nx[inside]
+            found = keys[np.minimum(np.searchsorted(keys, nk), len(keys) - 1)] == nk
+            has_neighbour[np.flatnonzero(inside)[found]] = True
+
+    return int(np.count_nonzero(has_neighbour | (ys == 0) | (xs == 0)))
+
+
+
 def checkWhiteRatio(img_thres, ff, max_white_ratio, diagnostics=None):
     """ Checks if there are too many threshold passers on an image.
 
@@ -420,7 +469,7 @@ def checkWhiteRatio(img_thres, ff, max_white_ratio, diagnostics=None):
 
 
 def getLines(img_handle, k1, j1, time_slide, time_window_size, max_lines, max_white_ratio, \
-    mask=None, flat_struct=None, dark=None, debug=False, diagnostics=None):
+    mask=None, flat_struct=None, dark=None, debug=False, diagnostics=None, min_points=0):
     """ Get (rho, phi) pairs for each meteor present on the image using KHT.
 
     Arguments:
@@ -439,7 +488,13 @@ def getLines(img_handle, k1, j1, time_slide, time_window_size, max_lines, max_wh
             and 'white_ratio_rejections' count the checks and the skipped images (one check per FF, or
             one per time window for other inputs), 'white_ratio_max' is the largest ratio seen, and
             'maxpixel_excess_median' and 'stdpixel_median' describe the noise floor of the first
-            skipped image. None by default.
+            skipped image, and 'windows_skipped' counts the time windows skipped for having fewer
+            passers than min_points. None by default.
+        min_points: [int] Time windows with fewer threshold passers than this skip the morphology
+            and the KHT: no line found in them could survive the 3D stage, which needs at least this
+            many points from the same window's passers (config.min_pixels_det). On a quiet night 86%
+            of the windows are below 9 passers, so this removes most of the per-FF detection cost.
+            0 disables the early-out.
 
 
     Return:
@@ -462,6 +517,12 @@ def getLines(img_handle, k1, j1, time_slide, time_window_size, max_lines, max_wh
         if not checkWhiteRatio(img_thres, img_handle.ff, max_white_ratio, diagnostics=diagnostics):
             return line_results
 
+        # Coordinates and frames of the threshold passers, for the per-window passer counts below
+        # (the passers are few, so this is far cheaper than building each window's image first)
+        if min_points > 0:
+            passer_ys, passer_xs = np.nonzero(img_thres)
+            passer_frames = img_handle.ff.maxframe[passer_ys, passer_xs]
+
 
     # Subdivide the image by time into overlapping parts (decreases noise when searching for meteors)
     for i in range(0, int(np.ceil(img_handle.total_frames/time_slide)) - 1):
@@ -472,6 +533,23 @@ def getLines(img_handle, k1, j1, time_slide, time_window_size, max_lines, max_wh
 
         # If an FF file is used
         if img_handle.input_type == 'ff':
+
+            # Skip the window if it cannot hold a detectable line (see min_points): fewer passers than
+            # that, or fewer surviving the lonely-pixel removal the 3D stage applies - isolated noise
+            # passers are what a threshold near the noise lets through, and they never reach it
+            if min_points > 0:
+
+                in_window = (passer_frames >= frame_min) & (passer_frames <= frame_max)
+                n_window = np.count_nonzero(in_window)
+
+                if (n_window < min_points) or ((n_window <= EARLY_OUT_MAX_PASSERS) \
+                        and (countNonIsolated(passer_xs[in_window], passer_ys[in_window],
+                            img_handle.ff.nrows, img_handle.ff.ncols) < min_points)):
+
+                    if diagnostics is not None:
+                        diagnostics['windows_skipped'] = diagnostics.get('windows_skipped', 0) + 1
+
+                    continue
             
             # Select the time range of the thresholded image
             img = FFfile.selectFFFrames(img_thres, img_handle.ff, frame_min, frame_max)
@@ -504,6 +582,19 @@ def getLines(img_handle, k1, j1, time_slide, time_window_size, max_lines, max_wh
             # Check if there are too many threshold passers, if so report that no lines were found
             if not checkWhiteRatio(img, img_handle.ff, max_white_ratio, diagnostics=diagnostics):
                 continue
+
+            # Skip the window if it cannot hold a detectable line (see min_points and the FF path)
+            if min_points > 0:
+
+                w_ys, w_xs = np.nonzero(img)
+
+                if (len(w_xs) < min_points) or ((len(w_xs) <= EARLY_OUT_MAX_PASSERS) \
+                        and (countNonIsolated(w_xs, w_ys, img.shape[0], img.shape[1]) < min_points)):
+
+                    if diagnostics is not None:
+                        diagnostics['windows_skipped'] = diagnostics.get('windows_skipped', 0) + 1
+
+                    continue
 
 
         if debug:
@@ -859,6 +950,10 @@ def checkAngularVelocity(centroids, config):
     frame1, _, x1, y1 = first_centroid[:4]
     frame2, _, x2, y2 = last_centroid[:4]
 
+    # The length is divided by the number of frames of the track and not by the number of elapsed frames, which is
+    #   one less. The velocity is therefore too low, by 25% for a track of 4 frames and by 10% for one of 10.
+    #   This is kept on purpose: it raises the lower limit for short tracks, which rejects edges of moving clouds.
+    #   With the elapsed frames, such false detections were added on real nights (see issue #1310)
     ang_vel = np.sqrt((x2 - x1)**2 + (y2 - y1)**2)/float(frame2 - frame1 + 1)
 
     # Convert to px/sec
@@ -1042,8 +1137,9 @@ def thresholdAndCorrectGammaFF(img_handle, config, mask):
     img_thres = thresholdFF(img_handle.ff, config.k1_det, config.j1_det)
 
 
-    # Gamma correct image files (white point scaled to the image bit depth)
-    gamma_wp = 2**config.bit_depth - 1
+    # Gamma correct image files (white point scaled to the bit depth of the image data, which may be lower
+    #   than the configured one, e.g. 8-bit FF files from live capture)
+    gamma_wp = 2**Image.effectiveBitDepth(img_handle.ff.maxpixel, config.bit_depth) - 1
     maxpixel_gamma_corr = Image.gammaCorrectionImage(img_handle.ff.maxpixel, config.gamma, wp=gamma_wp,
                                                      out_type=np.float32)
     avepixel_gamma_corr = Image.gammaCorrectionImage(img_handle.ff.avepixel, config.gamma, wp=gamma_wp,
@@ -1077,9 +1173,35 @@ def thresholdAndCorrectGammaFF(img_handle, config, mask):
 
 
 
+def extendFrameRange(frame_min, frame_max, frame_extension, total_frames):
+    """ Extend the frame range of a detected line on both sides and cap it to the frames that exist.
+
+    Arguments:
+        frame_min: [int] First frame of the line.
+        frame_max: [int] Last frame of the line.
+        frame_extension: [int] Number of frames to add on each side.
+        total_frames: [int] Total number of frames in the input.
+
+    Return:
+        (frame_min, frame_max): [tuple of ints] Extended frame range.
+    """
+
+    # Work with plain ints, as under NumPy 2 an unsigned NumPy scalar keeps its type and wraps around below
+    #   zero instead of going negative (e.g. uint16 1 - 3 -> 65534, which the cap below wouldn't catch)
+    frame_min = int(frame_min) - int(frame_extension)
+    frame_max = int(frame_max) + int(frame_extension)
+
+    # Cap the range to the first and the last frame
+    frame_min = max(frame_min, 0)
+    frame_max = min(frame_max, int(total_frames) - 1)
+
+    return frame_min, frame_max
+
+
+
 
 def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, asgard=False, debug=False, \
-    diagnostics=None):
+    diagnostics=None, window_early_out=True):
     """ Detect meteors on the given image. Here are the steps in the detection:
             - input image (FF bin format file) is thresholded (converted to black and white)
             - several morphological operations are applied to clean the image
@@ -1104,6 +1226,9 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
         debug: [bool] If True, graphs for testing the detection settings will be shown. False by default.
         diagnostics: [dict] If given, the white ratio checks are recorded in it (see getLines). None by
             default.
+        window_early_out: [bool] Skip the time windows that hold fewer threshold passers than
+            config.min_pixels_det (see getLines). True by default; False reproduces the exhaustive
+            behaviour, for equivalence checks.
     
     Return:
         meteor_detections: [list] a list of detected meteors, with these elements:
@@ -1116,9 +1241,6 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
     t1 = time()
     t_all = time()
 
-
-    # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
-    saturation_threshold_report = int(round(0.98*(2**config.bit_depth - 1)))
 
     # Set up an object for filtering centroids too close to the edge or the mask
     edge_filter = CoordinateFilter((config.height, config.width), mask, config.detection_border)
@@ -1139,6 +1261,10 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             logDebug("FF file could not be loaded, skipping it...")
             return []
 
+        # Save the maxpixel image as recorded, before the dark, the flat and the mask are applied to it,
+        #   for the saturated pixel count of the centroids (the mask is applied to the maxpixel in place)
+        ff_maxpixel_raw = np.copy(img_handle.ff.maxpixel)
+
         # Apply mask and flat to FF
         img_handle = preprocessFF(img_handle, mask, flat_struct, dark)
 
@@ -1146,7 +1272,8 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
     # Get lines on the image
     line_list = getLines(img_handle, config.k1_det, config.j1_det, config.time_slide, config.time_window_size,
         config.max_lines_det, config.max_white_ratio, mask=mask, \
-        flat_struct=flat_struct, dark=dark, debug=debug, diagnostics=diagnostics)
+        flat_struct=flat_struct, dark=dark, debug=debug, diagnostics=diagnostics,
+        min_points=(config.min_pixels_det if window_early_out else 0))
 
     # logDebug('List of lines:', line_list)
 
@@ -1306,12 +1433,8 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                 continue
 
             # Extend the frame range for several frames, just to be sure to catch all parts of the meteor
-            frame_min -= config.frame_extension
-            frame_max += config.frame_extension
-
-            # Cap values
-            frame_min = max(frame_min, 0)
-            frame_max = min(frame_max, img_handle.total_frames - 1)
+            frame_min, frame_max = extendFrameRange(frame_min, frame_max, config.frame_extension,
+                img_handle.total_frames)
 
             logDebug(detected_line)
 
@@ -1346,7 +1469,8 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                 img_thres, max_avg_corrected, flattened_weights, \
                     min_patch_intensity = thresholdAndCorrectGammaFF(img_handle, config, mask)
 
-                logDebug('Centroiding frames {:d} - {:d} and time:'.format(frame_min, frame_max, img_handle.name()))
+                logDebug('Centroiding frames {:d} - {:d} and time: {:s}'.format(frame_min, frame_max,
+                    img_handle.name()))
                 
 
 
@@ -1386,11 +1510,19 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             
             
             avepixel_img = img_handle.ff.avepixel
+
+            # Get the bit depth of the image data, which may be lower than the configured one (e.g. 8-bit FF
+            #   files from live capture), and scale the gamma white point and saturation level to it
+            bit_depth = Image.effectiveBitDepth(img_handle.ff.maxpixel, config.bit_depth)
+            gamma_wp = 2**bit_depth - 1
+
+            # Threshold for the reported numbers of saturated pixels (98% of the dynamic range)
+            saturation_threshold_report = int(round(0.98*gamma_wp))
             
             # Apply the gamma correction to the average pixel image if needed
             if config.gamma != 1.0:
                 avepixel_img = Image.gammaCorrectionImage(avepixel_img, config.gamma,
-                    wp=(2**config.bit_depth - 1), out_type=np.float32)
+                    wp=gamma_wp, out_type=np.float32)
 
             # Calculate centroids
             centroids = []
@@ -1481,7 +1613,8 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                         #   inputs from the RMS capture are cropped)
                         bin_factor = config.detection_binning_factor if (img_handle.input_type != 'ff') else 1
                         frame_no = RollingShutterCorrection.correctFrameTime(frame_no, y_centroid*bin_factor,
-                            img_handle.ff.maxpixel.shape[0]*bin_factor, config, fps=getattr(img_handle, 'fps', None),
+                            img_handle.ff.maxpixel.shape[0]*bin_factor, config,
+                            fps=rollingShutterFPS(img_handle, config),
                             cropped=RollingShutterCorrection.croppedInput(img_handle.input_type))
 
 
@@ -1517,7 +1650,7 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                         # Apply gamma correction
                         if config.gamma != 1.0:
                             fr_img = Image.gammaCorrectionImage(fr_img, config.gamma,
-                                wp=(2**config.bit_depth - 1), out_type=np.float32)
+                                wp=gamma_wp, out_type=np.float32)
 
                         # Subtract average
                         max_avg_corrected = Image.applyDark(fr_img, avepixel_img)
@@ -1527,8 +1660,9 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                         # If the FF file is used, set the sequence number to the current frame number
                         seq_num = i
 
-                        # Extract the raw frame if FF file is used, used for saturation check
-                        fr_img_raw = img_thres
+                        # Check the saturation on the maxpixel image as recorded, the thresholded image
+                        #   only holds 0 and 1
+                        fr_img_raw = ff_maxpixel_raw
 
 
                     # Calculate intensity as the sum of threshold passer pixels on the stripe
@@ -1678,6 +1812,55 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
 
 
 
+def rollingShutterFPS(img_handle, config):
+    """ The frame rate in which the rolling shutter correction of a centroid is expressed (as the fractional part
+        of its frame): the frame rate of the input, or the frame rate of the camera (config.fps) when the frames have
+        their own times. Those frames are not evenly spaced (e.g. a timelapse, single frames of the camera seconds
+        apart), and the readout of the rows takes a part of a frame period of the camera, not of their spacing (see
+        ftpCentroidFrames).
+
+    Arguments:
+        img_handle: [InputType] The input of the detection.
+        config: [Config] The configuration (fps is the frame rate of the camera).
+
+    Return:
+        [float] The frame rate.
+    """
+
+    if getattr(img_handle, 'frame_time_table', None) is not None:
+        return config.fps
+
+    return getattr(img_handle, 'fps', None)
+
+
+def ftpCentroidFrames(img_handle, centroids, ff_name, fps):
+    """ The centroids of a detection on an input whose frames have their own times (e.g. a timelapse, frames timed
+        from FT files, see RMS.Formats.FrameTimes), with the frame numbers which give the times of the centroids
+        when the FTPdetectinfo file is read back (the time in the FF name plus the frame number over the frame
+        rate of the file). The frames are not evenly spaced, so the frame index over the frame rate is not the time.
+
+    Arguments:
+        img_handle: [InputType] The input of the detection.
+        centroids: [ndarray] The centroids, the frame (with the rolling shutter correction as its fractional part,
+            a fraction of a frame period of the camera, see rollingShutterFPS) in the first column.
+        ff_name: [str] The FF name of the detection in the file.
+        fps: [float] The frame rate given to writeFTPdetectinfo (the frame rate of the camera).
+
+    Return:
+        [ndarray] A copy of the centroids with the frame numbers of the file.
+    """
+
+    # The time of every centroid: the time of its frame plus the fractional part of a frame of the camera
+    centroid_times = [img_handle.currentFrameTime(frame_no=int(fr), dt_obj=True)
+                      + datetime.timedelta(seconds=(fr - int(fr))/fps) for fr in centroids[:, 0]]
+
+    # The frame numbers which give these times when read back
+    centroids = centroids.astype(np.float64)
+    centroids[:, 0] = FTPdetectinfo.timesToFrames(centroid_times, ff_name, fps)
+
+    return centroids
+
+
 if __name__ == "__main__":
 
 
@@ -1701,6 +1884,9 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('-f', '--fps', metavar='FPS', type=float, \
         help="Frames per second when images are used. If not given, it will be read from the config file. Not needed for FF or vid files.")
+
+    arg_parser.add_argument('--frametimes', metavar='FRAME_TIMES_PATH', type=str, \
+        help="File with the time of every frame of a single input (a video, an image folder or FF files), for frames which are not evenly spaced: a JSON file ({frame index: time} or a list of times, as YYYYMMDD_HHMMSS_mmm, ISO 8601 or Unix seconds), or the FT files of the capture for a video of the capture or FF files (an FT_*.bin file, a folder of them or an *_FT.tar.bz2 archive). The *_frametimes.json next to a timelapse is used without it.")
 
     arg_parser.add_argument('-g', '--gamma', metavar='CAMERA_GAMMA', type=float, \
         help="Camera gamma value. Science grade cameras have 1.0, consumer grade cameras have 0.45. Adjusting this is essential for good photometry, and doing star photometry through SkyFit can reveal the real camera gamma.")
@@ -1790,6 +1976,10 @@ if __name__ == "__main__":
     # Check if a list of files is given
     if len(cml_args.dir_path) > 1:
 
+        # A file of frame times belongs to a single input
+        if cml_args.frametimes is not None:
+            print("The frame times file is only used with a single input, it is ignored")
+
         img_handle_list = []
 
         # If it is, load files individually as separate image handles
@@ -1824,7 +2014,8 @@ if __name__ == "__main__":
 
         # Detect the input file format
         img_handle_main = detectInputType(dir_path_input, config, beginning_time=beginning_time, \
-            fps=cml_args.fps, detection=True, preload_video=cml_args.preloadvid)
+            fps=cml_args.fps, detection=True, preload_video=cml_args.preloadvid,
+            frame_times=cml_args.frametimes)
 
         img_handle_list = []
 
@@ -1836,7 +2027,7 @@ if __name__ == "__main__":
                 for file_name in img_handle_main.ff_list:
 
                     img_handle = detectInputType(os.path.join(dir_path_input, file_name), config, \
-                        skip_ff_dir=True, detection=True)
+                        skip_ff_dir=True, detection=True, frame_times=cml_args.frametimes)
 
                     img_handle_list.append(img_handle)
 
@@ -1930,10 +2121,17 @@ if __name__ == "__main__":
                 # Construct the FF file name from the time of the first pick
                 ff_file_name = FFfile.constructFFName(config.stationID, first_pick_time)
 
-                # Reset the frame numbers so that the first pick is at frame 0 
+                # Reset the frame numbers so that the first pick is at frame 0 (not with the times of the frames,
+                #   see below)
                 # frame[i] - int(frame[0]) to preserve the rolling shutter correction encoded as the 
                 #   fractional part of the frame number
-                centroids[:,0] -= int(centroids[0,0])
+                if getattr(img_handle, 'frame_time_table', None) is None:
+                    centroids[:,0] -= int(centroids[0,0])
+
+            # With the times of the frames (e.g. a timelapse, frames timed from FT files), the frame numbers in the
+            #   file give the times of the centroids (a copy, the frames are still used below for the event files)
+            if getattr(img_handle, 'frame_time_table', None) is not None:
+                centroids = ftpCentroidFrames(img_handle, centroids, ff_file_name, config.fps)
 
 
             # Append to the results list
@@ -1981,7 +2179,10 @@ if __name__ == "__main__":
                 alt_array = []
                 for jd, ra, dec in zip(jd_array, ra_array, dec_array):
 
-                    azim, alt = raDec2AltAz(ra, dec, jd, np.degrees(ast.lat), np.degrees(ast.lon))
+                    # The RA/Dec are J2000, so they go back through the frame of date (no refraction, as
+                    #   in xyToRaDecAST)
+                    azim, alt = trueRaDec2ApparentAltAz(ra, dec, jd, np.degrees(ast.lat), np.degrees(ast.lon),
+                        refraction=False)
 
                     azim_array.append(azim)
                     alt_array.append(alt)

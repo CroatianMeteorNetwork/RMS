@@ -21,7 +21,6 @@ import traceback
 import time
 import datetime
 import multiprocessing
-import ctypes
 import signal
 from math import floor
 import numpy as np
@@ -31,9 +30,11 @@ import cv2
 from RMS.VideoExtraction import Extractor
 from RMS.Formats import FFfile, FFStruct
 from RMS.Formats import FieldIntensities
-from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
-from RMS.Misc import UTCFromTimestamp, frameBufferShape, AtomicFlag, stableDoubleRead
-from RMS.Routines.Image import saveImage
+from RMS.Logger import getLogger, getLoggingQueue, initChildProcess, flushChildLogging, \
+    LOG_CHILD_EXIT_FLUSH_TIMEOUT
+from RMS.Misc import UTCFromTimestamp, frameBufferShape, AtomicFlag, stableDoubleRead, setParentDeathSignal, \
+    exitIfParentGone, startParentWatch
+from RMS.Routines.Image import saveLiveImage
 
 # Import Cython functions
 import pyximport
@@ -171,6 +172,10 @@ class Compressor(multiprocessing.Process):
         # under the 'forkserver'/'spawn' start methods (handlers are not inherited there)
         self.logging_queue = getLoggingQueue()
 
+        # PID of the logical parent, recorded here because __init__ runs in the parent. The compression stops
+        #   when the parent is gone (see run())
+        self.parent_pid = os.getpid()
+
 
     def compress(self, frames):
         """ Compress frames to the FTP-compatible array and extract sums of intensities per every field.
@@ -238,7 +243,8 @@ class Compressor(multiprocessing.Process):
             ff.starttime = dt.isoformat(timespec='microseconds')
         
         # Write the FF file
-        FFfile.write(ff, self.data_dir, filename_millis, fmt=self.config.ff_format)
+        FFfile.write(ff, self.data_dir, filename_millis, fmt=self.config.ff_format,
+                     compress=self.config.hdu_compress)
         
         return filename_millis, filename_micros
 
@@ -247,27 +253,13 @@ class Compressor(multiprocessing.Process):
         """ Save a live.jpg file to the data directory with the latest compressed image. """
 
 
-        # Name of the file
-        live_name = 'live.jpg'
-
-        # Generate the name for the file
-        timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(startTime))
-
         maxpixel, _, _, _ = np.split(array, 4, axis=0)
-        maxpixel = np.array(maxpixel[0])
-
-        # Draw text to image
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        text = self.config.stationID + " " + timestamp + " UTC"
-        cv2.putText(maxpixel, text, (10, maxpixel.shape[0] - 6), font, 0.4, (255, 255, 255), 1, \
-            cv2.LINE_AA)
 
         # Save the labelled image to disk
         try:
-            # Save the file to disk
-            saveImage(os.path.join(self.config.data_dir, live_name), maxpixel)
-        except:
-            log.error("Could not save {:s} to disk!".format(live_name))
+            saveLiveImage(self.config.data_dir, self.config.stationID, maxpixel[0], startTime)
+        except Exception:
+            log.error("Could not save live.jpg to disk!")
     
 
 
@@ -298,28 +290,29 @@ class Compressor(multiprocessing.Process):
 
         log.debug('Compression joined!')
 
-        # If process didn't exit cleanly, send graceful interrupt
+        # A compressor which has not finished within the wait gets a few more seconds before it is terminated,
+        #   and if it finishes in them, it still gets the time for its log flush below. There is no interrupt
+        #   step: the compressor ignores SIGINT (initChildProcess), so an interrupt would only delay the stop
+        if (not self.run_exited.is_set()) and self.is_alive():
+            self.join(5)
+
+        # A compressor which finished its work may still be writing out its last log records. Killing it in the
+        #   middle of a write would leave the logging queue's shared write lock taken for good and wedge the logging
+        #   of every other process, so it gets as long as its flush may take (the flush gives up by itself once the
+        #   queue was abandoned, or at its time limit)
+        if self.run_exited.is_set() and self.is_alive():
+            self.join(LOG_CHILD_EXIT_FLUSH_TIMEOUT + 5)
+
+        # If the process still did not exit, terminate it
         if self.is_alive():
-            log.info("Compression process still alive, sending interrupt signal...")
+            log.warning("Compression process still alive, forcing termination")
             try:
-                if self.pid:
-                    os.kill(self.pid, signal.SIGINT)
-                
-                # Wait for graceful shutdown
-                self.join(5)
-                
-                if self.is_alive():
-                    log.warning("Compression process still alive after interrupt, forcing termination")
-                    self.terminate()
-                else:
-                    log.info("Compression process exited gracefully after interrupt")
+                self.terminate()
 
             except ProcessLookupError:
                 log.info("Compression process already terminated")
             except Exception as e:
-                log.error("Error during graceful compression shutdown: {}".format(e))
-                log.info("Falling back to terminate()")
-                self.terminate()
+                log.error("Terminating the compression process failed: {}".format(e))
 
             # A bare join() would hang forever on a process that ignores SIGTERM -
             # bound the wait and escalate to SIGKILL (review finding)
@@ -332,8 +325,17 @@ class Compressor(multiprocessing.Process):
                 except (OSError, AttributeError):
                     pass
 
-            # Always join to reap zombie (returns instantly if already dead)
-            self.join()
+            # Reap the zombie (returns at once if it is already dead). Bounded: a process stuck in
+            #   uninterruptible I/O survives even SIGKILL until the I/O completes, and an unbounded join would
+            #   wedge the capture shutdown on it, so the process is left behind instead
+            self.join(5)
+            if self.is_alive():
+                log.warning("Compression process survived SIGKILL (stuck in uninterruptible I/O?), "
+                    "leaving it without joining")
+
+        # A compressor which was never started has nothing to reap (join() would raise)
+        elif self.pid is None:
+            log.debug("Compression process was never started, nothing to reap")
 
         else:
             # Process is not alive but may not have been joined yet - reap it
@@ -357,8 +359,18 @@ class Compressor(multiprocessing.Process):
         """ Retrieve frames from list, convert, compress and save them.
         """
 
+        # Die with the parent: an orphaned compressor would keep running after StartCapture was killed,
+        #   next to the compressor of the restarted instance
+        death_signal = setParentDeathSignal()
+
         # Re-establish logging and signal handling in the child (no-op under 'fork')
         initChildProcess(self.logging_queue, self.config)
+
+        # Exit if the parent died before the death signal was armed, and keep watching the parent where the
+        #   death signal does not see it (forkserver). The block in hand is compressed and saved before the
+        #   normal exit, so the grace is longer
+        exitIfParentGone(self.parent_pid, 'Compressor')
+        startParentWatch(self.parent_pid, 'Compressor', self.exit, death_signal=death_signal, grace=45.0)
 
         # Rebuild numpy views over the shared frame buffers in this process. Under forkserver/spawn
         # the views cannot be inherited, so build them here from the shared multiprocessing.Array
@@ -408,6 +420,10 @@ class Compressor(multiprocessing.Process):
                     log.debug('Compression run exit')
 
                     self.run_exited.set()
+
+                    # os._exit() skips the logging queue's feeder thread, so push the buffered records out
+                    #   first or the last ones never reach the log (stop() waits for the flush)
+                    flushChildLogging()
                     os._exit(0)
 
                 time.sleep(0.1)
@@ -540,6 +556,10 @@ class Compressor(multiprocessing.Process):
 
         time.sleep(1.0)
         self.run_exited.set()
+
+        # os._exit() below skips the logging queue's feeder thread, so push the buffered records out first
+        #   or the last ones of the night never reach the log (stop() waits for the flush)
+        flushChildLogging()
 
         # Force-exit the process. The forked QueuedPool Manager proxy threads
         # hold open socket connections that survive even after dropping all

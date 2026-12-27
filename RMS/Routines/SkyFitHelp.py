@@ -330,6 +330,11 @@ def _topic_tabs(gui):
                  "constellations, coordinate grids, distortion), image gamma, magnitude limits, "
                  "invert colours and more."))
 
+    if mode == 'manualreduction':
+        rows.append(("Annotations",
+                     "Pick the fragments of a fireball, and mark flares or picks which should not be used in the "
+                     "trajectory."))
+
     if mode == 'manualreduction' and _is_dfn(gui):
         rows.append(("Debruijn",
                      "Recover the time of a DFN fireball from its shutter-break sequence."))
@@ -340,7 +345,7 @@ def _topic_tabs(gui):
     tab_topics = {
         "Levels": "levels", "Fit Parameters": "astrometry", "Station": "station",
         "Star Detection": "stardetect", "Mask": "mask", "Settings": "settings",
-        "Debruijn": "debruijn",
+        "Debruijn": "debruijn", "Annotations": "mr_annotations",
     }
     linked_rows = []
     for name, desc in rows:
@@ -611,6 +616,11 @@ def _topic_stardetect(gui):
         "so the number of detected stars roughly matches the catalog stars in the field.</li>"
         "<li>Tick <b>Use Override Detections</b> to feed these detections into fitting and Auto "
         "Fit instead of CALSTARS.</li>"
+        "<li>Tick <b>Mark Stars</b> to correct the detections by hand: left click a star the detection "
+        "missed to add it (drawn in magenta), right click a detection to remove it, and left click there again to "
+        "bring it back. <b>Clear Marks</b> undoes all of them on the current image. The marked stars are measured "
+        "like the detected ones. The corrections are kept in the state file and used by the fit, Auto Fit and "
+        "the choice of the best frame, with or without the override.</li>"
         "<li><b>Save to Config</b> writes the parameters to your config file so future runs reuse "
         "them.</li>"
         "</ol>"
@@ -648,7 +658,8 @@ def _topic_mask(gui):
         "<ul>"
         "<li><b>Draw mode</b>: click to lay down polygon vertices; the enclosed area is masked.</li>"
         "<li><b>Brush mode</b>: paint / erase the mask freehand; adjust the brush size.</li>"
-        "<li>Undo strokes, clear polygons, invert, and toggle the overlay from the same tab.</li>"
+        "<li>Undo strokes (" + _key(_ctrl(gui) + " + Z") + ", redo with " + _key(_ctrl(gui) + " + SHIFT + Z")
+        + "), clear polygons, invert, and toggle the overlay from the same tab.</li>"
         "</ul>"
         "<p>Launch with <b>-m / --mask PATH</b> to start from an existing mask.</p>"
     )
@@ -670,7 +681,8 @@ def _topic_settings(gui):
         ("Show Distortion", "Draw the lens-distortion grid."),
         ("Invert Colors", "Invert the image (dark stars on a light background)."),
         ("Auto Pan To Next Star", "Recentre the view on the next star while picking."),
-        ("Single Click Photometry", "Measure photometry with a single click while picking."),
+        ("Single Click Photometry", "Colour the aperture as the photometry with every pick, "
+         "instead of with SHIFT + click."),
     ]
 
     if _has_geopoints(gui):
@@ -701,6 +713,16 @@ def _topic_settings(gui):
         ("Redraw Satellite Tracks", "Recompute and redraw the tracks now."),
     ]
 
+    wmpl_rows = [
+        ("Show WMPL Solutions", "Overlay the trajectory points of the loaded WMPL solutions, as seen from "
+         "this station. Display only &ndash; they are drawn behind all other overlays, can't be clicked "
+         "and are not saved."),
+        ("Legend", "Show the marker of each solution and the colour of each of its stations."),
+        ("Solution list", "Tick a solution to show it. Up to 5 can be loaded, each with its own marker."),
+        ("Load WMPL Report / Remove Selected", "Load the trajectory points from a WMPL report file "
+         "(*_report.txt), or remove the solution selected in the list."),
+    ]
+
     body = (
         "<p class=\"lead\">The Settings tab controls what is drawn on the image, plus a few catalog "
         "and satellite options. Toggles take effect immediately.</p>"
@@ -709,6 +731,7 @@ def _topic_settings(gui):
         + "<h3>Satellites</h3>"
         "<p>Turn these on here when you need them &ndash; see <a href=\"topic:sattracks\">satellite "
         "tracks</a> for the full details.</p>" + _defn_table(sat_rows)
+        + "<h3>WMPL solutions</h3>" + _defn_table(wmpl_rows)
     )
 
     if mode == 'manualreduction':
@@ -860,8 +883,8 @@ def _topic_shortcuts_skyfit(gui):
         ("S / W", "Altitude"),
         ("Q / E", "Position angle"),
         ("Up / Down", "Scale"),
-        ("1/2, 3/4", "X / Y offset"),
-        ("5/6, 7/8", "X / Y 1st distortion coeff."),
+        ("1/2, 3/4", "Distortion centre right / left, down / up (0.5 px x increment; any model unless forced)"),
+        ("5/6, 7/8", "X / Y 1st distortion coeff. (polynomial models)"),
         ("9 / 0", "Extinction scale"),
         ("T", "Toggle refraction correction"),
         ("G / Y / B", "Equal aspect / asymmetry / dist=centre (radial only)"),
@@ -894,10 +917,18 @@ def _topic_shortcuts_skyfit(gui):
         (c + " + SHIFT + B", "Fit spectral bands <span class=\"tip\">(experimental)</span>"),
         (c + " + N", "New platepar"),
         (c + " + S", "Save platepar &amp; state"),
-        (c + " + SHIFT + S", "Save platepar to data folder"),
+        (c + " + SHIFT + S", "Install platepar into station folder"),
+    ])
+    # On the Mask tab, CTRL + Z and CTRL + SHIFT + Z are the brush undo and redo instead of the fits
+    mask = _shortcut_table([
+        (c + " + Z", "Undo the last brush stroke"),
+        (c + " + SHIFT + Z", "Redo the undone brush stroke"),
+        ("SPACE / ENTER", "Close the polygon being drawn"),
+        ("SHIFT + SCROLL", "Brush size"),
     ])
     body = ("<h3>Navigation</h3>" + nav + "<h3>Pointing &amp; distortion</h3>" + pointing
-            + "<h3>Display</h3>" + display + "<h3>Fitting &amp; files</h3>" + actions)
+            + "<h3>Display</h3>" + display + "<h3>Fitting &amp; files</h3>" + actions
+            + "<h3>On the Mask tab</h3>" + mask)
     return _page("Keyboard reference - SkyFit", body)
 
 
@@ -913,9 +944,12 @@ def _topic_mr_overview(gui):
         "<li>Load a platepar with " + _key(c + " + P") + " so positions get sky coordinates.</li>"
         "<li>Press " + _key(c + " + R") + " to start picking (see "
         "<a href=\"topic:mr_picking\">picking</a>).</li>"
-        "<li>Step through frames with " + _key("Left / Right") + " and mark the meteor.</li>"
+        "<li>Go to the meteor with the slider at the bottom, step through frames with " + _key("Left / Right")
+        + " and mark the meteor.</li>"
+        "<li>Colour the meteor on each frame with " + _key("SHIFT + Left click") + " to measure its "
+        "brightness (see <a href=\"topic:mr_picking\">photometry</a>).</li>"
         "<li>Press " + _key("P") + " for the <a href=\"topic:mr_lightcurve\">light curve</a>.</li>"
-        "<li>Save with " + _key(c + " + S") + " (FTPdetectinfo).</li>"
+        "<li>Save with " + _key(c + " + S") + " (FTPdetectinfo and ECSV).</li>"
         "</ol>"
         + _nav_links(next_pair=('mr_picking', 'Pick meteor positions'),
                      related=[('mr_fireballs', 'Measuring fireballs'), ('mr_lightcurve', 'Light curve & saving')])
@@ -942,10 +976,25 @@ def _topic_mr_picking(gui):
         "<h3>Aperture</h3>"
         "<p>Hold " + _key(c + " + Scroll") + " to resize the circular aperture. Match it to the "
         "segment: big enough to enclose all of its light, small enough to exclude neighbours and "
-        "background. The aperture also sets the photometry region and, for saturated blobs, doubles "
-        "as a positioning aid (see <a href=\"topic:mr_fireballs\">fireballs</a>).</p>"
+        "background. The same circle is the brush that colours the photometry (below) and, for "
+        "saturated blobs, doubles as a positioning aid (see "
+        "<a href=\"topic:mr_fireballs\">fireballs</a>).</p>"
 
-        "<h3>Slow vs fast meteors</h3>"
+        "<h3>Photometry: colour the meteor</h3>"
+        "<p>A pick only measures the <b>position</b>. The brightness is measured on the pixels you "
+        "<b>colour</b> on each frame: hold " + _key("SHIFT") + " and left click, or drag, over the "
+        "meteor to colour the pixels inside the aperture, and " + _key("SHIFT + Right click") + " "
+        "to uncolour them. Colour all of the meteor's light and as little background as you can. "
+        "The photometry of a frame is computed when you move to another frame, show the light "
+        "curve, or save.</p>"
+        "<p>To colour the aperture with every pick instead, turn on <b>Single Click Photometry</b> "
+        "(Settings). It only applies to the picks made after you turn it on.</p>"
+        + _callout("A frame with no coloured pixels has no photometry: its intensity is saved as 1 "
+                   "in the FTPdetectinfo and the ECSV, and its magnitude is meaningless. The "
+                   + _btn("Photometry") + " button of the calibration only fits the photometric "
+                   "offset on the stars; it does not measure the meteor.", kind="note")
+
+        + "<h3>Slow vs fast meteors</h3>"
         "<ul>"
         "<li><b>Slow</b> (short, roughly round segment each frame): just <b>centroid</b> (left "
         "click) &ndash; the centre is well defined.</li>"
@@ -968,6 +1017,8 @@ def _topic_mr_picking(gui):
             (c + " + LEFT CLICK", "Force a pick at the exact cursor position"),
             (c + " + SCROLL", "Resize the aperture"),
             ("RIGHT CLICK", "Remove the pick on this frame"),
+            ("SHIFT + LEFT CLICK / DRAG", "Colour photometry pixels"),
+            ("SHIFT + RIGHT CLICK / DRAG", "Uncolour photometry pixels"),
             ("ALT / Num0 + LEFT CLICK", "Mark a gap (DFN sequences)"),
             ("Left / Right", "Previous / next frame"),
             (c + " + Left / Right", "+/- 10 frames"),
@@ -1011,8 +1062,10 @@ def _topic_fireballs(gui):
 
         + "<p>Wake and fragmentation also pull a centroid backwards or sideways, so prefer manual "
         "leading-edge picks there as well. <a href=\"topic:mr_astra\">ASTRA</a> can help refine "
-        "difficult picks.</p>"
-        + _nav_links(related=[('mr_picking', 'Pick meteor positions'), ('mr_astra', 'ASTRA')])
+        "difficult picks. If you see separate fragments, you can pick each of them, see "
+        "<a href=\"topic:mr_annotations\">fragments and flares</a>.</p>"
+        + _nav_links(related=[('mr_annotations', 'Fragments and flares'),
+                              ('mr_picking', 'Pick meteor positions'), ('mr_astra', 'ASTRA')])
     )
     return _page("Measuring fireballs", body)
 
@@ -1020,12 +1073,79 @@ def _topic_fireballs(gui):
 def _topic_mr_lightcurve(gui):
     c = _ctrl(gui)
     body = (
-        "<p>Press " + _key("P") + " to show the light curve (intensity vs frame) of your picks.</p>"
+        "<p>Press " + _key("P") + " to show the light curve (intensity vs frame) of your picks. It "
+        "is measured on the <a href=\"topic:mr_picking\">coloured photometry pixels</a>, so a flat "
+        "curve means the frames have not been coloured.</p>"
         "<p>Save your reduction with " + _key(c + " + S") + " - this writes an FTPdetectinfo file "
-        "(named <i>..._manual.txt</i>) in the data folder, applying the platepar astrometry to each "
-        "centroid. Save the current frame image with " + _key(c + " + W") + ".</p>"
+        "(named <i>..._manual.txt</i>) and an ECSV file (named <i>..._RMS_&lt;station&gt;.ecsv</i>) "
+        "in the data folder, applying the platepar astrometry and photometry to each centroid. Save "
+        "the current frame image with " + _key(c + " + W") + ".</p>"
     )
     return _page("Light curve &amp; saving", body)
+
+
+def _topic_mr_annotations(gui):
+    body = (
+        "<p class=\"lead\">Use the <b>Annotations</b> tab for fireballs which fragment or flare. If you don't need it, "
+        "leave it alone: the picks and the saved files are then the same as without it.</p>"
+        "<h3>Picking the fragments</h3>"
+        "<p>Your normal picks are the <b>main fragment</b>, number 0. Pick it first, along the whole meteor.</p>"
+        "<ol>"
+        "<li>Press " + _key("N") + " to go to the next fragment. After the last one comes a new one, and then the main "
+        "one again. If you hold " + _key("N") + ", a wheel with all numbers opens around the mouse: move to a number "
+        "or turn the scroll wheel, and release the key. You can also select the fragment in the tab. The cursor gets "
+        "the colour of the fragment, and the info panel (" + _key("F1") + ") shows its number.</li>"
+        "<li>Step through the frames and pick the fragment as usual: left click adds or moves the pick, right click "
+        "removes it. The picks of the other fragments don't change. Start where the fragment is clearly apart: while "
+        "two of them touch, the centroid is pulled towards the other one.</li>"
+        "<li>Go back to the main fragment, which is at the top of the wheel.</li>"
+        "</ol>"
+        "<p>You can pick as many fragments as you need. Every fragment has its own colour, and its number is shown "
+        "next to its pick on the current frame. After 8 fragments the colours are used again with another symbol. From "
+        "the second pick on, a fragment has its own great circle. The tab shows how many picks every fragment has.</p>"
+        + _callout("<b>Use the same number for the same fragment at every station.</b> The trajectory solver only knows "
+                   "from the number which picks belong together. To correct a number, select the fragment and click "
+                   "<i>Change its number</i>.", kind="note")
+        + "<h3>Photometry of the fragments</h3>"
+        "<p>" + _key("SHIFT") + " + click colours the pixels of the selected fragment, with "
+        "<i>Single Click Photometry</i> they are coloured with the pick. The pixels of the selected fragment are "
+        "brighter than those of the others. A pixel belongs to one fragment only: pixels which another fragment has "
+        "are not taken from it, remove them there first (" + _key("SHIFT") + " + right click). A fragment which you "
+        "did not colour has no magnitude in the file.</p>"
+        "<h3>Flares and saturated picks of the main fragment</h3>"
+        "<ul>"
+        "<li><b>Flare</b> (" + _key("B") + ") marks the pick on this frame as a flare, drawn with thick lines. Mark "
+        "every frame of the flare. Consecutive marked picks are one flare; to separate two flares, leave a pick "
+        "between them unmarked.</li>"
+        "<li><b>Use in main trajectory</b> (" + _key("X") + "): untick it for a pick with a poor position, e.g. in a "
+        "saturated flare. The pick stays in the file for the light curve, but the trajectory solver and the great "
+        "circle leave it out. It is drawn with dotted lines.</li>"
+        "</ul>"
+        "<h3>Notes</h3>"
+        "<p>In the field <b>Note on this pick</b> you can write why a pick is not used, or where a fragment splits. "
+        "The note belongs to the pick of the selected fragment on this frame. Press " + _key("ENTER") + " or "
+        + _key("ESC") + " to return to the keyboard shortcuts. A note has at most 140 characters, and no accents, "
+        "commas, # or double quotes, as other programs could not read the file with them.</p>"
+        "<h3>What is saved</h3>"
+        "<p>The ECSV file has one row per frame, following the GFE (GDEF) standard. If there are additional fragments, "
+        "flares or picks left out, it has more columns:</p>"
+        + _defn_table([
+            ("frame_number", "Frame of the row in the video or FF file."),
+            ("flare, trajectory_use", "The two marks of the main fragment, True or False."),
+            ("ra1, dec1, ..., snr1",
+             "Fragment 1, with the same columns as the main fragment, and so on for the others. The values are empty on "
+             "the frames where the fragment was not picked, only its time is always there."),
+            ("note, note1, note2, ...",
+             "The notes, only for the fragments which have any. With notes alone, this is the only additional column."),
+        ])
+        + "<p>In the FTPdetectinfo file every fragment is a separate meteor: the main fragment is meteor 1, fragment 1 "
+        "is meteor 2, and so on. The picks which are not used in the main trajectory are left out, as they can't be "
+        "marked in that file, and the flares are not marked either.</p>"
+        + _callout("The coloured pixels are only kept in the state file.", kind="note")
+        + _nav_links(related=[('mr_picking', 'Pick meteor positions'),
+                              ('mr_fireballs', 'Measuring fireballs')])
+    )
+    return _page("Fragments and flares", body)
 
 
 def _topic_mr_astra(gui):
@@ -1090,6 +1210,8 @@ def _topic_shortcuts_mr(gui):
         (c + " + R", "Enter / exit picking"),
         ("LEFT CLICK", "Centroid"),
         (c + " + LEFT CLICK", "Force pick"),
+        ("SHIFT + LEFT CLICK / DRAG", "Colour photometry pixels"),
+        ("SHIFT + RIGHT CLICK / DRAG", "Uncolour photometry pixels"),
         ("ALT / Num0 + LEFT CLICK", "Mark gap (DFN)"),
         ("M", "Show maxpixel"),
         ("K", "Subtract average"),
@@ -1100,8 +1222,12 @@ def _topic_shortcuts_mr(gui):
         (c + " + D / " + c + " + F", "Load dark / flat"),
         (c + " + P", "Load platepar"),
         (c + " + W", "Save current frame"),
-        (c + " + S", "Save FTPdetectinfo"),
+        (c + " + S", "Save FTPdetectinfo and ECSV"),
         (c + " + K", "Open ASTRA GUI"),
+        ("N", "Go to the next fragment to pick"),
+        ("Hold N", "Choose the fragment to pick on a wheel, with the mouse or the scroll wheel"),
+        ("B", "Toggle Flare of the main fragment pick"),
+        ("X", "Toggle Use in main trajectory of the main fragment pick"),
     ])
     body = "<h3>Navigation</h3>" + nav + "<h3>Picking &amp; files</h3>" + actions
     return _page("Keyboard reference - Manual Reduction", body)
@@ -1160,6 +1286,8 @@ HELP_TOPICS = [
                                desc="Mark the meteor position on each frame.")),
     ('mr_fireballs',      dict(title="Measuring fireballs",                modes=('manualreduction',), enabled=_always,        build=_topic_fireballs,       section="Meteor measurement",
                                desc="Saturation, wake, fragmentation: how to pick them.")),
+    ('mr_annotations',    dict(title="Fragments and flares", modes=('manualreduction',), enabled=_always,      build=_topic_mr_annotations,  section="Meteor measurement",
+                               desc="Pick the fragments of a fireball and mark its flares.")),
     ('mr_lightcurve',     dict(title="Light curve &amp; saving",          modes=('manualreduction',), enabled=_always,        build=_topic_mr_lightcurve,   section="Meteor measurement",
                                desc="View the light curve and export results.")),
     ('debruijn',          dict(title="DFN / Debruijn timing",             modes=('manualreduction',), enabled=_is_dfn,        build=_topic_debruijn,        section="Meteor measurement",

@@ -24,6 +24,10 @@ from RMS.Misc import RmsDateTime
 from datetime import datetime
 
 
+# A download is given up if the server doesn't send anything for this long (s)
+DOWNLOAD_TIMEOUT = 60
+
+
 # Data structure for the GMN catalog (v1 - 18 columns, legacy format)
 GMN_CATALOG_DTYPE_V1 = np.dtype([
     ('designation', 'S30'),
@@ -71,26 +75,55 @@ GMN_CATALOG_DTYPE_V2 = np.dtype([
 ])
 
 
-# Known GMN catalog layouts, keyed by their column count (v1=18, v2=20)
-GMN_CATALOG_DTYPES = {len(dt.names): dt for dt in (GMN_CATALOG_DTYPE_V1, GMN_CATALOG_DTYPE_V2)}
+# Names of the columns of all known GMN catalog versions
+GMN_CATALOG_FIELD_NAMES = set(GMN_CATALOG_DTYPE_V1.names) | set(GMN_CATALOG_DTYPE_V2.names)
+
+
+class UnsupportedCatalogVersionError(ValueError):
+    """ The GMN catalog file is intact, but in a format (number of columns) this reader does not know, e.g. a
+        catalog version newer than this RMS version. Such a file is not corrupt and must not be deleted and
+        downloaded again, as the same file would come back on every start.
+    """
+
+
+# Errors which mean that this process may not read the catalog file, although the file itself may be fine
+#   (e.g. wrong permissions), so it must not be deleted. PermissionError does not exist in Python 2
+try:
+    CATALOG_ACCESS_ERRORS = (PermissionError,)
+except NameError:
+    CATALOG_ACCESS_ERRORS = ()
 
 
 def gmnCatalogDtype(num_columns):
     """ Select the GMN catalog dtype based on the number of columns declared in the header.
 
-    Raises ValueError (one of CORRUPT_CATALOG_ERRORS) for a column count that matches no known
-    layout, so that a bad download or an unsupported build is repaired instead of misread.
+    Arguments:
+        num_columns: [int] Number of columns declared in the header of the binary catalog.
+
+    Return:
+        dtype: [np.dtype] Structured dtype of one catalog row.
     """
-    if num_columns not in GMN_CATALOG_DTYPES:
-        raise ValueError("Unknown GMN catalog layout: {} columns (known: {})".format(
-            num_columns, sorted(GMN_CATALOG_DTYPES)))
-    return GMN_CATALOG_DTYPES[num_columns]
+
+    # v1 - the legacy 18-column format
+    if num_columns == 18:
+        return GMN_CATALOG_DTYPE_V1
+
+    # v2 - the 20-column format with common_name and bayer_name
+    if num_columns == 20:
+        return GMN_CATALOG_DTYPE_V2
+
+    # Any other number of columns is a format this reader cannot decode
+    raise UnsupportedCatalogVersionError("Unsupported GMN star catalog format: {:d} columns declared in the "
+        "header (18 expected for v1, 20 for v2)".format(num_columns))
 
 
 # Faintest magnitude covered by the bundled GMN catalog. Fainter requests need the full
 # (LM+12.0) catalog, a ~170 MB download that takes ~500 MB of memory once loaded.
 GMN_BUNDLED_LIM_MAG = 9.0
 
+
+# Percentile of the detections' catalog magnitudes taken as the depth of the detections
+DETECTION_DEPTH_PERCENTILE = 95
 
 # Matched catalog stars reach about this far past the 95th percentile of the calibrated detection
 # magnitudes (USV001, 300 frames: at most +1.1 mag on 95% of frames in G, +1.3 in a BVRI mix). It is
@@ -120,7 +153,9 @@ def detectedStarsLimMag(intensities, mag_lev, mag_lev_stddev):
     if len(intensities) == 0:
         return None
 
-    return float(np.percentile(-2.5*np.log10(intensities) + mag_lev, 95) + DETECTION_DEPTH_MARGIN)
+    est_cat_mags = -2.5*np.log10(intensities) + mag_lev
+
+    return float(np.percentile(est_cat_mags, DETECTION_DEPTH_PERCENTILE) + DETECTION_DEPTH_MARGIN)
 
 
 def automaticCatalogLimMag(config, lim_mag, detected_lim_mag=None):
@@ -217,7 +252,9 @@ def gmnCatalogContentValid(file_path):
     """ Check a GMN catalog's star records against the content_md5 recorded in its header.
 
     The records are decompressed and hashed in chunks, so memory use stays small even for the full
-    catalog. Builds that predate content_md5 cannot be checked and are accepted.
+    catalog. Builds that predate content_md5 cannot be checked and are accepted. So are builds in a
+    format this RMS version does not know: they are not corrupt, and rejecting them would download
+    the same file again on every run.
 
     Arguments:
         file_path: [str] Path to a GMN catalog binary.
@@ -249,6 +286,10 @@ def gmnCatalogContentValid(file_path):
 
                 md5.update(records[:remaining])
                 remaining -= len(records[:remaining])
+
+    # Not corrupt, only unknown to this RMS version (must come before the ValueError it derives from)
+    except UnsupportedCatalogVersionError:
+        return True
 
     except (CORRUPT_CATALOG_ERRORS + (TypeError,)):
         return False
@@ -286,7 +327,7 @@ def downloadCatalog(url, dir_path, file_name):
     os.close(tmp_fd)
 
     try:
-        response = urlopen(url)
+        response = urlopen(url, timeout=DOWNLOAD_TIMEOUT)
         total_size = int(response.info().get('Content-Length', 0))
         block_size = 1024 * 1024  # 1 MB
         downloaded_size = 0
@@ -523,6 +564,11 @@ def loadGMNCatalog(dir_path, use_full_catalog, full_name, full_url, fallback_nam
             try:
                 return loadGMNStarCatalog(full_path, catalog_file=full_name, **load_kwargs)
 
+            # An unsupported (e.g. newer) catalog version or a file this process may not read is not corrupt,
+            #   so keep it and fall back to the bundled catalog
+            except (UnsupportedCatalogVersionError,) + CATALOG_ACCESS_ERRORS as e:
+                print("Full star catalog '{}' cannot be used ({}), keeping the file.".format(full_name, e))
+
             except CORRUPT_CATALOG_ERRORS as e:
                 print("Full star catalog '{}' is corrupt ({}) - re-downloading.".format(full_name, e))
                 removeFileSilently(full_path)
@@ -530,6 +576,11 @@ def loadGMNCatalog(dir_path, use_full_catalog, full_name, full_url, fallback_nam
                 if downloadCatalog(full_url, dir_path, full_name):
                     try:
                         return loadGMNStarCatalog(full_path, catalog_file=full_name, **load_kwargs)
+
+                    # The downloaded file is intact but cannot be used, keep it
+                    except (UnsupportedCatalogVersionError,) + CATALOG_ACCESS_ERRORS as e2:
+                        print("Re-downloaded catalog cannot be used ({}), keeping the file.".format(e2))
+
                     except CORRUPT_CATALOG_ERRORS as e2:
                         print("Re-downloaded catalog still unreadable ({}).".format(e2))
                         removeFileSilently(full_path)
@@ -715,12 +766,24 @@ def loadGMNStarCatalog(file_path,
             num_columns = int(np.fromfile(fid, dtype=np.uint32, count=1)[0])
             fid.read(declared_header_size - 12)  # Skip column names
 
-            # Select data types based on number of columns (v1=18, v2=20)
-            data_types = gmnCatalogDtype(num_columns)
+            # Select data types based on number of columns (v1=18, v2=20). An unknown number of columns is
+            #   only reported as an unsupported version if the data itself is intact (decompresses), a garbled
+            #   header of a corrupt file must still be reported as corruption
+            try:
+                data_types = gmnCatalogDtype(num_columns)
+                unsupported_error = None
+            except UnsupportedCatalogVersionError as e:
+                data_types = None
+                unsupported_error = e
 
             # Read and decompress the catalog data
             compressed_data = fid.read()
             decompressed_data = zlib.decompress(compressed_data)
+
+            # The file is intact, but its format is not supported
+            if unsupported_error is not None:
+                raise unsupported_error
+
             catalog_data = np.frombuffer(decompressed_data, dtype=data_types, count=num_rows)
 
         # Cache the catalog data for future use
@@ -778,7 +841,6 @@ def loadGMNStarCatalog(file_path,
         # Stars where ALL requested bands are missing get ~75 mag and are filtered by LM cut
         total_flux = np.maximum(total_flux, 1e-30)
         synthetic_mag = -2.5 * np.log10(total_flux)
-        mag_mask = synthetic_mag <= lim_mag
 
     else:
         synthetic_mag = catalog_data['V']
@@ -833,6 +895,13 @@ def loadGMNStarCatalog(file_path,
         # Filter to only fields that exist in this catalog version (backward compatibility)
         valid = set(catalog_data.dtype.names)
         available = [n for n in requested if n in valid]
+
+        # Warn about requested fields which no GMN catalog version has (e.g. a typo), as they would be
+        #   dropped silently. Fields of a newer version missing from an older file are expected and skipped
+        unknown = [n for n in requested if n not in GMN_CATALOG_FIELD_NAMES]
+        if unknown:
+            print("Warning: requested star catalog fields not present in any GMN catalog version: {:s}".format(
+                ", ".join(unknown)))
 
         # Populate dict with available fields only
         for name in available:

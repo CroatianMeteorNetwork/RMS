@@ -21,6 +21,7 @@ import math
 import os
 import sys
 from RMS.CompileArgs import getCompileArgs
+from RMS.Logger import installEarlyLogBuffer
 from RMS.Misc import getRmsRootDir
 from Utils.GenerateTimelapse import isFfmpegWorking
 import matplotlib.colors as mcolors
@@ -41,6 +42,10 @@ log = logging.getLogger(__name__)
 # Distortion types of a platepar (see Platepar.setDistortionType), the options of platepar_distortion_type
 PLATEPAR_DISTORTION_TYPES = ("poly3+radial", "poly3+radial3", "poly3+radial5", "radial3-all", "radial4-all",
                              "radial5-all", "radial3-odd", "radial5-odd", "radial7-odd", "radial9-odd")
+
+# Allowed range of timelapse_gamma, outside of it the timelapse is nearly white or black
+TIMELAPSE_GAMMA_MIN = 0.2
+TIMELAPSE_GAMMA_MAX = 5.0
 
 
 # Used to determine if ML filtering is available
@@ -276,7 +281,7 @@ class Config:
         self.deinterlace_order = -2
 
         # Rolling shutter (deinterlace_order -1): the measured time in which the sensor reads all its rows (s), 0
-        #   for no correction (see RMS.Routines.RollingShutterCorrection)
+        #   for the whole frame period (see RMS.Routines.RollingShutterCorrection)
         self.rolling_shutter_readout = 0.0
 
         # Correction of the timestamps of the frames (s), added when the frames of a recording are read for
@@ -363,7 +368,8 @@ class Config:
         # Enable/disable showing maxpixel on the screen (off by default)
         self.live_maxpixel_enable = False
 
-        # Enable/disable saving a live.jpg file in the data directory with the latest image
+        # Enable/disable saving a live.jpg file in the data directory with the latest image (the maxpixel at
+        #   night, the latest saved frame by day in the continuous capture)
         self.live_jpg = False
 
         # location of ffmpeg if available - default is to assume it is in the path
@@ -444,6 +450,12 @@ class Config:
         # Delay upload after files are added to the queue by the given number of minutes
         self.upload_delay = 0
 
+        # Daily time window of the uploads, e.g. "22:00-06:00". Empty for any time (see RMS/UploadWindow.py)
+        self.upload_window = ""
+
+        # Time zone of the upload window: "local" (of the computer), "utc", or a name such as America/Toronto
+        self.upload_window_timezone = "local"
+
         # Address of the upload server
         self.hostname = ''
 
@@ -462,6 +474,15 @@ class Config:
         # 1 - Normal, 2 - Skip uploading FFs, 3 - Skip FFs and FRs
         self.upload_mode = 1
 
+        # Frame requests: send the single frames saved during the time windows requested for the camera soon
+        #   after each window ends (see RMS/FrameRequests.py). On by default (false opts out), needs save_frames
+        self.frame_requests = True
+
+        # What is done with the frames of an ended window: 'dry_run' (only log), 'outbox' (pack them into
+        #   data_dir/FrameRequests/outbox), 'upload' (pack them and put them up for the normal upload; only
+        #   logged if the station does not upload)
+        self.frame_requests_mode = "upload"
+
         self.event_monitor_enabled = True
         self.event_monitor_db_name = "event_monitor.db"
         self.event_monitor_webpage = "https://globalmeteornetwork.org/events/event_watchlist.txt"
@@ -469,7 +490,14 @@ class Config:
         self.event_monitor_check_interval = 30
         self.event_monitor_check_interval_fast = 5
 
+        # Days for which the uploaded event archives stay on the station, 0 deletes them after the upload
+        self.event_monitor_keep_days = 0
 
+
+        ##### Compression
+
+        # Lossless compression of the images in the FF files (fits format only)
+        self.hdu_compress = False
 
 
         ##### Weave compilation arguments
@@ -508,7 +536,7 @@ class Config:
         self.gap_threshold = 16900      # maximum allowed gap between points
         self.line_minimum_frame_range = 3   # minimum range of frames that a line should cover (eliminates flash detections)
         self.line_distance_const = 4   # constant that determines the influence of average point distance on the line quality
-        self.point_ratio_threshold = 0.7# ratio of how many points must be close to the line before considering searching for another line
+        self.point_ratio_threshold = 0.7 # another line is sought while the points on the best line over the number of candidate lines are below this (see Grouping3Dcy.find3DLines)
         self.max_lines = 5             # maximum number of lines
 
         ##### MeteorDetection
@@ -623,6 +651,46 @@ class Config:
         self.mask_remote_name = 'mask_latest.bmp'
         self.remote_mask_dir = 'masks'
 
+        # Automatic calibration (see RMS.Astrometry.AutoCalibration): fit and install a platepar from the stars,
+        #   minutes between the checks whether a clearly better platepar can be fitted, fit the vignetting also when
+        #   a platepar exists, and only save the fitted platepars as candidates without installing them. It is
+        #   also on if the option is missing from the config file, so existing stations use it after an update
+        self.auto_calibration = True
+        self.auto_calibration_interval = 30.0
+        self.auto_calibration_fit_vignetting = False
+        self.auto_calibration_dry_run = False
+
+        # Largest scatter of the photometric fits of the chunks (mag) and largest median photometric residual of a
+        #   zone of the image (mag) for a good platepar
+        self.auto_calibration_max_mag_stddev = 0.25
+        self.auto_calibration_max_zone_mag_residual = 0.3
+
+        # Limits of a sky with haze or clouds, on which a platepar whose photometry alone fails is kept and
+        #   the photometry is recorded as unreliable instead of refitted: the photometric offsets (zero
+        #   points) of the chunks scatter by more than this (mag), their median is fainter than the platepar's
+        #   by more than this (mag), or fewer than this fraction of the chunks are clear. Tuned per camera
+        self.auto_calibration_haze_zero_point_scatter = 0.1
+        self.auto_calibration_haze_zero_point_offset = 0.25
+        self.auto_calibration_haze_min_clear_fraction = 0.5
+
+        # Automatic calibration of a classic camera without a platepar during the night: minutes after the first
+        #   platepar before it is checked on new stars and refitted, minutes before the next attempt after a failed
+        #   one, attempts per night, and workers of the joint fit at the end of the night
+        self.auto_calibration_check_min = 30.0
+        self.auto_calibration_retry_min = 10.0
+        self.auto_calibration_max_fits = 5
+        self.auto_calibration_nproc = 2
+
+        # Periodic refit of the lens distortion on the recent nights: days between the refits (0 turns them off)
+        #   and the number of nights
+        self.auto_calibration_refit_days = 7.0
+        self.auto_calibration_refit_nights = 14
+
+        # Stars brighter than this catalog magnitude are left out of the joint fits of the lens distortion over
+        #   many nights (at the end of the night and in the periodic refit), as their centroids are shifted along
+        #   the rows on some sensors. None keeps all stars
+        self.auto_calibration_bright_star_mag = None
+
 
         self.catalog_mag_limit = 5.5
 
@@ -646,9 +714,9 @@ class Config:
         # Maximum number of stars to use for recalibration on a single FF
         self.recalibration_max_stars = 200
 
-        # Minimum fraction of detected stars that a per-FF recalibration fit
-        #   must match to be accepted (guards against sparse spurious fits
-        #   chaining forward on cloudy nights)
+        # Minimum fraction of the possible star matches (the detected stars, or the catalog stars in the
+        #   image if there are fewer) that a per-FF recalibration fit must match to be accepted (guards
+        #   against sparse spurious fits chaining forward on cloudy nights)
         self.recalibration_min_match_fraction = 0.6
 
         # Refine the pointing of every per-FF recalibration by least squares on the matched stars (the search
@@ -667,6 +735,9 @@ class Config:
         ##### Timelapse
         self.timelapse_generate_captured = True
         self.timelapse_generate_from_frames = True
+
+        # Gamma of the timelapse of the FF files, below 1 makes the video brighter
+        self.timelapse_gamma = 0.77
 
 
         #### Shower association
@@ -756,6 +827,27 @@ def removeInlineComments(cfgparser, delimiter):
 
 
 
+def hasNonEmptyOption(parser, section, option):
+    """ Return True when the option exists in the section and its value is non-blank.
+
+    Arguments:
+        parser: [RawConfigParser] Loaded configuration parser.
+        section: [str] Section name.
+        option: [str] Option name.
+
+    Return:
+        [bool] True if the option exists and its value is not blank.
+    """
+
+    if not parser.has_option(section, option):
+        return False
+
+    value = parser.get(section, option)
+
+    return (value is not None) and (value.strip() != '')
+
+
+
 def parse(path, strict=True):
     """ Parses config file at the given path and returns the corresponding Config object.
 
@@ -767,6 +859,10 @@ def parse(path, strict=True):
         config: [Config]
 
     """
+
+    # Keep the warnings of the config parser until logging is initialized, so they also get into the night
+    #   log (see installEarlyLogBuffer)
+    installEarlyLogBuffer()
 
     delimiter = ";"
 
@@ -1056,11 +1152,12 @@ def parseCapture(config, parser):
         config.height_device = config.height
 
 
-    # for scaling and or cropping source raw video for further processing
-    if parser.has_option(section, "video_scale_width"):
+    # Optional scaling and/or cropping of the source raw video for further processing. An empty value
+    #   keeps the default (no scaling) instead of failing the whole config
+    if hasNonEmptyOption(parser, section, "video_scale_width"):
         config.video_scale_width = parser.getint(section, "video_scale_width")
 
-    if parser.has_option(section, "video_scale_height"):
+    if hasNonEmptyOption(parser, section, "video_scale_height"):
         config.video_scale_height = parser.getint(section, "video_scale_height")
 
     if parser.has_option(section, "video_crop"):
@@ -1138,16 +1235,22 @@ def parseCapture(config, parser):
         pass
 
     if parser.has_option(section, "protocol"):
-        config.protocol = parser.get(section, "protocol")
+        config.protocol = parser.get(section, "protocol").strip().lower()
 
-    if parser.has_option(section, "udp_buffer_size"):
+    # UDP receive buffer for the GStreamer rtspsrc element (an empty value keeps the default)
+    if hasNonEmptyOption(parser, section, "udp_buffer_size"):
         config.udp_buffer_size = parser.getint(section, "udp_buffer_size")
 
     if parser.has_option(section, "media_backend"):
-        config.media_backend = parser.get(section, "media_backend")
+        config.media_backend = parser.get(section, "media_backend").strip().lower()
 
     if parser.has_option(section, "gst_colorspace"):
-        config.gst_colorspace = parser.get(section, "gst_colorspace")
+        gst_colorspace = parser.get(section, "gst_colorspace").strip()
+
+        # Normalize the formats explicitly supported by RMS, while preserving the case of other
+        # GStreamer formats (e.g. RGBx and v210) whose canonical names are case-sensitive.
+        supported_gst_colorspaces = {'bgr': 'BGR', 'gray8': 'GRAY8'}
+        config.gst_colorspace = supported_gst_colorspaces.get(gst_colorspace.lower(), gst_colorspace)
 
     if parser.has_option(section, "gst_decoder"):
         config.gst_decoder = parser.get(section, "gst_decoder")
@@ -1262,7 +1365,7 @@ def parseCapture(config, parser):
         config.save_frames = save_requested
 
     if parser.has_option(section, "frame_file_type"):
-        config.frame_file_type = parser.get(section, "frame_file_type")
+        config.frame_file_type = parser.get(section, "frame_file_type").strip().lower()
 
     # Load the JPEG quality
     if parser.has_option(section, "jpgs_quality"):
@@ -1289,7 +1392,7 @@ def parseCapture(config, parser):
 
     # Set whether to delete, archive, or leave saved frames after making timelapse ('delete', 'tar', 'none')
     if parser.has_option(section, "frame_cleanup"):
-        config.frame_cleanup = parser.get(section, "frame_cleanup")
+        config.frame_cleanup = parser.get(section, "frame_cleanup").strip().lower()
 
     # Enable/disable showing a slideshow of last night's meteor detections on the screen during the day
     if parser.has_option(section, "slideshow_enable"):
@@ -1300,8 +1403,8 @@ def parseCapture(config, parser):
     if parser.has_option(section, "auto_reprocess"):
         config.auto_reprocess = parser.getboolean(section, "auto_reprocess")
 
-    # Load the cap on failed auto-reprocess attempts per capture directory
-    if parser.has_option(section, "auto_reprocess_max_attempts"):
+    # Load the cap on failed auto-reprocess attempts per capture directory (an empty value keeps the default)
+    if hasNonEmptyOption(parser, section, "auto_reprocess_max_attempts"):
         config.auto_reprocess_max_attempts = int(parser.get(section, "auto_reprocess_max_attempts"))
 
         if config.auto_reprocess_max_attempts < 0:
@@ -1353,6 +1456,13 @@ def parseUpload(config, parser):
     if parser.has_option(section, "upload_enabled"):
         config.upload_enabled = parser.getboolean(section, "upload_enabled")
 
+    # Time window of the uploads and its time zone, checked by the upload manager when it starts
+    if parser.has_option(section, "upload_window"):
+        config.upload_window = parser.get(section, "upload_window").strip()
+
+    if hasNonEmptyOption(parser, section, "upload_window_timezone"):
+        config.upload_window_timezone = parser.get(section, "upload_window_timezone").strip()
+
     # Enable uploading images in one archive and data derived from images in another
     if parser.has_option(section, "upload_split"):
         config.upload_split = parser.getboolean(section, "upload_split")
@@ -1385,14 +1495,31 @@ def parseUpload(config, parser):
     if parser.has_option(section, "upload_mode"):
         config.upload_mode = parser.getint(section, "upload_mode")
 
+    # Frame requests on/off
+    if parser.has_option(section, "frame_requests"):
+        config.frame_requests = parser.getboolean(section, "frame_requests")
+
+    # What is done with the frames of the requested windows (an empty value keeps the default)
+    if hasNonEmptyOption(parser, section, "frame_requests_mode"):
+        mode = parser.get(section, "frame_requests_mode").strip().lower()
+
+        if mode in ("dry_run", "outbox", "upload"):
+            config.frame_requests_mode = mode
+
+        else:
+            log.warning("Unknown frame_requests_mode '{:s}', using '{:s}'!".format(mode,
+                config.frame_requests_mode))
+
     # Event monitor enabled
     if parser.has_option(section, "event_monitor_enabled"):
         config.event_monitor_enabled = parser.getboolean(section, "event_monitor_enabled")
 
 
-    # Name to use for eventmonitor database
+    # Name to use for eventmonitor database (an empty value keeps the default or the name from [System])
     if parser.has_option(section, "event_monitor_db_name"):
-        config.event_monitor_webpage = parser.get(section, "event_monitor_db_name")
+        db_name = parser.get(section, "event_monitor_db_name").strip()
+        if db_name:
+            config.event_monitor_db_name = db_name
 
     # Address to look for watchlist
     if parser.has_option(section, "event_monitor_webpage"):
@@ -1407,6 +1534,17 @@ def parseUpload(config, parser):
 
     if parser.has_option(section, "event_monitor_check_interval_fast"):
         config.event_monitor_check_interval_fast = parser.getint(section, "event_monitor_check_interval_fast")
+
+    # Days for which the uploaded event archives are kept, a value which is not usable keeps the default
+    if hasNonEmptyOption(parser, section, "event_monitor_keep_days"):
+
+        keep_days_text = parser.get(section, "event_monitor_keep_days").strip()
+        if keep_days_text.isdigit():
+            config.event_monitor_keep_days = int(keep_days_text)
+
+        else:
+            log.warning("The event_monitor_keep_days '{:s}' is not a number of days, using {:d}!".format(
+                keep_days_text, config.event_monitor_keep_days))
 
 
 def parseBuildArgs(config, parser):
@@ -1437,7 +1575,12 @@ def parseBuildArgs(config, parser):
 
 def parseCompression(config, parser):
     section = "Compression"
-    pass
+    if not parser.has_section(section):
+        return
+
+    # Lossless compression of the images in the FF files
+    if parser.has_option(section, "hdu_compress"):
+        config.hdu_compress = parser.getboolean(section, "hdu_compress")
 
 
 
@@ -1665,8 +1808,10 @@ def parseMeteorDetection(config, parser):
     if parser.has_option(section, "min_patch_intensity_multiplier"):
         config.min_patch_intensity_multiplier = parser.getfloat(section, "min_patch_intensity_multiplier")
 
-    if parser.has_option(section, "ml_model_file"):
-        config.ml_model_file = parser.get(section, "ml_model_file")
+    # Name of the ML model file in the share directory (an empty value keeps the default model rather than
+    #   pointing the path at the share directory itself)
+    if hasNonEmptyOption(parser, section, "ml_model_file"):
+        config.ml_model_file = parser.get(section, "ml_model_file").strip()
         config.ml_model_path = os.path.join(config.rms_root_dir, "share", config.ml_model_file)
 
     if parser.has_option(section, "ml_filter"):
@@ -1784,7 +1929,7 @@ def parseCalibration(config, parser):
         config.platepar_name = os.path.basename(parser.get(section, "platepar_name"))
 
     if parser.has_option(section, "platepars_flux_recalibrated_name"):
-        config.platepar_flux_recalibrated_name = parser.get(section, "platepars_flux_recalibrated_name")
+        config.platepars_flux_recalibrated_name = parser.get(section, "platepars_flux_recalibrated_name")
 
     if parser.has_option(section, "platepars_recalibrated_name"):
         config.platepars_recalibrated_name = parser.get(section, "platepars_recalibrated_name")
@@ -1858,6 +2003,83 @@ def parseCalibration(config, parser):
     if parser.has_option(section, "remote_mask_dir"):
         config.remote_mask_dir = parser.get(section, "remote_mask_dir")
 
+    # Automatic calibration
+    if parser.has_option(section, "auto_calibration"):
+        config.auto_calibration = parser.getboolean(section, "auto_calibration")
+
+    if parser.has_option(section, "auto_calibration_interval"):
+        config.auto_calibration_interval = parser.getfloat(section, "auto_calibration_interval")
+
+    if parser.has_option(section, "auto_calibration_fit_vignetting"):
+        config.auto_calibration_fit_vignetting = parser.getboolean(section, "auto_calibration_fit_vignetting")
+
+    if parser.has_option(section, "auto_calibration_dry_run"):
+        config.auto_calibration_dry_run = parser.getboolean(section, "auto_calibration_dry_run")
+
+    if parser.has_option(section, "auto_calibration_max_mag_stddev"):
+        config.auto_calibration_max_mag_stddev = parser.getfloat(section, "auto_calibration_max_mag_stddev")
+
+    if parser.has_option(section, "auto_calibration_max_zone_mag_residual"):
+        config.auto_calibration_max_zone_mag_residual = parser.getfloat(section,
+                                                                        "auto_calibration_max_zone_mag_residual")
+
+    # The limits of a sky with haze or clouds. A limit of the zero points which isn't positive would take
+    #   every sky as hazy, and a clear fraction outside 0-1 every sky or none: the default is kept then
+    if parser.has_option(section, "auto_calibration_haze_zero_point_scatter"):
+        value = parser.getfloat(section, "auto_calibration_haze_zero_point_scatter")
+        if value > 0:
+            config.auto_calibration_haze_zero_point_scatter = value
+        else:
+            log.warning("The auto_calibration_haze_zero_point_scatter must be positive, using {:.2f}".format(
+                config.auto_calibration_haze_zero_point_scatter))
+
+    if parser.has_option(section, "auto_calibration_haze_zero_point_offset"):
+        value = parser.getfloat(section, "auto_calibration_haze_zero_point_offset")
+        if value > 0:
+            config.auto_calibration_haze_zero_point_offset = value
+        else:
+            log.warning("The auto_calibration_haze_zero_point_offset must be positive, using {:.2f}".format(
+                config.auto_calibration_haze_zero_point_offset))
+
+    if parser.has_option(section, "auto_calibration_haze_min_clear_fraction"):
+        value = parser.getfloat(section, "auto_calibration_haze_min_clear_fraction")
+        if 0 <= value <= 1:
+            config.auto_calibration_haze_min_clear_fraction = value
+        else:
+            log.warning("The auto_calibration_haze_min_clear_fraction must be between 0 and 1, using "
+                        "{:.2f}".format(config.auto_calibration_haze_min_clear_fraction))
+
+    if parser.has_option(section, "auto_calibration_check_min"):
+        config.auto_calibration_check_min = parser.getfloat(section, "auto_calibration_check_min")
+
+    if parser.has_option(section, "auto_calibration_retry_min"):
+        config.auto_calibration_retry_min = parser.getfloat(section, "auto_calibration_retry_min")
+
+    if parser.has_option(section, "auto_calibration_max_fits"):
+        config.auto_calibration_max_fits = parser.getint(section, "auto_calibration_max_fits")
+
+    if parser.has_option(section, "auto_calibration_nproc"):
+        config.auto_calibration_nproc = parser.getint(section, "auto_calibration_nproc")
+
+    if parser.has_option(section, "auto_calibration_refit_days"):
+        config.auto_calibration_refit_days = parser.getfloat(section, "auto_calibration_refit_days")
+
+    if parser.has_option(section, "auto_calibration_refit_nights"):
+        config.auto_calibration_refit_nights = parser.getint(section, "auto_calibration_refit_nights")
+
+    # The magnitude of the bright stars left out of the joint fits, none (or empty) to keep all stars
+    if parser.has_option(section, "auto_calibration_bright_star_mag"):
+        value = parser.get(section, "auto_calibration_bright_star_mag").strip()
+        if value.lower() in ('', 'none'):
+            config.auto_calibration_bright_star_mag = None
+        else:
+            try:
+                config.auto_calibration_bright_star_mag = float(value)
+            except ValueError:
+                log.error("The auto_calibration_bright_star_mag must be a magnitude or none, not {:s}; all stars "
+                          "are kept".format(value))
+                config.auto_calibration_bright_star_mag = None
+
 
 
 
@@ -1903,6 +2125,23 @@ def parseTimelapse(config, parser):
 
     if parser.has_option(section, "timelapse_generate_from_frames"):
         config.timelapse_generate_from_frames = parser.getboolean(section, "timelapse_generate_from_frames")
+
+    # Gamma of the timelapse of the FF files, a value which is not usable keeps the default
+    if hasNonEmptyOption(parser, section, "timelapse_gamma"):
+
+        gamma_text = parser.get(section, "timelapse_gamma").strip()
+        try:
+            gamma = float(gamma_text)
+        except ValueError:
+            gamma = None
+
+        # A NaN fails the comparison too
+        if (gamma is not None) and (TIMELAPSE_GAMMA_MIN <= gamma <= TIMELAPSE_GAMMA_MAX):
+            config.timelapse_gamma = gamma
+
+        else:
+            log.warning("The timelapse_gamma '{:s}' is not a number between {} and {}, using {}!".format(
+                gamma_text, TIMELAPSE_GAMMA_MIN, TIMELAPSE_GAMMA_MAX, config.timelapse_gamma))
 
 
 def parseColors(config, parser):

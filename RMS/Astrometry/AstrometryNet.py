@@ -12,10 +12,10 @@ from astropy.wcs import WCS
 from RMS.ExtractStars import extractStarsAuto
 from RMS.Formats.FFfile import read as readFF
 from RMS.Formats.Platepar import Platepar
-from RMS.Astrometry.AstrometryNetNova import novaAstrometryNetSolve, PRIMARY_API_URL, FALLBACK_API_URL
+from RMS.Astrometry.AstrometryNetNova import (novaAstrometryNetSolve, rotationEqStandard, PRIMARY_API_URL,
+    FALLBACK_API_URL)
 from RMS.Astrometry.ApplyAstrometry import raDecToXYPP
 from RMS.Astrometry.CyFunctions import cyTrueRaDec2ApparentAltAz
-from RMS.Logger import getLogger
 
 try:
     import astrometry
@@ -32,7 +32,8 @@ if os.environ.get('RMS_DISABLE_LOCAL_ASTROMETRY', '').lower() in ('1', 'true', '
 
 def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None, y_data=None,
                             fov_w_range=None, fov_w_hint=None, max_stars=100, verbose=False, x_center=None, y_center=None,
-                            lat=None, lon=None, jd=None, input_intensities=None):
+                            lat=None, lon=None, jd=None, input_intensities=None, position_hint=None,
+                            stop_logodds=60.0):
     """ Find an astrometric solution of X, Y image coordinates of stars detected on an image using the
         local installation of astrometry.net.
 
@@ -52,6 +53,10 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
         lon: [float] Station longitude in degrees. Required for iterative matching.
         jd: [float] Julian date. Required for iterative matching.
         input_intensities: [ndarray] Star intensities for brightness-based matching. Optional.
+        position_hint: [tuple] (ra, dec, radius) in degrees: only search within the radius of the given pointing,
+            which is much faster than a search of the whole sky. None by default (the whole sky).
+        stop_logodds: [float] The search stops at the first solution with a log odds ratio above this. 60 by
+            default.
 
     Returns:
         [tuple] A tuple containing the following elements:
@@ -103,7 +108,28 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
         (fov_w_range[0] + fov_w_range[1]) / 2.0 if fov_w_range is not None else None
     )
 
-    print("DEBUG: fov_w_hint={}, fov_w_range={}, estimated_fov={}".format(fov_w_hint, fov_w_range, estimated_fov))
+    if verbose:
+        print("FOV hint: fov_w_hint={}, fov_w_range={}, estimated_fov={}".format(
+            fov_w_hint, fov_w_range, estimated_fov))
+
+    # Get the full image dimensions (before any central star filtering). The given FOV range is for the
+    #   full image width, so the pixel scale hint must divide it by the full image width in pixels
+    if img is not None:
+        img_width = img.shape[1]
+        img_height = img.shape[0]
+    elif (x_center is not None) and (y_center is not None):
+        img_width = 2*x_center
+        img_height = 2*y_center
+    elif (x_data is not None) and (len(x_data) > 0):
+        img_width = np.max(x_data)
+        img_height = np.max(y_data) if (y_data is not None and len(y_data) > 0) else img_width*0.75
+    else:
+        img_width = None
+        img_height = None
+
+    # Keep the full image FOV range for the pixel scale hint; the central filtering below only changes the
+    #   range used to select the index quad scales
+    fov_w_range_full = fov_w_range
 
     if estimated_fov is not None and estimated_fov > 90:
 
@@ -151,8 +177,13 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
                 input_intensities = np.array(input_intensities)[central_mask]
 
             # Update FOV range to reflect the filtered central region
-            filtered_fov = estimated_fov * central_fov_fraction * 2
-            fov_w_range = [filtered_fov * 0.75, filtered_fov * 1.5]
+            filtered_fov = estimated_fov*central_fov_fraction*2
+            fov_w_range = [filtered_fov*0.75, filtered_fov*1.5]
+
+            # If only the FOV hint was given, derive the full image FOV range for the pixel scale hint from
+            #   it with the same margins
+            if fov_w_range_full is None:
+                fov_w_range_full = [estimated_fov*0.75, estimated_fov*1.5]
             print("  -> Filtering to central {:.1f} deg, Stars: {:d} -> {:d}".format(
                 filtered_fov, original_count, len(x_data)))
             print("  -> Updated FOV range for scale selection: {:.1f} - {:.1f} deg".format(
@@ -178,7 +209,9 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
             # Fall back to random selection if no intensities available
             if verbose:
                 print("Randomly selecting {:d} stars...".format(max_stars))
-            rand_indices = np.random.choice(len(x_data), max_stars, replace=False)
+            # Use a local seeded generator so repeated solves of the same input pick the same stars
+            rng = np.random.RandomState(0)
+            rand_indices = rng.choice(len(x_data), max_stars, replace=False)
             x_data = x_data[rand_indices]
             y_data = y_data[rand_indices]
 
@@ -208,17 +241,10 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
 
     size_hint = None
 
-    if fov_w_range is not None:
+    if (fov_w_range is not None) and (img_width is not None) and (img_width > 0):
 
-        # Get image dimensions to compute aspect ratio
-        if img is not None:
-            img_width = img.shape[1]
-            img_height = img.shape[0]
-        else:
-            img_width = np.max(x_data)
-            img_height = np.max(y_data) if y_data is not None else img_width * 0.75
-
-        aspect_ratio = img_height / img_width
+        # Compute the aspect ratio from the full image dimensions
+        aspect_ratio = img_height/img_width
 
         # Use the average FOV estimate for the width
         avg_fov_w = (fov_w_range[0] + fov_w_range[1]) / 2.0
@@ -292,9 +318,10 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
                 print("  Scale {}: {:.0f}-{:.0f} arcmin ({:.1f}-{:.1f} deg), mid={:.1f} deg".format(
                     s, lower_arcmin, upper_arcmin, lower_arcmin/60, upper_arcmin/60, mid_deg))
 
-        # Compute pixel scale for size_hint (helps solver converge faster)
-        lower_arcsec_per_pixel = fov_w_range[0] * 3600 / img_width
-        upper_arcsec_per_pixel = fov_w_range[1] * 3600 / img_width
+        # Compute pixel scale for size_hint (helps solver converge faster). Use the full image FOV range and
+        #   width, as filtering the stars to the centre does not change the pixel scale
+        lower_arcsec_per_pixel = fov_w_range_full[0]*3600/img_width
+        upper_arcsec_per_pixel = fov_w_range_full[1]*3600/img_width
 
         size_hint = astrometry.SizeHint(
             lower_arcsec_per_pixel=lower_arcsec_per_pixel,
@@ -309,17 +336,13 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
         )
     )
 
-    # Print progress info
-    if verbose:
-        getLogger(level="INFO")
-
     # Init solution parameters
     solution_parameters = astrometry.SolutionParameters(
-            # Return the first solution if the log odds ratio is greater than 60 (good solution)
+            # Return the first solution if the log odds ratio is greater than stop_logodds (60 by default)
             # Lower threshold means faster solving - logodds > 50 is typically reliable
             logodds_callback=lambda logodds_list: (
             astrometry.Action.STOP
-            if logodds_list[0] > 60.0
+            if logodds_list[0] > stop_logodds
             else astrometry.Action.CONTINUE
             )
     )
@@ -332,7 +355,7 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
         solution = solver.solve(
             stars=star_data,
             size_hint=size_hint,
-            position_hint=None,
+            position_hint=_positionHint(position_hint),
             solution_parameters=solution_parameters
             )
 
@@ -342,7 +365,7 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
             stars_xs=x_data,
             stars_ys=y_data,
             size_hint=size_hint,
-            position_hint=None,
+            position_hint=_positionHint(position_hint),
             solution_parameters=solution_parameters
             )
 
@@ -381,8 +404,7 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
         ra_right, dec_right = wcs_obj.all_pix2world(x_right, y_right, 1)
 
         # Compute the equatorial orientation
-        rot_eq_standard = np.degrees(np.arctan2(np.radians(dec_mid) - np.radians(dec_right), \
-            np.radians(ra_mid) - np.radians(ra_right)))%360
+        rot_eq_standard = rotationEqStandard(ra_mid, dec_mid, ra_right, dec_right)
 
 
         # Compute the scale in px/deg
@@ -449,11 +471,21 @@ def astrometryNetSolveLocal(ff_file_path=None, img=None, mask=None, x_data=None,
         return None
 
 
+def _positionHint(position_hint):
+    """ The position hint of the local solver from (ra, dec, radius) in degrees, None for the whole sky. """
+
+    if position_hint is None:
+        return None
+
+    ra, dec, radius = position_hint
+    return astrometry.PositionHint(ra_deg=float(ra)%360.0, dec_deg=float(dec), radius_deg=float(radius))
+
+
 def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_data=None, fov_w_range=None,
                        fov_w_hint=None, max_stars=100, verbose=False, x_center=None, y_center=None,
-                       lat=None, lon=None, jd=None, input_intensities=None):
+                       lat=None, lon=None, jd=None, input_intensities=None, position_hint=None, stop_logodds=60.0):
     """ Find an astrometric solution of X, Y image coordinates of stars detected on an image using the
-        local installation of astrometry.net.
+        local installation of astrometry.net or a compatible remote service.
 
     Keyword arguments:
         ff_file_path: [str] Path to the FF file to load.
@@ -471,10 +503,14 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
         lon: [float] Station longitude in degrees. Required for iterative matching.
         jd: [float] Julian date. Required for iterative matching.
         input_intensities: [ndarray] Star intensities for brightness-based matching. Optional.
+        position_hint: [tuple] (ra, dec, radius) in degrees: only search within the radius of the given
+            pointing, None by default (the whole sky).
+        stop_logodds: [float] Log odds ratio at which the local solver stops, see astrometryNetSolveLocal.
     """
 
     # Helper to try coordinate-only first, then fall back to image if available
-    def _tryRemoteSolve(api_url, ff_path, image, x_coords, y_coords, fov_range, x_cen, y_cen):
+    def _tryRemoteSolve(api_url, ff_path, image, x_coords, y_coords, fov_range, x_cen, y_cen,
+                        position_hint):
         """Try coordinate-only solve first, fall back to image if that fails."""
 
         # If we have coordinates, try coordinate-only first (faster, less bandwidth)
@@ -484,7 +520,7 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
                 result = novaAstrometryNetSolve(
                     ff_file_path=None, img=None, x_data=x_coords, y_data=y_coords,
                     fov_w_range=fov_range, x_center=x_cen, y_center=y_cen,
-                    api_url=api_url
+                    api_url=api_url, position_hint=position_hint
                 )
                 if result is not None:
                     return result
@@ -498,7 +534,7 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
                 return novaAstrometryNetSolve(
                     ff_file_path=ff_path, img=image, x_data=None, y_data=None,
                     fov_w_range=fov_range, x_center=x_cen, y_center=y_cen,
-                    api_url=api_url
+                    api_url=api_url, position_hint=position_hint
                 )
             return None
 
@@ -506,7 +542,7 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
         return novaAstrometryNetSolve(
             ff_file_path=ff_path, img=image, x_data=x_coords, y_data=y_coords,
             fov_w_range=fov_range, x_center=x_cen, y_center=y_cen,
-            api_url=api_url
+            api_url=api_url, position_hint=position_hint
         )
 
     # If the local installation of astrometry.net is not available, use remote API
@@ -518,7 +554,7 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
         try:
             result = _tryRemoteSolve(
                 PRIMARY_API_URL, ff_file_path, img, x_data, y_data,
-                fov_w_range, x_center, y_center
+                fov_w_range, x_center, y_center, position_hint
             )
             if result is not None:
                 return result
@@ -529,7 +565,7 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
         print(f"Trying fallback server: {FALLBACK_API_URL}")
         return _tryRemoteSolve(
             FALLBACK_API_URL, ff_file_path, img, x_data, y_data,
-            fov_w_range, x_center, y_center
+            fov_w_range, x_center, y_center, position_hint
         )
 
     else:
@@ -540,7 +576,8 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
                 ff_file_path=ff_file_path, img=img, mask=mask, x_data=x_data, y_data=y_data,
                 fov_w_range=fov_w_range, fov_w_hint=fov_w_hint, max_stars=max_stars, verbose=verbose,
                 x_center=x_center, y_center=y_center,
-                lat=lat, lon=lon, jd=jd, input_intensities=input_intensities
+                lat=lat, lon=lon, jd=jd, input_intensities=input_intensities, position_hint=position_hint,
+                stop_logodds=stop_logodds
                 )
 
         # If local fails, try remote APIs
@@ -554,7 +591,7 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
             try:
                 result = _tryRemoteSolve(
                     PRIMARY_API_URL, ff_file_path, img, x_data, y_data,
-                    fov_w_range, x_center, y_center
+                    fov_w_range, x_center, y_center, position_hint
                 )
                 if result is not None:
                     return result
@@ -565,7 +602,7 @@ def astrometryNetSolve(ff_file_path=None, img=None, mask=None, x_data=None, y_da
             print(f"Trying fallback server: {FALLBACK_API_URL}")
             return _tryRemoteSolve(
                 FALLBACK_API_URL, ff_file_path, img, x_data, y_data,
-                fov_w_range, x_center, y_center
+                fov_w_range, x_center, y_center, position_hint
             )
 
 

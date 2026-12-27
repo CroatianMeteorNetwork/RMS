@@ -11,6 +11,16 @@ import numpy as np
 
 
 class CatalogStar(object):
+
+    # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
+    #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) and the gamma of centroid; None if not
+    #   known (older states and pair files)
+    measured_by = None
+    star_fit_settings = None
+    aperture_radius = None
+    aperture_gamma = None
+
     def __init__(self, ra, dec, mag):
         """ Container for a catalog star.
 
@@ -39,6 +49,16 @@ class CatalogStar(object):
 
 
 class GeoPoint(object):
+
+    # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
+    #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) and the gamma of centroid; None if not
+    #   known (older states and pair files)
+    measured_by = None
+    star_fit_settings = None
+    aperture_radius = None
+    aperture_gamma = None
+
     def __init__(self, geo_points_obj, geo_point_index):
         """ Container for a geo point.
 
@@ -54,14 +74,19 @@ class GeoPoint(object):
 
 
     def coords(self):
-        """ Return sky coordinates.
+        """ Return the sky coordinates to use as a plate fit reference.
+
+        These are the plate coordinates, not the true direction of the point: the light of a ground point
+        is not refracted, so the refraction that the plate applies has been taken out of them. Handing the
+        true direction to the fit instead would place the point where a star in the same direction would be
+        seen, which is a full refraction away. See ApplyAstrometry.targetRaDecToPlateRaDec.
 
         Returns:
             tuple: (ra, dec, mag) where mag is always 1.0 for geo points.
         """
 
-        ra = self.geo_points_obj.ra_data[self.geo_point_index]
-        dec = self.geo_points_obj.dec_data[self.geo_point_index]
+        ra = self.geo_points_obj.ra_plate_data[self.geo_point_index]
+        dec = self.geo_points_obj.dec_plate_data[self.geo_point_index]
         mag = 1.0
 
         return ra, dec, mag
@@ -69,13 +94,25 @@ class GeoPoint(object):
 
 
 class PlanetPoint(object):
+
+    # How SkyFit2 measured the intensity of the pair, for the noise of that intensity: 'extractor' for a pair of a
+    #   detected star with the settings of the star fit (segment_radius, roundness_threshold, max_feature_ratio,
+    #   gamma), 'aperture' for a manual pick with the aperture radius (px) and the gamma of centroid; None if not
+    #   known (older states and pair files)
+    measured_by = None
+    star_fit_settings = None
+    aperture_radius = None
+    aperture_gamma = None
+
     def __init__(self, name, ra, dec, mag):
         """ Container for a solar system body (planet, Moon, Sun).
 
         Arguments:
             name: [str] Name of the body (e.g., 'Jupiter', 'Moon').
-            ra: [float] Right ascension in degrees.
-            dec: [float] Declination in degrees.
+            ra: [float] Right ascension in degrees, in the catalog frame: the apparent direction without the
+                annual aberration, which the plate applies to it as to a catalog star (see
+                SkyFit2.solarSystemBodiesRaDec).
+            dec: [float] Declination in degrees, in the catalog frame.
             mag: [float] Apparent magnitude.
         """
 
@@ -85,6 +122,11 @@ class PlanetPoint(object):
         self.ra = ra
         self.dec = dec
         self.mag = mag
+
+        # The direction is in the catalog frame. A point restored from a state saved before this marker
+        #   existed does not have it: its direction is the apparent one, with the annual aberration in it,
+        #   until SkyFit2.migrateStatePlanetPairs converts it
+        self.catalog_frame = True
 
 
     def coords(self):

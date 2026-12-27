@@ -34,6 +34,7 @@ Tools for sky fitting, making flat fields, calibrating night data, and astrometr
 
 Utilities for transforming data formats (like `.bin` files and FF files) into readable textures, CSVs, or formats used by other software.
 
+- **`ConvertCompressedFits.py`**: Converts the FF files of a folder between the normal and the compressed FITS format (see `hdu_compress` in the config file).
 - **`FFtoFrames.py`**: Converts FF (Fits-like Format) files into individual reconstructed video frames (PNG).
 - **`BatchFFtoImage.py`**: Batch converts FF files to standard image files (e.g., JPG, PNG).
 - **`FieldSumToTxt.py`**: Converts FS (Field Sum) binary files into CSV files.
@@ -95,7 +96,6 @@ The main pipeline modules live in the `RMS/` package and are run the same way, u
 - **`RMS.CaptureDuration`**: Prints the capture start time and duration for the night (given the station coordinates).
 - **`RMS.DeleteOldObservations`**: Frees up disk space by deleting old observation data.
 - **`RMS.MLFilter`**: Filters detections using the machine-learning meteor classifier.
-- **`RMS.ClearSkyDetector`**: Estimates which parts of the night had clear skies.
 
 Other pipeline modules (e.g. `RMS.ArchiveDetections`, `RMS.UploadManager`, `RMS.DownloadPlatepar`, `RMS.CaptureModeSwitcher`) are internal - their `__main__` blocks are hardcoded test stubs, not user CLIs. They run as part of `RMS.StartCapture`/`RMS.Reprocess`.
 

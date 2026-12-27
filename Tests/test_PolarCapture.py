@@ -363,6 +363,7 @@ class FakeProcess(object):
     def __init__(self, *args, **kwargs):
         self.exit = multiprocessing.Event()
         self.pid = 0
+        self.late_frames = multiprocessing.Value('i', -1, lock=False)
 
     def startCapture(self):
         pass
@@ -404,6 +405,9 @@ class FakeDetector(object):
     def updateCoreNumber(self, cores):
         pass
 
+    def limitStartDelay(self, max_wait):
+        pass
+
 
 class FakeUploadManager(object):
     def __init__(self):
@@ -431,11 +435,13 @@ class CaptureHarness(object):
         self.config.continuous_capture = True
         self.config.mask_download_permissive = False
         self.config.save_frames = True
+        self.config.frame_requests = False
         self.config.save_frame_times = False
         self.config.raw_video_save = False
         self.config.timelapse_generate_from_frames = True
         self.config.live_maxpixel_enable = False
         self.config.reboot_after_processing = False
+        self.config.upload_enabled = True
         self.config.upload_delay = 0
         self.config.postprocess_delay = 0
         self.config.config_file_name = os.path.join(str(tmp_path), 'nonexistent.config')
@@ -448,6 +454,9 @@ class CaptureHarness(object):
         self.processed_nights = []
         self.compressor_stops = 0
 
+        # Longest waits the detectors were given at the ends of the nights
+        self.detector_waits = []
+
         # Called with the harness when a night is processed, to change the state in the meantime
         self.on_process = None
         self.timelapse_cutoffs = []
@@ -458,6 +467,10 @@ class CaptureHarness(object):
         #   cleanups return (True when the list is empty)
         self.events = []
         self.delete_results = []
+
+        # The last steps after a night was processed: the external script ('script'), and the files which were
+        #   queued for the upload when the automatic calibration was refitted
+        self.last_steps = []
 
         # Paths each disk cleanup was told to keep, and whether the night processing fails
         self.delete_keeps = []
@@ -473,6 +486,9 @@ class CaptureHarness(object):
                 FakeDetector.__init__(self)
                 harness.events.append('detect')
 
+            def limitStartDelay(self, max_wait):
+                harness.detector_waits.append(max_wait)
+
         class FakeCompressor(FakeProcess):
             def __init__(self, night_data_dir, *args, **kwargs):
                 FakeProcess.__init__(self)
@@ -485,7 +501,9 @@ class CaptureHarness(object):
                 harness.events.append('stop')
                 return self.detector
 
-        def fakeProcessNight(night_data_dir, config, detection_results=None, nodetect=False):
+        def fakeProcessNight(night_data_dir, config, detection_results=None, nodetect=False,
+                recording_follows=False, stopped=None):
+            assert recording_follows and callable(stopped)
             harness.processed_nights.append(night_data_dir)
             harness.events.append('process')
             if harness.on_process is not None:
@@ -495,7 +513,7 @@ class CaptureHarness(object):
             name = os.path.basename(night_data_dir)
             return night_data_dir, name + '_detected.tar.bz2', None, None, None
 
-        def fakeProcessFramesFiles(config, cutoff_utc=None):
+        def fakeProcessFramesFiles(config, cutoff_utc=None, keep_from_utc=None):
             harness.timelapse_cutoffs.append(cutoff_utc)
             harness.events.append('timelapse')
             return ['timelapse_{:d}.tar'.format(len(harness.timelapse_cutoffs))]
@@ -546,7 +564,8 @@ class CaptureHarness(object):
                 ('BufferedCapture', FakeProcess), ('Compressor', FakeCompressor), ('QueuedPool', HarnessDetector),
                 ('processNight', fakeProcessNight), ('processFramesFiles', fakeProcessFramesFiles),
                 ('deleteOldObservations', fakeDelete), ('wait', fakeWait),
-                ('runExternalScript', lambda *a, **k: None),
+                ('runExternalScript', lambda *a, **k: harness.last_steps.append('script')),
+                ('refitCalibration', lambda config: harness.last_steps.append(list(harness.upload_manager.files))),
                 ('startObservationSummaryReport', lambda *a, **k: ''),
                 ('getObservationSummaryDict', lambda *a, **k: {}),
                 ('addObsParam', lambda *a, **k: None),
@@ -570,13 +589,13 @@ class CaptureHarness(object):
 
         monkeypatch.setattr(sc, 'RmsDateTime', FakeDateTime)
 
-    def run(self, script):
+    def run(self, script, detect_end=False):
 
         self.script = list(script)
         with pytest.raises(SystemExit):
             sc.runCapture(self.config, upload_manager=self.upload_manager, daytime_mode=self.daytime_mode,
                 camera_mode_switch_trigger=self.trigger, session_cut=self.session_cut,
-                session_cut_time=self.session_cut_time)
+                session_cut_time=self.session_cut_time, detect_end=detect_end)
 
         assert self.script == [], "Not all scripted actions were used: {}".format(self.script)
 
@@ -628,6 +647,22 @@ def test_runcapture_polar_night(monkeypatch, tmp_path):
     assert h.events == ['detect', 'compress'] \
         + ['delete', 'detect', 'stop', 'compress', 'process', 'delete', 'timelapse']*2 \
         + ['stop', 'process', 'timelapse']
+
+
+@pytest.mark.parametrize('detect_end, expected', [(True, [600, 0]), (False, [0])])
+def test_runcapture_detector_start_delay(monkeypatch, tmp_path, detect_end, expected):
+    """ With the detection held until the end of the night, it starts after postprocess_delay when the night ends on
+        its own, and right away when the capture is stopped. A detection which runs during the night is only
+        hurried when the capture is stopped. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.config.postprocess_delay = 600
+
+    # The first night ends with a split, the second one is stopped
+    h.run(['cut', 'stop'], detect_end=detect_end)
+
+    assert len(h.processed_nights) == 2
+    assert h.detector_waits == expected
 
 
 def test_runcapture_polar_night_keeps_split_night(monkeypatch, tmp_path):
@@ -740,6 +775,29 @@ def test_runcapture_keeps_new_night_outside_polar_night(monkeypatch, tmp_path):
     # Only the polar day split cleans up without anything to keep, the start of the second night keeps just
     #   its own new directory
     assert h.delete_keeps == [None, [h.processed_nights[1]]]
+
+
+def test_runcapture_refit_of_the_calibration_comes_last(monkeypatch, tmp_path):
+    """ The refit of the automatic calibration can take hours on a small computer, so it comes after everything else
+        of the night, when the night is already queued for the upload. There is none while the next night is recorded
+        (a polar night split), when the capture is stopping, or after a night which couldn't be processed. """
+
+    # A night which ends in the morning, then the capture is stopped during the day
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.run(['day', 'stop'])
+    night = os.path.basename(h.processed_nights[0]) + '_detected.tar.bz2'
+    assert h.last_steps == ['script', [night, 'timelapse_1.tar']]
+
+    # Two nights without a day between them, the second one is stopped
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.run(['cut', 'stop'])
+    assert h.last_steps == ['script', 'script']
+
+    # A night which couldn't be processed
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.processing_fails = True
+    h.run(['day', 'stop'])
+    assert h.last_steps == []
 
 
 def test_runcapture_split_low_disk(monkeypatch, tmp_path):
