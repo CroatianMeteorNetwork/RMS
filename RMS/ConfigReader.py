@@ -538,6 +538,7 @@ class Config:
         self.line_distance_const = 4   # constant that determines the influence of average point distance on the line quality
         self.point_ratio_threshold = 0.7 # another line is sought while the points on the best line over the number of candidate lines are below this (see Grouping3Dcy.find3DLines)
         self.max_lines = 5             # maximum number of lines
+        self.fireball_max_ang_vel = 0  # maximum angular velocity (deg/s), 0 = 2 subsampled pixels per frame
 
         ##### MeteorDetection
         
@@ -1660,6 +1661,9 @@ def parseFireballDetection(config, parser):
     
     if parser.has_option(section, "max_lines"):
         config.max_lines = parser.getint(section, "max_lines")
+
+    if parser.has_option(section, "fireball_max_ang_vel"):
+        config.fireball_max_ang_vel = parser.getfloat(section, "fireball_max_ang_vel")
     
 
 

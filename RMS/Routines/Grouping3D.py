@@ -138,11 +138,40 @@ def find3DLines(point_list, start_time, config, fireball_detection=True):
 
 
 
-def findCoefficients(line_list):
+def maxFireballVelocity(config=None):
+    """ Get the upper limit of the fireball velocity in subsampled pixels per frame, the units of the 3D point 
+        cloud. 
+
+    Keyword arguments:
+        config: [Config object] If given and config.fireball_max_ang_vel (deg/s) is above 0, it is converted 
+            using the field of view from the config file. Otherwise, the limit is 2 subsampled pixels per 
+            frame.
+
+    Return:
+        [float] Maximum velocity in subsampled pixels per frame.
+    """
+
+    # 1.6 is better estimate on upper speed limit, set to 2 for safety
+    if (config is None) or (config.fireball_max_ang_vel <= 0):
+        return 2.0
+
+    # Image scale in deg/px, computed in the same way as in the meteor detection
+    scale = (config.fov_h/float(config.height) + config.fov_w/float(config.width))/2.0
+
+    # Convert deg/s to px/frame, and then to subsampled px/frame
+    return config.fireball_max_ang_vel/scale/float(config.fps)/config.f
+
+
+
+
+def findCoefficients(line_list, config=None):
     """ Extract coefficients from list of lines that can be consumed by RMS.VideoExtraction.
     
     Arguments:
         line_list: [list] list of detected lines
+
+    Keyword arguments:
+        config: [Config object] Used for the limit on the velocity, see maxFireballVelocity. None by default.
     
     Return:
         coeff: [list] coefficients for each detected line in format: [first point, slope of XZ, slope of YZ, 
@@ -150,6 +179,8 @@ def findCoefficients(line_list):
     """
     
     coeff = []
+
+    max_velocity = maxFireballVelocity(config)
     
     for detected_line in line_list:
         
@@ -177,9 +208,7 @@ def findCoefficients(line_list):
         #print('Fireball slope:', total)
 
         # ignore line if too fast
-        # TODO: this limit should be read from config file and calculated for FOV
-        # 1.6 is better estimate on upper speed limit, set to 2 for safety
-        if total > 2:
+        if total > max_velocity:
             continue
         
         coeff.append([point1, slopeXZ, slopeYZ, detected_line[4], detected_line[5]]) #first point, slope of XZ, slope of YZ, first frame, last frame
