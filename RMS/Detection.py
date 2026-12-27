@@ -596,6 +596,35 @@ def sameExtendedObject(centroids1, centroids2, connected):
     return np.mean(lit) >= 0.8
 
 
+def apartInSameFrames(centroids1, centroids2, max_distance):
+    """ Check if two detections are in different places at the same time: in the frames both cover, the
+        centroids of the shorter one lie more than max_distance px (median) from the position of the longer
+        one at the same time. The position is interpolated at the frame of every centroid, as the frames of
+        two objects in different rows differ by the rolling shutter correction.
+
+    Arguments:
+        centroids1: [ndarray] Centroids of the first detection, all columns (frame, sequence number, X, Y,
+            ...), sorted by frame.
+        centroids2: [ndarray] Centroids of the second detection, the same way.
+        max_distance: [float] Largest median distance of one object (px).
+
+    Return:
+        [bool] True if they are apart in at least 2 shared frames.
+    """
+
+    if len(centroids1) < len(centroids2):
+        centroids1, centroids2 = centroids2, centroids1
+
+    shared = centroids2[(centroids2[:, 0] >= centroids1[0, 0] - 0.5) & (centroids2[:, 0] <= centroids1[-1, 0] + 0.5)]
+    if len(shared) < 2:
+        return False
+
+    x = np.interp(shared[:, 0], centroids1[:, 0], centroids1[:, 2])
+    y = np.interp(shared[:, 0], centroids1[:, 0], centroids1[:, 3])
+
+    return np.median(np.hypot(shared[:, 2] - x, shared[:, 3] - y)) > max_distance
+
+
 def sameEvent(centroids1, centroids2, config, fr_lines=(None, None), connected=None):
     """ Check if two detections in one image are pieces of one moving object: a bright meteor found as two
         or three lines, or a plane broken up by its blinking lights.
@@ -613,7 +642,9 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None), connected=N
         If both detections lie in the cutouts of one FR line (see frLineOf), the fireball detection of the
         capture followed them as one object, and that is enough instead of the gap and the track: a bright
         meteor which flares or saturates can leave pieces too far apart or off a smooth track. The direction
-        and the speed are still compared.
+        and the speed are still compared, and pieces in the same frames must be in one place (twice
+        merge_det_max_distance, or inside one extended object): the cutouts of a fireball can also hold
+        another meteor at the same time, whose piece is too short for its direction to count.
 
     Arguments:
         centroids1: [ndarray] Centroids of the first detection, all columns (frame, sequence number, X, Y,
@@ -654,6 +685,11 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None), connected=N
             return False
 
     if one_fr_line:
+
+        # Two objects at once in the cutouts, not one object in two places
+        if (gap < 0) and apartInSameFrames(centroids1, centroids2, 2*config.merge_det_max_distance):
+            return (connected is not None) and sameExtendedObject(centroids1, centroids2, connected)
+
         return True
 
     # The motion of the longer piece, from its centroids nearest in time to the shorter one, carried over to

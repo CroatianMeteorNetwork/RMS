@@ -445,6 +445,26 @@ def test_mergeDetections_FR_line_does_not_join_other_directions():
         fr=fr)) == 2
 
 
+def test_mergeDetections_FR_line_does_not_join_two_meteors_at_once():
+    """ Two meteors at the same time in the cutouts of one FR line, one too short for its direction to count
+    (FF_PL0008_20261118_000914: 7 centroids crossing 18 of the other at 77 deg, 100 px away), are not merged:
+    one object is not in two places in the same frames. Pieces of one object in the same frames still are.
+    """
+
+    x0, y0 = _track(50)
+    long_piece = _piece(x0, y0, 4, 2.5, 50, 67)
+    short_piece = _piece(x0 + 100, y0 + 70, -2.6, 7.3, 49, 55)
+
+    fr = _frFollowing(45, 85, size=600)
+    assert len(Detection.mergeDetections([_detection(c) for c in (long_piece, short_piece)], _mergeConfig(),
+        720, 1280, fr=fr)) == 2
+
+    # The same object found twice in the same frames, a few px apart, is one detection
+    twice = _piece(x0 + 3, y0 + 2, 4, 2.5, 52, 58, intensity=50)
+    assert len(Detection.mergeDetections([_detection(c) for c in (long_piece, twice)], _mergeConfig(),
+        720, 1280, fr=fr)) == 1
+
+
 def test_loadFRFile_reads_the_FR_file_of_the_FF_file(tmp_path):
     """ The FR file of the FF file is found by its name, and its absence or another input type gives None. """
 
