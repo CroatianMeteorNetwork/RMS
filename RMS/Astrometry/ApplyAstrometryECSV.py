@@ -11,7 +11,7 @@ from astropy.table import MaskedColumn, QTable, Table
 import RMS.Formats.Platepar
 from RMS.Astrometry.Conversions import trueRaDec2ApparentAltAz, trueOfDateRaDec2ApparentAltAz
 from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, computeFOVSize, rotationWrtHorizon, \
-    refractionMeta
+    refractionMeta, calibrationErrorMeta, CALIB_ERROR_KEYS
 
 
 ECSV_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
@@ -127,6 +127,13 @@ def applyAstrometryECSV(dir_path, ecsv_file, platepar_file, platepar=None, time_
         # Extract image coordinates (any value where they are missing, these rows are emptied below)
         x_picks = np.ma.filled(np.ma.array(data['x_image' + suffix], dtype=np.float64), 0)
         y_picks = np.ma.filled(np.ma.array(data['y_image' + suffix], dtype=np.float64), 0)
+
+        # The error of the calibration at the main fragment (arcsec), without the one of the earlier platepar
+        if not suffix:
+            for key in CALIB_ERROR_KEYS:
+                data.meta.pop(key, None)
+            if not np.all(not_picked):
+                data.meta.update(calibrationErrorMeta(platepar, x_picks[~not_picked], y_picks[~not_picked]))
 
         # Check if the raw pixel values are given for magnitude computation. If they are not and the magnitudes
         #   already exist, don't write them again. The intensity is missing where it was not measured

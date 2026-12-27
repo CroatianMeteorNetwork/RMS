@@ -927,6 +927,38 @@ def test_new_astrometry_of_the_fragments(pt, fireballDir):
         assert np.ma.min(np.ma.abs(moved[name] - before[name])) > 0.5
 
 
+@pytest.mark.parametrize("main_frames", [FRAMES[:4], []])
+def test_calibration_error_at_the_main_fragment(pt, fireballDir, monkeypatch, main_frames):
+    """ The error of the calibration in the header is the one at the main fragment, without the frames where only another
+        fragment was picked. If the main fragment was not picked at all, there is none. """
+
+    from astropy.table import Table
+
+    # Keep the points at which SkyFit2 and the converter ask for the error
+    points = []
+
+    def calibrationErrorMeta(platepar, x_data, y_data):
+        points.append(list(zip(x_data, y_data)))
+        return {'calib_error_offset_arcsec': 5.0}
+
+    for module in ("Utils.SkyFit2", "RMS.Astrometry.ApplyAstrometryECSV"):
+        monkeypatch.setattr(module + ".calibrationErrorMeta", calibrationErrorMeta)
+
+    if main_frames:
+        pickFragment(pt, 0, main_frames)
+    pickFragment(pt, 1, FRAMES)
+    path = save(pt)[0]
+    assert ('calib_error_offset_arcsec' in Table.read(path, format='ascii.ecsv').meta) == bool(main_frames)
+
+    pt.platepar.star_list = []
+    applyAstrometryECSV(fireballDir, os.path.basename(path), None, platepar=pt.platepar)
+    assert ('calib_error_offset_arcsec' in Table.read(path, format='ascii.ecsv').meta) == bool(main_frames)
+
+    assert len(points) == (2 if main_frames else 0)
+    for given in points:
+        np.testing.assert_allclose(given, [position(frame) for frame in main_frames], atol=0.01)
+
+
 def test_fragments_are_separate_meteors_in_ftpdetectinfo(pt, fireballDir):
     """ In the FTPdetectinfo file fragment k is meteor k + 1, also if a number in between is not used, and the main
         picks which are not used in the trajectory are left out. All of them have sky coordinates. """

@@ -54,6 +54,7 @@ from RMS.Astrometry.Conversions import (trueOfDateRaDec2J2000,
 from RMS.Formats.FFfile import filenameToDatetime
 from RMS.Formats.FTPdetectinfo import (findFTPdetectinfoFile,
                                        readFTPdetectinfo, writeFTPdetectinfo)
+from RMS.Logger import getLogger
 from RMS.Math import angularSeparation, cartesianToPolar, polarToCartesian
 from RMS.Misc import RmsDateTime
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
@@ -74,10 +75,24 @@ from RMS.Astrometry.CyFunctions import (cyraDecToXY, cyTrueRaDec2ApparentAltAz,
 if sys.version_info.major == 3:
     unicode = str
 
+# Get the logger from the main module
+log = getLogger("rmslogger")
+
 
 # The minimum number of stars that has to remain in the robust photometric fit. Rejecting below this
 #   number makes the fit degenerate (the standard deviation of a fit on 0 or 1 stars is not defined)
 MIN_PHOTOM_FIT_STARS = 3
+
+# The error of the astrometric calibration at a meteor (calibrationError): the number of stars nearest to the meteor
+#   whose residuals are averaged (12 matched the real error best on star lists of GMN cameras), the least number of
+#   calibration stars, and the fraction of the RMS residual of the stars which has to remain after turning the
+#   camera onto them (less means that the pointing was not fitted on these stars)
+CALIB_ERROR_NEAR_STARS = 12
+CALIB_ERROR_MIN_STARS = 10
+CALIB_ERROR_MAX_TURN = 0.5
+
+# Names under which this error is written to the ECSV files and to the recalibrated platepars (calibrationErrorMeta)
+CALIB_ERROR_KEYS = ('calib_error_offset_arcsec', 'calib_error_tilt_arcsec', 'calib_star_rms_arcsec')
 
 
 def limitVignettingCoefficient(x_res, y_res, vignetting_coeff, delta_mag=2.5):
@@ -1889,6 +1904,198 @@ def refractionMeta(platepar, measurement_platepar=None):
             refraction_scale=float(refractionScale(meas.elev)))
 
     return meta
+
+
+def calibrationJacobian(platepar, jd, X_data, Y_data):
+    """ Derivatives of the directions of image points with the parameters of the astrometric fit: the pointing, the
+        scale and the forward distortion.
+
+    Arguments:
+        platepar: [Platepar structure] Astrometry parameters.
+        jd: [float] Julian date of the directions.
+        X_data: [ndarray] Image X coordinates.
+        Y_data: [ndarray] Image Y coordinates.
+
+    Return:
+        [ndarray] Derivatives of the unit vectors of the directions, points x 3 x parameters. A parameter is scaled
+            so that its unit moves the point it moves the most by about 1 radian. Coefficients which the
+            distortion model does not use are left out.
+    """
+
+    def _directions(pp):
+        """ Unit vectors of the directions of the points. """
+
+        ra_data, dec_data = RMS.Formats.Platepar.getPairedStarsSkyPositions(X_data, Y_data, jd, pp)
+
+        return RMS.Formats.Platepar._raDecToUnitVectors(ra_data, dec_data)
+
+    pointing = RMS.Formats.Platepar.PointingOffsets(platepar)
+
+    def _setParam(name, i, step):
+        """ A copy of the platepar with the given parameter moved by the step. """
+
+        pp = copy.copy(platepar)
+        if name == 'pointing':
+            pointing.apply(pp, [step if (j == i) else 0.0 for j in range(4)])
+        else:
+            coeffs = np.array(getattr(platepar, name), dtype=np.float64)
+            coeffs[i] += step
+            setattr(pp, name, coeffs)
+
+        return pp
+
+    # The offsets of the pointing and of the scale (px), and the coefficients of the distortion
+    params = [('pointing', i) for i in range(4)]
+    for name in ('x_poly_fwd', 'y_poly_fwd'):
+        params += [(name, i) for i in range(len(getattr(platepar, name)))]
+
+    # The largest move of a point for the derivatives, 0.01 px
+    move = np.radians(0.01/platepar.F_scale)
+
+    directions = _directions(platepar)
+    columns = []
+    for name, i in params:
+
+        # Find how far a small step moves the points, and scale the step to the wanted move
+        step = 1e-6
+        moved = np.max(np.abs(_directions(_setParam(name, i, step)) - directions))
+        if not (moved > 0):
+            continue
+        step *= move/moved
+
+        columns.append((_directions(_setParam(name, i, step)) - _directions(_setParam(name, i, -step)))/(2*move))
+
+    return np.stack(columns, axis=2)
+
+
+def calibrationError(platepar, X_data, Y_data):
+    """ The error of the astrometric calibration at a meteor, i.e. the error which moves all points of the meteor
+        together. The scatter of the picks does not show it, and more picks do not average it out.
+
+        It is taken from the residuals of the calibration stars (platepar.star_list), as the sum in quadrature of:
+        - The mean residual of the CALIB_ERROR_NEAR_STARS stars nearest to the meteor and the uncertainty of this
+            mean. It holds what the distortion model misses in this part of the image.
+        - The error of the fitted parameters (pointing, scale and distortion), from the scatter and the positions
+            of the stars. It is large if the meteor is outside of the area covered by the stars.
+        The errors are standard deviations along one direction on the sky, and are the same along and across the
+        track of the meteor.
+
+        What moves the stars and the meteor alike, or only the meteor, is not included: a move of the camera
+        between the image with the stars and the meteor, the difference of their refraction, a wrong time, and
+        the position of the station.
+
+    Arguments:
+        platepar: [Platepar structure] Astrometry parameters with the list of calibration stars.
+        X_data: [ndarray] Image X coordinates of the points of the meteor, sorted by time.
+        Y_data: [ndarray] Image Y coordinates of the points of the meteor.
+
+    Return:
+        (offset, tilt, star_rms): [tuple of floats] The error at the middle of the track, its change from the
+            middle to either end of the track, and the RMS residual of the calibration stars, all along one
+            direction on the sky (arcsec). None if the error is not known: too few stars, or the pointing of the
+            platepar was changed after it was fitted on these stars.
+    """
+
+    star_list = np.array(platepar.star_list if (platepar.star_list is not None) else [], dtype=np.float64)
+    if len(star_list) < CALIB_ERROR_MIN_STARS:
+        return None
+
+    jd = star_list[0, 0]
+    catalog = RMS.Formats.Platepar._raDecToUnitVectors(star_list[:, 4], star_list[:, 5])
+
+    # Residuals of the stars as vectors on the sky. Platepars recalibrated by earlier versions have the image
+    #   coordinates of the stars swapped, so the order which fits is taken
+    residuals = None
+    for star_x, star_y in ((star_list[:, 1], star_list[:, 2]), (star_list[:, 2], star_list[:, 1])):
+        ra_data, dec_data = RMS.Formats.Platepar.getPairedStarsSkyPositions(star_x, star_y, jd, platepar)
+        res = RMS.Formats.Platepar._raDecToUnitVectors(ra_data, dec_data) - catalog
+        if (residuals is None) or (np.sum(res**2) < np.sum(residuals**2)):
+            residuals, x_stars, y_stars = res, star_x, star_y
+
+    if not np.all(np.isfinite(residuals)):
+        return None
+
+    # Derivatives of the directions of the stars, and of the beginning, middle and end of the meteor
+    X_data, Y_data = np.asarray(X_data, dtype=np.float64), np.asarray(Y_data, dtype=np.float64)
+    x_beg, x_end, y_beg, y_end = X_data[0], X_data[-1], Y_data[0], Y_data[-1]
+    x_mid, y_mid = (x_beg + x_end)/2, (y_beg + y_end)/2
+    jacobian = calibrationJacobian(platepar, jd, np.append(x_stars, [x_beg, x_mid, x_end]), \
+        np.append(y_stars, [y_beg, y_mid, y_end]))
+    jac_stars = jacobian[:-3].reshape(-1, jacobian.shape[2])
+    jac_beg, jac_mid, jac_end = jacobian[-3:]
+
+    # Skip the platepar if turning the camera makes the residuals much smaller, as its pointing is then not the one
+    #   fitted on these stars
+    res_flat = residuals.ravel()
+    turn = np.linalg.lstsq(jac_stars[:, :3], res_flat, rcond=None)[0]
+    if np.sum((res_flat - jac_stars[:, :3].dot(turn))**2) < CALIB_ERROR_MAX_TURN**2*np.sum(res_flat**2):
+
+        # Plates fitted before June 2024, without the precession, are off by a few tenths of a degree
+        log.warning("The pointing of the plate does not match its calibration stars, they are {:.2f} deg off. "
+                    "Unless the plate was moved on purpose, fit it again before using the directions.".format(
+                        np.degrees(np.sqrt(np.sum(res_flat**2)/len(star_list)))))
+
+        return None
+
+    # Variance of the residuals of the stars along one direction, and the covariance of the fitted parameters
+    n_free = 2*len(star_list) - np.linalg.matrix_rank(jac_stars, tol=1e-6*np.linalg.norm(jac_stars, 2))
+    if n_free <= 0:
+        return None
+    star_var = np.sum(residuals**2)/n_free
+    jac_inv = np.linalg.pinv(jac_stars, rcond=1e-6)
+    param_cov = star_var*jac_inv.dot(jac_inv.T)
+
+    # Variance from the fitted parameters along one direction, at the middle and of the change to the ends
+    jac_tilt = (jac_end - jac_beg)/2
+    offset_var = np.trace(jac_mid.dot(param_cov).dot(jac_mid.T))/2
+    tilt_var = np.trace(jac_tilt.dot(param_cov).dot(jac_tilt.T))/2
+
+    # Take the stars nearest to the meteor
+    distances = np.min(np.hypot(x_stars[:, np.newaxis] - X_data, y_stars[:, np.newaxis] - Y_data), axis=1)
+    near = np.argsort(distances)[:CALIB_ERROR_NEAR_STARS]
+
+    # Add their mean residual and its uncertainty
+    offset_var += np.sum(np.mean(residuals[near], axis=0)**2)/2 + star_var/len(near)
+
+    # Add the change of their residuals along the track and its uncertainty
+    half_length = np.hypot(x_end - x_beg, y_end - y_beg)/2
+    if half_length > 0:
+        along = ((x_stars[near] - x_mid)*(x_end - x_beg) + (y_stars[near] - y_mid)*(y_end - y_beg))/(2*half_length)
+        along -= np.mean(along)
+        slope = along.dot(residuals[near])/np.sum(along**2)
+        tilt_var += half_length**2*(np.sum(slope**2)/2 + star_var/np.sum(along**2))
+
+    return tuple(float(3600*np.degrees(np.sqrt(var))) for var in (offset_var, tilt_var, star_var))
+
+
+def calibrationErrorMeta(platepar, X_data, Y_data):
+    """ Entries of the ECSV header and of the recalibrated platepars (CALIB_ERROR_KEYS) with the error of the
+        astrometric calibration at the meteor (see calibrationError), all standard deviations along one direction
+        on the sky, in arcsec:
+        - calib_error_offset_arcsec: the error common to all points of the meteor, at the middle of the track.
+        - calib_error_tilt_arcsec: the change of the error from the middle to either end of the track.
+        - calib_star_rms_arcsec: the RMS residual of the calibration stars, mostly the noise of single stars.
+
+    Arguments:
+        platepar: [Platepar structure] The platepar the picks are converted with.
+        X_data: [ndarray] Image X coordinates of the picks, sorted by time.
+        Y_data: [ndarray] Image Y coordinates of the picks.
+
+    Return:
+        [dict] The entries, empty if the error is not known.
+    """
+
+    # The files are written also if the error could not be computed
+    try:
+        errors = calibrationError(platepar, X_data, Y_data)
+    except Exception:
+        log.warning("Computing the error of the astrometric calibration failed", exc_info=True)
+        errors = None
+
+    if (errors is None) or (not np.all(np.isfinite(errors))):
+        return {}
+
+    return {key: round(error, 2) for key, error in zip(CALIB_ERROR_KEYS, errors)}
 
 
 def xyToPlateAltAz(X_data, Y_data, platepar):
