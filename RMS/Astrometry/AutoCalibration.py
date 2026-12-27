@@ -48,6 +48,7 @@ from RMS.Astrometry.ApplyAstrometry import (extinctionCorrectionTrueToApparent, 
                                             xyToRaDecPP)
 from RMS.Astrometry.Conversions import jd2Date
 from RMS.Astrometry.CyFunctions import subsetCatalog
+from RMS.Formats import StarCatalog
 from RMS.Formats.Platepar import getCatalogStarsImagePositions, PointingOffsets
 from RMS.Logger import getLogger
 
@@ -84,7 +85,8 @@ MATCH_RADIUS_FWHM = 1.0
 SHARE_EXTRA_MAG = 1.5
 
 # The deeper catalog isn't deeper than this magnitude: beyond it the full catalog would be downloaded (almost 300 MB).
-#   A camera whose own limit is less than 1 mag brighter needs that catalog, else its good platepars would fail
+#   A camera whose own limit is less than 1 mag brighter needs that catalog, else its good platepars would fail.
+#   This is the limit set in its config file: one inferred from the detections already has a margin over them
 SHARE_MAX_MAG = 9.0
 
 # Columns of the stars of a chunk (CALSTARS)
@@ -554,7 +556,7 @@ def scorePlatepar(platepar, chunks, catalog_stars, config, ff_frames=256, recali
                                                                                   w - 1)]
 
     # The deeper catalog of the share of the matched stars (see SHARE_EXTRA_MAG)
-    share_lim_mag = lim_mag + SHARE_EXTRA_MAG
+    share_lim_mag = StarCatalog.automaticCatalogLimMag(config, lim_mag + SHARE_EXTRA_MAG, detected_lim_mag=lim_mag)
     if lim_mag <= SHARE_MAX_MAG - 1:
         share_lim_mag = min(share_lim_mag, SHARE_MAX_MAG)
     share_catalog_stars = _loadCatalog(config, chunks[0][1], lim_mag=share_lim_mag) if len(chunks) else None

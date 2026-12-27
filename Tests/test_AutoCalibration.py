@@ -1168,11 +1168,18 @@ def test_share_of_the_faint_stars_measured_with_a_deeper_catalog(monkeypatch):
     assert np.all(score.zone_share[score.judged()] > 0.99)
     assert score.dist < 0.02
 
-    # It isn't deeper than the catalog which comes with RMS, unless that would be too little for a deep limit
-    deep = ac.SHARE_MAX_MAG - 0.9
-    for config_limit, used in ((ac.SHARE_MAX_MAG - 1, ac.SHARE_MAX_MAG), (deep, deep + ac.SHARE_EXTRA_MAG)):
-        ac.scorePlatepar(platepar, chunks, bright, config, recalibrate=False, lim_mag=config_limit)
+    # It isn't deeper than the catalog which comes with RMS, unless the camera needs more: its limit is deep in the
+    #   config file, or the one inferred from the detections (which replaces the limit of the config) is beyond it
+    deep, beyond = ac.SHARE_MAX_MAG - 0.9, ac.SHARE_MAX_MAG + 0.1
+    for configured, limit, used in ((lim_mag, ac.SHARE_MAX_MAG - 1, ac.SHARE_MAX_MAG),
+                                    (deep, deep, deep + ac.SHARE_EXTRA_MAG),
+                                    (deep, ac.SHARE_MAX_MAG - 1, ac.SHARE_MAX_MAG),
+                                    (lim_mag, deep, ac.SHARE_MAX_MAG),
+                                    (lim_mag, beyond, beyond + ac.SHARE_EXTRA_MAG)):
+        config.catalog_mag_limit_configured, config.catalog_mag_limit = configured, limit
+        ac.scorePlatepar(platepar, chunks, bright, config, recalibrate=False)
         assert limits[-1] == used
+    config.catalog_mag_limit_configured, config.catalog_mag_limit = lim_mag, lim_mag
 
     # Without the deeper catalog the centre looks wrong
     monkeypatch.setattr(ac, 'SHARE_EXTRA_MAG', 0.0)
