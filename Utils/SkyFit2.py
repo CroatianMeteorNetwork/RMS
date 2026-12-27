@@ -12930,13 +12930,19 @@ class PlateTool(QtWidgets.QMainWindow):
                             x_cent_tmp, y_cent_tmp, _, _, _, _ = self.centroid()
 
                             # Check that the centroiding was successful
-                            if x_cent_tmp is not None:
+                            if (x_cent_tmp is not None) and self.isCentroidInAperture(x_cent_tmp, y_cent_tmp,
+                                                                                      self.mouse_x - 0.5,
+                                                                                      self.mouse_y - 0.5):
 
                                 # Centroid the star around the pressed coordinates
                                 (
                                     self.x_centroid, self.y_centroid, self.star_fwhm,
                                     self.star_intensity, self.star_snr, self.star_saturated
                                 ) = self.centroid(prev_x_cent=x_cent_tmp, prev_y_cent=y_cent_tmp)
+
+                                if not self.isCentroidInAperture(self.x_centroid, self.y_centroid, x_cent_tmp,
+                                                                 y_cent_tmp):
+                                    return None
 
                             else:
                                 return None
@@ -13018,6 +13024,11 @@ class PlateTool(QtWidgets.QMainWindow):
                         # Skip detections with non-positive intensity (matches ExtractStars behavior)
                         if source_intens <= 0:
                             print("Skipping detection: non-positive intensity ({:.1f})".format(source_intens))
+                            return
+
+                        # Skip sources which don't have a clear centroid
+                        if not self.isCentroidInAperture(self.x_centroid, self.y_centroid, self.mouse_x - 0.5,
+                                                         self.mouse_y - 0.5):
                             return
 
                     if (modifiers & QtCore.Qt.KeyboardModifier.AltModifier
@@ -18318,6 +18329,34 @@ class PlateTool(QtWidgets.QMainWindow):
                 x_centroid, y_centroid, fwhm, int(source_intens), snr, saturated))
 
         return x_centroid, y_centroid, fwhm, source_intens, snr, saturated
+
+
+    def isCentroidInAperture(self, x_centroid, y_centroid, x_aperture, y_aperture):
+        """ Check if a centroid is in the aperture (the inner circle of the cursor) in which it was measured. It says so
+            on the terminal if it isn't.
+
+            Pixels darker than the background have negative weights in the centre of mass. If the source is faint, they
+            can nearly cancel the pixels of the source, which puts the centre of mass far away from the aperture.
+
+        Arguments:
+            x_centroid: [float] X coordinate of the centroid.
+            y_centroid: [float] Y coordinate of the centroid.
+            x_aperture: [float] X coordinate of the position given to the centroiding.
+            y_aperture: [float] Y coordinate of the position given to the centroiding.
+
+        Return:
+            [bool] True if the centroid can be used.
+        """
+
+        # The aperture is centred on whole pixels, which is up to 0.7 px away from the given position
+        if np.hypot(x_centroid - x_aperture, y_centroid - y_aperture) <= self.star_aperture_radius + 1:
+            return True
+
+        print("Skipping detection: the centroid ({:.1f}, {:.1f}) is outside the aperture, the source is too faint or "
+              "larger than the aperture. {:s} + click sets the position by hand.".format(x_centroid, y_centroid,
+                                                                                         self.ctrl_label))
+
+        return False
 
 
     def updateGreatCircle(self):
