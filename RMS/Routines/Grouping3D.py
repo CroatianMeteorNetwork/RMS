@@ -139,27 +139,35 @@ def find3DLines(point_list, start_time, config, fireball_detection=True):
 
 
 def maxFireballVelocity(config=None):
-    """ Get the upper limit of the fireball velocity in subsampled pixels per frame, the units of the 3D point 
-        cloud. 
+    """ Get the upper limit of the fireball velocity in subsampled pixels per frame, the units of the 3D point
+        cloud. It is the largest angular velocity of a meteor (ang_vel_max), so it is also right for narrow
+        lenses, on which meteors cross more pixels per frame.
 
     Keyword arguments:
-        config: [Config object] If given and config.fireball_max_ang_vel (deg/s) is above 0, it is converted 
-            using the field of view from the config file. Otherwise, the limit is 2 subsampled pixels per 
-            frame.
+        config: [Config object] Configuration with the field of view and ang_vel_max. If None, the smallest
+            limit is used.
 
     Return:
         [float] Maximum velocity in subsampled pixels per frame.
     """
 
-    # 1.6 is better estimate on upper speed limit, set to 2 for safety
-    if (config is None) or (config.fireball_max_ang_vel <= 0):
-        return 2.0
+    # Never use less than 2 subsampled pixels per frame, which is about 50 deg/s for a field of 90x45 deg
+    min_limit = 2.0
+
+    if config is None:
+        return min_limit
 
     # Image scale in deg/px, computed in the same way as in the meteor detection
     scale = (config.fov_h/float(config.height) + config.fov_w/float(config.width))/2.0
 
+    # Without a field of view the velocity can't be converted
+    if scale <= 0:
+        return min_limit
+
     # Convert deg/s to px/frame, and then to subsampled px/frame
-    return config.fireball_max_ang_vel/scale/float(config.fps)/config.f
+    max_velocity = config.ang_vel_max/scale/float(config.fps)/config.f
+
+    return max(max_velocity, min_limit)
 
 
 
