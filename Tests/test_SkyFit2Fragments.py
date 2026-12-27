@@ -1090,6 +1090,41 @@ def test_loaded_state_starts_with_the_main_fragment(pt, fireballDir):
     assert not any(pt.fragment_picks.values())
 
 
+def test_numbers_of_close_fragments(pt):
+    """ The numbers of close picks are stacked instead of covering each other, and are next to their picks again when
+        the image is zoomed in. """
+
+    goTo(pt, FRAMES[0])
+    for number in range(1, 6):
+        select(pt, number)
+        click(pt, 200 + 3*number, 100)
+
+    def places():
+        """ Rectangles of the numbers on the screen. """
+        QtWidgets.QApplication.processEvents()
+        labels = [pt.fragment_labels[number] for number in range(1, 6)]
+        return [label.mapRectToScene(label.boundingRect()).adjusted(1, 1, -1, -1) for label in labels]
+
+    def overlaps(rects):
+        return sum(a.intersects(b) for i, a in enumerate(rects) for b in rects[:i])
+
+    # On the whole image all of them are above each other, with the first one at its usual place
+    pt.img_frame.setRange(xRange=(0, pt.platepar.X_res), yRange=(0, pt.platepar.Y_res), padding=0)
+    rects = places()
+    assert overlaps(rects) == 0
+    assert all(0 <= a.top() - b.bottom() < 5 for a, b in zip(rects, rects[1:]))
+    assert pt.fragment_labels[1].anchor.y() == pytest.approx(1.3)
+
+    # The numbers are arranged again by the zoom alone
+    pt.img_frame.setRange(xRange=(195, 220), yRange=(90, 110), padding=0)
+    rects = places()
+    assert overlaps(rects) == 0
+    assert all(pt.fragment_labels[number].anchor.y() == pytest.approx(1.3) for number in range(1, 6))
+
+    pt.img_frame.setRange(xRange=(0, pt.platepar.X_res), yRange=(0, pt.platepar.Y_res), padding=0)
+    assert overlaps(places()) == 0
+
+
 def test_next_image_removes_the_numbers_of_the_fragments(pt):
     """ The number on the image and the number of picks in the tab go away with the fragments. """
 

@@ -4278,8 +4278,11 @@ class PlateTool(QtWidgets.QMainWindow):
         # Plus symbol for the annotated picks, whose lines can be dotted
         self.dotted_pick_symbol = Plus(dotted=True)
 
-        # Numbers of the additional fragments next to their picks on the shown frame, see fragmentLabel
+        # Numbers of the additional fragments next to their picks, see fragmentLabel, and those on the shown frame, which
+        #   are arranged again when the zoom changes
         self.fragment_labels = {}
+        self.shown_fragment_labels = []
+        self.img_frame.sigTransformChanged.connect(lambda *args: self.stackFragmentLabels())
 
         # pick marker (manual reduction - zoom window)
         self.pick_marker2 = pg.ScatterPlotItem()
@@ -8970,9 +8973,10 @@ class PlateTool(QtWidgets.QMainWindow):
 
         if fragment_id not in self.fragment_labels:
 
-            # Numbers with more digits are wider, but start at the same distance from the pick
+            # Numbers with more digits are wider, but start at the same distance from the pick. The height is set by
+            #   stackFragmentLabels
             number = str(fragment_id)
-            label = TextItem(number, color=fragmentStyle(fragment_id)[0], anchor=(-1.5/len(number), 1.3),
+            label = TextItem(number, color=fragmentStyle(fragment_id)[0], anchor=(-1.5/len(number), 0),
                              fill=(0, 0, 0, 150), interaction=False)
             label.setFont(QtGui.QFont('Sans', 12, QtGui.QFont.Weight.Bold))
 
@@ -8981,6 +8985,30 @@ class PlateTool(QtWidgets.QMainWindow):
             self.fragment_labels[fragment_id] = label
 
         return self.fragment_labels[fragment_id]
+
+
+    def stackFragmentLabels(self):
+        """ Place the numbers of the fragments on the shown frame next to their picks, and stack those which would cover
+            each other. The numbers have the same size on the screen at any zoom, but the distances of the picks don't.
+        """
+
+        placed = []
+        for label in self.shown_fragment_labels:
+
+            # The usual place on the screen is a bit above the pick
+            pick = self.img_frame.mapFromView(label.pos())
+            x_anchor = label.anchor.x()
+            label.setAnchor((x_anchor, 1.3))
+            rect = label.boundingRect().translated(pick)
+
+            # Move the number above the ones which it would cover
+            covered = [other for other in placed if rect.intersects(other)]
+            while covered:
+                rect.moveBottom(min(other.top() for other in covered) - 1)
+                covered = [other for other in placed if rect.intersects(other)]
+
+            label.setAnchor((x_anchor, (pick.y() - rect.top())/rect.height()))
+            placed.append(rect)
 
 
     def updatePicks(self):
@@ -9060,7 +9088,8 @@ class PlateTool(QtWidgets.QMainWindow):
         for label in self.fragment_labels.values():
             label.hide()
 
-        for fragment_id, picks in self.fragment_picks.items():
+        self.shown_fragment_labels = []
+        for fragment_id, picks in sorted(self.fragment_picks.items()):
 
             color, symbol, _ = fragmentStyle(fragment_id)
             for frame, pick in picks.items():
@@ -9074,8 +9103,12 @@ class PlateTool(QtWidgets.QMainWindow):
                               'pen': self.pickPen(color), 'brush': self.pick_no_brush})
 
                 if current:
-                    self.fragmentLabel(fragment_id).setPos(*pos)
-                    self.fragmentLabel(fragment_id).show()
+                    label = self.fragmentLabel(fragment_id)
+                    label.setPos(*pos)
+                    label.show()
+                    self.shown_fragment_labels.append(label)
+
+        self.stackFragmentLabels()
 
         self.pick_marker.addPoints(spots)
         self.pick_marker2.addPoints(spots)
