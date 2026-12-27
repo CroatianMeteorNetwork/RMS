@@ -4418,7 +4418,7 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         if noise_term is not None:
             log.info("Flux noise term on (c0 = {:.2f} mag)".format(noise_term.c0))
         elif getattr(config, 'flux_noise_term', True) and (sensitivity_map is not None):
-            log.info("Flux noise term off: the sensitivity map has no star gate reference (refit it)")
+            log.warning("Flux noise term off: the sensitivity map has no star gate reference yet")
 
         col_areas_ht, col_area_100km_raw = getCollectingArea(dir_path, config, flux_config, platepar, mask,
             sensitivity_map=sensitivity_map)

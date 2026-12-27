@@ -62,6 +62,7 @@ log = getLogger("rmslogger")
 MATCH_RADIUS_PX = 3.0
 FF_PER_NIGHT = 30
 MIN_GATE_FRAMES = 10   # fitted frames needed for the star gate reference
+NIGHT_GATE_FILE = "flux_star_gate.json"     # per night; "flux*.json" files go into the night's archive
 TRIAL_LIM_MAG = 8.0     # deep enough to sample the rolloff of any current camera
 
 
@@ -80,6 +81,116 @@ def frameGates(ff_dirs, ff_name, config, mask, dark, flat_struct, w, h, nbx, nby
     thr = ffThresholds(ff, config, xx.ravel(), yy.ravel(), mask=mask, dark=dark, flat_struct=flat_struct)
 
     return None if thr is None else thr["g_lin"]
+
+
+def pickFrames(ffs):
+    """ The frames of a night sampled for the map: FF_PER_NIGHT evenly over the CALSTARS entries. """
+
+    ffs = sorted(ffs)
+    if not ffs:
+        return []
+
+    return [ffs[i] for i in np.unique(np.linspace(0, len(ffs) - 1, FF_PER_NIGHT).astype(int))]
+
+
+def isDarkFrame(jd, lat, lon):
+    """ Fully dark and moonless: the frames the map is fitted on. """
+
+    if sunAltitude(jd, lat, lon) > SUN_ALT_MAX:
+        return False
+
+    moon_alt, moon_phase = moonAltPhase(jd, lat, lon)
+
+    return not ((moon_alt > 0) and (moon_phase > MOON_PHASE_MAX))
+
+
+def loadNightGate(night_dir, config, nbx=4, nby=3):
+    """ Star gates saved with a night (saveNightGate) as {ff_name: gates per block}, or None if there
+        are none for this block grid and camera response. """
+
+    try:
+        with open(os.path.join(night_dir, NIGHT_GATE_FILE)) as f:
+            d = json.load(f)
+        if (d["nbx"], d["nby"], d["gate_factor"]) != (nbx, nby, NOMINAL_GATE_FACTOR):
+            return None
+        if (float(d["gamma"]), int(d["bit_depth"])) != (float(config.gamma), int(config.bit_depth)):
+            return None
+        return {ff: np.array(g, dtype=np.float64) for ff, g in d["gates"].items() if len(g) == nbx*nby}
+    except Exception:
+        return None
+
+
+def saveNightGate(config, night_dir, nbx=4, nby=3):
+    """ Measure the star gate on the night's sampled dark frames and save it with the night.
+
+    The map is fitted on the clearest nights of the last weeks, but the FFs are deleted after a few
+    days: without this file those nights have no gate left to give, and the map ends up without one.
+
+    Return:
+        [dict] {ff_name: gates per block}; {} if none could be measured.
+    """
+
+    saved = loadNightGate(night_dir, config, nbx, nby)
+    if saved is not None:
+        return saved
+
+    names = [f for f in sorted(os.listdir(night_dir)) if ("CALSTARS" in f) and f.endswith(".txt")]
+    if not names:
+        return {}
+    calstars_list, _ = readCALSTARS(night_dir, names[0])
+
+    dark_ffs = []
+    for ff in pickFrames([ff for ff, _ in calstars_list]):
+        jd = date2JD(*FFfile.getMiddleTimeFF(ff, config.fps, ret_milliseconds=True))
+        if isDarkFrame(jd, config.latitude, config.longitude):
+            dark_ffs.append(ff)
+
+    ff_dirs = ffDirs(night_dir, config)
+    present = [ff for ff in dark_ffs if any(os.path.isfile(os.path.join(d, ff)) for d in ff_dirs)]
+
+    gates = {}
+    if present:
+        try:
+            mask, dark, flat_struct = loadImageCalibration(night_dir, config)
+        except Exception:
+            mask, dark, flat_struct = None, None, None
+        for ff in present:
+            try:
+                g = frameGates(ff_dirs, ff, config, mask, dark, flat_struct, config.width, config.height,
+                               nbx, nby)
+            except Exception:
+                g = None
+            if g is not None:
+                gates[ff] = g
+
+    # A night with its FFs gone is not recorded as measured
+    if gates or (not dark_ffs):
+        path = os.path.join(night_dir, NIGHT_GATE_FILE)
+        with open(path + ".tmp", "w") as f:
+            json.dump(dict(stationID=str(config.stationID), nbx=nbx, nby=nby, X_res=int(config.width),
+                           Y_res=int(config.height), gamma=float(config.gamma), bit_depth=int(config.bit_depth),
+                           gate_factor=NOMINAL_GATE_FACTOR,
+                           gates={ff: [float("{:.6g}".format(v)) for v in g] for ff, g in gates.items()}), f)
+        os.replace(path + ".tmp", path)
+
+    return gates
+
+
+def nightGateFrames(config, night_dir, nbx=4, nby=3):
+    """ Number of frames of a night with a star gate: saved, or measured now if its FFs are still kept. """
+
+    saved = loadNightGate(night_dir, config, nbx, nby)
+    if saved is None:
+        try:
+            # Without its CapturedFiles directory the night has only the FFs with detections left
+            if len(ffDirs(night_dir, config)) < 2:
+                return 0
+            saved = saveNightGate(config, night_dir, nbx, nby)
+        except Exception as e:
+            log.debug("Star gate of {:s} not measured: {}".format(night_dir, e))
+            return 0
+
+    return len(saved)
 
 
 def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
@@ -136,23 +247,17 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
         except Exception:
             dark, flat_struct = None, None
         ff_dirs = ffDirs(night_dir, config)
+        saved_gates = loadNightGate(night_dir, config, nbx, nby) or {}
 
         valid = sorted((FFfile.filenameToDatetime(ff), ff) for ff in pps)
         valid_times = np.array([t for t, _ in valid])
 
-        ffs = sorted(calstars.keys())
-        picks = [ffs[i] for i in
-                 np.unique(np.linspace(0, len(ffs) - 1, FF_PER_NIGHT).astype(int))]
-
-        for ff in picks:
+        for ff in pickFrames(calstars):
             date = FFfile.getMiddleTimeFF(ff, config.fps, ret_milliseconds=True)
             jd = date2JD(*date)
 
             pp0 = pps[valid[0][1]]
-            if sunAltitude(jd, pp0.lat, pp0.lon) > SUN_ALT_MAX:
-                continue
-            moon_alt, moon_phase = moonAltPhase(jd, pp0.lat, pp0.lon)
-            if (moon_alt > 0) and (moon_phase > MOON_PHASE_MAX):
+            if not isDarkFrame(jd, pp0.lat, pp0.lon):
                 continue
 
             t = FFfile.filenameToDatetime(ff)
@@ -171,8 +276,10 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
                 depths.append(depth)
 
             # Star gate in linear light at the block centres (flux noise term, RMS.MeteorNoise).
-            # Nights whose FF files are gone simply contribute none
-            gate = frameGates(ff_dirs, ff, config, mask, dark, flat_struct, w, h, nbx, nby)
+            # Saved with the night, or measured if the FF is still there
+            gate = saved_gates.get(ff)
+            if gate is None:
+                gate = frameGates(ff_dirs, ff, config, mask, dark, flat_struct, w, h, nbx, nby)
             if gate is not None:
                 gates_lin.append(gate)
 
@@ -235,7 +342,7 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
         star_gate_lin_ref=([float("{:.5g}".format(v)) for v in np.median(np.array(gates_lin), axis=0)]
                            if len(gates_lin) >= MIN_GATE_FRAMES else None),
         # ... taken at the nominal gate factor, not the station's (see RMS.MeteorNoise). Written even
-        # without a gate: it marks a map fitted by code that measures one (no refit to get it)
+        # without a gate: ensureSensitivityMap refits such a map once nights with a gate are there
         star_gate_ref_factor=NOMINAL_GATE_FACTOR,
         pointing=([round(float(pp_last.az_centre), 2), round(float(pp_last.alt_centre), 2)]
                   if pp_last is not None else None),
@@ -260,7 +367,7 @@ AUTO_ATTEMPT_MARKER = "sensitivity_map_fit_attempt.json"
 
 
 def selectMapNights(config, window=AUTO_SELECT_WINDOW, max_nights=AUTO_MAX_NIGHTS,
-                    min_rel_clarity=AUTO_REL_CLARITY, reference_zp=None):
+                    min_rel_clarity=AUTO_REL_CLARITY, reference_zp=None, with_gate=False):
     """ The clearest recent archived nights that belong to the camera's current intensity epoch.
 
     A firmware, gain or gamma change moves the recalibrated zero point by magnitudes; nights from
@@ -277,6 +384,8 @@ def selectMapNights(config, window=AUTO_SELECT_WINDOW, max_nights=AUTO_MAX_NIGHT
         max_nights: [int] Nights to select.
         min_rel_clarity: [float] Keep only nights at least this clear relative to the best one.
         reference_zp: [float] Zero point defining the current intensity epoch (tonight's).
+        with_gate: [bool] Only nights that can give the star gate of the flux noise term, as clear as
+            the others would have to be; empty if they have fewer than MIN_GATE_FRAMES frames for it.
 
     Return:
         night_dirs: [list of str] Selected night directories, clearest first.
@@ -311,11 +420,18 @@ def selectMapNights(config, window=AUTO_SELECT_WINDOW, max_nights=AUTO_MAX_NIGHT
                  if (c[1]["depth"] is None) or (c[1]["depth"] >= best_depth - AUTO_DEPTH_TOL)]
 
     epoch.sort(key=lambda c: c[1]["matched"], reverse=True)
-    epoch = epoch[:max_nights]
 
     if epoch and (min_rel_clarity is not None):
         best = epoch[0][1]["matched"]
         epoch = [c for c in epoch if c[1]["matched"] >= min_rel_clarity*best]
+
+    if with_gate:
+        counts = {c[0]: nightGateFrames(config, c[0]) for c in epoch}
+        epoch = [c for c in epoch if counts[c[0]] > 0]
+        if sum(counts[c[0]] for c in epoch[:max_nights]) < MIN_GATE_FRAMES:
+            return []
+
+    epoch = epoch[:max_nights]
 
     return [c[0] for c in epoch]
 
@@ -333,6 +449,12 @@ def ensureSensitivityMap(config, platepar=None, night_dir=None):
     night retries cheaply until one arrives. Until a refit succeeds, a hard-stale map is refused by
     SensitivityMap.load and the flux falls back to the platepar vignetting.
 
+    The star gate of the flux noise term (RMS.MeteorNoise) needs FFs, which are deleted long before
+    the archived nights the map is fitted on. So tonight's gate is saved with the night, nights with a
+    gate are preferred for a fit, a map without one is refitted as soon as such nights exist, and a
+    usable map with a gate is not replaced by one without. The gate follows the sky brightness, so it
+    is always taken on the frames the blocks are fitted on, never added to a map from other nights.
+
     Arguments:
         config: [Config] Station config.
 
@@ -345,21 +467,58 @@ def ensureSensitivityMap(config, platepar=None, night_dir=None):
         [bool] True if a usable map is in place after the call.
     """
 
+    noise_term = getattr(config, 'flux_noise_term', True)
+
+    if noise_term and (night_dir is not None):
+        try:
+            saveNightGate(config, night_dir)
+        except Exception as e:
+            log.warning("Star gate of the night not saved: {}".format(e))
+
+    usable = _refitIfStale(config, platepar, night_dir, noise_term)
+
+    if usable and noise_term and (not _hasGate(_readMap(SensitivityMap.stationMapPath(config)))):
+        log.warning("Sensitivity map has no star gate, and no recent night is clear, moonless and has its "
+                    "FFs: the flux noise term is off, retrying every night")
+
+    return usable
+
+
+def _readMap(path):
+    """ The map file as a dict, or None. """
+
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _hasGate(map_dict):
+
+    return (map_dict is not None) and (map_dict.get("star_gate_lin_ref") is not None)
+
+
+def _refitIfStale(config, platepar, night_dir, noise_term):
+    """ The refit step of ensureSensitivityMap; returns True if a usable map is in place. """
+
     data_dir = os.path.expanduser(config.data_dir)
     station = str(config.stationID)
     path = SensitivityMap.stationMapPath(config)
 
-    current = None
-    if os.path.isfile(path):
-        try:
-            with open(path) as f:
-                current = json.load(f)
-        except Exception:
-            current = None
+    current = _readMap(path)
+
+    tonight = nightPhotometry(night_dir) if night_dir is not None else None
+    reference_zp = tonight["zp"] if tonight is not None else None
+    gate_dirs = None
 
     hard, soft = [], []
     if current is not None:
         hard, soft = mapStaleness(current, config, platepar=platepar, night_dir=night_dir)
+        if noise_term and (not hard) and (not soft) and (not _hasGate(current)):
+            gate_dirs = selectMapNights(config, reference_zp=reference_zp, with_gate=True)
+            if gate_dirs:
+                soft.append("no star gate for the flux noise term, and there are nights with one now")
         if not hard and not soft:
             return True
         for msg in hard:
@@ -386,13 +545,9 @@ def ensureSensitivityMap(config, platepar=None, night_dir=None):
     except Exception:
         pass
 
-    reference_zp = None
-    if night_dir is not None:
-        tonight = nightPhotometry(night_dir)
-        if tonight is not None:
-            reference_zp = tonight["zp"]
-
-    night_dirs = selectMapNights(config, reference_zp=reference_zp)
+    if noise_term and (gate_dirs is None):
+        gate_dirs = selectMapNights(config, reference_zp=reference_zp, with_gate=True)
+    night_dirs = gate_dirs or selectMapNights(config, reference_zp=reference_zp)
     if len(night_dirs) < AUTO_MIN_NIGHTS:
         log.info("Sensitivity map: no clear archived night of the current intensity epoch yet - "
                  "retrying tomorrow")
@@ -418,6 +573,12 @@ def ensureSensitivityMap(config, platepar=None, night_dir=None):
     if fresh_hard:
         log.info("Sensitivity map fit does not match the current camera - not installed: "
                  + "; ".join(fresh_hard))
+        return usable
+
+    # Losing the star gate would switch the flux noise term off: keep a usable map that has one
+    if noise_term and usable and _hasGate(current) and (not _hasGate(map_dict)):
+        log.warning("Sensitivity map fit has no star gate but the installed map does - not installed, "
+                    "retrying tomorrow")
         return usable
 
     tmp_path = path + ".tmp"

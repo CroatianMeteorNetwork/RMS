@@ -347,8 +347,8 @@ def mapStaleness(map_dict, config, platepar=None, night_dir=None):
         soft += s
 
     # Maps fitted before the flux noise term have no star gate reference: the term is off until a
-    # refit. Maps fitted since say so (star_gate_ref_factor) even when their frames had no FFs left
-    # for the gate, so a camera whose FFs are gone is not refitted every day
+    # refit. Maps fitted since say so (star_gate_ref_factor) even without a gate: those are
+    # refitted by Utils.FitCameraSensitivityMap.ensureSensitivityMap once there are nights with one
     if getattr(config, 'flux_noise_term', True) and (map_dict.get("star_gate_lin_ref") is None) \
             and ("star_gate_ref_factor" not in map_dict):
         soft.append("no star gate reference for the flux noise term")
