@@ -1,7 +1,9 @@
 """ Tests of the factors which compare the numbers of meteors recorded by the cameras. """
 
+import ast
 import datetime
 import multiprocessing
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -202,6 +204,44 @@ def test_batch(monkeypatch, tmp_path):
     # The numbers of the season itself have no influence
     table.update('PER', *corrected.camera_counts)
     np.testing.assert_allclose(run(2025, 1, table, alone=True).comb_flux, corrected.comb_flux, rtol=0.02)
+
+
+@pytest.mark.parametrize('mass_index', [None, 1.7])
+def test_batch_program(monkeypatch, tmp_path, mass_index):
+    """ The program adds a season to the table of the cameras, but not if the mass index is given in the batch file. """
+
+    class Finished(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Finished
+
+    def fluxBatch(*args, **kwargs):
+        """ Return the numbers of one camera instead of computing the flux. """
+
+        assert kwargs['measure_index'] == (mass_index is None)
+
+        return SimpleNamespace(comb_flux=[1.], camera_counts=(2025, dict(XX0001=(2025.6, 50, 60.))))
+
+    # Write a batch file with one night
+    batch_path, table_path = tmp_path/'batch.sh', tmp_path/'flux_cameras.csv'
+    option = '' if mass_index is None else ' -s {:.2f}'.format(mass_index)
+    batch_path.write_text('FTPdetectinfo_XX0001.txt PER{:s}\n'.format(option))
+    monkeypatch.setattr(sys, 'argv', ['FluxBatch', str(batch_path), '--block-geometry', '--camera-table',
+        str(table_path)])
+
+    # Run the main part of the program until the results are written
+    with open(FluxBatch.__file__) as f:
+        tree = ast.parse(f.read())
+    program = [node for node in tree.body if isinstance(node, ast.If) and ('__main__' in ast.dump(node.test))][0]
+    names = dict(vars(FluxBatch), fluxBatch=fluxBatch, reportCameraTally=stop)
+    tree.body = program.body
+    with pytest.raises(Finished):
+        exec(compile(tree, FluxBatch.__file__, 'exec'), names)
+
+    assert table_path.exists() == (mass_index is None)
+    if mass_index is None:
+        assert set(CameraTable(str(table_path)).counts['XX0001']) == {('PER', 2025)}
 
 
 def test_several_years(monkeypatch, tmp_path):

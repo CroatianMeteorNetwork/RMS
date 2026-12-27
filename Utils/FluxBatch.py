@@ -3773,8 +3773,9 @@ if __name__ == "__main__":
     if fbr is None or not len(fbr.comb_flux):
         sys.exit("No flux bins met the observing and binning criteria.")
 
-    # Keep the numbers of this season for the factors of the cameras in other seasons
-    if fbr.camera_counts is not None:
+    # Keep the numbers of this season for the factors of the cameras in other seasons. A mass index in the batch file is
+    #   only used for trials: if it's wrong, cameras with different limiting magnitudes seem to miss meteors.
+    if (fbr.camera_counts is not None) and (mass_index is None):
         camera_table.updateFile(shower_code, *fbr.camera_counts)
 
     ### Print camera tally

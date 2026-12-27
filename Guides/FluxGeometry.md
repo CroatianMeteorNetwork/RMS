@@ -278,7 +278,8 @@ perception coefficient for the same reason.
 
 FluxAuto keeps the numbers in `flux_cameras.csv` in the folder given with `--metadir`, and adds those of the reference
 year after every run. The factors are 1 as long as there is no such file. `Utils.FluxBatch` uses the file given with
-`--camera-table`, and adds the numbers if the batch only contains one season.
+`--camera-table`, and adds the numbers if the batch only contains one season. Runs with a given index don't change the
+file, because a wrong index looks like a difference between the cameras.
 
 The factors were tested with seasons which weren't used for them (73 seasons of nine showers from 2019 to 2026, 1.5
 million meteors):
@@ -840,13 +841,13 @@ According to the GMN trajectories of 7,000 station nights, at least 96% of the m
 Northern Taurids and 95% for the kappa Cygnids). Some other meteors just happen to be aligned with the radiant. They
 aren't subtracted. Around the maximum they are 2 to 6% of the meteors assigned to a major shower.
 
-There are about equally many of them for every shower. In 26 small showers, the assigned meteors which weren't members
-according to the trajectories correspond to a ZHR of 0.6 (0.3 to 1.0 for two thirds of the showers). The fits of the
-usual activity contain a constant background, which gives the same without any trajectories: 0.7 (0.4 to 0.9). This has
-three consequences:
+There are about equally many of them for every shower. In 30 small showers, the assigned meteors which weren't members
+according to the trajectories correspond to a ZHR of 0.5 (0.3 to 0.9 for two thirds of the showers). The fits of the
+usual activity contain a constant background, which gives the same on average without any trajectories: 0.5 (0.2 to
+0.8). This has three consequences:
 
-- The flux of a shower with a ZHR of 2 is about 30% too high, and that of a shower with a ZHR of 20 only 3%.
-- The activity curves don't fall to zero before and after a shower, but to a ZHR of 0.6.
+- The flux of a shower with a ZHR of 2 is about 25% too high, and that of a shower with a ZHR of 20 only 3%.
+- The activity curves don't fall to zero before and after a shower, but to a ZHR of 0.5.
 - Showers with a ZHR well below 1 can't be measured with single cameras.
 
 These meteors are equally frequent at all elevations of the radiant. Their share is larger in the wings, up to a third
