@@ -14907,19 +14907,28 @@ class PlateTool(QtWidgets.QMainWindow):
                 [dict] The pick, or None if the fragment was not picked on this frame.
             """
 
+            def number(name, default):
+                """ The value in a column of the fragment, or the default if the file has none (or a NaN). """
+
+                value = float(row.get(name + suffix) or default)
+
+                return value if np.isfinite(value) else default
+
+
             # The position is empty if the fragment was not picked
             if (not row.get('x_image' + suffix)) or (not row.get('y_image' + suffix)):
                 return None
 
-            # Use the defaults for the values which are not in the file
+            # Use the defaults for the values which are not in the file. The intensity is 1 without photometry, and
+            #   the coloured pixels are never in the file
             pick = {
                 'x_centroid': float(row['x_image' + suffix]),
                 'y_centroid': float(row['y_image' + suffix]),
                 'mode': 1,
-                'intensity_sum': 1,
+                'intensity_sum': max(int(number('integrated_pixel_value', 1)), 1),
                 'photometry_pixels': None,
-                'background_intensity': float(row.get('background_pixel_value' + suffix) or 0),
-                'snr': float(row.get('snr' + suffix) or 1),
+                'background_intensity': number('background_pixel_value', 0),
+                'snr': number('snr', 1),
                 'saturated': row.get('saturated_pixels' + suffix, '').lower() == 'true',
             }
 
@@ -14961,6 +14970,10 @@ class PlateTool(QtWidgets.QMainWindow):
             else:
                 row_frames = self.findFramesOfTimes(row_times)
 
+                # The files of rolling shutter cameras have the times of the image rows of the picks
+                if len(row_frames) != len(rows):
+                    row_frames = self.findFramesOfTimes(row_times, picks=[readPick(row) for row in rows])
+
             # The frames have to be found for all rows
             if len(row_frames) != len(rows):
                 qmessagebox(title="Pick/Frame Index Mismatch",
@@ -15001,15 +15014,23 @@ class PlateTool(QtWidgets.QMainWindow):
             return None, None
 
 
-    def findFramesOfTimes(self, times):
+    def findFramesOfTimes(self, times, picks=None):
         """ Find the frames which were taken at the given times, accounting for floating-point errors.
 
         Arguments:
             times: [list] Times (datetime), sorted.
 
+        Keyword arguments:
+            picks: [list] Picks at the given times. If they are given, a time is compared to the time which its pick
+                would get on the frame, with the rolling shutter delay of the image row (see ecsvTime). None by
+                default, the times are compared to those of the frames.
+
         Return:
             [list] Frames. The list is shorter than the given one if there is no frame at one of the times.
         """
+
+        # The delay is computed from the row of the pick, which is rounded in the file
+        max_diff = datetime.timedelta(microseconds=(1 if picks is None else 100))
 
         frames = []
         for i in range(self.img_handle.total_frames):
@@ -15018,8 +15039,12 @@ class PlateTool(QtWidgets.QMainWindow):
             if len(frames) >= len(times):
                 break
 
-            frame_time = self.img_handle.currentFrameTime(frame_no=i, dt_obj=True)
-            if abs(frame_time - times[len(frames)]) <= datetime.timedelta(microseconds=1):
+            if picks is None:
+                frame_time = self.img_handle.currentFrameTime(frame_no=i, dt_obj=True)
+            else:
+                frame_time = self.ecsvTime(i, picks[len(frames)])
+
+            if abs(frame_time - times[len(frames)]) <= max_diff:
                 frames.append(i)
 
         return frames
@@ -18299,9 +18324,11 @@ class PlateTool(QtWidgets.QMainWindow):
             pick['y_centroid'] = y_centroid
             pick['mode'] = mode
 
-            # Without coloured pixels, the S/N and the saturation are those of the click. With them, they are
-            #   measured on the pixels. A position set by hand has no measurement of its own
-            if measured and (not self.pickPixels(pick)):
+            # Without photometry, the S/N and the saturation are those of the click. With it, they were measured on
+            #   the coloured pixels, also if the pick was loaded from a file, which does not have the pixels. A
+            #   position set by hand has no measurement of its own
+            loaded_photometry = (pick.get('photometry_pixels') is None) and ((pick.get('intensity_sum') or 1) > 1)
+            if measured and (not self.pickPixels(pick)) and (not loaded_photometry):
                 pick['snr'] = snr
                 pick['saturated'] = saturated
 
@@ -19683,9 +19710,11 @@ class PlateTool(QtWidgets.QMainWindow):
         if pick:
             photom_pixels_raw = pick.get('photometry_pixels')
 
-            # If there are no photometry pixels, set the intensity to 0
+            # If no pixels were ever coloured, the pick keeps its intensity: the one from the file it was loaded from,
+            #   or 1 if the photometry was not measured
             if photom_pixels_raw is None:
-                pick['intensity_sum'] = 1
+                if pick.get('intensity_sum') is None:
+                    pick['intensity_sum'] = 1
                 return None
 
             if isinstance(photom_pixels_raw, np.ndarray):
