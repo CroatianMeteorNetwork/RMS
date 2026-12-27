@@ -171,6 +171,27 @@ def test_merge3DLines_keeps_crossing_meteors_apart():
         assert len(Detection.merge3DLines(line_list, 20)) == 2
 
 
+def test_merge3DLines_keeps_parallel_objects_apart():
+    """ Two objects moving in similar directions at the same time, far apart in the image, must not merge.
+
+    The vector from the start of one to the end of the other is within the angle threshold of both lines, but
+    the merged line has at most one of them in its stripe.
+    """
+
+    # Two objects in FF_PL000P_20260625_004317: one along the top of the image, one 150 px below it
+    top = _segment((945, 6, 204), (813, 13, 218), 199, 224)
+    lower = _segment((562, 156, 225), (491, 189, 231), 221, 237)
+
+    # Merged by the angles alone, kept apart when both have to lie within 15 px of the line through their ends
+    assert len(Detection.merge3DLines([top, lower], 20)) == 1
+    assert len(Detection.merge3DLines([top, lower], 20, max_distance=15)) == 2
+
+    # The segments of one meteor still merge
+    early = _segment((0, 0, 0), (40, 30, 10), 0, 20)
+    late = _segment((80, 60, 20), (160, 120, 40), 15, 40)
+    assert len(Detection.merge3DLines([early, late], 20, max_distance=15)) == 1
+
+
 def test_mergeLines_compares_lines_over_the_longer_side():
     """ Two lines at a small angle merge and two at a larger angle don't, on an image of any orientation.
 
