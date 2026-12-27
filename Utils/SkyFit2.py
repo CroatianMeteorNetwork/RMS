@@ -688,7 +688,7 @@ from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
 from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
-from RMS.Routines.CustomPyqtgraphClasses import FRAGMENT_COLORS, FragmentWheel, fragmentStyle
+from RMS.Routines.CustomPyqtgraphClasses import FRAGMENT_COLORS, FragmentWheel, cleanNote, fragmentStyle
 from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
@@ -12965,6 +12965,11 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Intercept Escape key to return focus to image
             elif key == QtCore.Qt.Key.Key_Escape:
+
+                # Setting the focus on the image doesn't take the keyboard from a text input
+                if self._isTextInputFocused():
+                    QtWidgets.QApplication.focusWidget().clearFocus()
+
                 self.img_frame.setFocus()
                 if self.star_pick_mode:
                     # Let the event propagate to keyPressEvent for star pick handling
@@ -14642,7 +14647,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Replace the main fragment by the picks of ASTRA. The flares and the picks left out of the trajectory stay
         #   marked, and the additional fragments are not touched
-        annotations = {frame: {key: pick[key] for key in ('flare', 'trajectory_use') if key in pick}
+        annotations = {frame: {key: pick[key] for key in ('flare', 'trajectory_use', 'note') if key in pick}
                        for frame, pick in self.pick_list.items()}
         self.pick_list = astra.getResults(skyfit_format=True)
         for frame, pick in self.pick_list.items():
@@ -14921,6 +14926,10 @@ class PlateTool(QtWidgets.QMainWindow):
             # Some programs write NaN for the missing positions
             if not np.all(np.isfinite([pick['x_centroid'], pick['y_centroid']])):
                 return None
+
+            # Only the fragments with notes have this column
+            if row.get('note' + suffix):
+                pick['note'] = cleanNote(row['note' + suffix])
 
             return pick
 
@@ -18340,8 +18349,8 @@ class PlateTool(QtWidgets.QMainWindow):
             pick['mode'] = None
 
             # The annotations belong to the removed pick
-            pick.pop('flare', None)
-            pick.pop('trajectory_use', None)
+            for key in ('flare', 'trajectory_use', 'note'):
+                pick.pop(key, None)
 
             if fragment_id == 0:
                 self.tab.debruijn.removeRow(frame)
@@ -21326,6 +21335,12 @@ class PlateTool(QtWidgets.QMainWindow):
         annotated = (len(fragment_ids) > 0) or any(pick.get('flare', False) or (not pick.get('trajectory_use', True))
                                                    for pick in good_picks[0].values())
 
+        # The notes of the fragments which have any, as {fragment number: {frame: note}}
+        notes = {fragment_id: {frame: cleanNote(pick.get('note', '')) for frame, pick in picks.items()}
+                 for fragment_id, picks in sorted(good_picks.items())}
+        notes = {fragment_id: fragment_notes for fragment_id, fragment_notes in notes.items()
+                 if any(fragment_notes.values())}
+
         # Write the meta header
         meta_dict = {
             'obs_latitude': self.platepar.lat,                        # Decimal signed latitude (-90 S to +90 N)
@@ -21369,11 +21384,14 @@ class PlateTool(QtWidgets.QMainWindow):
 # datatype:
 """
 
-        # Declare the columns: the main fragment, its annotations, and the same columns for every additional fragment
+        # Declare the columns: the main fragment, its annotations, the same columns for every additional fragment, and
+        #   the notes
         columns = ECSV_POINT_COLUMNS + (ECSV_ANNOTATION_COLUMNS if annotated else [])
         for fragment_id in fragment_ids:
             columns = columns + [(name + str(fragment_id), unit, datatype)
                                  for name, unit, datatype in ECSV_POINT_COLUMNS]
+        columns = columns + [('note' + (str(fragment_id) if fragment_id else ''), None, 'string')
+                             for fragment_id in notes]
 
         for name, unit, datatype in columns:
             out_str += "# - {" + "name: {:s}, {:s}datatype: {:s}".format(name, "unit: {:s}, ".format(unit)
@@ -21410,6 +21428,8 @@ class PlateTool(QtWidgets.QMainWindow):
 
             for fragment_id in fragment_ids:
                 entry += self.ecsvPoint(frame, good_picks.get(fragment_id, {}).get(frame), additional=True)
+
+            entry += [fragment_notes.get(frame, '') for fragment_notes in notes.values()]
 
             out_str += ",".join(entry) + "\n"
 

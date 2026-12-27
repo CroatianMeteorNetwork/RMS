@@ -22,6 +22,7 @@ from RMS.Routines.SkyFitHelp import HELP_STYLE, buildHelpHome, buildHelpTopic, s
 import time
 import re
 import sys
+import unicodedata
 
 
 class _CornerHelpOverlay(QtCore.QObject):
@@ -2075,6 +2076,39 @@ MAIN_CURSOR_COLOR = (255, 255, 0)
 # Largest fragment number which can be typed in, against typing errors
 MAX_TYPED_FRAGMENT = 999
 
+# Largest number of characters in the note of a pick
+MAX_NOTE_LENGTH = 140
+
+
+def noteCharacters(text):
+    """ Leave out the characters which some programs can't read in the ECSV file. A comma or a # makes np.loadtxt, which
+        WMPL uses, fail on the whole file, and how other special characters are read depends on the computer.
+
+    Arguments:
+        text: [str] Text as it was typed or read from a file.
+
+    Return:
+        [str] Plain text on one line, without accents, commas, # and double quotes.
+    """
+
+    # Letters with accents keep the letter
+    text = unicodedata.normalize('NFD', text).encode('ascii', 'ignore').decode('ascii')
+
+    return re.sub(r'[^\x20-\x7E]|[,#"]', '', text)
+
+
+def cleanNote(note):
+    """ The note of a pick as it is saved in the ECSV file.
+
+    Arguments:
+        note: [str] Note.
+
+    Return:
+        [str] Note with only the allowed characters and length.
+    """
+
+    return noteCharacters(note)[:MAX_NOTE_LENGTH].strip()
+
 
 def fragmentStyle(fragment_id):
     """ Colour and symbol of a fragment. The first 48 additional fragments all look different. After that the styles
@@ -2169,6 +2203,15 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         #   the last clicked checkbox instead
         for widget in (self.fragment, self.change_number, self.flare, self.trajectory_use):
             widget.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+
+        layout.addWidget(QtWidgets.QLabel('Note on this pick'))
+        self.note = QtWidgets.QLineEdit()
+        self.note.setMaxLength(MAX_NOTE_LENGTH)
+        self.note.setToolTip("Note on the pick of the selected fragment on this frame, saved in the ECSV file. "
+                             "ENTER or ESC return to the keyboard shortcuts.")
+        self.note.textEdited.connect(self.onNoteEdited)
+        self.note.returnPressed.connect(self.note.clearFocus)
+        layout.addWidget(self.note)
 
         self.updateAnnotations()
 
@@ -2278,15 +2321,22 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         self.fragment.blockSignals(False)
 
-    def currentPick(self):
-        """ The pick of the main fragment on the current frame, which can be annotated, or None. """
+    def currentPick(self, fragment_id=0):
+        """ The pick of a fragment on the current frame, which can be annotated.
+
+        Keyword arguments:
+            fragment_id: [int] Number of the fragment. 0 by default (the main fragment).
+
+        Return:
+            [dict] The pick, or None if there is none.
+        """
 
         # Without data (SkyFit2 started with no input) there is no current frame
         if not self.gui.hasData():
             return None
 
         # The gaps of the DFN shutter are not annotated
-        pick = self.gui.getCurrentPick()
+        pick = self.gui.getCurrentPick(fragment_id)
         return pick if pick and (pick['x_centroid'] is not None) and (pick['mode'] == 1) else None
 
     def updateAnnotations(self):
@@ -2305,6 +2355,36 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.trajectory_use.setChecked((pick is not None) and pick.get('trajectory_use', True))
 
         self.change_number.setEnabled(fragment_id > 0)
+
+        # The pick of any fragment can have a note. If the field is switched off while it has the keyboard, Qt would
+        #   give it to the next button, which SPACE would press then
+        pick = self.currentPick(fragment_id)
+        if pick is None:
+            self.note.clearFocus()
+        self.note.setEnabled(pick is not None)
+
+        # Setting the text moves the cursor, so it is only done for another note
+        note = pick.get('note', '') if pick else ''
+        if self.note.text() != note:
+            self.note.setText(note)
+
+    def onNoteEdited(self, text):
+        """ Store the note in the pick of the selected fragment on the current frame.
+
+        Arguments:
+            text: [str] Text in the field.
+        """
+
+        # Leave out the characters which can't be saved. The cursor stays where the text was typed
+        note = noteCharacters(text)
+        if note != text:
+            cursor = self.note.cursorPosition() - (len(text) - len(note))
+            self.note.setText(note)
+            self.note.setCursorPosition(max(cursor, 0))
+
+        pick = self.currentPick(self.selectedFragment())
+        if pick is not None:
+            pick['note'] = note
 
     def onFragmentChanged(self):
         """ Show the selected fragment in this tab, the info panel, the cursors and the coloured pixels. """

@@ -1121,6 +1121,11 @@ def _topic_mr_annotations(gui):
         "saturated flare. The pick stays in the file for the light curve, but the trajectory solver and the great "
         "circle leave it out. It is drawn with dotted lines.</li>"
         "</ul>"
+        "<h3>Notes</h3>"
+        "<p>In the field <b>Note on this pick</b> you can write why a pick is not used, or where a fragment splits. "
+        "The note belongs to the pick of the selected fragment on this frame. Press " + _key("ENTER") + " or "
+        + _key("ESC") + " to return to the keyboard shortcuts. A note has at most 140 characters, and no accents, "
+        "commas, # or double quotes, as other programs could not read the file with them.</p>"
         "<h3>What is saved</h3>"
         "<p>The ECSV file has one row per frame, following the GFE (GDEF) standard. If there are additional fragments, "
         "flares or picks left out, it has more columns:</p>"
@@ -1130,6 +1135,8 @@ def _topic_mr_annotations(gui):
             ("ra1, dec1, ..., snr1",
              "Fragment 1, with the same columns as the main fragment, and so on for the others. The values are empty on "
              "the frames where the fragment was not picked, only its time is always there."),
+            ("note, note1, note2, ...",
+             "The notes, only for the fragments which have any. With notes alone, this is the only additional column."),
         ])
         + "<p>In the FTPdetectinfo file every fragment is a separate meteor: the main fragment is meteor 1, fragment 1 "
         "is meteor 2, and so on. The picks which are not used in the main trajectory are left out, as they can't be "
