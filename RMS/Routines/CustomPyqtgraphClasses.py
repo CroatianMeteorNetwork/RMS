@@ -2337,6 +2337,10 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.gui.updateGreatCircle()
         self.gui.updateLeftLabels()
 
+        # The Kalman filter only takes the picks used in the trajectory, so this can enable or disable its button
+        if getattr(self.gui, 'astra_dialog', None) is not None:
+            self.gui.checkKalmanCanRun()
+
     def onChangeNumber(self):
         """ Ask for a new number of the selected fragment and change it. """
 

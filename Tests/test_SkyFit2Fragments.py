@@ -1019,6 +1019,24 @@ def test_position_set_by_hand_keeps_the_snr_of_the_pick(pt, no_centroid_yet):
     assert (after['snr'], after['saturated_pixels']) == (before[0]['snr'], before[0]['saturated_pixels'])
 
 
+def test_kalman_button_follows_the_used_picks(pt):
+    """ The Kalman filter needs 3 picks which are used in the trajectory, so its button changes with the checkbox while
+        the ASTRA dialog is open. """
+
+    pickFragment(pt, 0, FRAMES[:3])
+    status = []
+    pt.astra_dialog = types.SimpleNamespace(setKalmanStatus=lambda ready, text: status.append(ready))
+
+    # Leave out one of the three picks, and take it again
+    goTo(pt, FRAMES[0])
+    pt.tab.annotations.trajectory_use.click()
+    assert status == [False]
+    pt.tab.annotations.trajectory_use.click()
+    assert status == [False, "WARN"]
+
+    pt.astra_dialog = None
+
+
 def test_kalman_leaves_out_unused_picks(pt):
     """ A pick with a poor position which is not used in the trajectory does not move the others. """
 
