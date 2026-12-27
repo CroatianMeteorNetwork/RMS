@@ -3336,6 +3336,11 @@ class Platepar(object):
         #   the file is not taken
         self.__dict__.pop('height_wgs84', None)
 
+        # The error of the calibration at a meteor (see calibrationErrorMeta) holds only for the meteor of the
+        #   recalibrated platepar it was written with
+        for key in RMS.Astrometry.ApplyAstrometry.CALIB_ERROR_KEYS:
+            self.__dict__.pop(key, None)
+
         # The reference hour angle is a function of the reference time only, so it is recomputed rather
         #   than taken from the file: this way a platepar written with an older definition of the sidereal
         #   time (e.g. without the equation of the equinoxes) keeps pointing where it was fitted

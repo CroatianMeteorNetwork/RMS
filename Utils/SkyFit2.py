@@ -658,7 +658,7 @@ from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP, raDecToXYPP, \
     rotationWrtStandard, rotationWrtStandardToPosAngle, correctVignetting, \
     extinctionCorrectionTrueToApparent, applyAstrometryFTPdetectinfo, getFOVSelectionRadius, \
     limitingMagnitude, limitingMagnitudeExcludeMask, screenNudgeToAzAltDelta, fovCentreZenithDirection, \
-    targetRaDecToPlateRaDec, refractionMeta
+    targetRaDecToPlateRaDec, refractionMeta, calibrationErrorMeta
 from RMS.Astrometry.AtmosphericExtinction import atmosphericExtinctionCorrection
 from RMS.Astrometry.StarClasses import CatalogStar, GeoPoint, PlanetPoint, PairedStars
 from RMS.Astrometry.StarFilters import filterPhotometricOutliers, filterBlendedStars, catalogInFOVMask
@@ -20818,6 +20818,13 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.meas_ground_points:
             pp_meta.switchToGroundPicks()
         meta_dict.update(refractionMeta(self.platepar, measurement_platepar=pp_meta))
+
+        # The error of the calibration at the meteor (arcsec, one standard deviation): an offset common to all picks,
+        #   and its change towards the ends of the track. Not written if it is not known
+        picks_xy = [(pick['x_centroid'], pick['y_centroid']) for _, pick in sorted(self.pick_list.items()) \
+            if (pick['x_centroid'] is not None) and (pick['mode'] != 0)]
+        if picks_xy:
+            meta_dict.update(calibrationErrorMeta(self.platepar, *zip(*picks_xy)))
 
 
         # Write the header
