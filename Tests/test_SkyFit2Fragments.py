@@ -15,12 +15,13 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 pytest.importorskip("pyqtgraph")
 pytest.importorskip("cv2")
 
-from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtTest, QtWidgets
 
 import Utils.SkyFit2 as SF
 from RMS.Astrometry.ApplyAstrometryECSV import applyAstrometryECSV
 from RMS.Formats import FFfile
 from RMS.Formats.FTPdetectinfo import readFTPdetectinfo
+from RMS.Routines.CustomPyqtgraphClasses import fragmentStyle
 
 # The offscreen SkyFit2 on a synthetic night (fixtures)
 from Tests.test_SkyFit2StateBeginningTime import STATE_NAME, openTool, qapp, quietMessages, stationDir
@@ -104,7 +105,7 @@ def goTo(pt, frame):
 def select(pt, fragment_id):
     """ Select the fragment to pick in the tab. """
 
-    pt.tab.annotations.fragment.setCurrentIndex(fragment_id)
+    pt.tab.annotations.selectFragment(fragment_id)
 
 
 def click(pt, x, y, button=LEFT, colour=False, modifiers=CTRL):
@@ -322,7 +323,7 @@ def test_file_is_loaded_and_saved_the_same(pt):
     assert save(pt)[2:] == (names, rows)
 
     # The next clicks are for the main fragment again
-    assert pt.tab.annotations.fragment.currentIndex() == 0
+    assert pt.selectedFragment() == 0
 
 
 @pytest.mark.parametrize("source", ["ecsv", "state"])
@@ -390,8 +391,7 @@ def test_file_of_another_recording_is_refused(pt, fireballDir, change):
 
 
 def test_file_of_another_program(pt, fireballDir, monkeypatch):
-    """ Fragments without a frame number are placed by the time, NaN is not a position, and it is said when there are
-        more fragments than SkyFit2 can show. """
+    """ Fragments without a frame number are placed by the time, NaN is not a position, and any number is loaded. """
 
     pickFragment(pt, 0, FRAMES)
     with open(save(pt)[0]) as f:
@@ -399,7 +399,7 @@ def test_file_of_another_program(pt, fireballDir, monkeypatch):
 
     path = os.path.join(fireballDir, "other.ecsv")
     with open(path, 'w') as f:
-        f.write("# %ECSV 0.9\n" + lines[0] + ",x_image1,y_image1,x_image9,y_image9\n")
+        f.write("# %ECSV 0.9\n" + lines[0] + ",x_image1,y_image1,x_image23,y_image23\n")
         for i, line in enumerate(lines[1:]):
             f.write(line + (",50.0,60.0" if i < 2 else ",nan,nan") + ",10.0,20.0\n")
 
@@ -407,10 +407,59 @@ def test_file_of_another_program(pt, fireballDir, monkeypatch):
     monkeypatch.setattr(SF, "qmessagebox", lambda title="", **kwargs: messages.append(title))
     pt.clearAllPicks()
     pt.loadPicksFromFile({'file_path': path})
-    assert "Too many fragments" in messages
+    assert messages == []
 
     rows = save(pt)[3]
     assert [row['x_image1'] for row in rows] == ['50.000']*2 + ['']*4
+    assert [row['x_image23'] for row in rows] == ['10.000']*6
+
+
+def test_many_fragments(pt, fireballDir):
+    """ The number of fragments is not limited: they are saved and loaded the same, all of them can be selected, and
+        the first 48 look different. """
+
+    numbers = list(range(1, 31))
+    pickFragment(pt, 0, FRAMES)
+    for number in numbers:
+        select(pt, number)
+        for frame in FRAMES[:2]:
+            goTo(pt, frame)
+            click(pt, 20*number, 40 + 5*(frame - FRAMES[0]))
+
+    path, header, names, rows = save(pt)
+    assert "# - {no_frags: 31}" in header
+    assert names[-14:] == [name + "30" for name in MAIN_COLUMNS]
+    assert [float(rows[0]['x_image{:d}'.format(number)]) for number in numbers] == [20*number for number in numbers]
+
+    with open(path) as f:
+        saved = f.read()
+    pt.clearAllPicks()
+    pt.loadPicksFromFile({'file_path': path})
+    assert sorted(pt.fragment_picks) == numbers
+    with open(save(pt)[0]) as f:
+        assert f.read() == saved
+
+    # The list always has the next free number too
+    annotations = pt.tab.annotations
+    listed = [annotations.fragment.itemData(i) for i in range(annotations.fragment.count())]
+    assert listed == annotations.fragmentNumbers() == list(range(32))
+
+    # Every fragment has its style on the image, and its number is shown on the frames with its picks
+    goTo(pt, FRAMES[1])
+    styles = [fragmentStyle(number)[0] + (str(fragmentStyle(number)[1]),) for number in range(1, 49)]
+    assert len(set(styles)) == 48
+    assert all(pt.fragment_labels[number].isVisible() for number in numbers)
+    symbols = [spot for spot in pt.pick_marker.data['symbol']]
+    assert all(symbols.count(fragmentStyle(number)[1]) >= 2 for number in numbers)
+    goTo(pt, FRAMES[4])
+    assert not any(label.isVisible() for label in pt.fragment_labels.values())
+
+    # All great circles are gone with the picks
+    assert all(len(pt.fragment_great_circle_lines[number].getData()[0]) for number in numbers)
+    pt.clearAllPicks()
+    pt.updateGreatCircle()
+    assert not any(np.size(line.getData()[0]) for line in pt.fragment_great_circle_lines.values()
+                   if line.getData()[0] is not None)
 
 
 def test_load_is_reverted_with_the_fragments(pt, fireballDir):
@@ -515,23 +564,37 @@ def test_dfn_gap_and_shift_of_the_frames(pt):
 def test_change_of_the_fragment_number(pt, monkeypatch):
     """ A wrong number is corrected without picking again. """
 
+    def changeTo(number):
+        """ Type a new number of the selected fragment. """
+
+        monkeypatch.setattr(QtWidgets.QInputDialog, "getInt", staticmethod(lambda *args: (number, True)))
+        pt.tab.annotations.change_number.click()
+
     pickFragment(pt, 0, FRAMES)
     pickFragment(pt, 1, FRAMES[:2])
     pickFragment(pt, 2, FRAMES[3:])
 
-    monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", staticmethod(lambda *args: ("2", True)))
     select(pt, 1)
-    pt.tab.annotations.change_number.click()
-
+    changeTo(2)
     rows = save(pt)[3]
     assert [bool(row['x_image2']) for row in rows] == [True, True, False, False, False, False]
     assert [bool(row['x_image1']) for row in rows] == [False, False, False, True, True, True]
-    assert pt.tab.annotations.fragment.currentIndex() == 2
+    assert pt.selectedFragment() == 2
 
     # A free number leaves the old one empty
-    monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", staticmethod(lambda *args: ("5", True)))
-    pt.tab.annotations.change_number.click()
-    assert sorted(pt.fragment_picks) == [1, 5]
+    changeTo(15)
+    assert sorted(pt.fragment_picks) == [1, 15]
+    assert pt.selectedFragment() == 15
+
+    # A fragment without picks is only selected by its number, and does not take the picks of another one
+    select(pt, 7)
+    changeTo(1)
+    assert sorted(pt.fragment_picks) == [1, 15]
+    assert pt.selectedFragment() == 1
+
+    # The number of the main fragment is fixed
+    select(pt, 0)
+    assert not pt.tab.annotations.change_number.isEnabled()
 
 
 def test_keys(pt, monkeypatch):
@@ -539,20 +602,156 @@ def test_keys(pt, monkeypatch):
         keyboard, or SPACE would change the last clicked mark instead of the frame. """
 
     pickFragment(pt, 0, FRAMES)
+    pickFragment(pt, 1, FRAMES)
+    pickFragment(pt, 3, FRAMES)
+    select(pt, 0)
     tab = pt.tab.annotations
 
-    pressKey(pt, QtCore.Qt.Key.Key_4)
-    assert tab.fragment.currentIndex() == 4
-    pressKey(pt, QtCore.Qt.Key.Key_0)
-    assert tab.fragment.currentIndex() == 0
+    # The key goes through the fragments with picks, then to a new one, and starts again
+    selected = []
+    for _ in range(5):
+        pressKey(pt, QtCore.Qt.Key.Key_N)
+        selected.append(pt.selectedFragment())
+    assert selected == [1, 3, 4, 0, 1]
 
-    for key in (QtCore.Qt.Key.Key_B, QtCore.Qt.Key.Key_X, QtCore.Qt.Key.Key_4):
+    select(pt, 0)
+    for key in (QtCore.Qt.Key.Key_B, QtCore.Qt.Key.Key_X, QtCore.Qt.Key.Key_N):
         pressKey(pt, key, modifiers=CTRL, monkeypatch=monkeypatch)
-    assert tab.fragment.currentIndex() == 0
-    assert save(pt)[2] == MAIN_COLUMNS
+    assert pt.selectedFragment() == 0
+    assert not any(pick.get('flare', False) or (not pick.get('trajectory_use', True))
+                   for pick in pt.pick_list.values())
 
-    for widget in (tab.fragment, tab.flare, tab.trajectory_use):
+    for widget in (tab.fragment, tab.flare, tab.trajectory_use, pt.fragment_wheel):
         assert widget.focusPolicy() == QtCore.Qt.FocusPolicy.NoFocus
+
+
+def test_wheel(pt, qapp):
+    """ While the key is held, a fragment is chosen on the wheel with the mouse or the scroll wheel, and taken when the
+        key is released. The image gets no clicks from it. """
+
+    wheel = pt.fragment_wheel
+    image = pt.view_widget.viewport()
+    pickFragment(pt, 0, FRAMES)
+    pickFragment(pt, 12, FRAMES[:3])
+    select(pt, 0)
+    pt.show()
+    picks = {fragment_id: dict(fragment) for fragment_id, fragment in pt.allPicks().items()}
+
+    def hold():
+        """ Hold the key until the wheel is shown, with the repeated events which a held key sends. """
+
+        QtTest.QTest.keyPress(image, QtCore.Qt.Key.Key_N)
+        for _ in range(100):
+            repeated = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_N, NO_KEY, "n", True)
+            qapp.sendEvent(image, repeated)
+            QtTest.QTest.qWait(10)
+            if wheel.isVisible():
+                return
+
+        raise AssertionError("The wheel is not shown")
+
+    def moveTo(number):
+        """ Move the mouse close to a number on the wheel. """
+
+        i = wheel.numbers.index(number)
+        pos = QtCore.QPoint(int(wheel.center[0] + wheel.x[i] + 3), int(wheel.center[1] + wheel.y[i] - 3))
+        QtTest.QTest.mouseMove(wheel, pos)
+        QtTest.QTest.qWait(20)
+
+        return pos
+
+    def scroll(n_steps):
+        """ Turn the scroll wheel down. """
+
+        pos = QtCore.QPointF(*wheel.center)
+        qapp.sendEvent(wheel, QtGui.QWheelEvent(pos, pos, QtCore.QPoint(), QtCore.QPoint(0, -120*n_steps),
+                       QtCore.Qt.MouseButton.NoButton, NO_KEY, QtCore.Qt.ScrollPhase.NoScrollPhase, False))
+
+    # A short press only goes to the next fragment
+    QtTest.QTest.keyClick(image, QtCore.Qt.Key.Key_N)
+    QtTest.QTest.qWait(2*wheel.HOLD_TIME)
+    assert pt.selectedFragment() == 12
+    assert not wheel.isVisible()
+
+    # The wheel covers the image and has all numbers, also those without picks
+    select(pt, 0)
+    hold()
+    assert wheel.numbers == list(range(10)) + [12, 13]
+    assert wheel.marked == 12
+    assert wheel.size() == pt.view_widget.size()
+    assert not wheel.grab().toImage().isNull()
+
+    # The mouse marks the number
+    moveTo(5)
+    assert wheel.marked == 5
+    assert pt.selectedFragment() == 12
+    QtTest.QTest.keyRelease(image, QtCore.Qt.Key.Key_N)
+    assert pt.selectedFragment() == 5
+    assert not wheel.isVisible()
+
+    # The scroll wheel goes on from the marked one, and around the end
+    hold()
+    assert wheel.marked == 12
+    wheel.mark(9)
+    scroll(1)
+    assert wheel.marked == 12
+    scroll(2)
+    assert wheel.marked == 0
+    scroll(-1)
+    assert wheel.marked == 13
+    QtTest.QTest.keyRelease(image, QtCore.Qt.Key.Key_N)
+    assert pt.selectedFragment() == 13
+
+    # A click takes it too, and is not a pick on the image
+    hold()
+    QtTest.QTest.mouseClick(wheel, LEFT, pos=moveTo(3))
+    assert not wheel.isVisible()
+    QtTest.QTest.keyRelease(image, QtCore.Qt.Key.Key_N)
+    assert pt.selectedFragment() == 3
+    assert pt.allPicks() == picks
+
+    # The release of the key is not seen in another window
+    hold()
+    wheel.isActiveWindow = lambda: False
+    qapp.sendEvent(wheel, QtCore.QEvent(QtCore.QEvent.Type.ActivationChange))
+    assert not wheel.isVisible()
+
+
+@pytest.mark.parametrize("n_numbers, width, height", [(2, 900, 700), (10, 900, 700), (60, 900, 700), (400, 300, 200)])
+def test_places_on_the_wheel(pt, n_numbers, width, height):
+    """ The numbers do not overlap, however many there are, and the wheel stays in the image as long as it fits. """
+
+    wheel = pt.fragment_wheel
+    pt.view_widget.setFixedSize(width, height)
+    wheel.annotations = types.SimpleNamespace(selectedFragment=lambda: 0, pickedFrames=dict,
+                                              fragmentNumbers=lambda *args: list(range(n_numbers)))
+    wheel.open()
+
+    assert len(wheel.x) == len(wheel.y) == n_numbers
+    distances = np.hypot(wheel.x[:, None] - wheel.x, wheel.y[:, None] - wheel.y) + 1e3*np.eye(n_numbers)
+    assert np.min(distances) > 0.9*wheel.spacing
+
+    # Clockwise from the top
+    assert abs(wheel.x[0]) < 1e-6 and wheel.y[0] < 0
+    assert (n_numbers < 3) or (wheel.x[1] > 0)
+
+    for center, size in zip(wheel.center, (width, height)):
+        margin = min(center, size - center)
+        assert (margin >= wheel.radius - 1e-6) or (abs(margin - size/2) < 1e-6)
+
+    assert not wheel.grab().toImage().isNull()
+
+
+def test_click_right_after_the_key(pt):
+    """ A fast click picks the next fragment, and does not open the wheel. """
+
+    pt.keyPressEvent(QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, int(QtCore.Qt.Key.Key_N), NO_KEY))
+    assert pt.fragment_wheel.timer.isActive()
+
+    event = types.SimpleNamespace(button=lambda: LEFT, scenePos=lambda: QtCore.QPointF(10, 10))
+    pt.onMousePressed(event)
+    assert not pt.fragment_wheel.timer.isActive()
+    assert pt.selectedFragment() == 1
 
 
 def test_rolling_shutter_times_of_the_fragments(pt):
@@ -653,7 +852,7 @@ def test_new_image_has_no_fragments(pt):
     pt.nextImg(1)
 
     assert (not pt.pick_list) and (not pt.fragment_picks)
-    assert pt.tab.annotations.fragment.currentIndex() == 0
+    assert pt.selectedFragment() == 0
 
 
 def test_light_curve(pt, monkeypatch):

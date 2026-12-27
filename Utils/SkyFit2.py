@@ -688,7 +688,7 @@ from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
 from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
-from RMS.Routines.CustomPyqtgraphClasses import FRAGMENT_COLORS
+from RMS.Routines.CustomPyqtgraphClasses import FRAGMENT_COLORS, FragmentWheel, fragmentStyle
 from RMS.Routines.CustomPyqtgraphClasses import mouseEventPos
 from RMS.Routines.GreatCircle import fitGreatCircle, greatCircle
 from RMS.Routines.SphericalPolygonCheck import sphericalPolygonCheck
@@ -747,8 +747,10 @@ SIDEREAL_DAY_S = 86164.0905
 # Colour of the great circle line when only the main fragment has been picked
 GREAT_CIRCLE_COLOR = (138, 43, 226)
 
-# Keys which select the fragment to pick in manual reduction (0 is the main fragment)
-FRAGMENT_KEYS = [getattr(QtCore.Qt.Key, 'Key_{:d}'.format(i)) for i in range(len(FRAGMENT_COLORS))]
+# Lines of the additional fragments as (great circle on the image, light curve). The next ones are taken every time the
+#   colours of the fragments are used again
+FRAGMENT_LINES = [(QtCore.Qt.PenStyle.DotLine, '-'), (QtCore.Qt.PenStyle.DashLine, '--'),
+                  (QtCore.Qt.PenStyle.DashDotLine, '-.'), (QtCore.Qt.PenStyle.DashDotDotLine, ':')]
 
 # Columns of a measured point in the ECSV files, as (name, unit, type). Fragment k has the same ones with the suffix k
 ECSV_POINT_COLUMNS = [
@@ -4269,24 +4271,15 @@ class PlateTool(QtWidgets.QMainWindow):
         self.pick_marker.setZValue(5)
         self.img_frame.addItem(self.pick_marker)
 
-        # Pens of the pick markers, see pickPen
+        # Pens of the pick markers, see pickPen, and the brush of those which are only outlines
         self.pick_pens = {}
+        self.pick_no_brush = pg.mkBrush(None)
 
         # Plus symbol for the annotated picks, whose lines can be dotted
         self.dotted_pick_symbol = Plus(dotted=True)
 
-        # Numbers of the additional fragments next to their picks on the shown frame, as the colours alone are
-        #   hard to tell apart for many people
+        # Numbers of the additional fragments next to their picks on the shown frame, see fragmentLabel
         self.fragment_labels = {}
-        for fragment_id in range(1, len(FRAGMENT_COLORS)):
-            label = TextItem(str(fragment_id), color=FRAGMENT_COLORS[fragment_id], anchor=(-1.5, 1.3),
-                             fill=(0, 0, 0, 150), interaction=False)
-            label.setFont(QtGui.QFont('Sans', 12, QtGui.QFont.Weight.Bold))
-            label.hide()
-
-            # The labels are shown and hidden with the markers
-            label.setParentItem(self.pick_marker)
-            self.fragment_labels[fragment_id] = label
 
         # pick marker (manual reduction - zoom window)
         self.pick_marker2 = pg.ScatterPlotItem()
@@ -4353,13 +4346,8 @@ class PlateTool(QtWidgets.QMainWindow):
         self.great_circle_line.setZValue(1)
         self.img_frame.addItem(self.great_circle_line)
 
-        # Great circle fits of the additional fragments, in the colours of their markers. They are shown and hidden
-        #   with the line of the main fragment
+        # Great circle fits of the additional fragments, see fragmentGreatCircleLine
         self.fragment_great_circle_lines = {}
-        for fragment_id in range(1, len(FRAGMENT_COLORS)):
-            line = pg.PlotCurveItem(pen=pg.mkPen(FRAGMENT_COLORS[fragment_id], style=QtCore.Qt.PenStyle.DotLine))
-            line.setParentItem(self.great_circle_line)
-            self.fragment_great_circle_lines[fragment_id] = line
 
 
         # Fit residuals (image, orange)
@@ -4474,12 +4462,12 @@ class PlateTool(QtWidgets.QMainWindow):
         self.zoom_window.addItem(self.img_zoom)
 
         # Colours of the photometry pixels, indexed by the values of the colouring mask (see
-        #   drawPhotometryColoring): 1 + k for fragment k, and 11 + k for the selected fragment, drawn brighter.
-        #   The main fragment is green, the others are in the colour of their markers
+        #   drawPhotometryColoring): 1 + i for colour i of the fragments, and 11 + i for the selected fragment, drawn
+        #   brighter. The main fragment is green, the others are in the colour of their markers
         lut = np.zeros((256, 4), dtype=np.ubyte)
-        for fragment_id, color in enumerate([(0, 255, 0)] + list(FRAGMENT_COLORS[1:])):
-            lut[1 + fragment_id] = color + (40,)
-            lut[11 + fragment_id] = color + (76,)
+        for i, color in enumerate([(0, 255, 0)] + list(FRAGMENT_COLORS[1:])):
+            lut[1 + i] = color + (40,)
+            lut[11 + i] = color + (76,)
 
         self.region = pg.ImageItem(lut=lut)
         self.region.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_SourceOver)
@@ -4529,6 +4517,10 @@ class PlateTool(QtWidgets.QMainWindow):
         self.brush_cursor.hide()
 
         self.tab = RightOptionsTab(self)
+
+        # Wheel for choosing the fragment to pick, shown on the image while its key is held
+        self.fragment_wheel = FragmentWheel(self.tab.annotations, self.view_widget)
+
         self.tab.hist.setImageItem(self.img)
         self.tab.hist.setImages(self.img_zoom)
         if self.img.data is not None:
@@ -8965,6 +8957,32 @@ class PlateTool(QtWidgets.QMainWindow):
         return self.pick_pens[key]
 
 
+    def fragmentLabel(self, fragment_id):
+        """ The label with the number of an additional fragment next to its pick, as the colours alone are hard to tell
+            apart for many people. It is made when it is needed for the first time.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 1 or more.
+
+        Return:
+            [TextItem] The label.
+        """
+
+        if fragment_id not in self.fragment_labels:
+
+            # Numbers with more digits are wider, but start at the same distance from the pick
+            number = str(fragment_id)
+            label = TextItem(number, color=fragmentStyle(fragment_id)[0], anchor=(-1.5/len(number), 1.3),
+                             fill=(0, 0, 0, 150), interaction=False)
+            label.setFont(QtGui.QFont('Sans', 12, QtGui.QFont.Weight.Bold))
+
+            # The labels are shown and hidden with the markers
+            label.setParentItem(self.pick_marker)
+            self.fragment_labels[fragment_id] = label
+
+        return self.fragment_labels[fragment_id]
+
+
     def updatePicks(self):
         """ Draw pick markers for manualreduction """
 
@@ -9037,12 +9055,14 @@ class PlateTool(QtWidgets.QMainWindow):
         self.pick_marker2.addPoints(pos=data1, size=10, pen=pick_color)
         self.pick_marker2.addPoints(pos=data2, size=10, pen=gap_color)
 
-        # Draw the picks of the additional fragments with smaller markers in their colours, with the number of the
+        # Draw the picks of the additional fragments with smaller markers in their styles, with the number of the
         #   fragment next to those on this frame
         for label in self.fragment_labels.values():
             label.hide()
 
         for fragment_id, picks in self.fragment_picks.items():
+
+            color, symbol, _ = fragmentStyle(fragment_id)
             for frame, pick in picks.items():
 
                 if pick['x_centroid'] is None:
@@ -9050,12 +9070,12 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 current = (self.img.getFrame() == frame)
                 pos = (pick['x_centroid'] + 0.5, pick['y_centroid'] + 0.5)
-                spots.append({'pos': pos, 'size': 20 if current else 8,
-                              'pen': self.pickPen(FRAGMENT_COLORS[fragment_id])})
+                spots.append({'pos': pos, 'size': 20 if current else 8, 'symbol': symbol,
+                              'pen': self.pickPen(color), 'brush': self.pick_no_brush})
 
                 if current:
-                    self.fragment_labels[fragment_id].setPos(*pos)
-                    self.fragment_labels[fragment_id].show()
+                    self.fragmentLabel(fragment_id).setPos(*pos)
+                    self.fragmentLabel(fragment_id).show()
 
         self.pick_marker.addPoints(spots)
         self.pick_marker2.addPoints(spots)
@@ -13298,6 +13318,10 @@ class PlateTool(QtWidgets.QMainWindow):
 
     def onMousePressed(self, event):
 
+        # A click right after the key which selects the next fragment picks that one, without showing the wheel
+        if self.mode == 'manualreduction':
+            self.fragment_wheel.timer.stop()
+
         # Decide whether this drag should pan the view or paint. This is called from
         #   ViewBox.mousePressEvent before it checks the flag, so it applies to this press already.
         self.updatePanningEnabled()
@@ -14217,10 +14241,10 @@ class PlateTool(QtWidgets.QMainWindow):
                     print('Current line: {}'.format(self.img.img_handle.current_line))
                     self.img.nextLine()
 
-            # Select the fragment to pick. Holding Num0 to mark a DFN gap also selects the main fragment, which the
-            #   gaps belong to
-            elif (event.key() in FRAGMENT_KEYS) and (not command_key):
-                self.tab.annotations.selectFragment(FRAGMENT_KEYS.index(event.key()))
+            # Go to the next fragment to pick, or choose one on the wheel which is shown while the key is held
+            elif (event.key() == QtCore.Qt.Key.Key_N) and (not command_key):
+                if not event.isAutoRepeat():
+                    self.fragment_wheel.press()
 
             # Toggle the flare and the main trajectory use of the main fragment pick on this frame
             elif (event.key() == QtCore.Qt.Key.Key_B) and (not command_key):
@@ -14903,18 +14927,16 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Load the additional fragments, which have their number after the names of the columns
             fragment_picks = {}
-            for fragment_id in range(1, len(FRAGMENT_COLORS)):
-                picks = {frame: readPick(row, str(fragment_id)) for frame, row in zip(row_frames, rows)}
+            for name in column_names:
+
+                column = re.match(r'x_image([1-9]\d*)$', name)
+                if column is None:
+                    continue
+
+                picks = {frame: readPick(row, column.group(1)) for frame, row in zip(row_frames, rows)}
                 picks = {frame: pick for frame, pick in picks.items() if pick is not None}
                 if picks:
-                    fragment_picks[fragment_id] = picks
-
-            # Say if a file of another program has more fragments than can be shown
-            if 'x_image{:d}'.format(len(FRAGMENT_COLORS)) in column_names:
-                qmessagebox(title="Too many fragments",
-                            message="Only the fragments up to {:d} were loaded, the others are left out. Do not save "
-                            "over this file.".format(len(FRAGMENT_COLORS) - 1),
-                            message_type="warning")
+                    fragment_picks[int(column.group(1))] = picks
 
             return pick_list, fragment_picks
         
@@ -14984,6 +15006,11 @@ class PlateTool(QtWidgets.QMainWindow):
         if self.mode == 'skyfit':
             pass
         else:
+
+            # Take the fragment which is marked on the wheel
+            if (event.key() == QtCore.Qt.Key.Key_N) and (not event.isAutoRepeat()):
+                self.fragment_wheel.release()
+
             if qmodifiers != QtCore.Qt.KeyboardModifier.ShiftModifier:
                 self.cursor.setMode(0)
 
@@ -18579,8 +18606,32 @@ class PlateTool(QtWidgets.QMainWindow):
         self.drawGreatCircle(self.great_circle_line, {frame: pick for frame, pick in self.goodPicks(0).items()
                                                       if pick.get('trajectory_use', True)})
 
-        for fragment_id, line in self.fragment_great_circle_lines.items():
-            self.drawGreatCircle(line, additional_picks.get(fragment_id, {}))
+        # The lines of the fragments which have no picks any more are removed
+        for fragment_id in set(self.fragment_great_circle_lines).union(additional_picks):
+            self.drawGreatCircle(self.fragmentGreatCircleLine(fragment_id), additional_picks.get(fragment_id, {}))
+
+
+    def fragmentGreatCircleLine(self, fragment_id):
+        """ The great circle line of an additional fragment, in the colour of its markers. It is made when it is needed
+            for the first time.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 1 or more.
+
+        Return:
+            [pg.PlotCurveItem] The line.
+        """
+
+        if fragment_id not in self.fragment_great_circle_lines:
+
+            color, _, repeat = fragmentStyle(fragment_id)
+            line = pg.PlotCurveItem(pen=pg.mkPen(color, style=FRAGMENT_LINES[repeat%len(FRAGMENT_LINES)][0]))
+
+            # The lines are shown and hidden with the one of the main fragment
+            line.setParentItem(self.great_circle_line)
+            self.fragment_great_circle_lines[fragment_id] = line
+
+        return self.fragment_great_circle_lines[fragment_id]
 
 
     def drawGreatCircle(self, line, good_picks):
@@ -20055,8 +20106,10 @@ class PlateTool(QtWidgets.QMainWindow):
             #   background is white) with their numbers on the line and thin error bars
             style = {'color': 'k', 'capsize': 5}
             if fragment_id > 0:
-                style = {'color': 0.7*np.array(FRAGMENT_COLORS[fragment_id])/255, 'elinewidth': 0.5,
-                         'marker': '${:d}$'.format(fragment_id), 'markersize': 10,
+                color, _, repeat = fragmentStyle(fragment_id)
+                style = {'color': 0.7*np.array(color)/255, 'elinewidth': 0.5,
+                         'linestyle': FRAGMENT_LINES[repeat%len(FRAGMENT_LINES)][1],
+                         'marker': '${:d}$'.format(fragment_id), 'markersize': 7 + 3*len(str(fragment_id)),
                          'markevery': max(len(frames)//5, 1)}
 
             ax_p.errorbar(frames, mag_data, yerr=mag_err_total,
@@ -20072,8 +20125,10 @@ class PlateTool(QtWidgets.QMainWindow):
                 ax_p.scatter(frames[flares], mag_data[flares], marker='*', s=150, color='orange', edgecolor='k',
                              zorder=4, label='Flare')
 
-        if len(ax_p.get_legend_handles_labels()[0]) > 1:
-            ax_p.legend()
+        # Long legends have more columns
+        n_labels = len(ax_p.get_legend_handles_labels()[0])
+        if n_labels > 1:
+            ax_p.legend(ncol=(1 + n_labels//13))
 
         if self.platepar is not None:
 
@@ -20152,7 +20207,7 @@ class PlateTool(QtWidgets.QMainWindow):
     def selectedFragment(self):
         """ Number of the fragment selected in the Annotations tab, 0 for the main one. """
 
-        return self.tab.annotations.fragment.currentIndex() if hasattr(self, 'tab') else 0
+        return self.tab.annotations.selectedFragment() if hasattr(self, 'tab') else 0
 
 
     @staticmethod
@@ -20375,7 +20430,8 @@ class PlateTool(QtWidgets.QMainWindow):
                 mask_img = np.zeros(self.img.data.shape, dtype=np.uint8)
 
             x_mask, y_mask = photom_pixels.T
-            mask_img[x_mask, y_mask] = (11 if fragment_id == selected else 1) + fragment_id
+            color_index = FRAGMENT_COLORS.index(fragmentStyle(fragment_id)[0])
+            mask_img[x_mask, y_mask] = (11 if fragment_id == selected else 1) + color_index
 
         set_region_image(np.array([[0]], dtype=np.uint8) if mask_img is None else mask_img)
 

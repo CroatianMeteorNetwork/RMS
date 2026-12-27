@@ -332,8 +332,8 @@ def _topic_tabs(gui):
 
     if mode == 'manualreduction':
         rows.append(("Annotations",
-                     "Pick up to 8 more fragments of a fireball, and mark flares or picks which should not be "
-                     "used in the trajectory."))
+                     "Pick the fragments of a fireball, and mark flares or picks which should not be used in the "
+                     "trajectory."))
 
     if mode == 'manualreduction' and _is_dfn(gui):
         rows.append(("Debruijn",
@@ -1091,15 +1091,18 @@ def _topic_mr_annotations(gui):
         "<h3>Picking the fragments</h3>"
         "<p>Your normal picks are the <b>main fragment</b>, number 0. Pick it first, along the whole meteor.</p>"
         "<ol>"
-        "<li>Select a fragment in the tab or with its key (" + _key("1") + "-" + _key("8") + "). The cursor gets the "
-        "colour of the fragment, and the info panel (" + _key("F1") + ") shows its number.</li>"
+        "<li>Press " + _key("N") + " to go to the next fragment. After the last one comes a new one, and then the main "
+        "one again. If you hold " + _key("N") + ", a wheel with all numbers opens around the mouse: move to a number "
+        "or turn the scroll wheel, and release the key. You can also select the fragment in the tab. The cursor gets "
+        "the colour of the fragment, and the info panel (" + _key("F1") + ") shows its number.</li>"
         "<li>Step through the frames and pick the fragment as usual: left click adds or moves the pick, right click "
         "removes it. The picks of the other fragments don't change. Start where the fragment is clearly apart: while "
         "two of them touch, the centroid is pulled towards the other one.</li>"
-        "<li>Go back to the main fragment with " + _key("0") + ".</li>"
+        "<li>Go back to the main fragment, which is at the top of the wheel.</li>"
         "</ol>"
-        "<p>Every fragment has its own colour, and its number is shown next to its pick on the current frame. From the "
-        "second pick on, it has its own great circle. The tab shows how many picks every fragment has.</p>"
+        "<p>You can pick as many fragments as you need. Every fragment has its own colour, and its number is shown "
+        "next to its pick on the current frame. After 8 fragments the colours are used again with another symbol. From "
+        "the second pick on, a fragment has its own great circle. The tab shows how many picks every fragment has.</p>"
         + _callout("<b>Use the same number for the same fragment at every station.</b> The trajectory solver only knows "
                    "from the number which picks belong together. To correct a number, select the fragment and click "
                    "<i>Change its number</i>.", kind="note")
@@ -1214,7 +1217,8 @@ def _topic_shortcuts_mr(gui):
         (c + " + W", "Save current frame"),
         (c + " + S", "Save FTPdetectinfo and ECSV"),
         (c + " + K", "Open ASTRA GUI"),
-        ("0 - 8", "Select the fragment to pick (0 = main fragment)"),
+        ("N", "Go to the next fragment to pick"),
+        ("Hold N", "Choose the fragment to pick on a wheel, with the mouse or the scroll wheel"),
         ("B", "Toggle Flare of the main fragment pick"),
         ("X", "Toggle Use in main trajectory of the main fragment pick"),
     ])
