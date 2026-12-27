@@ -710,36 +710,51 @@ for most showers, and about 2 for the Ursids and Leonids, because of the index.
 
 The shower list contains 16 more annual showers and five more outbursts (chi Cygnids of 2020 and 2025, A-Carinids of
 2025 and 2026, and Volantids of 2025). Their radiants, speeds and activity periods are from the GMN trajectories of 2018
-to 2026. The fluxes were computed for 2025 and 2026 with half of the cameras:
+to 2026, and the ZHRs and indices from the fluxes of 2020 to 2026:
 
-| Shower | Maximum | ZHR | Index | Members |
-|---|---|---|---|---|
-| e-Velids (EVE) | 254.7° | 3.0 | 2.0 | 71% |
-| phi-Piscids (PPS) | 93.2° | 1.7 | 1.7 | 68% |
-| delta-Piscids (DPI) | 91.2° | 1.4 | 1.9 | 58% |
-| Comae Berenicids (COM) | 268.1° | 1.2 | 1.8 | 76% |
-| November Orionids (NOO) | 247.7° | 1.2 | 2.0 | 80% |
-| December kappa-Draconids (DKD) | 250.9° | 1.2 | 2.1 | 80% |
-| October Ursae Majorids (OCU) | 202.2° | 1.2 | 1.6 | 75% |
-| eta-Lyrids (ELY) | 50.0° | 1.0 | 2.0 | 84% |
-| c-Andromedids (CAN) | 106.3° | 1.0 | 1.7 | 68% |
-| Southern June Aquilids (SZC) | 103.0° | 1.0 | 1.9 | 56% |
-| Northern June Aquilids (NZC) | 102.5° | 0.9 | 2.0 | 65% |
-| h-Virginids (HVI) | 39.1° | 0.9 | 2.0 | 58% |
-| July Pegasids (JPE) | 109.0° | 0.6 | 1.7 | 64% |
-| December theta-Pyxidids (DTP) | 249.7° | 0.6 | 1.8 | 53% |
-| January xi-Ursae Majorids (XUM) | 298.6° | 0.4 | 1.8 | 66% |
-| gamma-Ursae Minorids (GUM) | 299.6° | 0.3 | 2.2 | 67% |
+| Shower | Maximum | ZHR | Index | Members | Maximum in the graphs (years) |
+|---|---|---|---|---|---|
+| e-Velids (EVE) | 254.7° | 3.0 | 2.1 | 71% | 4.2 (5) |
+| phi-Piscids (PPS) | 93.2° | 1.6 | 1.8 | 68% | 2.3 (4) |
+| Comae Berenicids (COM) | 268.1° | 1.4 | 1.8 | 76% | 1.8 (6) |
+| December kappa-Draconids (DKD) | 250.9° | 1.4 | 2.1 | 80% | 1.7 (5) |
+| delta-Piscids (DPI) | 91.2° | 1.3 | 1.8 | 58% | 2.2 (2) |
+| November Orionids (NOO) | 247.7° | 1.2 | 2.1 | 80% | 1.5 (7) |
+| October Ursae Majorids (OCU) | 202.2° | 1.2 | 1.7 | 75% | 1.6 (6) |
+| eta-Lyrids (ELY) | 50.0° | 1.1 | 1.9 | 84% | 1.4 (6) |
+| c-Andromedids (CAN) | 106.3° | 1.0 | 1.8 | 68% | 1.4 (3) |
+| Northern June Aquilids (NZC) | 102.5° | 0.9 | 2.1 | 65% | 1.4 (5) |
+| h-Virginids (HVI) | 39.1° | 0.9 | 2.1 | 58% | 1.5 (1) |
+| Southern June Aquilids (SZC) | 103.0° | 0.7 | 2.0 | 56% | 1.3 (2) |
+| December theta-Pyxidids (DTP) | 249.7° | 0.7 | 1.6 | 53% | 1.2 (4) |
+| July Pegasids (JPE) | 109.0° | 0.6 | 1.8 | 64% | 1.0 (5) |
+| January xi-Ursae Majorids (XUM) | 298.6° | 0.5 | 1.8 | 66% | 0.8 (1) |
+| gamma-Ursae Minorids (GUM) | 299.6° | 0.4 | 2.2 | 67% | 0.6 (1) |
 
 *Members: share of the meteors assigned to the shower at the maximum which belong to it according to their
-trajectories. The ZHR is that of the members alone, so the graphs show higher values (see [Checks](#checks)). The errors
-are about 0.2 for the index and 30% for the ZHR. The h-Virginids and gamma-Ursae Minorids are slower than the showers
-used for the calibration of the ZHR.*
+trajectories. The ZHR is that of the members alone. The last column has the median of the maxima in the graphs, which
+contain all assigned meteors, and the number of years in which observations covered the maximum. The errors are about
+0.2 for the index and 30% for the ZHR. The h-Virginids and gamma-Ursae Minorids are slower than the showers used for
+the calibration of the ZHR.*
 
 Five more showers (AHY, AVB, JEO, JXA and XVI) are in the list as comments, because less than half of the meteors
 assigned to them are members. The same is true for some showers which have been in the list before: the Piscis
 Austrinids (PAU, 18%), the Andromedids (AND, 34%), the Southern mu Sagittariids (SSG, 39%), and the kappa Cygnids (KCG),
 Draconids (DRA) and Aurigids (AUR) in years without an outburst.
+
+Most small showers repeat well. For example, the maxima of the sigma Hydrids were between 2.7 and 3.1 in all seven
+years. The rates of the smallest showers are somewhat too high until 2022, because RMS removed fewer false detections
+then. These showers had an exceptional year:
+
+- **Southern Taurids of 2022 and 2025.** They had a second maximum in the first week of November (solar longitudes of
+  221.6° and 223.2°) with a ZHR of 5.7 ± 0.3 and 5.4 ± 0.3. In the five other years the ZHR was about 2 at the same
+  time. The usual activity in `share/flux_activity.csv` is without these two years.
+- **kappa Cygnids of 2021.** The ZHR was 4.4 ± 0.2, compared to 0.9 to 1.3 in the other years. They were active from
+  124° to 158°, so this is their activity period in the list now.
+- **October Draconids of 2024.** A ZHR of 31 ± 5 at 195.10°.
+- **h-Virginids of 2020.** A ZHR of 4.6 ± 0.6 at 39.89°, compared to 1.5 in 2025.
+- **September epsilon Perseids of 2026.** A ZHR of 14 ± 3 at 167.21°, compared to 1.7 to 2.6 in the other years.
+- **delta Normids of 2026.** A ZHR of 19 ± 8 at 334.71°, compared to 1.1 in 2024.
 
 ## Checks
 
