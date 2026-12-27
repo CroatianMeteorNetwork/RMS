@@ -241,6 +241,12 @@ def loadGMNStarCatalog(file_path,
             ('Simbad_OType', 'S30')
         ]
 
+        # Catalogs built since 2026 have 20 columns, with two more star names before the object type
+        data_types_v2 = data_types[:-1] + [
+            ('common_name', 'S30'),
+            ('bayer_name', 'S30')
+        ] + data_types[-1:]
+
         with open(file_path, 'rb') as fid:
 
             # Read the catalog header
@@ -248,6 +254,15 @@ def loadGMNStarCatalog(file_path,
             num_rows = int(np.fromfile(fid, dtype=np.uint32, count=1)[0])
             num_columns = int(np.fromfile(fid, dtype=np.uint32, count=1)[0])
             fid.read(declared_header_size - 12)  # Skip column names
+
+            # Choose the row layout by the number of columns. With a wrong layout the rows would be read
+            #   without an error, but the star positions and magnitudes would be garbage
+            if num_columns == len(data_types_v2):
+                data_types = data_types_v2
+
+            elif num_columns != len(data_types):
+                raise ValueError("Unsupported GMN star catalog format in {:s}: {:d} columns".format(
+                    file_path, num_columns))
 
             # Read and decompress the catalog data
             compressed_data = fid.read()
@@ -267,15 +282,31 @@ def loadGMNStarCatalog(file_path,
         # Compute synthetic magnitudes if band ratios are provided
         total_ratio = sum(mag_band_ratios)
         rb, rv, rr, ri, rg, rbp, rrp = [x/total_ratio for x in mag_band_ratios]
-        synthetic_mag = (
-            rb*catalog_data['B'] +
-            rv*catalog_data['V'] +
-            rr*catalog_data['R'] +
-            ri*catalog_data['Ic'] +
-            rg*catalog_data['phot_g_mean_mag'] +
-            rbp*catalog_data['phot_bp_mean_mag'] +
-            rrp*catalog_data['phot_rp_mean_mag']
-        )
+        band_mags = [
+            (rb, catalog_data['B']),
+            (rv, catalog_data['V']),
+            (rr, catalog_data['R']),
+            (ri, catalog_data['Ic']),
+            (rg, catalog_data['phot_g_mean_mag']),
+            (rbp, catalog_data['phot_bp_mean_mag']),
+            (rrp, catalog_data['phot_rp_mean_mag'])
+        ]
+
+        # Missing magnitudes are NaN in the 20-column catalogs. Leave out the bands which are not used, and
+        #   average the remaining bands of the stars which miss some of them, so these stars are not lost
+        synthetic_mag = np.zeros(len(catalog_data), dtype=np.float32)
+        valid_ratio = np.zeros(len(catalog_data), dtype=np.float32)
+        for ratio, mags in band_mags:
+            if ratio != 0:
+                valid = np.isfinite(mags)
+                synthetic_mag += np.where(valid, ratio*mags, 0).astype(np.float32)
+                valid_ratio += np.where(valid, ratio, 0).astype(np.float32)
+
+        # Only rescale the stars with missing bands. A star without any of the bands gets a NaN magnitude
+        missing = valid_ratio < 0.9999
+        valid_ratio[valid_ratio <= 0] = np.nan
+        synthetic_mag[missing] /= valid_ratio[missing]
+
         mag_mask = synthetic_mag <= lim_mag
 
     else:
