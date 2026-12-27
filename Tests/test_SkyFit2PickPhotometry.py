@@ -155,8 +155,7 @@ def test_dfn_image_is_measured_as_shown():
     pt.dark, pt.flat_struct, pt.mask = None, None, None
     pt.no_background_subtraction, pt.peripheral_background_subtraction = False, False
     pt.saturation_threshold = 250
-    pt.getCurrentPick = lambda: pick
 
-    pt.computeIntensitySum()
+    pt.measurePick(pick)
 
     assert pick['intensity_sum'] == 431*50*len(PIXELS)

@@ -30,7 +30,15 @@ ECSV_LINES = [
 @pytest.fixture(scope="module")
 def loadECSV():
     skyfit2 = pytest.importorskip("Utils.SkyFit2")
-    return skyfit2.PlateTool.loadECSV
+
+    # A stand-in with only the frame times which loadECSV reads
+    pt = skyfit2.PlateTool.__new__(skyfit2.PlateTool)
+    pt.img_handle = SimpleNamespace(
+        total_frames=5,
+        currentFrameTime=lambda frame_no, dt_obj: FRAME_TIME_0 + frame_no*FRAME_DT
+    )
+
+    return pt.loadECSV
 
 
 def test_saturated_pixels_column_is_parsed_as_boolean(loadECSV, tmp_path):
@@ -38,14 +46,9 @@ def test_saturated_pixels_column_is_parsed_as_boolean(loadECSV, tmp_path):
     ecsv_path = tmp_path / "picks.ecsv"
     ecsv_path.write_text("\n".join(ECSV_LINES) + "\n")
 
-    # A stand-in with only the frame times which loadECSV reads
-    pt = SimpleNamespace(img_handle=SimpleNamespace(
-        total_frames=5,
-        currentFrameTime=lambda frame_no, dt_obj: FRAME_TIME_0 + frame_no*FRAME_DT
-    ))
-
-    pick_list = loadECSV(pt, str(ecsv_path))
+    pick_list, fragment_picks = loadECSV(str(ecsv_path))
 
     assert sorted(pick_list) == [1, 2]
+    assert fragment_picks == {}
     assert pick_list[1]['saturated'] is False
     assert pick_list[2]['saturated'] is True

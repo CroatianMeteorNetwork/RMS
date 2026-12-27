@@ -2,6 +2,7 @@ from __future__ import division, absolute_import, unicode_literals
 
 import pyqtgraph as pg
 import numpy as np
+from pyqtgraph.graphicsItems.ScatterPlotItem import drawSymbol
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 # Import the correct version of pyqtgraph function module, depending on the version
@@ -183,9 +184,13 @@ class Plus(QtGui.QPainterPath):
     ex. item.setSymbol(Plus())
 
     Consists of two lines with no fill making a plus sign
+
+    Keyword arguments:
+        dotted: [bool] Draw the lines from their ends to the centre, so that dotted lines start with a dot
+            at every end and no line is drawn twice. False by default.
     """
 
-    def __init__(self):
+    def __init__(self, dotted=False):
         QtGui.QPainterPath.__init__(self)
         points = np.asarray([
             (-0.5, 0),
@@ -194,10 +199,16 @@ class Plus(QtGui.QPainterPath):
             (0, -0.5),
         ])
 
-        for i in range(0, len(points), 2):
-            self.moveTo(*points[i])
-            self.lineTo(*points[i + 1])
-        self.closeSubpath()
+        if dotted:
+            for point in points:
+                self.moveTo(*point)
+                self.lineTo(0, 0)
+
+        else:
+            for i in range(0, len(points), 2):
+                self.moveTo(*points[i])
+                self.lineTo(*points[i + 1])
+            self.closeSubpath()
 
 
 class Cross(QtGui.QPainterPath):
@@ -973,6 +984,7 @@ class CursorItem(pg.GraphicsObject):
         self._center = QtCore.QPoint(0, 0)
         self._r = r
         self.mode = 0
+        self.color = None
         self.thickness = thickness
 
         self.pxmode = pxmode
@@ -988,6 +1000,16 @@ class CursorItem(pg.GraphicsObject):
                         2 is a single filled in red circle
         """
         self.mode = mode
+        self.update()
+
+    def setColor(self, color):
+        """
+        Set the colour of the picking and the photometry cursor (modes 0 and 2)
+
+        Arguments:
+            color [tuple]: (R, G, B), None for the default colours
+        """
+        self.color = color
         self.update()
 
     @property
@@ -1023,7 +1045,8 @@ class CursorItem(pg.GraphicsObject):
 
         painter = QtGui.QPainter(self.picture)
         if self.mode == 0:
-            pen = QtGui.QPen(QtCore.Qt.GlobalColor.yellow, self.thickness, QtCore.Qt.PenStyle.SolidLine)
+            pen = QtGui.QPen(QtGui.QColor(*(self.color or (255, 255, 0))), self.thickness,
+                             QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
             painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QtCore.QPoint(0, 0), r, r)
@@ -1039,9 +1062,10 @@ class CursorItem(pg.GraphicsObject):
             painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QtCore.QPoint(0, 0), 2*r, 2*r)
         else:
-            pen = QtGui.QPen(QtGui.QColor(255, 0, 0), self.thickness, QtCore.Qt.PenStyle.SolidLine)
+            color = self.color or (255, 0, 0)
+            pen = QtGui.QPen(QtGui.QColor(*color), self.thickness, QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
-            painter.setBrush(QtGui.QColor(255, 0, 0, 100))
+            painter.setBrush(QtGui.QColor(*color, 100))
             painter.drawEllipse(QtCore.QPoint(0, 0), r, r)
         painter.end()
 
@@ -1404,6 +1428,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.settings = SettingsWidget(gui)
         self.help = HelpWidget(gui)
         self.debruijn = DebruijnSequenceManager(gui)
+        self.annotations = AnnotationsWidget(gui)
 
         self.index = 0
         self.maximized = True
@@ -1539,6 +1564,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
 
         # Remove ManualReduction-specific tabs
         self.removeTabText('Debruijn')
+        self.removeTabText('Annotations')
 
         # Add Skyfit-specific tabs
         self.insertTab(1, self.param_manager, "Fit Parameters")
@@ -1559,6 +1585,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.settings.onManualReduction()
 
         # Add ManualReduction-specific tabs
+        self.insertTab(1, self.annotations, 'Annotations')
         if self.gui.img.img_handle.input_type == 'dfn':
             self.insertTab(1, self.debruijn, 'Debruijn')
 
@@ -2021,6 +2048,489 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
                 pick['mode'] = 1
 
             self.gui.updatePicks()
+
+
+# Colours of the main fragment (0, the colour of the normal picks) and of the additional fragments. The first six
+#   of those are also told apart with the common kinds of colour blindness, and all are visible on the dark sky.
+#   Yellow is not among them, as it is the colour of the cursor which picks the main fragment
+FRAGMENT_COLORS = [
+    (255, 0, 0),      # Red
+    (0, 255, 255),    # Cyan
+    (150, 205, 0),    # Lime
+    (170, 60, 255),   # Violet
+    (100, 160, 210),  # Steel blue
+    (255, 160, 150),  # Salmon
+    (225, 130, 255),  # Pink
+    (0, 150, 90),     # Green
+    (255, 200, 90),   # Light orange
+]
+
+# Symbols of the picks. The number of fragments is not limited, so when all colours are taken by the additional
+#   fragments, they are used again with the next symbol
+FRAGMENT_SYMBOLS = [Plus(), Cross(), 'o', 's', 't', 'd']
+
+# Colour of the cursor which picks the main fragment
+MAIN_CURSOR_COLOR = (255, 255, 0)
+
+# Largest fragment number which can be typed in, against typing errors
+MAX_TYPED_FRAGMENT = 999
+
+
+def fragmentStyle(fragment_id):
+    """ Colour and symbol of a fragment. The first 48 additional fragments all look different. After that the styles
+        start again, so the number is always shown too.
+
+    Arguments:
+        fragment_id: [int] Number of the fragment, 0 for the main one.
+
+    Return:
+        color, symbol, repeat: [tuple, QPainterPath or str, int] Colour (R, G, B), symbol of the picks, and how many
+            times the colour is used by the fragments before this one.
+    """
+
+    if fragment_id == 0:
+        return FRAGMENT_COLORS[0], FRAGMENT_SYMBOLS[0], 0
+
+    repeat, color_index = divmod(fragment_id - 1, len(FRAGMENT_COLORS) - 1)
+
+    return FRAGMENT_COLORS[1 + color_index], FRAGMENT_SYMBOLS[repeat%len(FRAGMENT_SYMBOLS)], repeat
+
+
+def drawFragmentSymbol(painter, fragment_id, x, y, size, width):
+    """ Draw the symbol of a fragment in its colour, as it is drawn on the image.
+
+    Arguments:
+        painter: [QPainter] Painter to draw with.
+        fragment_id: [int] Number of the fragment, 0 for the main one.
+        x, y: [float] Position of the centre (px).
+        size: [float] Size of the symbol (px).
+        width: [float] Width of the lines (px).
+    """
+
+    color, symbol, _ = fragmentStyle(fragment_id)
+
+    painter.save()
+    painter.translate(x, y)
+    drawSymbol(painter, symbol, size, pg.mkPen(color, width=width), pg.mkBrush(None))
+    painter.restore()
+
+
+class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
+    """ Manual reduction tab for picking the fragments of a fireball and marking its flares. The normal picks are the
+        main fragment (0). While another fragment is selected, picking and colouring work on that fragment, and the
+        picks of the main one stay as they are.
+    """
+
+    def __init__(self, gui):
+        QtWidgets.QWidget.__init__(self)
+        self.gui = gui
+
+        layout = QtWidgets.QVBoxLayout()
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+        self.setLayout(layout)
+
+        # Tab help button (top-right)
+        self.addCornerHelpButton('mr_annotations', "Help: the Annotations tab")
+
+        layout.addWidget(QtWidgets.QLabel('Fragment to pick (tap or hold N)'))
+        self.fragment = QtWidgets.QComboBox()
+        self.fragment.setToolTip("Left click, right click and SHIFT + click on the image work on this fragment. "
+            "Tap N to go to the next one, or hold N and choose one on the wheel. Give a fragment the same number "
+            "at all stations of the event. The first and the last frame of its picks are shown after their number.")
+        self.fragment.addItem(self.fragmentIcon(0), '', 0)
+        self.fragment.currentIndexChanged.connect(self.onFragmentChanged)
+        layout.addWidget(self.fragment)
+
+        # The fragments are only matched between the stations by their numbers, so a wrong number has to be easy to
+        #   correct after the picking
+        self.change_number = QtWidgets.QPushButton('Change its number...')
+        self.change_number.setToolTip("Give the picks of this fragment another number, e.g. to match the other "
+            "stations. If the new number is taken, the two fragments change places. A fragment without picks is "
+            "just selected by its number.")
+        self.change_number.clicked.connect(self.onChangeNumber)
+        layout.addWidget(self.change_number)
+
+        layout.addWidget(QtWidgets.QLabel('Main fragment pick on this frame'))
+
+        self.flare = QtWidgets.QCheckBox('Flare (B)')
+        self.flare.setToolTip("Mark this pick as part of a flare. Mark every frame of the flare: "
+            "consecutive marked picks are one flare. To separate two flares, leave a pick between them "
+            "unmarked.")
+        self.flare.clicked.connect(self.onAnnotationChanged)
+        layout.addWidget(self.flare)
+
+        self.trajectory_use = QtWidgets.QCheckBox('Use in main trajectory (X)')
+        self.trajectory_use.setToolTip("Untick to keep this pick in the ECSV file, e.g. for the light curve, but "
+            "leave it out of the trajectory (e.g. a saturated flare).")
+        self.trajectory_use.clicked.connect(self.onAnnotationChanged)
+        layout.addWidget(self.trajectory_use)
+
+        # The keyboard stays with the image after a click in this tab. Otherwise SPACE (the next frame) would toggle
+        #   the last clicked checkbox instead
+        for widget in (self.fragment, self.change_number, self.flare, self.trajectory_use):
+            widget.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+
+        self.updateAnnotations()
+
+    @staticmethod
+    def fragmentIcon(fragment_id):
+        """ Icon of a fragment in the list, with its symbol on the image. The main fragment is picked with a yellow
+            cursor, so it is a red dot with a yellow ring.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 0 for the main one.
+
+        Return:
+            [QIcon] The icon.
+        """
+
+        pixmap = QtGui.QPixmap(16, 16)
+        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pixmap)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+
+        if fragment_id > 0:
+            drawFragmentSymbol(painter, fragment_id, 8, 8, 11, 3)
+
+        else:
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            for color, radius in ((MAIN_CURSOR_COLOR, 6), (FRAGMENT_COLORS[0], 3.5)):
+                painter.setBrush(QtGui.QColor(*color))
+                painter.drawEllipse(QtCore.QPointF(8, 8), radius, radius)
+
+        painter.end()
+
+        return QtGui.QIcon(pixmap)
+
+    def selectedFragment(self):
+        """ Number of the selected fragment, 0 for the main one. """
+
+        return self.fragment.currentData()
+
+    def pickedFrames(self):
+        """ Frames of the picks of every fragment which has any, as {fragment number: list of frames}. """
+
+        # Without data (SkyFit2 started with no input) there are no picks
+        if not self.gui.hasData():
+            return {}
+
+        frames = {fragment_id: list(self.gui.goodPicks(fragment_id)) for fragment_id in self.gui.allPicks()}
+        return {fragment_id: frames[fragment_id] for fragment_id in sorted(frames) if frames[fragment_id]}
+
+    def fragmentNumbers(self, *others):
+        """ Numbers of the fragments to choose from: all with picks and the next free number. The numbers up to 9 are
+            always there, as a fragment can have a higher number at the other stations.
+
+        Arguments:
+            others: [int] More numbers to include.
+
+        Return:
+            [list] Sorted numbers, 0 is the main fragment.
+        """
+
+        picked = list(self.pickedFrames())
+        return sorted(set(picked + [max(picked + [0]) + 1] + list(range(10)) + list(others)))
+
+    def selectFragment(self, fragment_id):
+        """ Select the fragment to pick.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 0 for the main one.
+        """
+
+        # A number which is not in the list yet is added to it
+        self.updateList(fragment_id)
+        self.fragment.setCurrentIndex(self.fragment.findData(fragment_id))
+
+    def nextFragment(self):
+        """ Select the next fragment which has picks. After the last one comes a new one, and then the main one. """
+
+        picked = list(self.pickedFrames())
+        following = [k for k in picked + [max(picked + [0]) + 1] if k > self.selectedFragment()]
+        self.selectFragment(following[0] if following else 0)
+
+    def updateList(self, *others):
+        """ Show the fragments in the list, with how many picks they have and on which frames.
+
+        Arguments:
+            others: [int] Numbers which have to be in the list, next to the selected one.
+        """
+
+        frames = self.pickedFrames()
+        numbers = self.fragmentNumbers(self.selectedFragment(), *others)
+
+        # The selected fragment stays the same when others are added or removed
+        self.fragment.blockSignals(True)
+
+        for i in reversed(range(self.fragment.count())):
+            if self.fragment.itemData(i) not in numbers:
+                self.fragment.removeItem(i)
+
+        for i, number in enumerate(numbers):
+            if self.fragment.itemData(i) != number:
+                self.fragment.insertItem(i, self.fragmentIcon(number), '', number)
+
+            text = str(number) if number else '0 - Main'
+            if number in frames:
+                text += ' ({:d} picks, {:d}-{:d})'.format(len(frames[number]), frames[number][0], frames[number][-1])
+
+            self.fragment.setItemText(i, text)
+
+        self.fragment.blockSignals(False)
+
+    def currentPick(self):
+        """ The pick of the main fragment on the current frame, which can be annotated, or None. """
+
+        # Without data (SkyFit2 started with no input) there is no current frame
+        if not self.gui.hasData():
+            return None
+
+        # The gaps of the DFN shutter are not annotated
+        pick = self.gui.getCurrentPick()
+        return pick if pick and (pick['x_centroid'] is not None) and (pick['mode'] == 1) else None
+
+    def updateAnnotations(self):
+        """ Show the picks of every fragment, and the annotations of the pick on the current frame. """
+
+        self.updateList()
+
+        # Only the main fragment is annotated, so only while it is selected
+        fragment_id = self.selectedFragment()
+        pick = self.currentPick() if (fragment_id == 0) else None
+
+        self.flare.setEnabled(pick is not None)
+        self.flare.setChecked((pick is not None) and pick.get('flare', False))
+
+        self.trajectory_use.setEnabled(pick is not None)
+        self.trajectory_use.setChecked((pick is not None) and pick.get('trajectory_use', True))
+
+        self.change_number.setEnabled(fragment_id > 0)
+
+    def onFragmentChanged(self):
+        """ Show the selected fragment in this tab, the info panel, the cursors and the coloured pixels. """
+
+        self.updateAnnotations()
+
+        if not self.gui.hasData():
+            return
+
+        fragment_id = self.selectedFragment()
+        for cursor in (self.gui.cursor, self.gui.cursor2):
+            cursor.setColor(fragmentStyle(fragment_id)[0] if fragment_id else None)
+
+        self.gui.updateLeftLabels()
+        self.gui.drawPhotometryColoring()
+
+    def onAnnotationChanged(self):
+        """ Store the checkbox states in the main fragment pick on the current frame. """
+
+        pick = self.currentPick()
+        if (pick is None) or (self.selectedFragment() != 0):
+            return
+
+        pick['flare'] = self.flare.isChecked()
+        pick['trajectory_use'] = self.trajectory_use.isChecked()
+
+        # Redraw the pick marker with the new annotation and refit the great circle without the picks not
+        #   used in the main trajectory
+        self.gui.updatePicks()
+        self.gui.updateGreatCircle()
+        self.gui.updateLeftLabels()
+
+        # The Kalman filter only takes the picks used in the trajectory, so this can enable or disable its button
+        if getattr(self.gui, 'astra_dialog', None) is not None:
+            self.gui.checkKalmanCanRun()
+
+    def onChangeNumber(self):
+        """ Ask for a new number of the selected fragment and change it. """
+
+        old = self.selectedFragment()
+        new, accepted = QtWidgets.QInputDialog.getInt(self, 'Change the fragment number',
+            'New number of fragment {:d}:'.format(old), old, 1, MAX_TYPED_FRAGMENT)
+
+        if accepted and (new != old):
+
+            # Without picks there is nothing to change, and a fragment which has the number keeps it
+            if old in self.pickedFrames():
+                self.gui.changeFragmentNumber(old, new)
+
+            self.selectFragment(new)
+
+
+class FragmentWheel(QtWidgets.QWidget, ScaledSizeHelper):
+    """ Wheel around the mouse with the numbers of all fragments, to choose the one to pick with a single key. A short
+        press of the key goes to the next fragment, and the wheel is shown while the key is held. The number closest to
+        the mouse is marked, the scroll wheel goes through them, and the marked one is taken when the key is released.
+
+        The wheel covers the whole image while it is shown, so that the image gets no clicks.
+    """
+
+    # Time after which a pressed key counts as held (ms)
+    HOLD_TIME = 250
+
+    # Movement of the mouse from which on it marks the numbers, so that a held key alone changes nothing (px)
+    MIN_MOVE = 10
+
+    def __init__(self, annotations, image_widget):
+        """
+        Arguments:
+            annotations: [AnnotationsWidget] The tab with the list of the fragments.
+            image_widget: [QWidget] Widget with the image, on which the wheel is shown.
+        """
+
+        QtWidgets.QWidget.__init__(self, image_widget)
+        self.annotations = annotations
+
+        # Numbers on the wheel, their positions around its centre (px), and the marked one
+        self.numbers, self.x, self.y = [], np.array([]), np.array([])
+        self.marked = 0
+
+        # Take the mouse without a pressed button, and keep it from the image below. The keyboard stays with the image
+        self.setMouseTracking(True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoMousePropagation)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.hide()
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.open)
+
+    def press(self):
+        """ The key was pressed: go to the next fragment, and show the wheel if the key is held. """
+
+        self.annotations.nextFragment()
+        self.timer.start(self.HOLD_TIME)
+
+    def release(self):
+        """ The key was released: take the marked fragment if the wheel is shown. """
+
+        self.timer.stop()
+        if not self.isHidden():
+            self.hide()
+            self.annotations.selectFragment(self.marked)
+
+    def open(self):
+        """ Show the wheel around the mouse, with the selected fragment marked. """
+
+        self.marked = self.annotations.selectedFragment()
+        self.numbers = self.annotations.fragmentNumbers(self.marked)
+        self.frames = self.annotations.pickedFrames()
+
+        # Place the numbers clockwise from the top. If they don't fit on one ring, they go on in the next ones
+        self.spacing = self.scaledHeight(2)
+        radius, radii, angles = 2.5*self.spacing, [], []
+        while len(radii) < len(self.numbers):
+            n_fit = int(2*np.pi*radius/self.spacing)
+            n_ring = min(n_fit, len(self.numbers) - len(radii))
+            angles += list(2*np.pi*np.arange(n_ring)/(n_fit if radii else n_ring))
+            radii += [radius]*n_ring
+            radius += self.spacing
+
+        self.x, self.y = np.array(radii)*np.sin(angles), -np.array(radii)*np.cos(angles)
+        self.radius = radii[-1] + 0.7*self.spacing
+
+        # Cover the image, and put the centre at the mouse, or as close to it as the whole wheel is visible
+        self.setGeometry(self.parentWidget().rect())
+        self.start = self.mapFromGlobal(QtGui.QCursor.pos())
+        self.center = [min(max(pos, min(self.radius, size/2)), size - min(self.radius, size/2))
+                       for pos, size in ((self.start.x(), self.width()), (self.start.y(), self.height()))]
+        self.moved, self.scrolled = False, 0
+
+        self.raise_()
+        self.show()
+
+    def mark(self, number):
+        """ Mark a number.
+
+        Arguments:
+            number: [int] Number of the fragment.
+        """
+
+        self.marked = number
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        """ Mark the number which is closest to the mouse. In the middle of the wheel, the marked one stays. """
+
+        pos = mouseEventPos(event)
+        self.moved = self.moved or (np.hypot(pos.x() - self.start.x(), pos.y() - self.start.y()) > self.MIN_MOVE)
+
+        x, y = pos.x() - self.center[0], pos.y() - self.center[1]
+        if self.moved and (np.hypot(x, y) > 1.5*self.spacing):
+            self.mark(self.numbers[np.argmin(np.hypot(self.x - x, self.y - y))])
+
+    def wheelEvent(self, event):
+        """ Go through the numbers with the scroll wheel. """
+
+        # A step of a scroll wheel is 120, touchpads send smaller parts. With some keys held, it scrolls sideways
+        self.scrolled += event.angleDelta().y() or event.angleDelta().x()
+        n_steps = int(self.scrolled/120)
+        self.scrolled -= 120*n_steps
+
+        self.mark(self.numbers[(self.numbers.index(self.marked) - n_steps)%len(self.numbers)])
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        """ A click also takes the marked fragment. """
+
+        self.release()
+
+    def changeEvent(self, event):
+        """ Close the wheel if another window is selected, as the release of the key is not seen then. """
+
+        if (event.type() == QtCore.QEvent.Type.ActivationChange) and (not self.isActiveWindow()):
+            self.timer.stop()
+            self.hide()
+
+        QtWidgets.QWidget.changeEvent(self, event)
+
+    def paintEvent(self, event):
+        """ Draw the wheel. """
+
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.translate(*self.center)
+
+        # Dark disc, on which the colours of the fragments are visible with any image
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor(20, 20, 20, 215))
+        painter.drawEllipse(QtCore.QPointF(0, 0), self.radius, self.radius)
+
+        font = QtGui.QFont(self.font())
+        font.setBold(True)
+        painter.setFont(font)
+
+        def drawText(x, y, width, text, color):
+            """ Draw a centred text. """
+
+            painter.setPen(color)
+            painter.drawText(QtCore.QRectF(x - width/2, y - self.spacing/2, width, self.spacing),
+                             QtCore.Qt.AlignmentFlag.AlignCenter, text)
+
+        # The numbers in circles of their colours. The marked one is filled, those without picks are only faint numbers
+        for number, x, y in zip(self.numbers, self.x, self.y):
+
+            color = QtGui.QColor(*fragmentStyle(number)[0])
+            if (number not in self.frames) and (number != self.marked):
+                color.setAlpha(110)
+
+            else:
+                painter.setPen(pg.mkPen(color, width=2))
+                painter.setBrush(color if (number == self.marked) else QtGui.QColor(0, 0, 0, 0))
+                painter.drawEllipse(QtCore.QPointF(x, y), 0.42*self.spacing, 0.42*self.spacing)
+
+            drawText(x, y, 2*self.spacing, str(number),
+                     QtGui.QColor(0, 0, 0) if (number == self.marked) else color)
+
+        # The marked fragment in the middle, with its symbol on the image and its picks
+        n_picks = len(self.frames.get(self.marked, []))
+        drawFragmentSymbol(painter, self.marked, 0, -0.75*self.spacing, 0.5*self.spacing, 2)
+        drawText(0, 0, 4*self.spacing, 'Fragment {:d}'.format(self.marked) if self.marked else 'Main fragment',
+                 QtGui.QColor(255, 255, 255))
+        drawText(0, 0.55*self.spacing, 4*self.spacing, '{:d} picks'.format(n_picks) if n_picks else 'no picks',
+                 QtGui.QColor(190, 190, 190))
+
+        painter.end()
 
 
 class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
