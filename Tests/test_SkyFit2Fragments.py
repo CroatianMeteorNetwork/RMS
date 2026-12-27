@@ -1041,6 +1041,40 @@ def test_kalman_of_a_file_leaves_out_unused_picks(pt, tmp_path):
         assert new_row['trajectory_use'] == row['trajectory_use']
 
 
+@pytest.mark.parametrize('unused', [None, 3])
+def test_kalman_of_a_file_with_only_image_positions(pt, tmp_path, unused):
+    """ The directions on the sky and the use of the picks don't have to be in the file, and the image positions can be
+        whole numbers. """
+
+    from astropy.table import Table
+    from Utils.KalmanFilter import loadECSV, saveECSV
+
+    # A file of another program, without the directions
+    table = Table()
+    table['datetime'] = ['2026-08-12T03:04:05.{:06d}'.format(40000*i) for i in range(len(FRAMES))]
+    table['x_image'] = [int(round(position(frame)[0])) for frame in FRAMES]
+    table['y_image'] = [int(round(position(frame)[1])) for frame in FRAMES]
+    if unused is not None:
+        table['trajectory_use'] = [str(i != unused) for i in range(len(FRAMES))]
+    path = os.path.join(str(tmp_path), "other.ecsv")
+    table.write(path, format='ascii.ecsv', delimiter=',')
+
+    picks, times = loadECSV(path)
+    saveECSV(picks + 0.25, times, pt.platepar, str(tmp_path), path)
+    new_table = Table.read(path + '_kalman.ecsv', format='ascii.ecsv')
+
+    # The new positions are not rounded, and only the unused pick has no direction
+    used = np.arange(len(FRAMES)) != unused
+    np.testing.assert_allclose(new_table['x_image'], table['x_image'] + 0.25*used, atol=1e-9)
+    np.testing.assert_allclose(new_table['y_image'], table['y_image'] + 0.25*used, atol=1e-9)
+    for name in ['ra', 'dec', 'azimuth', 'altitude']:
+        assert np.array_equal(~np.ma.getmaskarray(new_table[name]), used)
+        assert np.all(np.isfinite(np.ma.getdata(new_table[name])[used]))
+
+    # The filtered file can be read again
+    np.testing.assert_allclose(loadECSV(path + '_kalman.ecsv')[0], picks + 0.25, atol=1e-9)
+
+
 def test_loaded_state_starts_with_the_main_fragment(pt, fireballDir):
     """ The fragment which was selected in the previous event is not picked in the loaded one. """
 

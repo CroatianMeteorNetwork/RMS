@@ -592,6 +592,14 @@ def saveECSV(picks, times, platepar, save_path, orig_path):
     # Update columns. The picks which are not used in the trajectory keep their positions
     for name, values in [('ra', ra), ('dec', dec), ('azimuth', az), ('altitude', alt),
                          ('x_image', picks[:, 0]), ('y_image', picks[:, 1])]:
+
+        # Only the image positions have to be in the file, so the other columns are added if they are missing. A
+        #   column of whole numbers would round the new values
+        if name not in table.colnames:
+            table[name] = np.ma.masked_all(len(table), dtype=np.float64)
+        elif table[name].dtype != np.float64:
+            table[name] = table[name].astype(np.float64)
+
         table[name][used] = values
 
     # Write back out: preserve header (metadata), overwrite data
