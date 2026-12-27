@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 
 import json
 import os
+import time
 
 import numpy as np
 import pytest
@@ -31,6 +32,7 @@ class Cfg(object):
         self.roundness_threshold = 0.5
         self.camera_settings_path = os.path.join(data_dir, "camera_settings.json")
         self.config_file_path = data_dir
+        self.captured_dir = "CapturedFiles"
 
 
 class FakePlatepar(object):
@@ -176,3 +178,129 @@ def testEnsureKeepsUsableMapWhenRefitFails(tmp_path, monkeypatch):
         json.dump(dict(date="2000-01-01"), f)
     monkeypatch.setattr(fcs, "fitSensitivityMap", lambda *a, **k: None)
     assert fcs.ensureSensitivityMap(cfg, platepar=pp) is False
+
+
+# --- Star gate of the flux noise term: survives the deletion of the FFs ---
+
+GATE = [1.0]*12
+
+
+def _resetMarker(tmp_path):
+    with open(os.path.join(str(tmp_path), "US005X_" + fcs.AUTO_ATTEMPT_MARKER), "w") as f:
+        json.dump(dict(date="2000-01-01"), f)
+
+
+def _installed(cfg):
+    with open(SensitivityMap.stationMapPath(cfg)) as f:
+        return json.load(f)
+
+
+def _install(cfg, pp, **extra):
+    from RMS.SensitivityMap import configFingerprint
+    fit_date = extra.pop("fit_date", time.strftime("%Y-%m-%d", time.gmtime()))
+    m = dict(_mapDict(fingerprint=configFingerprint(cfg, pp), fit_date=fit_date), star_gate_ref_factor=3.0, **extra)
+    with open(SensitivityMap.stationMapPath(cfg), "w") as f:
+        json.dump(m, f)
+    return m
+
+
+def _saveGate(night_dir, value, n=12, gamma=0.5):
+    gates = {"FF_US005X_20261001_01{:04d}_000_0000000.fits".format(i): [value]*12 for i in range(n)}
+    with open(os.path.join(night_dir, fcs.NIGHT_GATE_FILE), "w") as f:
+        json.dump(dict(nbx=4, nby=3, gamma=gamma, bit_depth=8, gate_factor=fcs.NOMINAL_GATE_FACTOR, gates=gates), f)
+
+
+def _setup(tmp_path):
+    archive = os.path.join(str(tmp_path), "ArchivedFiles")
+    os.makedirs(archive)
+    return Cfg(str(tmp_path)), archive, FakePlatepar()
+
+
+def _fitFromSavedGates(cfg, pp, calls):
+    """ Stands in for the fit: a gate only if the selected nights have saved ones. """
+    from RMS.SensitivityMap import configFingerprint
+
+    def fit(config, night_dirs, **k):
+        calls.append([os.path.basename(n)[7:15] for n in night_dirs])
+        g = [v for n in night_dirs for v in (fcs.loadNightGate(n, config) or {}).values()]
+        return dict(_mapDict(fingerprint=configFingerprint(cfg, pp), best=4.6, fit_date=time.strftime("%Y-%m-%d", time.gmtime())),
+                    star_gate_ref_factor=3.0,
+                    star_gate_lin_ref=list(np.median(g, axis=0)) if len(g) >= fcs.MIN_GATE_FRAMES else None)
+    return fit
+
+
+def testMapWithoutGateIsRefittedOnceNightsHaveOne(tmp_path, monkeypatch):
+
+    cfg, archive, pp = _setup(tmp_path)
+    calls = []
+    monkeypatch.setattr(fcs, "fitSensitivityMap", _fitFromSavedGates(cfg, pp, calls))
+    _install(cfg, pp, star_gate_lin_ref=None)
+
+    # The clear nights have neither a saved gate nor FFs: no pointless refit, map still usable
+    _writeNight(archive, "US005X_20261002_010000_000000", zp=6.5, depth=4.9, matched=120)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
+    assert calls == [] and _installed(cfg)["star_gate_lin_ref"] is None
+
+    # A night with a gate arrives: fitted on that night alone although the other one is clearer
+    night = _writeNight(archive, "US005X_20261003_010000_000000", zp=6.5, depth=4.8, matched=110)
+    _saveGate(night, 2.5)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
+    assert calls == [["20261003"]] and _installed(cfg)["star_gate_lin_ref"] == [2.5]*12
+
+    # Settled
+    _resetMarker(tmp_path)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kwargs, zp, depth, matched", [
+    (dict(n=9), 6.5, 4.9, 90),          # too few frames
+    (dict(gamma=1.0), 6.5, 4.9, 90),    # another camera response
+    (dict(), 6.5, 4.9, 10),             # hazy
+    (dict(), 6.5, 4.0, 90),             # shallow
+    (dict(), 9.8, 4.9, 90),             # another intensity epoch
+])
+def testUnsuitableNightsGiveNoGate(tmp_path, monkeypatch, kwargs, zp, depth, matched):
+
+    cfg, archive, pp = _setup(tmp_path)
+    monkeypatch.setattr(fcs, "fitSensitivityMap", lambda *a, **k: pytest.fail("refitted"))
+    _install(cfg, pp, star_gate_lin_ref=None)
+    tonight = _writeNight(archive, "US005X_20261004_010000_000000", zp=6.5, depth=4.9, matched=100)
+    night = _writeNight(archive, "US005X_20261003_010000_000000", zp=zp, depth=depth, matched=matched)
+    _saveGate(night, 2.5, **kwargs)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp, night_dir=tonight) is True
+
+
+def testRefitDoesNotLoseTheGate(tmp_path, monkeypatch):
+
+    cfg, archive, pp = _setup(tmp_path)
+    calls = []
+    monkeypatch.setattr(fcs, "fitSensitivityMap", _fitFromSavedGates(cfg, pp, calls))
+    night = _writeNight(archive, "US005X_20261002_010000_000000", zp=6.5, depth=4.9, matched=90)
+    _install(cfg, pp, star_gate_lin_ref=GATE, fit_date="2026-01-01")
+
+    # Old map with a gate, fresh fit without: the old one stays
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
+    assert len(calls) == 1 and _installed(cfg)["fit_date"] == "2026-01-01"
+
+    # The night has a gate: the fresh fit is installed with it
+    _saveGate(night, 2.5)
+    _resetMarker(tmp_path)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
+    assert _installed(cfg)["fit_date"] != "2026-01-01" and _installed(cfg)["star_gate_lin_ref"] == [2.5]*12
+
+    # A map that no longer describes the camera is replaced even without a gate
+    os.remove(os.path.join(night, fcs.NIGHT_GATE_FILE))
+    cfg.gamma = 1.0
+    _resetMarker(tmp_path)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
+    assert _installed(cfg)["star_gate_lin_ref"] is None
+
+
+def testNoiseTermOffNeedsNoGate(tmp_path, monkeypatch):
+
+    cfg, archive, pp = _setup(tmp_path)
+    cfg.flux_noise_term = False
+    _install(cfg, pp, star_gate_lin_ref=None)
+    monkeypatch.setattr(fcs, "selectMapNights", lambda *a, **k: pytest.fail("looked for nights"))
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
