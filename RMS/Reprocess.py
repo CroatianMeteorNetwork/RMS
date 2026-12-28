@@ -58,6 +58,7 @@ from RMS.RunExternalScript import runExternalScript
 from RMS.RunFluxStage import STATE_FILE_NAME as FLUX_STATE_FILE_NAME
 from RMS.SlotGate import GATE_WORK_START_MARKER
 from RMS.Routines.Response import useNightResponse
+from RMS.SensitivityMap import SENSITIVITY_MAP_FILE_SUFFIX
 from RMS.SEITimebase import cameraClockSummary, _DRIFT_ALERT_S, _DRIFT_NIGHT_BAD_PCT
 
 # Get the logger from the main module
@@ -792,8 +793,10 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
             if ("flux" in file_name) and (file_name.endswith(".json") or file_name.endswith(".ecsv")):
                 extra_files.append(os.path.join(night_data_dir, file_name))
 
-            # Sky model provenance and sky quality products travel with the night
-            elif file_name.endswith(("_light_dome.json", "_sky_quality.json")):
+            # Sky model provenance, sky quality products and the sensitivity map used for the night
+            #   travel with it (a flux run on the archived night prefers that copy of the map)
+            elif file_name.endswith(("_light_dome.json", "_sky_quality.json", \
+                "_" + SENSITIVITY_MAP_FILE_SUFFIX)):
                 extra_files.append(os.path.join(night_data_dir, file_name))
 
 
