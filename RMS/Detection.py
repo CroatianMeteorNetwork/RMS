@@ -228,12 +228,14 @@ def mergeLines(line_list, min_distance, img_w, img_h, last_count=0):
 
 
 
-def merge3DLines(line_list, vect_angle_thresh, last_count=0):
+def merge3DLines(line_list, vect_angle_thresh, last_count=0, max_distance=None):
     """ Merge similar lines found by the 3D detector. 
 
         Calculate the vector between the first point of the first line and the last point of the second line, 
         and then compares the angle difference to individual line vectors. If all vecters have angles that are 
-        close enough, merge the line. Frame ranges also have to overlap to merge the line.
+        close enough, merge the line. Frame ranges also have to overlap to merge the line. With max_distance,
+        the end points of both lines also have to lie within max_distance px of the line through the earliest and
+        the latest of them, in the image.
     
     Arguments:
         line_list: [list] A list of lines found by grouping3D algorithm.
@@ -241,6 +243,8 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0):
 
     Keyword arguments:
         last_count: [int] Used for recursion, default is 0 and it should be left as is!
+        max_distance: [float] Largest distance (px) of the end points of both lines from the line through the
+            earliest and the latest of them, in the image. None (default) does not check it.
     
     Return:
         final_list: [list] A list of merged lines.
@@ -270,6 +274,17 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0):
             angle = abs(angle)
 
         return angle
+
+
+    def _imageDistance(point, start, end):
+        """ Distance (px) of a point from the line through start and end, in the image (x, y only). """
+
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length = np.hypot(dx, dy)
+        if length == 0:
+            return np.hypot(point[0] - start[0], point[1] - start[1])
+
+        return abs(dx*(point[1] - start[1]) - dy*(point[0] - start[0]))/length
 
 
     # Return if less than 2 lines
@@ -342,6 +357,16 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0):
                 # Check if the frames overlap
                 if set(range(line1_fmin, line1_fmax+1)).intersection(range(line2_fmin, line2_fmax+1)):
 
+                    # Both lines have to lie along the line through their earliest and latest end points:
+                    #   two objects moving in similar directions at the same time pass the angle check also
+                    #   when they are far apart in the image, and the merged line has only one of them in its
+                    #   stripe, or neither
+                    ends = sorted((line1[0], line1[1], line2[0], line2[1]), key=lambda point: point[2])
+                    if (max_distance is not None) and \
+                        (max(_imageDistance(point, ends[0], ends[-1]) for point in ends[1:-1]) > max_distance):
+
+                        continue
+
                     # Choose the frame range
                     frame_min = min((line1_fmin, line2_fmin))
                     frame_max = max((line1_fmax, line2_fmax))
@@ -363,7 +388,7 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0):
 
     # Use recursion until the number of lines stabilizes
     if len(final_list) != last_count:
-        final_list = merge3DLines(final_list, vect_angle_thresh, len(final_list))
+        final_list = merge3DLines(final_list, vect_angle_thresh, len(final_list), max_distance=max_distance)
 
     return final_list
 
@@ -1407,8 +1432,10 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                 logDebug('No temporal propagation found!')
 
 
-        # Merge similar lines in 3D
-        filtered_lines = merge3DLines(filtered_lines, config.vect_angle_thresh)
+        # Merge similar lines in 3D, only lines which both lie in the stripe the merged line is centroided in
+        #   (stripe_width_factor 1.5 below, half of the stripe on each side of the line)
+        filtered_lines = merge3DLines(filtered_lines, config.vect_angle_thresh,
+            max_distance=1.5*config.stripe_width/2)
 
         # logDebug('after filtering:')
         # logDebug(filtered_lines)
