@@ -3054,6 +3054,27 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         full_layout.addWidget(self.restore_defaults_button)
 
         # check boxes
+
+        # Fit with the Occam-Bayes lens (RMS.Astrometry.OccamLens) instead of with the distortion type below.
+        #   The options which it does not use are then frozen (see updateOccamLens)
+        self.occam_lens = QtWidgets.QCheckBox('Occam-Bayes lens')
+        self.occam_lens.setToolTip(
+            "Fit a lens model which takes only as much distortion as the paired stars ask for,\n"
+            "so there is no distortion type to choose. It is meant for a single image or a few stars.\n"
+            "The platepar is saved as an ordinary radial7-odd one. The options in grey are not used.")
+        self.occam_lens.released.connect(self.onOccamLensToggled)
+
+        # It has a box of its own, because it takes the place of the options below and is not one more of them
+        occam_hbox = QtWidgets.QHBoxLayout()
+        occam_hbox.setContentsMargins(*self.scaledMargins(0.5, 0.25))
+        occam_hbox.addWidget(self.occam_lens)
+        occam_hbox.addStretch()
+        self.occam_help_button = self.makeHelpButton('occam_lens', "Help: the Occam-Bayes lens")
+        occam_hbox.addWidget(self.occam_help_button)
+        occam_group = QtWidgets.QGroupBox()
+        occam_group.setLayout(occam_hbox)
+        full_layout.addWidget(occam_group)
+
         self.fit_only_pointing = QtWidgets.QCheckBox('Only fit pointing')
         self.fit_only_pointing.released.connect(self.onFitOnlyPointingToggled)
         full_layout.addWidget(self.fit_only_pointing)
@@ -3288,6 +3309,38 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.updatePlatepar()
         self.updateRestoreDefaultsButton()
 
+
+    def onOccamLensToggled(self):
+        """ Use the Occam-Bayes lens for the fits, or go back to the distortion type of the platepar. The
+            platepar does not change until the next fit.
+        """
+
+        self.gui.occam_lens = self.occam_lens.isChecked()
+
+        # The lens is always fitted together with the pointing
+        if self.gui.occam_lens:
+            self.gui.fit_only_pointing = False
+            self.fit_only_pointing.setChecked(False)
+
+        # What the status bar says about the lens may not be true after the next fit
+        self.gui.status_bar.clearMessage()
+
+        self.updateOccamLens()
+        self.updatePairedStars(min_fit_stars=self.gui.getMinFitStars())
+        self.updateRestoreDefaultsButton()
+
+    def updateOccamLens(self):
+        """ Show whether the Occam-Bayes lens is used, and freeze the options which it does not use: they turn
+            grey as they are, and cannot be changed until it is turned off.
+        """
+
+        occam_lens = getattr(self.gui, 'occam_lens', False)
+        self.occam_lens.setChecked(occam_lens)
+
+        for option in (self.fit_only_pointing, self.fixed_scale, self.eqAspect, self.asymmetryCorr,
+                       self.decenteringCorr, self.fdistortion, self.distortion_type):
+            option.setEnabled(not occam_lens)
+            option.setToolTip("Not used by the Occam-Bayes lens" if occam_lens else "")
 
     def onFixScaleToggled(self):
         self.gui.fixed_scale = self.fixed_scale.isChecked()
@@ -3759,6 +3812,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.decenteringCorr.setChecked(getattr(self.gui.platepar, 'decentering_corr', False))
         self.fdistortion.setChecked(self.gui.platepar.force_distortion_centre)
         self.exactReverse.setChecked(getattr(self.gui.platepar, 'exact_reverse', False))
+        self.updateOccamLens()
 
         if self.gui.platepar.distortion_type.startswith('radial'):
             self.eqAspect.show()
@@ -3791,7 +3845,8 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         pp = self.gui.platepar
         gui = self.gui
         model = self.defaultModel()
-        return (gui.fixed_scale == self.DEFAULT_FIXED_SCALE and
+        return (not getattr(gui, 'occam_lens', False) and
+                gui.fixed_scale == self.DEFAULT_FIXED_SCALE and
                 gui.fit_only_pointing == False and
                 pp.refraction == self.DEFAULT_REFRACTION and
                 pp.equal_aspect == model['equal_aspect'] and
@@ -3832,6 +3887,11 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         pp = self.gui.platepar
         gui = self.gui
         model = self.defaultModel()
+
+        # Restore the fit with the distortion type
+        if getattr(gui, 'occam_lens', False):
+            gui.occam_lens = False
+            self.updateOccamLens()
 
         # Restore fixed scale
         if gui.fixed_scale != self.DEFAULT_FIXED_SCALE:

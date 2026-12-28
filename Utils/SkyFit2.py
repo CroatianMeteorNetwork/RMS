@@ -670,6 +670,7 @@ from RMS.Astrometry.ApplyRecalibrate import recalibrateFF
 from RMS.Astrometry.AutoPlatepar import selectBestFrame, autoFitPlatepar, plateparModel, applyPlateparModel, \
     SNR_SCORE_FULL
 from RMS.Astrometry.NNalign import alignPlatepar
+from RMS.Astrometry.OccamLens import fitAstrometryOccam, OccamLensError
 import RMS.ConfigReader as cr
 from RMS.ExtractStars import extractStarsAndSave, extractStarsFF, fitPSF, measureNightSkyNoise
 import RMS.Formats.CALSTARS as CALSTARS
@@ -3512,6 +3513,9 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Flag indicating that only the pointing will be fit, not the distortion
         self.fit_only_pointing = False
+
+        # Flag indicating that the Occam-Bayes lens will be fit instead of the distortion type of the platepar
+        self.occam_lens = False
 
         # Flag indicating that the scale will not be fit
         self.fixed_scale = False
@@ -11619,6 +11623,21 @@ class PlateTool(QtWidgets.QMainWindow):
             self.tab.param_manager.resetCoeffStash()
 
 
+    def frozenByOccamLens(self):
+        """ Check if the options which the Occam-Bayes lens does not use are frozen, and tell the user if they
+            are. The Fit Parameters tab shows them in grey, this is for their keys.
+
+        Return:
+            [bool] True if they must not be changed.
+        """
+
+        if self.occam_lens:
+            self.status_bar.showMessage("Not used by the Occam-Bayes lens, turn it off in the Fit Parameters "
+                "tab to change this option")
+
+        return self.occam_lens
+
+
     def resetDistortion(self):
         """ Reset distortion parameters to default values. """
 
@@ -12595,6 +12614,10 @@ class PlateTool(QtWidgets.QMainWindow):
         # Update the possibly missing params
         if not hasattr(self, "fit_only_pointing"):
             self.fit_only_pointing = False
+
+        # A state which was saved before there was the Occam-Bayes lens did not use it, whatever this session
+        #   does
+        self.occam_lens = variables.get("occam_lens", False)
 
         # Update the possibly missing params
         if not hasattr(self, "fixed_scale"):
@@ -13809,7 +13832,7 @@ class PlateTool(QtWidgets.QMainWindow):
                 #   in the keyboard reference of the Help), looked up by name in the list of the platepar. The
                 #   other digits are not bound
                 dist_types = [name for key, name in CTRL_DIGIT_DISTORTION_TYPES if event.key() == key]
-                if dist_types:
+                if dist_types and (not self.frozenByOccamLens()):
                     self.dist_type_index = self.platepar.distortion_type_list.index(dist_types[0])
                     self.changeDistortionType()
                     self.tab.param_manager.updatePlatepar()
@@ -13836,8 +13859,10 @@ class PlateTool(QtWidgets.QMainWindow):
                 or (modifiers == (QtCore.Qt.KeyboardModifier.ControlModifier
                                   | QtCore.Qt.KeyboardModifier.ShiftModifier))):
 
-                # If shift was pressed, reset distortion parameters to zero
-                if modifiers == (QtCore.Qt.KeyboardModifier.ControlModifier | QtCore.Qt.KeyboardModifier.ShiftModifier):
+                # If shift was pressed, reset distortion parameters to zero. The Occam-Bayes lens does not
+                #   start from them, and it leaves the platepar as it was if the stars do not give a lens
+                if (not self.occam_lens) and (modifiers == (QtCore.Qt.KeyboardModifier.ControlModifier
+                                                            | QtCore.Qt.KeyboardModifier.ShiftModifier)):
                     print("Resetting the distortion coeffs and refitting...")
                     self.platepar.resetDistortionParameters()
                     self.resetCoeffStash()
@@ -14066,7 +14091,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Force distortion centre to image centre
             elif event.key() == QtCore.Qt.Key.Key_B:
-                if self.platepar is not None:
+                if (self.platepar is not None) and (not self.frozenByOccamLens()):
                     # Use remapCoeffsForFlagChange to preserve distortion coefficients
                     new_value = not self.platepar.force_distortion_centre
                     self.platepar.remapCoeffsForFlagChange('force_distortion_centre', new_value)
@@ -14081,7 +14106,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Toggle equal aspect ratio for radial distortions
             elif event.key() == QtCore.Qt.Key.Key_G:
 
-                if self.platepar is not None:
+                if (self.platepar is not None) and (not self.frozenByOccamLens()):
                     # Use remapCoeffsForFlagChange to preserve distortion coefficients
                     new_value = not self.platepar.equal_aspect
                     self.platepar.remapCoeffsForFlagChange('equal_aspect', new_value)
@@ -14096,7 +14121,7 @@ class PlateTool(QtWidgets.QMainWindow):
             # Toggle asymmetry correction for radial distortions
             elif event.key() == QtCore.Qt.Key.Key_Y:
 
-                if self.platepar is not None:
+                if (self.platepar is not None) and (not self.frozenByOccamLens()):
                     # Use remapCoeffsForFlagChange to preserve distortion coefficients
                     new_value = not self.platepar.asymmetry_corr
                     self.platepar.remapCoeffsForFlagChange('asymmetry_corr', new_value)
@@ -16229,8 +16254,8 @@ class PlateTool(QtWidgets.QMainWindow):
             if removed > 0:
                 print("Pairs after blend filtering: {}".format(len(self.paired_stars)))
 
-        # Do a final fit with user's distortion settings
-        if len(self.paired_stars) >= 10:
+        # Do a final fit with user's distortion settings. The Occam-Bayes lens needs fewer stars
+        if len(self.paired_stars) >= (self.getMinFitStars() if self.occam_lens else 10):
             if pointing_only:
                 print("Final pointing-only fit...")
                 self.fit_only_pointing = True
@@ -16251,7 +16276,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Reset photometry fit residuals
         self.photom_fit_resids = None
 
-        self.status_bar.showMessage("Quick alignment complete: {} stars".format(len(self.paired_stars)))
+        # The Occam-Bayes lens has already said how uncertain it is, or why the stars do not give one
+        if (not self.occam_lens) or (len(self.paired_stars) < self.getMinFitStars()):
+            self.status_bar.showMessage("Quick alignment complete: {} stars".format(len(self.paired_stars)))
 
         return True
 
@@ -17227,8 +17254,8 @@ class PlateTool(QtWidgets.QMainWindow):
                     self.paired_stars.addPair(x, y, fwhm, intensity, sky_obj, snr=snr, saturated=saturated)
                 print("  Loaded {} matched pairs".format(len(self.paired_stars)))
 
-        # Finalize the fit with user's settings
-        if len(self.paired_stars) >= 10:
+        # Finalize the fit with user's settings. The Occam-Bayes lens needs fewer stars
+        if len(self.paired_stars) >= (self.getMinFitStars() if self.occam_lens else 10):
             # Restore user's settings for the final fit
             # Use remapCoeffsForFlagChange to properly handle coefficient structure changes
             print()
@@ -17269,9 +17296,12 @@ class PlateTool(QtWidgets.QMainWindow):
 
             # Note: catalog LM restoration is handled by the caller (autoFitAstrometryNet)
 
-            # Update the display
+            # Update the display. The Occam-Bayes lens has already said how uncertain it is, or why the stars
+            #   do not give one
             self.updateStars()
-            self.status_bar.showMessage("Auto-fit complete: {:d} stars matched".format(len(self.paired_stars)))
+            if not self.occam_lens:
+                self.status_bar.showMessage("Auto-fit complete: {:d} stars matched".format(
+                    len(self.paired_stars)))
         else:
             # Too few pairs to fit: keep the user's distortion model and flags, with the astrometry.net
             #   pointing applied
@@ -18999,10 +19029,13 @@ class PlateTool(QtWidgets.QMainWindow):
             try:
                 # Suppress the per-fit console spam from the fold fits
                 with _ctx.redirect_stdout(_io.StringIO()):
-                    pp.fitAstrometry(jd, img_stars[train], catalog_stars[train],
-                                     first_platepar_fit=False,
-                                     fit_only_pointing=self.fit_only_pointing,
-                                     fixed_scale=self.fixed_scale)
+                    if (not self.fit_only_pointing) and self.occam_lens:
+                        fitAstrometryOccam(pp, jd, img_stars[train], catalog_stars[train])
+                    else:
+                        pp.fitAstrometry(jd, img_stars[train], catalog_stars[train],
+                                         first_platepar_fit=False,
+                                         fit_only_pointing=self.fit_only_pointing,
+                                         fixed_scale=self.fixed_scale)
             except Exception:
                 return None
 
@@ -19084,9 +19117,18 @@ class PlateTool(QtWidgets.QMainWindow):
         # Fit the platepar to the pairs. Then the ground references follow the model of the platepar, which a
         #   fit that fails leaves as it was
         try:
-            self.platepar.fitAstrometry(jd, img_stars, catalog_stars,
-                first_platepar_fit=self.first_platepar_fit, fit_only_pointing=self.fit_only_pointing,
-                fixed_scale=self.fixed_scale, fit_by='SkyFit2')
+            if (not self.fit_only_pointing) and self.occam_lens:
+
+                # Tell the user how well the stars determine the lens, which the residuals do not show
+                lens_msg = str(fitAstrometryOccam(self.platepar, jd, img_stars, catalog_stars,
+                    fit_by='SkyFit2'))
+                print(lens_msg)
+                self.status_bar.showMessage(lens_msg)
+
+            else:
+                self.platepar.fitAstrometry(jd, img_stars, catalog_stars,
+                    first_platepar_fit=self.first_platepar_fit, fit_only_pointing=self.fit_only_pointing,
+                    fixed_scale=self.fixed_scale, fit_by='SkyFit2')
 
         finally:
             if self.geo_points_obj is not None:
@@ -19127,13 +19169,28 @@ class PlateTool(QtWidgets.QMainWindow):
             self.resetCoeffStash()
 
         # Fit the platepar to paired stars, with the paired catalog stars and image coordinates separately
-        img_stars, catalog_stars = self.fitPairs(jd)
+        try:
+            img_stars, catalog_stars = self.fitPairs(jd)
+
+        # Pairs which make no sense give no lens, and the platepar is left as it was
+        except OccamLensError as e:
+            self.tab.param_manager.setFitButtonBusy(False)
+            self.status_bar.showMessage(str(e))
+            qmessagebox(title='Occam-Bayes lens', message="{}.".format(e), message_type="warning")
+
+            return self.platepar
+
+        # The Occam-Bayes lens is always fitted from scratch
+        if self.occam_lens:
+            self.resetCoeffStash()
+
         self.first_platepar_fit = False
         self.platepar_modified = True
 
-        # Tell the user when there were too few stars for the distortion and only the pointing was fitted
+        # Tell the user when there were too few stars for the distortion and only the pointing was fitted. The
+        #   Occam-Bayes lens always fits the distortion
         min_distortion_stars = self.platepar.poly_length + 1
-        if (not self.fit_only_pointing) and (len(img_stars) < min_distortion_stars):
+        if (not self.fit_only_pointing) and (not self.occam_lens) and (len(img_stars) < min_distortion_stars):
             too_few_msg = "Only the pointing was fitted: the {:s} distortion needs at least {:d} stars, {:d} " \
                 "are paired".format(self.platepar.distortion_type, min_distortion_stars, len(img_stars))
             print(too_few_msg)

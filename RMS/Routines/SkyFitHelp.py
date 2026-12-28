@@ -380,9 +380,12 @@ def _topic_astrometry(gui):
         "</ol>"
         "<h3>Fitting</h3>"
         "<p>Press " + _key(c + " + Z") + " to fit, several times until it stops changing. Minimum "
-        "stars: <b>5</b> for pointing, <b>~12</b> to also fit distortion.</p>"
+        "stars: <b>5</b> for pointing, <b>~12</b> to also fit distortion (with the Occam-Bayes lens "
+        "<b>5</b>, better 8 or more).</p>"
         "<h3>Fit options (Fit Parameters tab)</h3>"
         "<ul>"
+        "<li><b>Occam-Bayes lens</b>: fit the lens without choosing a distortion model, for a single image "
+        "or when there are few stars. See <a href=\"topic:occam_lens\">its page</a>.</li>"
         "<li><b>Refraction</b>: keep on for all cameras.</li>"
         "<li><b>Equal aspect</b>: turn off for non-square pixels (radial models only).</li>"
         "<li><b>Asymmetry correction</b>: enable if the lens is not flat against the sensor.</li>"
@@ -395,7 +398,8 @@ def _topic_astrometry(gui):
         "<p><b>Note on the auto buttons:</b> <b>Auto Fit</b> and <b>Auto Pointing</b> work from "
         "automatically detected stars (and astrometry.net), <i>not</i> from your manual picks, and "
         "they do not honour \"Only fit pointing\". For a picked-star pointing-only fit, use the "
-        "<b>Fit</b> button.</p>"
+        "<b>Fit</b> button. With the Occam-Bayes lens ticked, <b>Auto Fit</b> ends with it, and <b>Auto "
+        "Pointing</b> keeps the distortion of the platepar.</p>"
         "<p>Press " + _key("L") + " for the astrometry residual plot.</p>"
         + "<h3>Relevant shortcuts</h3>"
         + _shortcut_table([
@@ -413,6 +417,37 @@ def _topic_astrometry(gui):
                      related=[('residuals', 'Checking the fit')])
     )
     return _page("Astrometric calibration", body)
+
+
+def _topic_occam_lens(gui):
+    body = (
+        "<p class=\"lead\">A lens model which takes only as much distortion as your stars ask for, so there "
+        "is no distortion model to choose.</p>"
+
+        "<h3>When to use it</h3>"
+        "<p>For a single image, or when there are few stars. With many stars over the whole image the "
+        "distortion models are about as good.</p>"
+
+        "<h3>How to fit it</h3>"
+        "<ol>"
+        "<li>Tick <b>Occam-Bayes lens</b> in the Fit Parameters tab. The options which it does not use are "
+        "frozen in grey until you untick it.</li>"
+        "<li>Pair at least <b>5</b> stars, better 8 or more, also near the edges of the image.</li>"
+        "<li>Press " + _btn("Fit") + " once.</li>"
+        "<li>Read in the status bar how uncertain your stars leave the lens, which the residuals do not "
+        "show. With few stars the edges of the image may be a few times worse than that. If it is too much, "
+        "pair more stars where there are none.</li>"
+        "</ol>"
+
+        "<h3>How it works</h3>"
+        "<p>The model has all the terms that a lens may need, and pulls them towards zero as strongly as "
+        "makes your stars the most probable (the Bayesian evidence). So a term only grows if the stars ask "
+        "for it, which is Occam's razor. What a handful of stars cannot tell starts from what is usual for "
+        "the field of view.</p>"
+        "<p>The platepar is saved as an ordinary radial7-odd one.</p>"
+        + _nav_links(related=[('astrometry', 'Calibrate astrometry'), ('residuals', 'Checking the fit')])
+    )
+    return _page("The Occam-Bayes lens", body)
 
 
 def _topic_photometry(gui):
@@ -1250,6 +1285,8 @@ HELP_TOPICS = [
                                desc="What data SkyFit can load and what each needs.")),
     ('astrometry',        dict(title="Calibrate astrometry (pick stars)", modes=('skyfit',),          enabled=_always,        build=_topic_astrometry,      section="Calibration",
                                desc="Pick stars and fit the plate by hand.")),
+    ('occam_lens',        dict(title="The Occam-Bayes lens",              modes=('skyfit',),          enabled=_always,        build=_topic_occam_lens,      section="Calibration",
+                               desc="Fit the lens with a few stars, with no distortion model to choose.")),
     ('photometry',        dict(title="Photometry",                        modes=('skyfit',),          enabled=_always,        build=_topic_photometry,      section="Calibration",
                                desc="Calibrate brightness: extinction, vignetting, gamma.")),
     ('residuals',         dict(title="Checking the fit (residual plots)",  modes=('skyfit',),          enabled=_always,        build=_topic_residuals,       section="Calibration",

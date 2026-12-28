@@ -76,6 +76,7 @@ def _makeAutoFitTool(skyfit2, pp):
     pt = _StubTool()
     pt.platepar = pp
     pt.fit_only_pointing = True
+    pt.occam_lens = False
     pt.cat_lim_mag = 6.5
     pt.config = SimpleNamespace(catalog_mag_limit=6.5, fov_w=60.0)
     pt.catalog_stars = np.column_stack([
