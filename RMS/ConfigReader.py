@@ -1822,9 +1822,10 @@ def parseMeteorDetection(config, parser):
         else:
             config.ml_filter = parser.getfloat(section, "ml_filter")
 
-        # Disable the min_patch_intensity filter if the ML filter is used and the ML library is available
-        if TFLITE_AVAILABLE and (config.ml_filter > 0):
-            config.min_patch_intensity_multiplier = 0
+    # Disable the min_patch_intensity filter if the ML filter is used and the ML library is available. Config files
+    #   which are older than the ML filter don't have the ml_filter option, but the ML filter is on by default
+    if TFLITE_AVAILABLE and (config.ml_filter > 0):
+        config.min_patch_intensity_multiplier = 0
 
     if parser.has_option(section, "detection_border"):
         config.detection_border = parser.getint(section, "detection_border")

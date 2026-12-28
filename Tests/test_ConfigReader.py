@@ -1,6 +1,7 @@
 """ Tests of the parsing of the enum-like options in the [Capture] section of the config file (protocol,
 media_backend, gst_colorspace, frame_file_type, frame_cleanup): a value written with other letter case or
-surrounding spaces must select the same behaviour as the canonical value.
+surrounding spaces must select the same behaviour as the canonical value. Tests of the two filters against false
+detections in the [MeteorDetection] section: the old intensity filter must be off when the ML filter is on.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -70,3 +71,31 @@ def testCapturePreservesCanonicalGstColorspaceCase(monkeypatch, tmp_path, gst_co
     })
 
     assert config.gst_colorspace == gst_colorspace
+
+
+@pytest.mark.parametrize('options, ml_available, intensity_filter_on', [
+    # Config file which was written before the ML filter was added
+    ({'min_patch_intensity_multiplier': '2.5'}, True, False),
+    ({'min_patch_intensity_multiplier': '2.5', 'ml_filter': '0.85'}, True, False),
+    # Without the ML filter, the intensity filter is the only one left
+    ({'min_patch_intensity_multiplier': '2.5', 'ml_filter': '-1'}, True, True),
+    ({'min_patch_intensity_multiplier': '2.5'}, False, True),
+])
+def testIntensityFilterIsOffWhenMLFilterIsOn(monkeypatch, options, ml_available, intensity_filter_on):
+    """ Only one of the two filters against false detections is used, also with config files which are older than
+        the ML filter and don't have its option.
+    """
+
+    parser = cr.RawConfigParser()
+    parser.add_section('MeteorDetection')
+
+    for option, value in options.items():
+        parser.set('MeteorDetection', option, value)
+
+    # The result can't depend on the ML library of the computer on which the test runs
+    monkeypatch.setattr(cr, 'TFLITE_AVAILABLE', ml_available)
+
+    config = cr.Config()
+    cr.parseMeteorDetection(config, parser)
+
+    assert (config.min_patch_intensity_multiplier > 0) == intensity_filter_on
