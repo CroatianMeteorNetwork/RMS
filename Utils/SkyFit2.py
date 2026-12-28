@@ -2818,6 +2818,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                         if catalog_lm is not None:
                             # Match the one decimal the file holds
                             pt.config.catalog_mag_limit = round(catalog_lm, 1)
+                            pt.config.catalog_mag_limit_configured = pt.config.catalog_mag_limit
                         pt._updateConfigSaveButtonState()
 
                     # Only reached when the write succeeded
@@ -7747,6 +7748,12 @@ class PlateTool(QtWidgets.QMainWindow):
         print("    Coarse pass (0.5 mag steps):")
         coarse_lm_values = np.arange(3.0, 10.1, 0.5)
 
+        # The search alone never pulls in the full GMN catalog, unless the detected stars show a deep
+        #   station. Checked before loading, as the guards below run after.
+        max_auto_lm = StarCatalog.automaticCatalogLimMag(self.config, 10.0,
+                                                         detected_lim_mag=self.detectedStarsLimMag())
+        coarse_lm_values = coarse_lm_values[coarse_lm_values <= max_auto_lm + 1e-6]
+
         # Guardrails so a bad/uncalibrated platepar can't drive the LM to the max chasing
         #   coincidental matches: never explore a catalog deeper than COST_CEILING cat/match per
         #   added match (spurious), nor larger than CATALOG_CAP stars (cause-agnostic bound).
@@ -7818,7 +7825,7 @@ class PlateTool(QtWidgets.QMainWindow):
         # Fine pass: 0.1 mag steps around the found LM
         print(f"    Fine pass (0.1 mag steps around {best_lm:.1f}):")
         fine_lm_values = np.arange(best_lm - 0.3, best_lm + 0.4, 0.1)
-        fine_lm_values = fine_lm_values[(fine_lm_values >= 3.0) & (fine_lm_values <= 10.0)]
+        fine_lm_values = fine_lm_values[(fine_lm_values >= 3.0) & (fine_lm_values <= max_auto_lm + 1e-6)]
 
         fine_results = []
         for test_lm in fine_lm_values:
@@ -11530,7 +11537,13 @@ class PlateTool(QtWidgets.QMainWindow):
         # Use actual current limit, not config default (user may have adjusted with +/-)
         original_mag_limit = self.cat_lim_mag
         current_mag_limit = original_mag_limit
-        mag_low, mag_high = 3.0, 12.0
+        mag_low = 3.0
+
+        # Don't search into the full GMN catalog unless the detected stars show a deep station, or the
+        #   user already went there by hand
+        mag_high = max(StarCatalog.automaticCatalogLimMag(self.config, 12.0,
+                                                          detected_lim_mag=self.detectedStarsLimMag()),
+                       original_mag_limit)
         best_mag_limit = current_mag_limit
         best_n_catalog = n_catalog
 
@@ -12356,6 +12369,10 @@ class PlateTool(QtWidgets.QMainWindow):
         variables = loadPickle(dir_path, state_name)
         for k, v in variables.items():
             setattr(self, k, v)
+
+        # States saved by older versions do not have the limit of the config file separately
+        if not hasattr(self.config, 'catalog_mag_limit_configured'):
+            self.config.catalog_mag_limit_configured = self.config.catalog_mag_limit
 
         # The config saved in the state has no value for the options added since it was saved, use their defaults
         for k, v in vars(cr.Config()).items():
@@ -17581,6 +17598,20 @@ class PlateTool(QtWidgets.QMainWindow):
 
         finally:
             self._background_busy = False
+
+
+    def detectedStarsLimMag(self):
+        """ Catalog limiting magnitude that the night's detected stars call for, or None if it cannot
+        be told (no detections or uncalibrated photometry). See StarCatalog.detectedStarsLimMag.
+        """
+
+        intensities = [np.array(star_data)[:, 2] for star_data in getattr(self, 'calstars', {}).values()
+                       if len(star_data)]
+        if not intensities:
+            return None
+
+        return StarCatalog.detectedStarsLimMag(np.concatenate(intensities), self.platepar.mag_lev,
+                                               self.platepar.mag_lev_stddev)
 
 
     def _readCatalog(self, lim_mag, additional_fields=None):
