@@ -2831,8 +2831,8 @@ class ASTRA:
             out_str += f"# - {{{key}: {value_str}}}\n"
 
         out_str += "# schema: astropy-2.0\n"
-        out_str += "datetime,ra,dec,azimuth,altitude,x_image,y_image,integrated_pixel_value,' \
-            'background_pixel_value,saturated_pixels,mag_data,err_minus_mag,err_plus_mag,snr\n"
+        out_str += "datetime,ra,dec,azimuth,altitude,x_image,y_image,integrated_pixel_value," \
+            "background_pixel_value,saturated_pixels,mag_data,err_minus_mag,err_plus_mag,snr\n"
 
         # Add the data (sort by frame)
         for frame, pick in sorted(self.pick_list.items(), key=lambda x: x[0]):

@@ -3,6 +3,7 @@ Tests of the fragments and flares in the manual reduction of SkyFit2. The picks 
 runs offscreen on a synthetic night, and are checked in the saved ECSV files. Skipped when Qt is not available.
 """
 
+import datetime
 import glob
 import os
 import types
@@ -324,6 +325,106 @@ def test_file_is_loaded_and_saved_the_same(pt):
 
     # The next clicks are for the main fragment again
     assert pt.selectedFragment() == 0
+
+
+def test_loaded_picks_keep_their_photometry(pt):
+    """ The photometry in the file stays with the picks until their pixels are coloured again. """
+
+    # The last frames of the additional fragment have no photometry
+    pickFragment(pt, 0, FRAMES, colour=True)
+    pickFragment(pt, 1, FRAMES[:3], colour=True)
+    pickFragment(pt, 1, FRAMES[3:])
+    path, _, names, rows = save(pt)
+    assert float(rows[0]['integrated_pixel_value']) == pytest.approx(25*MAIN_LEVEL, rel=0.05)
+
+    # The photometry is computed on every frame which is shown, and the file does not have the coloured pixels
+    pt.clearAllPicks()
+    pt.loadPicksFromFile({'file_path': path})
+    for frame in FRAMES:
+        goTo(pt, frame)
+    assert save(pt)[2:] == (names, rows)
+
+    # A new position does not take the S/N of the click, as the light was not measured again
+    select(pt, 0)
+    goTo(pt, FRAMES[1])
+    click(pt, *position(FRAMES[1], 1), modifiers=NO_KEY)
+    moved = save(pt)[3]
+    assert moved[1]['y_image'] != rows[1]['y_image']
+    for name in ('integrated_pixel_value', 'background_pixel_value', 'saturated_pixels', 'snr'):
+        assert [row[name] for row in moved] == [row[name] for row in rows]
+
+    # Colour a part of the fragment on another frame. Only this pick is measured again
+    pt.star_aperture_radius = 1
+    goTo(pt, FRAMES[4])
+    click(pt, *position(FRAMES[4]), colour=True)
+    measured = save(pt)[3]
+    assert [new == old for new, old in zip(measured, moved)] == [True]*4 + [False, True]
+    assert 1 < int(measured[4]['integrated_pixel_value']) < 0.9*int(rows[4]['integrated_pixel_value'])
+
+    # There is no photometry after the pixels are removed
+    click(pt, *position(FRAMES[4]), button=RIGHT, colour=True)
+    assert [int(row['integrated_pixel_value']) for row in save(pt)[3]] \
+        == [int(row['integrated_pixel_value']) if i != 4 else 1 for i, row in enumerate(rows)]
+
+
+@pytest.mark.parametrize("readout, roi", [(0, None), (0.01, None), (0.01, (100, 460))])
+def test_file_of_a_rolling_shutter_camera_is_loaded(pt, readout, roi):
+    """ The times in the file have the delay of the image row, also with a measured readout time and a crop. """
+
+    pt.config.deinterlace_order = -1
+    pt.config.rolling_shutter_readout = readout
+    if roi is not None:
+        pt.config.roi_up, pt.config.roi_down = roi
+        pt.config.height_device = roi[1] + 100
+
+    # Without fragments and marks, the file does not have the numbers of the frames
+    pickFragment(pt, 0, FRAMES, colour=True)
+    path, _, names, rows = save(pt)
+    assert names == MAIN_COLUMNS
+
+    # The times are not those of the frames
+    times = [datetime.datetime.strptime(row['datetime'], "%Y-%m-%dT%H:%M:%S.%f") for row in rows]
+    delays = [(time - pt.img_handle.currentFrameTime(frame_no=frame, dt_obj=True)).total_seconds()
+              for frame, time in zip(FRAMES, times)]
+    assert min(delays) > 0.0005
+
+    pt.clearAllPicks()
+    pt.loadPicksFromFile({'file_path': path})
+    assert sorted(pt.pick_list) == FRAMES
+    assert [{k: v for k, v in row.items() if k != 'datetime'} for row in save(pt)[3]] \
+        == [{k: v for k, v in row.items() if k != 'datetime'} for row in rows]
+
+    # The file of another camera, which took its frames at other times, is refused
+    with open(path) as f:
+        text = f.read()
+    for row, time in zip(rows, times):
+        text = text.replace(row['datetime'], (time + datetime.timedelta(milliseconds=3)).isoformat())
+    with open(path, 'w') as f:
+        f.write(text)
+    assert pt.loadECSV(path) == (None, None)
+
+
+def test_file_of_astra_is_read(pt, tmp_path):
+    """ The file which ASTRA saves has the same columns in its header and in the line with the names. """
+
+    from astropy.table import Table
+    from Utils.Astra import ASTRA
+
+    pickFragment(pt, 0, FRAMES, colour=True)
+    goTo(pt, FRAMES[0])
+
+    astra = ASTRA.__new__(ASTRA)
+    astra.pick_list, astra.img_obj, astra.config = pt.pick_list, pt.img_handle, pt.config
+    astra.ecsv_save_path = str(tmp_path)
+    assert astra.saveECSV(pt.platepar)
+
+    path, = glob.glob(os.path.join(str(tmp_path), "*_ASTRA_*.ecsv"))
+    assert Table.read(path, format='ascii.ecsv').colnames == MAIN_COLUMNS
+
+    # SkyFit2 reads the photometry of this file too
+    picks, _ = pt.loadECSV(path)
+    for name in ('intensity_sum', 'background_intensity', 'saturated'):
+        assert [picks[frame][name] for frame in FRAMES] == [int(pt.pick_list[frame][name]) for frame in FRAMES]
 
 
 @pytest.mark.parametrize("source", ["ecsv", "state"])
