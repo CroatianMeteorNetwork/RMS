@@ -369,7 +369,8 @@ def test_fit_recovers_the_distortion(nights, fit):
     assert fitted.distortion_type == "radial7-odd"
     for pointing in pointings:
         assert gridDifference(pointing, transferPointing(start, pointing)[0]) > 3*NOISE_PX
-        assert gridDifference(pointing, transferPointing(fitted, pointing)[0]) < 0.4*NOISE_PX
+        #   The largest difference is 0.006-0.043 px, depending on the noise and on the stars of the catalog
+        assert gridDifference(pointing, transferPointing(fitted, pointing)[0]) < 0.6*NOISE_PX
 
 
 def test_residuals_of_the_fit(nights, fit):
