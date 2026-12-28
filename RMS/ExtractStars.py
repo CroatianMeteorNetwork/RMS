@@ -80,13 +80,19 @@ def selectStarCandidates(img_convolved, img_min, labeled, num_objects, max_star_
     # The height of a candidate above its local background (the image minus its morphological opening). Unlike
     #   the level itself, it is not larger on the glare of the Moon or on clouds, so the stars come first
     prominence_img = img_convolved - filters.maximum_filter(img_min, neighborhood_size)
-    prominence = np.array(ndimage.maximum(prominence_img, labeled, labels))
-    positions = np.array(ndimage.maximum_position(prominence_img, labeled, labels))
+
+    # Find the most prominent pixel of every candidate, using only the pixels of the candidates. The functions of
+    #   scipy for labeled images sort the whole image, which takes seconds on a Raspberry Pi
+    ys, xs = np.nonzero(labeled)
+    pixel_labels, pixel_prominence = labeled[ys, xs], prominence_img[ys, xs]
+    pixel_order = np.lexsort((pixel_prominence, pixel_labels))
+    peaks = pixel_order[np.searchsorted(pixel_labels[pixel_order], labels, side='right') - 1]
+    prominence = pixel_prominence[peaks]
 
     # Divide the image into tiles, with about 4 or more candidates to select in each
     n_tiles = int(np.clip(np.sqrt(max_star_candidates/4.0), 1, 8))
-    tile_y = positions[:, 0]*n_tiles//labeled.shape[0]
-    tile_x = positions[:, 1]*n_tiles//labeled.shape[1]
+    tile_y = ys[peaks]*n_tiles//labeled.shape[0]
+    tile_x = xs[peaks]*n_tiles//labeled.shape[1]
     tile = tile_y*n_tiles + tile_x
 
     # Rank the candidates by the prominence in their own tile
@@ -198,8 +204,14 @@ def extractStars(img, img_median=None, mask=None, gamma=1.0, max_star_candidates
         labels = selectStarCandidates(img_convolved, img_min, labeled, num_objects, max_star_candidates,
                                       neighborhood_size)
 
-    # Find centres of mass of each labeled objects
-    xy = np.array(ndimage.center_of_mass(img_convolved, labeled, labels))
+    # Find the centres of mass of the labeled objects. Only their own pixels are summed, as ndimage.center_of_mass
+    #   goes through the whole image several times
+    ys, xs = np.nonzero(labeled)
+    pixel_labels, weights = labeled[ys, xs], img_convolved[ys, xs].astype(np.float64)
+    total, sum_y, sum_x = [np.bincount(pixel_labels, weights=w, minlength=num_objects + 1)[labels]
+                           for w in (weights, weights*ys, weights*xs)]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        xy = np.column_stack([sum_y/total, sum_x/total])
 
     # Remove all detection on the border
     #xy = xy[np.where((xy[:, 1] > border) & (xy[:,1] < ff.ncols - border) & (xy[:,0] > border) & (xy[:,0] < ff.nrows - border))]

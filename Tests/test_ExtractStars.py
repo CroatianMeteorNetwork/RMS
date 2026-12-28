@@ -220,6 +220,46 @@ def test_extract_stars_with_too_many_candidates():
     assert len(set((y > 200, x > 300) for y, x in found)) == 4
 
 
+def test_select_star_candidates_as_a_plain_search(monkeypatch):
+    """ The selected candidates are those which a plain search over the pixels of every candidate gives, and the
+        whole image is not sorted for them, which takes seconds on a Raspberry Pi. """
+
+    def _sortsTheImage(*args, **kwargs):
+        raise AssertionError("The functions of scipy for labeled images sort the whole image")
+
+    monkeypatch.setattr(ExtractStars.ndimage, 'maximum', _sortsTheImage)
+    monkeypatch.setattr(ExtractStars.ndimage, 'maximum_position', _sortsTheImage)
+
+    # Noise with candidates of one to four pixels
+    rng = np.random.RandomState(4)
+    img = rng.uniform(0, 100, (180, 320))
+    img_min = np.zeros_like(img)
+    corners = np.zeros(img.shape, dtype=bool)
+    corners[2:-2:6, 2:-2:6] = rng.uniform(size=corners[2:-2:6, 2:-2:6].shape) < 0.5
+    maxima = corners | (np.roll(corners, 1, axis=0) & (rng.uniform(size=img.shape) < 0.5))
+    labeled, num_objects = ExtractStars.ndimage.label(maxima)
+
+    # The limit gives 5 x 5 tiles and 4 candidates in each of them
+    limit = 100
+    selected = ExtractStars.selectStarCandidates(img, img_min, labeled, num_objects, limit, 10)
+
+    # The brightest pixel of every candidate and its tile (the background is zero)
+    peaks = []
+    for label in range(1, num_objects + 1):
+        value, y, x = max((img[y, x], y, x) for y, x in np.argwhere(labeled == label))
+        peaks.append((value, label, (y*5//img.shape[0], x*5//img.shape[1])))
+    peaks.sort(reverse=True)
+
+    # The best four of every tile, and then the best of the rest
+    first, rest, taken = [], [], {}
+    for _, label, tile in peaks:
+        taken[tile] = taken.get(tile, 0) + 1
+        (first if (taken[tile] <= 4) else rest).append(label)
+
+    assert num_objects > 2*limit
+    assert selected.tolist() == sorted((first + rest)[:limit])
+
+
 def test_extract_stars_limit_does_not_change_other_images():
     """ The extraction does not depend on the limit as long as there are not more candidates. """
 
