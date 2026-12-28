@@ -215,7 +215,7 @@ def gmnCatalogMetadata(file_path):
 
     Return:
         [dict or None] The metadata, or None for builds made before it was added, for a
-            header that does not contain it, or if the file cannot be read.
+            header that does not contain it, or if the file or the metadata cannot be read.
     """
 
     try:
@@ -242,10 +242,12 @@ def gmnCatalogMetadata(file_path):
         return None
 
     try:
-        return json.loads(header[start:end].decode('utf-8'))
+        metadata = json.loads(header[start:end].decode('utf-8'))
 
     except (ValueError, UnicodeDecodeError):
         return None
+
+    return metadata if isinstance(metadata, dict) else None
 
 
 def gmnCatalogContentValid(file_path):
@@ -420,7 +422,12 @@ def catalogServerInfo(url):
     try:
         request = Request(url)
         request.get_method = lambda: 'HEAD'
-        headers = urlopen(request, timeout=30).info()
+        response = urlopen(request, timeout=30)
+
+        try:
+            headers = response.info()
+        finally:
+            response.close()
 
     except Exception:
         return None, None
@@ -794,6 +801,10 @@ def loadGMNStarCatalog(file_path,
 
 
     # Step 2: Compute synthetic magnitudes if required
+    #   The catalog has the G magnitude of every star, but not the other bands of all of them, e.g. of very red
+    #   giants, which are bright on the cameras. Their magnitude in G is used if they have none of the requested
+    #   bands, so that they stay in the catalog
+    g_mag = catalog_data['phot_g_mean_mag']
     if mag_band_ratios is not None:
 
         # Validate band_ratios length - GMN catalog expects 7 bands [B, V, R, I, G, BP, RP]
@@ -834,16 +845,17 @@ def loadGMNStarCatalog(file_path,
                 valid_ratio_sum += np.where(valid, ratio, 0.0)
 
         # Renormalize for stars with missing bands
+        missing = valid_ratio_sum <= 0
         valid_ratio_sum = np.maximum(valid_ratio_sum, 1e-30)
         total_flux /= valid_ratio_sum
 
         # Convert combined flux back to magnitude
-        # Stars where ALL requested bands are missing get ~75 mag and are filtered by LM cut
         total_flux = np.maximum(total_flux, 1e-30)
         synthetic_mag = -2.5 * np.log10(total_flux)
+        synthetic_mag[missing] = g_mag[missing]
 
     else:
-        synthetic_mag = catalog_data['V']
+        synthetic_mag = np.where(np.isfinite(catalog_data['V']), catalog_data['V'], g_mag)
 
     # Step 3: Filter stars based on limiting magnitude
     if lim_mag is not None:

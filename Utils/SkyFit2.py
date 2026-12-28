@@ -2818,6 +2818,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                         if catalog_lm is not None:
                             # Match the one decimal the file holds
                             pt.config.catalog_mag_limit = round(catalog_lm, 1)
+                            pt.config.catalog_mag_limit_configured = pt.config.catalog_mag_limit
                         pt._updateConfigSaveButtonState()
 
                     # Only reached when the write succeeded
@@ -12368,6 +12369,10 @@ class PlateTool(QtWidgets.QMainWindow):
         variables = loadPickle(dir_path, state_name)
         for k, v in variables.items():
             setattr(self, k, v)
+
+        # States saved by older versions do not have the limit of the config file separately
+        if not hasattr(self.config, 'catalog_mag_limit_configured'):
+            self.config.catalog_mag_limit_configured = self.config.catalog_mag_limit
 
         # The config saved in the state has no value for the options added since it was saved, use their defaults
         for k, v in vars(cr.Config()).items():

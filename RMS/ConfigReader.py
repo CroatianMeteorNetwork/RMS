@@ -694,9 +694,9 @@ class Config:
 
         self.catalog_mag_limit = 5.5
 
-        # The catalog_mag_limit as set in the config file. Processing may change catalog_mag_limit
-        # at run time (e.g. inferring it from the detected stars); this keeps the operator's value,
-        # which decides whether automatic code may use the full GMN catalog.
+        # The catalog_mag_limit as set in the config file. SkyFit2 changes catalog_mag_limit when it tunes the
+        #   limit, this one keeps the value of the operator. It decides whether the tuning may use the full GMN
+        #   catalog, which has to be downloaded
         self.catalog_mag_limit_configured = self.catalog_mag_limit
 
         self.calstars_files_N = 400 # How many calstars FF files to evaluate

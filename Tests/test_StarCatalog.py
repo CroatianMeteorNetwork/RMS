@@ -181,6 +181,39 @@ def testLimitingMagnitudeIsOptional(tmp_path, lim_mag, n_stars):
     assert np.allclose(catalog[:, 2], [5, 7, 9][:n_stars])
 
 
+@pytest.mark.parametrize('mag_band_ratios, mags', [
+    (None, [5.0, 4.0]),                          # V only
+    ((0, 0.5, 0.5, 0, 0, 0, 0), [5.0, 4.0]),     # Mix of V and R
+    ((0, 0, 0, 0, 1, 0, 0), [6.0, 4.0]),         # G only
+])
+def testStarsWithoutTheRequestedBandsAreKept(tmp_path, mag_band_ratios, mags):
+    """ A star which has none of the requested bands, e.g. a very red giant, stays in the catalog with its magnitude
+        in the G band.
+
+    Arguments:
+        tmp_path: [pytest fixture] Temporary directory.
+        mag_band_ratios: [tuple] Ratios of the bands, or None.
+        mags: [list] Magnitudes of the two stars which should be returned.
+    """
+
+    # Two stars, the second one only has the magnitude in the G band
+    rows = np.zeros(2, dtype=GMN_CATALOG_DTYPE_V2)
+    rows['ra'], rows['dec'], rows['phot_g_mean_mag'] = [10, 20], [40, 30], [6, 4]
+    for band in ('B', 'V', 'R', 'Ic', 'phot_bp_mean_mag', 'phot_rp_mean_mag'):
+        rows[band] = [5, np.nan]
+
+    path = tmp_path/'missing_bands_catalog.bin'
+    _writeCatalog(str(path), 20, zlib.compress(rows.tobytes()), num_rows=2)
+
+    try:
+        for lim_mag in (None, 6.5):
+            catalog = StarCatalog.loadGMNStarCatalog(str(path), lim_mag=lim_mag, mag_band_ratios=mag_band_ratios,
+                                                     catalog_file=path.name)[0]
+            assert np.allclose(catalog[:, 2], mags)
+    finally:
+        _clearCatalogCache(path.name)
+
+
 def testUnsupportedCatalogVersionIsKept(monkeypatch, tmp_path):
     """ An intact catalog with an unknown number of columns is a newer version: it is kept, not downloaded
         again, and the bundled catalog is used.
@@ -299,6 +332,19 @@ def testGmnCatalogContentValid(tmp_path):
 
         path.write_bytes(contents)
         assert StarCatalog.gmnCatalogContentValid(str(path)) is valid
+
+
+@pytest.mark.parametrize("block", [b'', b'[1, 2]', b'{"catalog_version": ', b'\xff\xfe'])
+def testUnreadableMetadata(tmp_path, block):
+    """ A header without metadata, or with metadata which can't be read, is the same as an old build. """
+
+    path = tmp_path/'cat.bin'
+    header = struct.pack('<III', 1024, 1, 20) + (StarCatalog.GMN_METADATA_MAGIC + b'\0' + block if block else b'')
+    path.write_bytes(header.ljust(1024, b'\0') + zlib.compress(b'\0'*GMN_CATALOG_DTYPE_V2.itemsize))
+
+    assert StarCatalog.gmnCatalogMetadata(str(path)) is None
+    assert StarCatalog.gmnCatalogVersion(str(path)) is None
+    assert StarCatalog.gmnCatalogContentValid(str(path)) is True
 
 
 @pytest.mark.parametrize("local, server, downloads, final", [
