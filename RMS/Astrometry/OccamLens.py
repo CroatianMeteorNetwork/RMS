@@ -26,9 +26,11 @@ The model, for a star in the direction v (east, north, up) which is seen at the 
     neither a change of scale nor a roll. The tilt is that of a sensor which is not perpendicular to the
     optical axis.
 
-A strongly distorted lens needs few terms in one of the two forms of the radius and many in the other, so both
-are fitted and the one with the higher evidence is kept. The errors of the stars follow a Student-t
-distribution, so a star which was paired with the wrong catalog star gets little weight.
+The sky side form is the polynomial of Kannala and Brandt 2006, "A generic camera model and calibration method
+for conventional, wide-angle, and fish-eye lenses", IEEE TPAMI 28, 1335. A strongly distorted lens needs few
+terms in one of the two forms and many in the other, so both are fitted and the one with the higher evidence
+is kept. The errors of the stars follow a Student-t distribution, so a star which was paired with the wrong
+catalog star gets little weight.
 
 Three things cannot be told by a handful of stars, and they start from what is usual: the widths, the error of
 the stars and the form of the radius (usualWidths, USUAL_STAR_ERROR and SKY_SIDE_PREFERENCE). With more stars
