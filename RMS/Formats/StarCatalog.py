@@ -20,8 +20,12 @@ except ImportError:
 import numpy as np
 
 from RMS.Decorators import memoizeSingle
+from RMS.Logger import getLogger
 from RMS.Misc import RmsDateTime
 from datetime import datetime
+
+# Get the logger from the main module
+log = getLogger("rmslogger")
 
 
 # A download is given up if the server doesn't send anything for this long (s)
@@ -280,14 +284,19 @@ def gmnCatalogContentValid(file_path):
             decompressor = zlib.decompressobj()
             md5 = hashlib.md5()
 
-            while remaining > 0:
+            # Read to the end of the compressed stream, as the loading does: a file cut off after its last
+            #   record still has all the records, but it cannot be loaded
+            while not decompressor.eof:
                 compressed = fid.read(1024*1024)
-                records = decompressor.decompress(compressed) if compressed else decompressor.flush()
-                if not records:
+                if not compressed:
                     return False
 
+                records = decompressor.decompress(compressed)
                 md5.update(records[:remaining])
                 remaining -= len(records[:remaining])
+
+            if remaining > 0:
+                return False
 
     # Not corrupt, only unknown to this RMS version (must come before the ValueError it derives from)
     except UnsupportedCatalogVersionError:
@@ -347,13 +356,15 @@ def downloadCatalog(url, dir_path, file_name):
 
         # If the server declared the size, make sure the whole file was received
         if (total_size > 0) and (downloaded_size != total_size):
-            print("\nIncomplete download: received {} of {} bytes.".format(downloaded_size, total_size))
+            print()
+            log.warning("Incomplete download: received {} of {} bytes.".format(downloaded_size, total_size))
             removeFileSilently(tmp_path)
             return False
 
         # Check the records against the header checksum before they can replace a working catalog
         if not gmnCatalogContentValid(tmp_path):
-            print("\nDownloaded catalog failed its checksum - discarded.")
+            print()
+            log.warning("Downloaded catalog failed its checksum - discarded.")
             removeFileSilently(tmp_path)
             return False
 
@@ -370,18 +381,19 @@ def downloadCatalog(url, dir_path, file_name):
         return True
 
     except HTTPError as e:
-        print("HTTP Error: ", e.code, url)
+        log.warning("HTTP Error: {} {}".format(e.code, url))
         removeFileSilently(tmp_path)
         return False
 
     except URLError as e:
-        print("URL Error: ", e.reason, url)
+        log.warning("URL Error: {} {}".format(e.reason, url))
         removeFileSilently(tmp_path)
         return False
 
     except Exception as e:
         # Any other failure (e.g. a connection reset mid-stream) must not leave a partial file
-        print("\nError downloading catalog: {}".format(e))
+        print()
+        log.warning("Error downloading catalog: {}".format(e))
         removeFileSilently(tmp_path)
         return False
 
@@ -462,7 +474,7 @@ def obtainFullCatalog(full_path, full_url, reference_path):
 
     # Download the full catalog if it is not present yet
     if not os.path.exists(full_path):
-        print("The full catalog ({}) is being downloaded from the GMN server...".format(full_name))
+        log.info("The full catalog ({}) is being downloaded from the GMN server...".format(full_name))
         server_id, _ = catalogServerInfo(full_url)
         downloaded = downloadCatalog(full_url, dir_path, full_name)
 
@@ -503,31 +515,31 @@ def obtainFullCatalog(full_path, full_url, reference_path):
         if isinstance(marker, dict) and (marker.get('expected_version') == expected_version) \
                 and ((server_id is None) or (server_id == marker.get('server_id'))):
 
-            print("Star catalog '{}' is outdated ({}, expected version {}), but the GMN server has "
-                  "not been updated since it was last downloaded - using it.".format(
-                      full_name, versionStr(local_version), expected_version))
+            log.warning("Star catalog '{}' is outdated ({}, expected version {}), but the GMN server has "
+                "not been updated since it was last downloaded - using it.".format(
+                    full_name, versionStr(local_version), expected_version))
             return
 
         size_str = "" if server_size is None else " ({:.0f} MB)".format(server_size/1024**2)
-        print("Star catalog '{}' is outdated ({}, expected version {}) - downloading the current "
-              "catalog{} once from the GMN server...".format(
-                  full_name, versionStr(local_version), expected_version, size_str))
+        log.info("Star catalog '{}' is outdated ({}, expected version {}) - downloading the current "
+            "catalog{} once from the GMN server...".format(
+                full_name, versionStr(local_version), expected_version, size_str))
 
         if not downloadCatalog(full_url, dir_path, full_name):
-            print("Could not download the current star catalog - using the outdated one.")
+            log.warning("Could not download the current star catalog - using the outdated one.")
             return
 
         local_version = gmnCatalogVersion(full_path)
         if isCurrent(local_version):
-            print("Star catalog '{}' updated to version {}.".format(full_name, local_version))
+            log.info("Star catalog '{}' updated to version {}.".format(full_name, local_version))
 
     if isCurrent(local_version):
         removeFileSilently(marker_path)
         return
 
-    print("WARNING: the star catalog on the GMN server is outdated ({}, expected version {}). "
-          "Using it; it will be downloaded again once the server copy changes.".format(
-              versionStr(local_version), expected_version))
+    log.warning("The star catalog on the GMN server is outdated ({}, expected version {}). "
+        "Using it; it will be downloaded again once the server copy changes.".format(
+            versionStr(local_version), expected_version))
 
     try:
         with open(marker_path, 'w') as f:
@@ -574,10 +586,10 @@ def loadGMNCatalog(dir_path, use_full_catalog, full_name, full_url, fallback_nam
             # An unsupported (e.g. newer) catalog version or a file this process may not read is not corrupt,
             #   so keep it and fall back to the bundled catalog
             except (UnsupportedCatalogVersionError,) + CATALOG_ACCESS_ERRORS as e:
-                print("Full star catalog '{}' cannot be used ({}), keeping the file.".format(full_name, e))
+                log.warning("Full star catalog '{}' cannot be used ({}), keeping the file.".format(full_name, e))
 
             except CORRUPT_CATALOG_ERRORS as e:
-                print("Full star catalog '{}' is corrupt ({}) - re-downloading.".format(full_name, e))
+                log.warning("Full star catalog '{}' is corrupt ({}) - re-downloading.".format(full_name, e))
                 removeFileSilently(full_path)
 
                 if downloadCatalog(full_url, dir_path, full_name):
@@ -586,13 +598,13 @@ def loadGMNCatalog(dir_path, use_full_catalog, full_name, full_url, fallback_nam
 
                     # The downloaded file is intact but cannot be used, keep it
                     except (UnsupportedCatalogVersionError,) + CATALOG_ACCESS_ERRORS as e2:
-                        print("Re-downloaded catalog cannot be used ({}), keeping the file.".format(e2))
+                        log.warning("Re-downloaded catalog cannot be used ({}), keeping the file.".format(e2))
 
                     except CORRUPT_CATALOG_ERRORS as e2:
-                        print("Re-downloaded catalog still unreadable ({}).".format(e2))
+                        log.warning("Re-downloaded catalog still unreadable ({}).".format(e2))
                         removeFileSilently(full_path)
 
-        print("Could not obtain the full catalog, loading '{}' instead.".format(fallback_name))
+        log.warning("Could not obtain the full catalog, loading '{}' instead.".format(fallback_name))
 
     # Load the fallback (LM+9.0) catalog
     fallback_path = os.path.join(dir_path, fallback_name)

@@ -6,6 +6,7 @@ from __future__ import print_function, division, absolute_import
 
 import hashlib
 import json
+import logging
 import socket
 import struct
 import threading
@@ -321,8 +322,8 @@ def _versionedCatalog(version, num_columns=20, rows=None, md5=None):
 
 
 def testGmnCatalogContentValid(tmp_path):
-    """ Only a catalog whose rows don't match the recorded checksum is rejected. A catalog without a checksum,
-        or in a format this RMS version does not know, is not corrupt.
+    """ Only a catalog whose rows don't match the recorded checksum, or which is cut off, is rejected. A catalog
+        without a checksum, or in a format this RMS version does not know, is not corrupt.
     """
 
     path = tmp_path/'cat.bin'
@@ -332,6 +333,10 @@ def testGmnCatalogContentValid(tmp_path):
 
         path.write_bytes(contents)
         assert StarCatalog.gmnCatalogContentValid(str(path)) is valid
+
+    # Without the last 4 bytes all the rows are still there, but the catalog cannot be loaded
+    path.write_bytes(_versionedCatalog(2)[:-4])
+    assert StarCatalog.gmnCatalogContentValid(str(path)) is False
 
 
 @pytest.mark.parametrize("block", [b'', b'[1, 2]', b'{"catalog_version": ', b'\xff\xfe'])
@@ -356,7 +361,7 @@ def testUnreadableMetadata(tmp_path, block):
 ])
 def testOutdatedFullCatalog(monkeypatch, tmp_path, local, server, downloads, final):
     """ The full catalog is downloaded again only if it is older than the bundled one, and an outdated server
-        copy is not downloaded again on the next run.
+        copy is not downloaded again on the next run. The station log says that it is outdated.
     """
 
     full_path, bundled_path = tmp_path/'full.bin', tmp_path/'bundled.bin'
@@ -373,10 +378,22 @@ def testOutdatedFullCatalog(monkeypatch, tmp_path, local, server, downloads, fin
     monkeypatch.setattr(StarCatalog, 'downloadCatalog', download)
     monkeypatch.setattr(StarCatalog, 'catalogServerInfo', lambda url: ('server-copy', 1000))
 
+    # Collect the warnings on the RMS logger itself, which may not pass them on to the root logger
+    warnings = []
+    handler = logging.Handler(level=logging.WARNING)
+    handler.emit = lambda record: warnings.append(record.getMessage())
+    StarCatalog.log.addHandler(handler)
+
     # Two runs of RMS
-    for _ in range(2):
-        monkeypatch.setattr(StarCatalog, 'STALENESS_CHECKED', set())
-        StarCatalog.obtainFullCatalog(str(full_path), 'http://localhost/x', str(bundled_path))
+    try:
+        for _ in range(2):
+            monkeypatch.setattr(StarCatalog, 'STALENESS_CHECKED', set())
+            StarCatalog.obtainFullCatalog(str(full_path), 'http://localhost/x', str(bundled_path))
+    finally:
+        StarCatalog.log.removeHandler(handler)
 
     assert len(calls) == downloads
     assert StarCatalog.gmnCatalogVersion(str(full_path)) == final
+
+    # Both runs warn about an outdated server copy, and nothing else is a warning
+    assert len(warnings) == (2 if server is None else 0)
