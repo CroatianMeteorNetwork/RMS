@@ -289,6 +289,25 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0, max_distance=None):
         return abs(dx*(point[1] - start[1]) - dy*(point[0] - start[0]))/length
 
 
+    def _outermostEnds(points):
+        """ The end points of two lines sorted by frame, with the earliest and the latest one first and last.
+            Of end points in the same frame, the pair farthest apart is taken: the end points of a short
+            meteor found twice often share their frames, and the line between the wrong ones points a few
+            degrees off it.
+        """
+
+        frame_min = min(point[2] for point in points)
+        frame_max = max(point[2] for point in points)
+        first, last = max(((i, j) for i in range(len(points)) for j in range(len(points))
+            if (i != j) and (points[i][2] == frame_min) and (points[j][2] == frame_max)),
+            key=lambda pair: np.hypot(points[pair[1]][0] - points[pair[0]][0],
+                points[pair[1]][1] - points[pair[0]][1]))
+        middle = sorted((points[k] for k in range(len(points)) if k not in (first, last)),
+            key=lambda point: point[2])
+
+        return [points[first]] + middle + [points[last]]
+
+
     # Return if less than 2 lines
     if len(line_list) < 2:
         return line_list
@@ -363,7 +382,7 @@ def merge3DLines(line_list, vect_angle_thresh, last_count=0, max_distance=None):
                     #   two objects moving in similar directions at the same time pass the angle check also
                     #   when they are far apart in the image, and the merged line has only one of them in its
                     #   stripe, or neither
-                    ends = sorted((line1[0], line1[1], line2[0], line2[1]), key=lambda point: point[2])
+                    ends = _outermostEnds((line1[0], line1[1], line2[0], line2[1]))
                     if (max_distance is not None) and \
                         (max(_imageDistance(point, ends[0], ends[-1]) for point in ends[1:-1]) > max_distance):
 

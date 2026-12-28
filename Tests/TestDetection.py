@@ -225,6 +225,24 @@ def test_merge3DLines_merged_line_spans_both_segments():
         assert tuple(merged[0][1]) == (160, 120, 40)
 
 
+def test_merge3DLines_merged_line_spans_both_segments_with_shared_end_frames():
+    """ When both segments end in the same frame, the merged line ends at the end point farther from its start.
+
+    In FF_PL0008_20261118_015549 a short meteor at the edge of the image was found twice, both lines ending in
+    frame 101 one pixel apart. The merged line ended at the nearer one and pointed a few degrees off the meteor,
+    which was then lost.
+    """
+
+    first = _segment((2, 512, 97), (9, 536, 101), 97, 102)
+    second = _segment((4, 517, 98), (8, 536, 101), 95, 102)
+
+    for line_list in ([first, second], [second, first]):
+        merged = Detection.merge3DLines(line_list, 20)
+        assert len(merged) == 1
+        assert tuple(merged[0][0]) == (2, 512, 97)
+        assert tuple(merged[0][1]) == (9, 536, 101)
+
+
 def _mergeConfig(**kwargs):
     """ The config values the merging of detections reads. """
 
