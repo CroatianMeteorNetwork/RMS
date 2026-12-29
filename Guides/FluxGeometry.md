@@ -136,7 +136,7 @@ where the terms with $T$ and with $v \sin h$ are zero for values below 2 and 25 
 **Intensity filter.** Until November 2022, RMS rejected detections by their peak brightness
 (`min_patch_intensity_multiplier` $k$). Many stations used this filter until December 2026. It needs a certain
 brightness on the image, so it has a limit of its own: −6.82 is replaced by $-7.60 - 2.5 \log_{10}(k/2.5)$, the trail
-only counts from 4 star widths, and the factor of the vertical speed is 0.49. A meteor has to pass both, so the brighter
+only counts from 4 star widths, and the factor of the vertical speed is 0.49. Both have to keep a meteor, so the brighter
 one of the two limits is used. With a multiplier of 1 or less the filter has no effect.
 
 The settings are in `FluxConfig` in `Utils/Flux.py`. The recorded share at the magnitude $M$ is
