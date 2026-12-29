@@ -30,11 +30,11 @@ def test_block_response():
         # The loss begins at a certain length of the trail, distant meteors lose more than the inverse square, and
         #   the radiant at 30 degrees reduces the number of meteors.
         fall = 2 + 0.4*cfg.distance_loss
-        response = np.array([(cfg.trail_loss_start/4.)**cfg.trail_loss_share, 0.8/2**fall])
+        response = np.array([(cfg.trail_loss_start/4.)**(0.4*cfg.trail_loss), 0.8/2**fall])
         expected = 0.5**(1 + cfg.entry_angle_loss*np.log10(r))*np.array([10., 30.])*response**(s - 1)
         for distance, speed in [(1e5, 0.4), (3e5, 0.1)]:
             trail = scale*np.degrees(speed)/cfg.trail_loss_start
-            centre = (1e5/distance)**fall/max(1., trail)**cfg.trail_loss_share
+            centre = (1e5/distance)**fall/max(1., trail)**(0.4*cfg.trail_loss)
             result = Flux._effectiveArea(blocks, np.ones(1), 0., 30., 4e4, speed, s, cfg,
                 centre_range=distance, trail_scale=scale)
             assert result[0]*centre**(s - 1) == pytest.approx(expected.sum())
@@ -553,25 +553,101 @@ def test_missing_flux_calibration():
 
 
 def test_meteor_limit():
-    """ The limit of the detector follows the zero point. A brightness cut makes it brighter. """
+    """ The limit of the detector follows the zero point. The star width and the speed make a small difference. """
 
-    limits = []
-    for p0, cut in [(10., 0.), (11., 0.), (10., 1.), (10., 2.5)]:
-        flux_config = Flux.FluxConfig()
-        flux_config.min_patch_intensity_multiplier = cut
-        limits.append(Flux.meteorLMModel(p0, flux_config))
-    np.testing.assert_allclose(limits, [2.85, 3.85, 2.726, 2.54], atol=1e-3)
+    flux_config = Flux.FluxConfig()
+    limits = [Flux.meteorLMModel(p0, speed, fwhm, flux_config)
+        for p0, speed, fwhm in [(10., 4e4, 2.2), (11., 4e4, 2.2), (10., 2e4, 2.2), (10., 4e4, 4.4)]]
+    np.testing.assert_allclose(limits, [3.21, 4.21, 3.297, 2.801], atol=1e-3)
 
     # It has to be brighter than the limit for stars, which is judged on averages of many frames
     assert limits[0] < Flux.stellarLMModel(10.) - 2
 
 
-def test_meteor_limit_losses():
-    """ Distant meteors and long trails are harder to detect, a trail of a few star widths costs nothing. """
+def test_intensity_filter():
+    """ The filter of older configuration files rejects faint meteors, the more of them the higher the multiplier. """
 
-    distance, trail = Flux.meteorLMLoss(np.array([1e5, 2e5, 1e6]), np.array([0., 2.5, 10.]), Flux.FluxConfig())
-    np.testing.assert_allclose(distance, [0., 1.701, 5.65], atol=1e-3)
-    np.testing.assert_allclose(trail, [0., 0., 0.753], atol=1e-3)
+    # Limits for trails of 1, 4 and 8 star widths. The filter is off, too weak to have an effect, partly effective,
+    #   and at the usual and at a higher value.
+    limits = []
+    for multiplier in (0., 1., 1.5, 2.5, 3.):
+        flux_config = Flux.FluxConfig()
+        flux_config.min_patch_intensity_multiplier = multiplier
+        limits.append(Flux.meteorLMModel(10., 4e4, 2.2, flux_config)
+            - Flux.meteorLMLoss(1e5, np.array([1., 4., 8.]), 4e4, flux_config)[1])
+
+    np.testing.assert_allclose(limits, [[3.21, 2.755, 2.301], [3.21, 2.755, 2.301], [2.965, 2.755, 2.301],
+        [2.41, 2.41, 1.955], [2.212, 2.212, 1.757]], atol=1e-3)
+
+    # The speed doesn't matter if the brightness on the image decides
+    flux_config.min_patch_intensity_multiplier = 2.5
+    assert Flux.meteorLMModel(10., 2e4, 2.2, flux_config) == Flux.meteorLMModel(10., 7e4, 2.2, flux_config)
+
+
+@pytest.mark.parametrize('version, options, expected', [
+    # Before the neural network. The earliest default was too low to have an effect.
+    ('20210105_120000', 'min_patch_intensity_multiplier: 2.5', 2.5),
+    ('20210105_120000', '', 1.),
+    # With the network, the filter was only off if the file already had the option
+    ('20240105_120000', 'min_patch_intensity_multiplier: 2.5', 2.5),
+    ('20240105_120000', 'min_patch_intensity_multiplier: 2.5 ; note\nml_filter: 0.85 ; note', 0.),
+    ('20240105_120000', 'min_patch_intensity_multiplier: 2.5\nml_filter: -1', 2.5),
+    ('20240105_120000', '', 0.),
+    # The present version reads the file correctly, and so does a file without a version
+    ('20270105_120000', 'min_patch_intensity_multiplier: 2.5', 9.),
+    ('', 'min_patch_intensity_multiplier: 2.5', 9.),
+])
+def test_filter_of_older_nights(tmp_path, version, options, expected):
+    """ The filter setting of a night depends on the version of RMS which detected the meteors. """
+
+    config_path = tmp_path/'.config'
+    config_path.write_text('[MeteorDetection]\nk1: 3.5\n{:s}\n'.format(options))
+    ftp_path = tmp_path/'FTPdetectinfo_XX0001.txt'
+    ftp_path.write_text('Meteor Count = 000000\n-----\nProcessed with RMS 1.0 {:s} on 2027-01-05 06:00:00 UTC\n'.format(
+        version + ' 837fbed8403ccb934891d9642f88809e246ce9a0' if version else ' '))
+
+    # The value of the present version is different, to see where the result comes from
+    config = SimpleNamespace(config_file_name=str(config_path), min_patch_intensity_multiplier=9.)
+    assert Flux.findIntensityFilterMultiplier(config, str(ftp_path)) == expected
+
+
+def test_meteor_limit_losses():
+    """ Distant meteors and long trails are harder to detect, a trail of two star widths costs nothing. """
+
+    distance, trail = Flux.meteorLMLoss(np.array([1e5, 2e5, 1e6]), np.array([0., 2., 20.]), 4e4, Flux.FluxConfig())
+    np.testing.assert_allclose(distance, [0., 1.912, 6.35], atol=1e-3)
+    np.testing.assert_allclose(trail, [0., 0., 1.51], atol=1e-3)
+
+
+@pytest.mark.parametrize('multiplier', [0., 2.5])
+def test_detection_curve(multiplier):
+    """ The factor of the gradual limit is the integral of the detection curve over a power law. """
+
+    flux_config = Flux.FluxConfig()
+    flux_config.min_patch_intensity_multiplier = multiplier
+    steepness = flux_config.intensity_filter_steepness if multiplier else flux_config.detection_steepness
+
+    # Recorded share of the meteors at every magnitude relative to the limit, averaged over the scatter
+    mag = np.arange(-30, 12, 0.01)
+    scatter = np.linspace(-4, 4, 81)
+    weights = np.exp(-scatter**2/2)
+    curve = np.zeros_like(mag)
+    for shift, weight in zip(flux_config.detection_scatter*scatter, weights/weights.sum()):
+        curve += weight*flux_config.detection_best/(1 + np.exp(np.clip(steepness*(mag + shift), -700, 700)))
+
+    def integrate(index):
+        return np.sum(np.log(index)*index**mag*curve)*0.01
+
+    for index in (1.6, 2., 2.5, 3.3):
+        factor, offset = Flux.detectionCurveFactor(index, 4e4, flux_config)
+        assert factor == pytest.approx(integrate(index), rel=2e-3)
+
+        # The offset of the reference magnitude is the derivative of the logarithm
+        numeric = np.log(integrate(index*1.001)/integrate(index/1.001))/(2*np.log(1.001))
+        assert offset == pytest.approx(numeric, abs=2e-3)
+
+    # With an index of one all magnitudes count the same, so only the highest share remains
+    assert Flux.detectionCurveFactor(1., 4e4, flux_config) == pytest.approx((flux_config.detection_best, 0.))
 
 
 def test_moon_brightness():
