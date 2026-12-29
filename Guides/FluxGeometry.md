@@ -190,9 +190,9 @@ Here $r$ is the index at the limiting magnitude of the camera. It's larger for c
 - **Measurement.** The rates of single cameras while the radiant rises and sets, compared with all others at the same
   time: 1.7 million meteors of nine showers in 36 seasons since November 2022. The fit gives 2.01 ± 0.04. With this
   value the cameras record as many meteors as expected within 1% for all elevations of the radiant from 15° to 90°.
-- **Why the duration matters.** A meteor of a fast shower is visible on fewer frames when the radiant is high. That hides
-  a part of the loss at low angles. If it's left out, the constant is only 1.4, and it falls with the speed, from 1.6
-  for the slow showers to 1.0 for the Leonids (see the table). With the duration there is no trend with the speed.
+- **Why the duration matters.** A meteor of a fast shower is visible on fewer frames when the radiant is high. That
+  hides a part of the loss at low angles. If it's left out, the constant is only 1.4, and it falls with the speed, from
+  1.6 for the slow showers to 1.0 for the Leonids (see the table). With the duration there is no trend with the speed.
 - **Other measurements.** The light curves of more sensitive cameras give 2.1: meteors with the same energy last longer
   when they enter at a low angle, and their peak is fainter by the same factor. Visual meteors gave 1.08 (Jenniskens
   1994, A&A 287, 990) and photographic ones 1.53 (Bellot Rubio 1995, A&A 301, 602), both without the duration.
@@ -220,7 +220,7 @@ A camera records fewer meteors under a bright sky than its limiting magnitude an
 collecting area is therefore multiplied by the share of the meteors which is still recorded (`brightSkyEfficiency`),
 
 $$
-e^{-s}, \quad s = \sqrt{\left(0.40\,\frac{M}{M + 5}\right)^2 + \left(0.72\,\frac{T}{T + 8}\right)^2} .
+e^{-s}, \quad s = \sqrt{\left(0.35\,\frac{M}{M + 5}\right)^2 + \left(0.05\,T\right)^2} .
 $$
 
 - $M$ is the brightness of the moonlight in the middle of the field of view, relative to the dark sky. It depends on the
@@ -228,42 +228,55 @@ $$
   Schaefer 1991, PASP 103, 1033). While the Moon rises from -2° to +6°, the light grows evenly.
 - $T$ is the brightness of the twilight, $2^{h + 14}$ for a Sun at the elevation $h$ in degrees. The twilight is as
   bright as the dark sky when the Sun is 14° below the horizon, and it doubles with every degree.
+- Observations with the Sun higher than -12° ($T > 4$) aren't used, because the loss isn't known well there. This is 2%
+  of the time-area product.
 
 The background level in the images of 2400 nights confirms the dependence on the phase and on the distance for the Moon.
 The rule for the rising Moon and the one for the twilight were measured with these images.
 
 | Sky | $M$ or $T$ | Meteors lost |
 |---|---|---|
-| half Moon at 40° elevation, field 90° away | 1.4 | 8% |
-| full Moon at the same place | 15 | 26% |
-| Sun at -16° | 0.25 | 2% |
-| Sun at -14° | 1 | 8% |
-| Sun at -12° | 4 | 21% |
-| Sun at -10° | 16 | 38% |
+| half Moon at 40° elevation, field 90° away | 1.4 | 7% |
+| full Moon at the same place | 15 | 23% |
+| Sun at -16° | 0.25 | 1% |
+| Sun at -14° | 1 | 5% |
+| Sun at -12° | 4 | 18% |
 
-The loss was measured with the numbers of shower meteors which cameras recorded in the same hour under different skies.
-The activity is the same for all of them. 1.5 million meteors of nine showers between 2019 and 2026 were used, with a
-free activity for every hour and a free sensitivity for every camera and season. Without any formula, $s$ is
+The loss was measured in three independent ways:
 
-| $M$ | 0.27 | 0.73 | 1.5 | 2.9 | 5.4 | 8.9 | 13 | 22 |
-|---|---|---|---|---|---|---|---|---|
-| $s$ | 0.03 | 0.07 | 0.09 | 0.13 | 0.18 | 0.20 | 0.22 | 0.26 |
-| Uncertainty | 0.01 | 0.01 | 0.02 | 0.02 | 0.01 | 0.02 | 0.02 | 0.03 |
+1. **Shower meteors.** Cameras which observed the same shower in the same hour under different skies have to measure the
+   same activity. 3.4 million meteors of nine showers between 2020 and 2026 were used, with a free activity for every
+   hour and a free sensitivity for every camera and season. The strengths are 0.345 ± 0.025 for the Moon and
+   0.048 ± 0.003 for the twilight.
+2. **Sporadic meteors.** A map of the sporadic flux predicts how the number of meteors changes during a night. The hours
+   under a bright sky were compared with the dark hours of the same camera in the same night, for 0.9 million meteors of
+   19,563 nights. The strengths are 0.50 ± 0.04 and 0.051 ± 0.004.
+3. **Single meteors.** The brightness of a meteor is known if other sites recorded it. The chance that a camera records
+   it as well was compared for 5.2 million pairs of meteors and cameras.
 
-| $T$ | 0.21 | 0.50 | 1.0 | 2.0 | 4.0 | 7.6 | 15 |
-|---|---|---|---|---|---|---|---|
-| $s$ | 0.03 | 0.04 | 0.06 | 0.14 | 0.25 | 0.33 | 0.45 |
-| Uncertainty | 0.01 | 0.01 | 0.01 | 0.01 | 0.01 | 0.02 | 0.02 |
+| Moonlight $M$ | Correction | Showers | Sporadic meteors | Single meteors |
+|---|---|---|---|---|
+| 1.5 | 8% | 7% | 11% | 7% |
+| 5.4 | 17% | 16% | 21% | 13% |
+| 13 | 22% | 22% | 25% | 17% |
+| 22 | 25% | 27% | 26% | 19% |
 
-- After the correction the cameras under a bright and under a dark sky agree within 2 to 3%, at every brightness.
+| Twilight $T$ (Sun) | Correction | Showers | Sporadic meteors | Single meteors |
+|---|---|---|---|---|
+| 1 (-14°) | 5% | 4% | 4% | 7% |
+| 2 (-13°) | 10% | 9% | 11% | 12% |
+| 4 (-12°) | 18% | 19% | 17% | 18% |
+| 7.7 (-11°) | not used | 29% | 20% | 25% |
+| 15 (-10°) | not used | 44% | 21% | 31% |
+
+- In the twilight all three agree within 3% while the Sun is below -12°. When the Sun is higher, they differ by up to a
+  factor of two, and the reason isn't known.
+- In moonlight the three results lie on both sides of the correction, by up to 5% above and 7% below it. This is the
+  uncertainty of the number of meteors under a full Moon.
 - The loss is the same for fast and slow showers, for showers with many and with few faint meteors, and in all years.
-  That's why it is a share of all meteors and not a change of the limiting magnitude.
-- Meteors close to the limit are lost more often, but brighter ones are missing as well. Short and long meteors are lost
-  alike.
+  A share of all meteors also describes the showers better than a change of the limiting magnitude. The larger loss of
+  the sporadic meteors in moonlight would fit a change of the limiting magnitude, so this question isn't settled.
 - The photometric zero point drops by up to 0.2 mag in strong moonlight. This is already contained in $p_0$.
-- One test disagrees. The meteors which were recorded from several sites show only 10 to 30% of this loss. Such a meteor
-  is only known when two other cameras recorded it under the same bright sky, so the test misses the meteors which all
-  cameras lose. This may be the reason, but it isn't proven.
 - The correction has to be measured again when the detection of meteors or the test for clouds changes.
 
 The loss follows the brightness of the image. A pixel is only taken as part of a meteor if it's brighter than the mean
@@ -425,9 +438,9 @@ $$
 
 which is `cumulativeFluxRatio` in the code. It's used in three places:
 
-- In the time-area products. Without it, the index and the flux at +6.5 of showers which were observed with bright limits come
-  out too high, for example by 10% and by a factor of 1.6 for the Perseids. The flux at the limit of the cameras changes
-  by a few percent only.
+- In the time-area products. Without it, the index and the flux at +6.5 of showers which were observed with bright
+  limits come out too high, for example by 10% and by a factor of 1.6 for the Perseids. The flux at the limit of the
+  cameras changes by a few percent only.
 - In the flux at the limit of the cameras.
 - In the ZHR, because visual observers mostly see meteors which are bright for the cameras. At the same flux at +6.5 the
   ZHR is 18 to 55% lower than with a power law.
@@ -779,9 +792,9 @@ then. These showers had an exceptional year:
 **Scale, by counting the meteors of whole regions.** The flux was determined a second time without the time-area
 products of single cameras. All detections at the same time and place were combined to single meteors, and corrected for
 the meteors which no camera recorded. The fluxes from shallow and deep parts of the area have to agree, which gives the
-error of the limiting magnitude for each night. For twelve region-nights in 2023, 2025 and 2026 it's −0.16 mag on average with a
-scatter of 0.24 mag. Single cameras agree with this count within about 10% for the Geminids and are about 15% lower for
-the Perseids.
+error of the limiting magnitude for each night. For twelve region-nights in 2023, 2025 and 2026 it's −0.16 mag on
+average with a scatter of 0.24 mag. Single cameras agree with this count within about 10% for the Geminids and are about
+15% lower for the Perseids.
 
 **Positions of the meteors in the field.** If the limit was wrong for distant, low or fast meteors, their share would
 differ from the expected one. For 345,317 meteors of nine showers, from every fifth clear night since November 2022, the
