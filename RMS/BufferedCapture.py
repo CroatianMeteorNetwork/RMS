@@ -297,6 +297,7 @@ class BufferedCapture(Process):
 
         # PTS of the last frame read from the running pipeline
         self.last_raw_pts = None
+        self.last_smoothing_pts = 0
 
         # Correction for the drift of the camera clock, and the arrival times of the frames by their PTS
         self.clock_drift = None
@@ -596,6 +597,8 @@ class BufferedCapture(Process):
                 self.reset_count += 1
             return new_pts
 
+        last_pts, self.last_smoothing_pts = self.last_smoothing_pts, new_pts
+
         # Calculate linear regression params
         m, b = self.calculatePTSRegressionParams(new_pts)
 
@@ -612,8 +615,10 @@ class BufferedCapture(Process):
         else:
             smoothed_pts = m*self.n + b
 
-            # Reset regression on dropped frame (raw pts is more than 1 frame late)
-            if new_pts - smoothed_pts > self.expected_m:
+            # Reset regression on dropped frame (raw pts is more than 1 frame late), or if the camera has set its clock
+            #   back (raw pts doesn't increase, and is more than 1 frame early)
+            clock_set_back = (new_pts <= last_pts) and (smoothed_pts - new_pts > self.expected_m)
+            if (new_pts - smoothed_pts > self.expected_m) or clock_set_back:
 
                 self.reset_count += 1
                 self.n = 0
@@ -786,12 +791,7 @@ class BufferedCapture(Process):
         if self.clock_drift is None:
             return 0.0
 
-        # A frame without an arrival time gets the present correction, so the times don't jump
-        arrival_time = self.arrival_times.pop(raw_pts, None)
-        if arrival_time is None:
-            return self.clock_drift.correction
-
-        return self.clock_drift.update(stream_time, arrival_time)
+        return self.clock_drift.update(stream_time, self.arrival_times.pop(raw_pts, None))
 
 
     def extractRtspUrl(self, input_string):
@@ -1086,7 +1086,7 @@ class BufferedCapture(Process):
 
         # Correct the time for the drift of the camera clock, as the times of the frames are
         if (segment_timestamp is not None) and (self.clock_drift is not None):
-            segment_timestamp += self.clock_drift.correction
+            segment_timestamp += self.clock_drift.frame_correction
 
         if segment_timestamp is not None:
             segment_time = UTCFromTimestamp.utcfromtimestamp(segment_timestamp)
@@ -1644,6 +1644,7 @@ class BufferedCapture(Process):
                 self.last_pts_correction_ns = 0
                 self.last_running_time_ns = None
                 self.last_raw_pts = None
+                self.last_smoothing_pts = 0
 
 
                 try:
@@ -2095,6 +2096,7 @@ class BufferedCapture(Process):
             self.last_pts_correction_ns = 0
             self.last_running_time_ns = None
             self.last_raw_pts = None
+            self.last_smoothing_pts = 0
             self.clock_drift = None
             self.arrival_times = {}
 
