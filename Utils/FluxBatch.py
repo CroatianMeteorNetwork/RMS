@@ -41,10 +41,10 @@ from RMS.QueuedPool import QueuedPool
 
 # Errors of the flux which last for hours and are common to the cameras observing at the time, e.g. because of thin
 #   clouds: standard deviation relative to the flux, and how long they last as a standard deviation in degrees of solar
-#   longitude (0.055 deg are 1.3 hours). They were measured together with the errors of the single cameras and of the
-#   countries in FluxCameras, from the scatter of 20,035 points around the smooth curves of 59 seasons.
-COMMON_ERROR = 0.046
-COMMON_ERROR_DURATION = 0.055
+#   longitude (0.059 deg are 1.4 hours). They were measured together with the errors of the single cameras and of the
+#   countries in FluxCameras, from the scatter of 19,794 points around the smooth curves of 59 seasons.
+COMMON_ERROR = 0.047
+COMMON_ERROR_DURATION = 0.059
 
 # Countries in the Americas and in Asia and the Pacific, as the first two letters of the station codes. All others are
 #   in Europe and Africa. These three parts of the world observe at different times of the day. The stations in
@@ -57,7 +57,8 @@ ASIA_PACIFIC = 'AQ AU CK CN HK ID IN JP KR KZ MN MY NZ PH SG TH TJ TW UZ VN'.spl
 RADIANT_ELEVATION_COLUMN = 6
 
 # Error of the zenith exponent, which is 1 + 2*log10(r) (see FluxConfig.entry_angle_loss). The exponents measured for
-#   nine single showers differ from this by 0.03 on average, and by 0.08 at most.
+#   nine single showers differ from this by 0.06 on average. Only the exponent of the Ursids is lower by more than 0.1
+#   (0.17 +- 0.05).
 ZENITH_EXPONENT_ERROR = 0.1
 
 # Weight of the covariance between the points and the smooth curve in the choice of its width. The expected error of the

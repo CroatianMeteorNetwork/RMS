@@ -92,11 +92,11 @@ TWILIGHT_SUN_ELEVATION = -14
 
 # How much fainter visual observers see the meteors than the cameras (mag), for meteors with the reference speed (km/s).
 #   It's only needed to convert the flux of the per-block geometry to the ZHR. The ZHR is defined by what visual
-#   observers see, so this number is calibrated with published visual ZHRs of 8 showers between 2020 and 2025, seen
+#   observers see, so this number is calibrated with published visual ZHRs of 10 showers between 2020 and 2025, seen
 #   without strong moonlight. Its uncertainty is 0.1 mag, i.e. 7% in the ZHR. The ZHRs of the single showers agree with
 #   the visual ones within 20%. The fluxes don't depend on it. The data and the fit are described in
 #   Guides/FluxGeometry.md.
-VISUAL_MAG_OFFSET = 1.95
+VISUAL_MAG_OFFSET = 2.05
 VISUAL_REFERENCE_SPEED = 50.0
 
 # Population indices for which the ZHR can be computed from a flux

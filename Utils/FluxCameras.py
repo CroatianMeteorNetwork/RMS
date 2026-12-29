@@ -25,11 +25,11 @@ except ImportError:
 # Error of a camera and the part of it which the cameras of a country share, relative to the flux. These errors remain
 #   if the factor of the camera is well known. They were measured from the scatter of the points around the smooth
 #   curves of 59 seasons, with factors which only came from the other seasons.
-CAMERA_ERROR = 0.145
-COUNTRY_ERROR = 0.048
+CAMERA_ERROR = 0.117
+COUNTRY_ERROR = 0.044
 
 # Scatter of the factors between the cameras, and between the countries. The errors of a camera without a factor are
-#   larger by this, so they are 0.29 and 0.09 in total.
+#   larger by this, so they are 0.28 and 0.09 in total.
 CAMERA_SPREAD = 0.25
 COUNTRY_SPREAD = 0.08
 

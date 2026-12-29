@@ -1082,7 +1082,7 @@ def test_smooth_activity_single_cameras(monkeypatch):
     camera_errors = 0.27**2*shares@shares.T
     known = FluxBatch.smoothActivity(*data, camera_errors=camera_errors)
     middle = np.abs(known[0] - 203) < 0.1
-    assert ignored[1][middle].max() > 1.3
+    assert ignored[1][middle].max() > 1.25
     assert known[1][middle].max() < 1.15
 
     # The errors of 20 cameras don't become smaller with more nights
