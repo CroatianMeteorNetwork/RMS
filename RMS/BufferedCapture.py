@@ -80,6 +80,10 @@ GST_STALL_PTS_JUMP = 1e9
 #   theirs behind
 MAX_ARRIVAL_TIMES = 1000
 
+# Longest time (s) for which frames are dropped to wait for the compression of the last block in the same buffer. A
+#   compression which takes longer is stuck
+MAX_COMPRESSION_WAIT = 30
+
 if sys.version_info[0] < 3:
     # py2
     from urlparse import urlparse
@@ -2168,6 +2172,43 @@ class BufferedCapture(Process):
 
 
 
+    def waitForCompression(self, start_time):
+        """ Drop the frames of the camera until the last block in a frame buffer is compressed. On a slow computer the
+            next block would otherwise be written over it, and the FF file would show meteors of both blocks.
+
+        Arguments:
+            start_time: [multiprocessing.Value] Start time of the block in the buffer, -1 while it is compressed.
+
+        Return:
+            [bool] False if the camera was disconnected in the meantime, True otherwise.
+        """
+
+        if start_time.value != -1:
+            return True
+
+        wait_start = time.monotonic()
+        frames_dropped = 0
+
+        while (start_time.value == -1) and (not self.exit.is_set()):
+
+            if time.monotonic() - wait_start > MAX_COMPRESSION_WAIT:
+                log.warning("The compression of the last block is stuck, its buffer is used again")
+                break
+
+            # Update heartbeat to show we're still alive
+            self.heartbeat.value = time.time()
+
+            if not self.read()[0]:
+                return False
+
+            frames_dropped += 1
+
+        log.warning("The computer is too slow: {:d} frames were dropped until the last block was compressed".format(
+            frames_dropped))
+
+        return True
+
+
     def captureFrames(self):
         """ Main frame capture loop - moved from run() for clarity """
 
@@ -2240,12 +2281,6 @@ class BufferedCapture(Process):
                     time.sleep(0.1)
                     continue
 
-            
-            if buffer_one:
-                self.start_time1.value = 0
-            else:
-                self.start_time2.value = 0
-            
 
             # If the video device was disconnected, wait 5s for reconnection
             if wait_for_reconnect:
@@ -2285,6 +2320,19 @@ class BufferedCapture(Process):
 
 
                 wait_for_reconnect = False
+
+
+            # Don't write over a block which is still being compressed
+            start_time = self.start_time1 if buffer_one else self.start_time2
+            if (self.video_file is None) and (not self.daytime_mode.value):
+
+                if not self.waitForCompression(start_time):
+                    log.info('Frame grabbing failed, video device is probably disconnected!')
+                    self.releaseResources()
+                    wait_for_reconnect = True
+                    continue
+
+            start_time.value = 0
 
 
             t_frame = 0

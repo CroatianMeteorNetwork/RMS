@@ -608,3 +608,136 @@ def testGStreamerMessagesReachLog(gst_debug, gst_python):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
 
     assert "RESULT True 2" in out, out
+
+
+class _SlowCompressor(threading.Thread):
+    def __init__(self, bc, duration):
+        """ Compression which takes a given time for a block, and notes the frames which it saw at the end.
+
+        Arguments:
+            bc: [BufferedCapture] The capture which fills the frame buffers.
+            duration: [float] Time for a block (s).
+        """
+
+        super(_SlowCompressor, self).__init__(daemon=True)
+
+        self.bc = bc
+        self.duration = duration
+        self.blocks = []
+
+
+    def run(self):
+
+        while not self.bc.exit.is_set():
+
+            # Take the block which is ready for the longest time, as the Compressor does
+            ready = [(start_time.value, start_time, frames) for start_time, frames in
+                ((self.bc.start_time1, self.bc.array1), (self.bc.start_time2, self.bc.array2)) if start_time.value > 0]
+            if not ready:
+                time.sleep(0.001)
+                continue
+
+            _, start_time, frames = min(ready, key=lambda block: block[0])
+            start_time.value = -1
+            time.sleep(self.duration)
+            self.blocks.append(frames[:, 0, 0].copy())
+            start_time.value = 0
+
+
+def _captureWithSlowCompressor(monkeypatch, duration, run_time):
+    """ Run the capture loop on numbered frames with a compression which takes a given time.
+
+    Arguments:
+        monkeypatch: [fixture]
+        duration: [float] Time for the compression of a block (s). A block has about 0.25 s of video.
+        run_time: [float] Time until the capture is stopped (s).
+
+    Return:
+        blocks: [list of ndarrays] Numbers of the frames in every compressed block.
+    """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    bc.config = ConfigReader.parse(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.config'))
+    bc.config.save_frames = False
+    bc.config.save_frame_times = False
+    bc.config.continuous_capture = False
+    bc.config.roi_up, bc.config.roi_down, bc.config.roi_left, bc.config.roi_right = 0, 2, 0, 2
+
+    bc.video_file = None
+    bc.video_device_type = 'gst'
+    bc.media_backend_override = False
+    bc.exit = threading.Event()
+    bc.array1, bc.array2 = np.zeros((2, 256, 2, 2), dtype=np.int64)
+    for name in ('start_time1', 'start_time2', 'heartbeat', 'dropped_frames', 'late_frames', 'daytime_mode'):
+        setattr(bc, name, types.SimpleNamespace(value=0))
+    bc.dropped_frames_timestamps = []
+    bc.last_daytime_mode = False
+    bc.reset_count = -1
+    bc.time_for_drop = 1.5/bc.config.fps
+
+    # A camera with 1000 frames per second, whose frames are numbered
+    start = time.time()
+
+    def read():
+        number = read.number
+        read.number += 1
+        time.sleep(max(0, start + number/1000 - time.time()))
+        return True, np.full((2, 2), number, dtype=np.int64), start + number/1000
+
+    read.number = 1
+    monkeypatch.setattr(bc, 'read', read)
+    monkeypatch.setattr(bc, 'handleGrayscaleConversion', lambda frame: frame)
+    monkeypatch.setattr(bc, 'releaseResources', lambda: None)
+
+    compressor = _SlowCompressor(bc, duration)
+    compressor.start()
+    stop = threading.Timer(run_time, bc.exit.set)
+    stop.start()
+    bc.captureFrames()
+    compressor.join(2)
+
+    return compressor.blocks
+
+
+@pytest.mark.parametrize('duration', [0.02, 0.2, 0.35])
+def testBlockIsNotOverwrittenDuringCompression(monkeypatch, duration):
+    """ A block with frames of the next one in it would show meteors of both blocks in the same FF file. """
+
+    blocks = _captureWithSlowCompressor(monkeypatch, duration, 4)
+
+    # Every block has 256 frames which follow each other
+    assert len(blocks) > 5
+    assert all(np.all(np.diff(block) == 1) for block in blocks)
+
+    # A computer which is fast enough doesn't lose a frame
+    if duration < 0.25:
+        assert all(second[0] == first[-1] + 1 for first, second in zip(blocks[:-1], blocks[1:]))
+
+
+def testWaitForCompression(monkeypatch):
+    """ The wait ends if the camera is lost, the capture is stopped, or the compression is stuck. """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    bc.exit = threading.Event()
+    bc.heartbeat = types.SimpleNamespace(value=0)
+    bc.read = lambda: (True, None, None)
+    monkeypatch.setattr(BufferedCaptureModule, 'MAX_COMPRESSION_WAIT', 0.2)
+
+    # No frame is read if the buffer is free, or if its block was not compressed yet
+    bc.read = lambda: pytest.fail("a frame was dropped")
+    assert bc.waitForCompression(types.SimpleNamespace(value=0))
+    assert bc.waitForCompression(types.SimpleNamespace(value=1.8e9))
+
+    # The compression is stuck
+    bc.read = lambda: (time.sleep(0.001) or True, None, None)
+    assert bc.waitForCompression(types.SimpleNamespace(value=-1))
+    assert time.time() - bc.heartbeat.value < 1
+
+    # The camera is lost
+    bc.read = lambda: (False, None, None)
+    assert not bc.waitForCompression(types.SimpleNamespace(value=-1))
+
+    # The capture is stopped
+    bc.exit.set()
+    bc.read = lambda: pytest.fail("a frame was read after the stop")
+    assert bc.waitForCompression(types.SimpleNamespace(value=-1))
