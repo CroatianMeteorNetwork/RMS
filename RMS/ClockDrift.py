@@ -138,6 +138,9 @@ class ClockDrift(object):
         # Present correction (s), which is added to the frame times
         self.correction = 0.0
 
+        # Correction of the last frame with an arrival time (s). It is different while the size of a jump is measured
+        self.frame_correction = 0.0
+
         # Time between two frames (s), time of the last frame by the camera clock, and number of frames without an
         #   arrival time since then
         self.frame_interval = 1.0/fps
@@ -188,13 +191,16 @@ class ClockDrift(object):
 
         # Use the arrival time until the size of a jump is known. A frame can't arrive early, and all frames seem to
         #   arrive late if the time stamps moved back
+        correction = self.correction
         if self.jump_delays is not None:
 
             change = delay - self.start_window.minimum()
             if (change < -MIN_JUMP) or (self.moved_back and (change > MIN_JUMP)):
-                return self.correction + change
+                correction += change
 
-        return self.correction
+        self.frame_correction = correction
+
+        return correction
 
 
     def followDrift(self):

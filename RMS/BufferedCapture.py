@@ -1082,7 +1082,7 @@ class BufferedCapture(Process):
 
         # Correct the time for the drift of the camera clock, as the times of the frames are
         if (segment_timestamp is not None) and (self.clock_drift is not None):
-            segment_timestamp += self.clock_drift.correction
+            segment_timestamp += self.clock_drift.frame_correction
 
         if segment_timestamp is not None:
             segment_time = UTCFromTimestamp.utcfromtimestamp(segment_timestamp)

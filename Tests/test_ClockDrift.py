@@ -290,12 +290,34 @@ def testRawVideoSegmentHasTheTimeOfItsFrames(capture, tmp_path):
     capture.last_pts_correction_ns = 0
     capture.last_running_time_ns = None
     capture.last_segment_savetime = 0
-    capture.clock_drift.correction = 0.4
+    capture.clock_drift.frame_correction = 0.4
 
     sample = types.SimpleNamespace(get_buffer=lambda: types.SimpleNamespace(pts=int(10e9)), get_segment=lambda: None)
     capture.moveSegment(None, 0, sample)
 
     assert capture.last_segment_savetime == pytest.approx(START + 10.4, abs=1e-6)
+
+
+@pytest.mark.parametrize('step', [-0.257, 0.626])
+def testRawVideoSegmentDuringAStep(capture, tmp_path, step):
+    """ The time of a segment is also right if it begins while the size of a step of the camera clock is measured. """
+
+    capture.config = types.SimpleNamespace(stationID='XX0001', data_dir=str(tmp_path), video_dir='VideoFiles')
+    capture.start_timestamp = START
+    capture.last_pts_correction_ns = 0
+    capture.last_running_time_ns = None
+
+    # Give all frames to the correction until two seconds after the step
+    t = np.arange(int(302*FPS))/FPS
+    for time_now, stream_time in zip(t.tolist(), np.where(t >= 300, t + step, t).tolist()):
+        capture.clock_drift.update(stream_time, START + time_now + 0.04)
+
+    # Its size is not known yet, but the frames already have the right times, and so must have the segment
+    assert capture.clock_drift.correction == 0
+    pts = int(1e9*(302 + step))
+    capture.moveSegment(None, 0, types.SimpleNamespace(get_segment=lambda: None,
+        get_buffer=lambda: types.SimpleNamespace(pts=pts)))
+    assert capture.last_segment_savetime == pytest.approx(START + 302, abs=0.002)
 
 
 @pytest.mark.parametrize('decoder', [True, False])
