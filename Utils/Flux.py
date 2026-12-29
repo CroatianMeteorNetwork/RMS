@@ -166,33 +166,33 @@ class FluxConfig(object):
         # Difference between the limiting magnitude and the photometric zero point, for a slow meteor at 100 km which
         #   leaves no trail during a frame, and for stars with the reference width (FWHM). The focal length of the lens
         #   makes no difference if the zero point is the same.
-        self.meteor_limit_offset = -6.83
+        self.meteor_limit_offset = -6.76
         self.meteor_reference_fwhm = 2.2
 
         # A meteor which crosses the atmosphere faster is visible on fewer frames. The loss (mag) per factor of 10 in
         #   the vertical speed begins at this speed (km/s). It's the same as for a detector whose signal to noise ratio
         #   grows with the square root of the number of frames (1.25).
         self.duration_loss_start = 25.0
-        self.duration_loss = 1.24
+        self.duration_loss = 1.22
 
         # Loss (mag) per factor of 10 in the width of the stars. The light of wider stars and meteors is spread over
         #   more pixels.
-        self.fwhm_loss = 1.68
+        self.fwhm_loss = 1.70
 
-        # Share of the vignetting in the calibration files by which the image really gets darker towards the corners.
-        #   The coefficient of most calibrations is a fixed value which is too large. The number follows from meteors
-        #   which were recorded by several cameras, each of them at a different place in the image.
-        self.vignetting_share = 0.76
+        # Share of the vignetting in the calibration files which counts for the detection of meteors. The coefficient
+        #   of most calibrations is a fixed value which is too large. The number follows from meteors which were in the
+        #   field of view of several cameras, each time at a different place in the image.
+        self.vignetting_share = 0.88
 
         # Loss (mag) per air mass towards the horizon, relative to the zenith. It's larger than the extinction alone,
         #   because the sky close to the horizon is also brighter.
-        self.horizon_loss = 0.40
+        self.horizon_loss = 0.42
 
         # Trails longer than this number of star widths (FWHM) per frame are harder to detect. The loss (mag) per factor
         #   of 10 in the length is smaller than the drop in the surface brightness (2.5), because a longer trail is
         #   easier to find.
         self.trail_loss_start = 2.0
-        self.trail_loss = 1.53
+        self.trail_loss = 1.54
 
         # Until November 2022, RMS rejected detections by their peak brightness (min_patch_intensity_multiplier). It has
         #   been replaced by a neural network, but many stations used both until December 2026. This intensity filter
@@ -202,16 +202,16 @@ class FluxConfig(object):
         #   station.
         self.min_patch_intensity_multiplier = 0.0
         self.intensity_filter_reference = 2.5
-        self.intensity_filter_offset = -7.61
+        self.intensity_filter_offset = -7.56
         self.intensity_filter_trail_start = 4.0
-        self.intensity_filter_duration_loss = 0.49
+        self.intensity_filter_duration_loss = 0.45
 
         # Share of the meteors which are recorded, as a function of their magnitude: the highest share, the steepness of
         #   the curve (per mag) without and with the intensity filter, and the scatter (mag) between meteors of the same
         #   magnitude, because some of them are easier to detect. The limiting magnitude is in the middle of the curve.
         self.detection_best = 0.955
-        self.detection_steepness = 4.69
-        self.intensity_filter_steepness = 5.25
+        self.detection_steepness = 4.65
+        self.intensity_filter_steepness = 5.20
         self.detection_scatter = 0.25
 
         # A meteoroid which enters the atmosphere at a low angle produces a longer and fainter meteor. This is the loss
