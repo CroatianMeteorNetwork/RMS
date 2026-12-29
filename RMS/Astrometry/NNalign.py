@@ -39,11 +39,6 @@ log = getLogger('rmslogger')
 INFERRED_LM_MIN = 4.0
 INFERRED_LM_MAX = 12.0
 
-# Percentile of the estimated catalog magnitudes of the detected stars taken as the limiting magnitude, and the
-#   margin added to it so the catalog covers all detections (mag)
-INFERRED_LM_PERCENTILE = 95
-INFERRED_LM_MARGIN = 1.0
-
 
 def alignPlatepar(config, platepar, calstars_time, calstars_coords, scale_update=False, show_plot=False,
                   lm_callback=None):
@@ -102,14 +97,12 @@ def alignPlatepar(config, platepar, calstars_time, calstars_coords, scale_update
 
         if photometry_calibrated:
             valid_intens = det_intens[det_intens > 0]
-            if len(valid_intens) > 0:
-                inst_mags = -2.5 * np.log10(valid_intens)
-                est_cat_mags = inst_mags + platepar.mag_lev
+            detected_lim_mag = StarCatalog.detectedStarsLimMag(valid_intens, platepar.mag_lev,
+                                                               platepar.mag_lev_stddev)
+            if detected_lim_mag is not None:
 
-                # Take a high percentile plus a margin so the catalog covers all detections, kept within the
-                #   plausible range
-                inferred_lim_mag = np.percentile(est_cat_mags, INFERRED_LM_PERCENTILE) + INFERRED_LM_MARGIN
-                inferred_lim_mag = min(max(inferred_lim_mag, INFERRED_LM_MIN), INFERRED_LM_MAX)
+                # Keep the limiting magnitude which covers all detections within the plausible range
+                inferred_lim_mag = min(max(detected_lim_mag, INFERRED_LM_MIN), INFERRED_LM_MAX)
 
                 log.info("alignPlatepar: Inferred LM={:.1f} from {} detected stars (mag_lev={:.1f})".format(
                     inferred_lim_mag, len(valid_intens), platepar.mag_lev))

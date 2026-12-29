@@ -573,6 +573,60 @@ def testFfFootprintSkyNoise(correlated):
         assert abs(est_flat/expected_flat - 1.0) < 0.25
 
 
+def testFfNoiseMapsAreKept(monkeypatch):
+    """ The noise of the whole FF file is only computed once for all picks on it, and again when anything changes. """
+
+    from types import SimpleNamespace
+    import scipy.ndimage
+
+    calls = []
+    gaussian_filter = scipy.ndimage.gaussian_filter
+    monkeypatch.setattr(scipy.ndimage, "gaussian_filter", lambda *args, **kwargs:
+                        calls.append(1) or gaussian_filter(*args, **kwargs))
+
+    rng = np.random.RandomState(3)
+    ave = rng.randint(30, 50, size=(120, 160)).astype(np.uint8)
+    std = rng.randint(2, 6, size=(120, 160)).astype(np.uint8)
+    mask = np.ones((120, 160), dtype=bool)
+    flat = SimpleNamespace(flat_img=rng.uniform(90, 110, size=(120, 160)), flat_avg=100.0)
+    small, large = np.ones((5, 5), dtype=bool), np.ones((21, 21), dtype=bool)
+
+    def noise(footprint, kept):
+        """ The noise with the kept maps, checked against the noise with new ones. """
+
+        kwargs = {'gamma': 0.8, 'mask': mask, 'flat_struct': flat}
+        n_calls = len(calls)
+        value = SkyNoise.ffFootprintSkyNoise(ave, std, footprint, **kwargs)
+        assert len(calls) - n_calls == (0 if kept else 1)
+
+        SkyNoise.FF_NOISE_CACHE.clear()
+        assert SkyNoise.ffFootprintSkyNoise(ave, std, footprint, **kwargs) == value
+
+        return value
+
+    # Another size only needs another filter. A copy of the image with the same values is the same image
+    SkyNoise.FF_NOISE_CACHE.clear()
+    first = noise(small, kept=False)
+    ave = ave.copy()
+    assert noise(small, kept=True) == first
+    noise(large, kept=False)
+
+    # Changes in place are noticed too
+    ave[10:60, 10:90] += 30
+    assert noise(small, kept=False) != first
+    std[:] = std + 2
+    noise(small, kept=False)
+    mask[:40] = False
+    noise(small, kept=False)
+    flat.flat_img[:, 80:] *= 2
+    noise(small, kept=False)
+
+    # The memory does not grow with the number of sizes
+    for size in range(16, 16 + 3*SkyNoise.MAX_FILTERED_IMAGES):
+        SkyNoise.ffFootprintSkyNoise(ave, std, np.ones((size, 3), dtype=bool))
+    assert len(SkyNoise.FF_NOISE_CACHE['last'][2]) <= SkyNoise.MAX_FILTERED_IMAGES
+
+
 def testRegionBackgroundSNR():
     """ regionBackgroundSNR uses empirically measured noise_bg when valid, falls back to white-noise scaling
         otherwise, and never depends on the sky background level. """

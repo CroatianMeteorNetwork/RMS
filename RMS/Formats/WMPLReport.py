@@ -5,12 +5,19 @@ from __future__ import print_function, division, absolute_import
 import io
 import re
 
+import numpy as np
+
+from RMS.GeoidHeightEGM96 import wgs84toMSLHeight
+
 
 # Names under which the columns are looked for, without the unit and in any case. The first name which is found is used
 STATION_NAMES = ("station id", "station", "station code")
 LATITUDE_NAMES = ("latitude", "lat")
 LONGITUDE_NAMES = ("longitude", "lon", "long")
-HEIGHT_NAMES = ("height", "ht", "elevation", "altitude")
+HEIGHT_NAMES = ("height", "ht", "elevation", "altitude", "height wgs84")
+
+# Name of the column with the heights above the WGS84 ellipsoid, the other heights are above sea level
+WGS84_HEIGHT_NAME = "height wgs84"
 
 # Units of the columns, as the factors which convert them to degrees and meters
 ANGLE_UNITS = {"deg": 1.0}
@@ -103,7 +110,8 @@ def readWMPLReportPoints(file_path):
         file_path: [str] Path to the report file.
 
     Return:
-        [list] (station ID, latitude, longitude, height) of every point, in degrees and meters.
+        [list] (station ID, latitude, longitude, height) of every point, in degrees and meters. The heights
+            are above sea level.
     """
 
     with io.open(file_path, encoding="utf-8", errors="replace") as f:
@@ -117,6 +125,12 @@ def readWMPLReportPoints(file_path):
         # Look for the header of the table
         if point_columns is None:
             point_columns = findPointColumns(line)
+
+            # See what the heights are measured from
+            if point_columns is not None:
+                height_name, _ = splitColumnName(line.split(",")[point_columns[3][0]])
+                wgs84_heights = (height_name == WGS84_HEIGHT_NAME)
+
             continue
 
         # Skip a line which only underlines the header
@@ -136,6 +150,11 @@ def readWMPLReportPoints(file_path):
 
         except (IndexError, ValueError):
             raise ValueError("The line of the table can't be read: {:s}".format(line.strip()[:80]))
+
+        # The other heights in RMS are above sea level
+        if wgs84_heights:
+            lat, lon, height = coordinates
+            coordinates[2] = wgs84toMSLHeight(np.radians(lat), np.radians(lon), height)
 
         points.append((station_id, coordinates[0], coordinates[1], coordinates[2]))
 

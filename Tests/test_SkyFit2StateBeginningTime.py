@@ -6,6 +6,7 @@ Tests of the times of a SkyFit2 state file.
   time of a session is not used for a state of another input.
 - A state saved before the readout time of the rolling shutter could be set was measured with the correction over the
   whole frame, and keeps it.
+- A state saved with its image handle, as earlier versions did on a folder of images, can be opened.
 
 The tests run offscreen on a small synthetic night, and are skipped when Qt is not available.
 """
@@ -245,6 +246,22 @@ def testOtherFolderDropsBeginningTime(openTool, stationDir):
     assert pt.changeStation(stationDir)
     assert pt.img_handle.input_type == 'ff'
     assert pt.beginning_time is None
+
+
+def testOldStateWithItsImageHandle(openTool, stationDir):
+    """ A state which still has its image handle, as the ones saved by earlier versions on a folder of images, can be
+        opened. """
+
+    pt = openTool()
+    pt.saveState()
+    state = loadPickle(stationDir, STATE_NAME)
+    assert 'img_handle' not in state
+    state['img_handle'] = pt.img_handle
+    savePickle(state, stationDir, STATE_NAME)
+
+    pt = openTool(STATE_NAME)
+    assert pt.img_handle.input_type == 'ff'
+    assert pt.img.data.shape == (WIDTH, HEIGHT)
 
 
 def testOldStateKeepsRollingShutterTiming(openTool, stationDir):
