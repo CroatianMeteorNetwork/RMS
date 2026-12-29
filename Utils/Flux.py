@@ -2386,10 +2386,11 @@ def findIntensityFilterMultiplier(config, ftpdetectinfo_path):
 
     # The header contains the time of the last commit, e.g. "Processed with RMS 1.0 20230729_181428 066b66b..."
     version = ''
-    with open(ftpdetectinfo_path) as f:
-        for line in itertools.islice(f, 11):
-            if line.startswith('Processed with RMS') and len(line.split()) > 4:
-                version = line.split()[4]
+    if os.path.isfile(ftpdetectinfo_path):
+        with open(ftpdetectinfo_path) as f:
+            for line in itertools.islice(f, 11):
+                if line.startswith('Processed with RMS') and len(line.split()) > 4:
+                    version = line.split()[4]
 
     # The present version reads the option correctly. This is also the best guess if the version isn't known.
     if (not version[:8].isdigit()) or (version >= INTENSITY_FILTER_OFF_VERSION):

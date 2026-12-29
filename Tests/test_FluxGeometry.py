@@ -610,6 +610,9 @@ def test_filter_of_older_nights(tmp_path, version, options, expected):
     config = SimpleNamespace(config_file_name=str(config_path), min_patch_intensity_multiplier=9.)
     assert Flux.findIntensityFilterMultiplier(config, str(ftp_path)) == expected
 
+    # Without the file, the setting of the present version is the only information
+    assert Flux.findIntensityFilterMultiplier(config, str(tmp_path/'missing.txt')) == 9.
+
 
 def test_meteor_limit_losses():
     """ Distant meteors and long trails are harder to detect, a trail of two star widths costs nothing. """
