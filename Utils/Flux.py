@@ -210,8 +210,10 @@ class FluxConfig(object):
         # A meteoroid which enters the atmosphere at a low angle produces a longer and fainter meteor. This is the loss
         #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors
         #   brighter than a certain magnitude is thus 1 + entry_angle_loss*log10(r), where r is the index at this
-        #   magnitude. The longer duration is in the limiting magnitude of the detector (duration_loss).
-        self.entry_angle_loss = 1.4
+        #   magnitude. The longer duration is in the limiting magnitude of the detector (duration_loss). The value
+        #   (2.05 +- 0.04) was measured with the numbers of 1.7 million meteors of nine showers while their radiants were
+        #   rising and setting. Light curves of more sensitive cameras give 2.1 to 2.3.
+        self.entry_angle_loss = 2.05
 
         # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
         #   the number under the bright sky. It was measured with cameras which observed at the same time under skies

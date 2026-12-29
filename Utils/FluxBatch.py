@@ -56,7 +56,7 @@ ASIA_PACIFIC = 'AQ AU CK CN HK ID IN JP KR KZ MN MY NZ PH SG TH TJ TW UZ VN'.spl
 #   limiting magnitudes, radiant elevations, radiant distances, angular speeds, speeds, reference magnitudes
 RADIANT_ELEVATION_COLUMN = 6
 
-# Error of the zenith exponent, which is 1 + 1.4*log10(r) (see FluxConfig.entry_angle_loss). The exponents measured for
+# Error of the zenith exponent, which is 1 + 2.05*log10(r) (see FluxConfig.entry_angle_loss). The exponents measured for
 #   nine single showers differ from this by 0.05 on average, which is not more than their errors.
 ZENITH_EXPONENT_ERROR = 0.1
 
