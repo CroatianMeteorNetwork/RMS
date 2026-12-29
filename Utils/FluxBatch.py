@@ -363,7 +363,7 @@ def addFixedBins(sol_bins, small_sol_bins, small_dt_bins, meteor_num_arr, collec
 
 
 def _aggregateFixedBins(stations, size, grid=None, block_geometry=False):
-    """ Accumulate counts and valid exposure per diagnostic on a dense or compact station grid.
+    """ Accumulate counts and valid time-area product per diagnostic on a dense or compact station grid.
 
     Arguments:
         stations: [iterable] Station counts, areas, durations and diagnostic columns.
@@ -374,7 +374,7 @@ def _aggregateFixedBins(stations, size, grid=None, block_geometry=False):
         block_geometry: [bool] Include the reference magnitude column.
 
     Return:
-        [tuple] Counts, exposure in square metre hours, diagnostic means and their valid exposures.
+        [tuple] Counts, time-area product in square metre hours, diagnostic means and their valid time-area products.
     """
 
     counts = np.zeros(size)
@@ -408,7 +408,7 @@ def _aggregateFixedBins(stations, size, grid=None, block_geometry=False):
 
 
 def collectCameraCounts(stations, sol_bins):
-    """ Collect the meteors and exposures of all cameras, to compare cameras which observed at the same time.
+    """ Collect the meteors and time-area products of all cameras, to compare cameras which observed at the same time.
 
     Only cameras in the same part of the world are compared. Every part has another set of cameras and only sees some
     hours of the activity. Together they would make the index look as if it changed within a day.
@@ -496,10 +496,11 @@ def insideActivityPeriod(sol, shower):
 
 
 def limitToActivityPeriod(stations, shower):
-    """ Leave out the exposures before the beginning and after the end of the activity period.
+    """ Leave out the time-area products before the beginning and after the end of the activity period.
 
     Meteors are only assigned to a shower inside its period in the shower table, but the first and the last nights also
-    cover the time outside of it. The flux at both ends would be too low if these exposures without meteors were used.
+    cover the time outside of it. The flux at both ends would be too low if these time-area products without meteors
+    were used.
 
     Arguments:
         stations: [list] Pairs of a station code and its table.
@@ -521,10 +522,11 @@ def limitToActivityPeriod(stations, shower):
 
 
 def applyIndexCurvature(stations):
-    """ Take into account in the station exposures that there are fewer bright meteors than a power law predicts.
+    """ Take into account in the station time-area products that there are fewer bright meteors than a power law
+    predicts.
 
-    The stations compute the exposures at +6.5 magnitude for a power law. A camera which only records bright meteors
-    has a smaller exposure than that.
+    The stations compute the time-area products at +6.5 magnitude for a power law. A camera which only records bright
+    meteors has a smaller time-area product than that.
 
     Arguments:
         stations: [list] Pairs of a station code and its table with the reference magnitude as the last column.
@@ -547,7 +549,7 @@ def applyIndexCurvature(stations):
 
 
 def applyPopulationIndex(stations, sol_bins, population_index):
-    """ Refer the station exposures at +6.5 magnitude to the measured population index.
+    """ Refer the station time-area products at +6.5 magnitude to the measured population index.
 
     Arguments:
         stations: [list] Pairs of a station code and its table with the reference magnitude as the last column.
@@ -564,7 +566,7 @@ def applyPopulationIndex(stations, sol_bins, population_index):
     result = []
     for station, row in stations:
 
-        # The reference magnitude is defined so that the exposure changes as (r/r0)**(M - 6.5)
+        # The reference magnitude is defined so that the time-area product changes as (r/r0)**(M - 6.5)
         offset = calculateZenithLimit(row) - 6.5
         factor = np.exp(log_index[_fixedBinSlice(sol_bins, row[0])]*np.where(np.isfinite(offset), offset, 0))
 
@@ -575,7 +577,8 @@ def applyPopulationIndex(stations, sol_bins, population_index):
 
 
 def applyCameraFactors(stations, camera_table, shower_code):
-    """ Take into account in the station exposures that some cameras always record fewer or more meteors than others.
+    """ Take into account in the station time-area products that some cameras always record fewer or more meteors than
+    others.
 
     Arguments:
         stations: [list] Pairs of a station code and its table.
@@ -678,13 +681,14 @@ def combineCameras(stations, sol_bins, combined_bins, uncertainties=None):
         exposure = exposures.setdefault(station, np.zeros(len(sol_bins) - 1))
         exposure[_fixedBinSlice(sol_bins, edges)] += np.nan_to_num(np.asarray(area, dtype=float)*duration)
 
-    # Exposure of every camera in the combined bins
+    # Time-area product of every camera in the combined bins
     cumulative = np.zeros((len(sol_bins), len(exposures)))
     if exposures:
         cumulative[1:] = np.cumsum(np.transpose(list(exposures.values())), axis=0)
     exposure = cumulative[combined_bins[:, 1]] - cumulative[combined_bins[:, 0]]
 
-    # Shares of the cameras in the exposure of the bins, and of the countries (first two letters of the station codes)
+    # Shares of the cameras in the time-area product of the bins, and of the countries (first two letters of the station
+    #   codes)
     shares = exposure/np.maximum(exposure.sum(axis=1, keepdims=True), 1e-30)
     countries = np.array([station[:2] for station in exposures])
     same_country = countries[:, np.newaxis] == np.unique(countries)
@@ -702,7 +706,7 @@ def combineCameras(stations, sol_bins, combined_bins, uncertainties=None):
 
 def findCombinedBins(sol_bins, meteors, time_area_prod, min_meteors=50, min_tap=2, min_bin_duration=0.5,
     max_bin_duration=12):
-    """ Join consecutive fixed bins until they hold enough meteors and exposure and are long enough.
+    """ Join consecutive fixed bins until they hold enough meteors and time-area product and are long enough.
 
     Fixed bins which don't reach the limits within the maximum duration are left out, so the combined bins don't have
     to follow each other.
@@ -732,8 +736,8 @@ def findCombinedBins(sol_bins, meteors, time_area_prod, min_meteors=50, min_tap=
 
         sl = slice(start_idx, end_idx)
 
-        # Compute the total duration of the bin (convert from solar longitude). The fixed bins often add up exactly to the
-        #   given limits, so add a few milliseconds. Otherwise rounding errors decide if a bin is long enough
+        # Compute the total duration of the bin (convert from solar longitude). The fixed bins often add up exactly to
+        #   the given limits, so add a few milliseconds. Otherwise rounding errors decide if a bin is long enough
         bin_hours = (sol_bins[end_idx] - sol_bins[start_idx])/(2*np.pi)*24*365.24219 + 1e-6
 
         # If the number of meteors, time-area product, and duration are larger than the limits, add this
@@ -774,7 +778,8 @@ def combineFixedBinsAndComputeFlux(
 
     Keyword arguments:
         reference_mag: [ndarray] Optional reference magnitude for each fixed bin.
-        diagnostic_weights: [ndarray] Valid exposure per diagnostic and bin. Defaults to the full exposure.
+        diagnostic_weights: [ndarray] Valid time-area product per diagnostic and bin. Defaults to the full time-area
+            product.
         ci: [float] Confidence interval for calculating the flux error bars (from 0 to 1)
         min_meteors: [int] Minimum number of meteors to have in a bin
         min_tap: [float] Minimum time area product in 1000 km^2*h.
@@ -1683,7 +1688,7 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
         return None
 
     # Statistical errors of the points, from the rate of a single meteor. For points without meteors this rate is taken
-    #   from the others, because it's proportional to 1/exposure
+    #   from the others, because it's proportional to 1/time-area product
     counted = meteors > 0
     single_rate = np.median((rate*exposure/np.maximum(meteors, 1))[counted])/exposure if counted.any() else rate
     single_rate = np.where(counted, rate/np.maximum(meteors, 1), single_rate)
@@ -1731,9 +1736,9 @@ def smoothActivity(sol, rate, exposure, meteors, count_scatter=1.0, elevation=No
     point_variance = exposure*(variance + curves[season]**2*np.diag(relative_error))
     improvement = (total[season] - total.min(axis=0))*nearby.sum(axis=0)/(point_variance@nearby)
 
-    # A wider one only has to outweigh the penalty for one additional parameter of the curve. A narrower one makes a peak
-    #   out of a few points, and the noise can do this anywhere in the season. So ask for more than 3 sigma, where the
-    #   second term accounts for the search along all points
+    # A wider one only has to outweigh the penalty for one additional parameter of the curve. A narrower one makes a
+    #   peak out of a few points, and the noise can do this anywhere in the season. So ask for more than 3 sigma, where
+    #   the second term accounts for the search along all points
     needed = np.where(local < season, 9 + 2*np.log(len(sol)), SMOOTHING_PENALTY)
     log_width = np.log(widths)[np.where(improvement > needed, local, season)]
 
@@ -1795,7 +1800,7 @@ def testConstantRate(rate, exposure, noise, shared_error, fitted, parameters):
 
     Return:
         (mean, error, evidence):
-            mean: [float] Mean rate, weighted with the exposure.
+            mean: [float] Mean rate, weighted with the time-area product.
             error: [float] Standard error of the mean.
             evidence: [float] Evidence for a change, 2*ln(B) as in FluxIndex. It's positive if the curve describes the
                 points better than a constant rate, although it has more parameters.
@@ -1894,7 +1899,8 @@ def measureCountScatter(meteors, exposure):
 
     meteors, exposure = np.asarray(meteors, dtype=float), np.nan_to_num(np.asarray(exposure, dtype=float))
 
-    # The activity doesn't change between two successive intervals, so they share their meteors like their exposures
+    # The activity doesn't change between two successive intervals, so they share their meteors like their time-area
+    #   products
     total = meteors[:-1] + meteors[1:]
     share = exposure[:-1]/np.maximum(exposure[:-1] + exposure[1:], 1e-30)
     similar = (share > 0.2) & (share < 0.8)
@@ -1943,8 +1949,8 @@ def fluxBatch(
         metadata_dir: [str] A separate directory for flux metadata. If not given, the data directory will be
             used.
         cpu_cores: [int] Number of CPU cores to use. If -1, all available cores will be used. 1 by default.
-        block_geometry: [bool] Compute the exposures from the limiting magnitude of the meteor detector in every part of
-            the field, and measure the population index. False by default.
+        block_geometry: [bool] Compute the time-area products from the limiting magnitude of the meteor detector in
+            every part of the field, and measure the population index. False by default.
         measure_index: [bool] Measure the population index from the data and use it for the fluxes and the ZHR.
             It requires the per-block geometry. If False, the index of the given mass index is used. True by
             default.
@@ -2025,8 +2031,8 @@ def fluxBatch(
         inside = insideActivityPeriod([entry[1] for entry in single_station_flux], shower)
         single_station_flux = [entry for entry, use in zip(single_station_flux, inside) if use]
 
-    # The station exposures were computed using this population index. There are no stations if all of them were
-    #   rejected.
+    # The station time-area products were computed using this population index. There are no stations if all of them
+    #   were rejected.
     table_index = calculatePopulationIndex(getattr(shower, 'mass_index', np.nan))
     if len(summary_population_index):
         table_index = np.mean(summary_population_index)
@@ -2036,12 +2042,13 @@ def fluxBatch(
     camera_factors, camera_uncertainties = [], None
     if block_geometry:
 
-        # The bins shouldn't depend on the measured index, so keep the exposures for the index in the shower table
+        # The bins shouldn't depend on the measured index, so keep the time-area products for the index in the shower
+        #   table
         limit_tap = _aggregateFixedBins((row for _, row in single_fixed_bin_information), max(0, len(sol_bins) - 1),
             grid=sol_bins, block_geometry=True)[1]
         single_fixed_bin_information = applyIndexCurvature(single_fixed_bin_information)
 
-        # Measure the index by comparing cameras which observed at the same time and refer the exposures to it
+        # Measure the index by comparing cameras which observed at the same time and refer the time-area products to it
         if measure_index:
             population_index = PopulationIndex(table_index,
                 collectCameraCounts(single_fixed_bin_information, sol_bins), reference=index_reference)
@@ -2246,8 +2253,8 @@ def fluxBatch(
     flux_batch_results.camera_errors = camera_errors
     flux_batch_results.curve_points = curve_points
 
-    # Smallest exposure of every bin. The limit was compared with the exposures for the index in the shower table, so
-    #   refer it to the exposures which are reported.
+    # Smallest time-area product of every bin. The limit was compared with the time-area products for the index in the
+    #   shower table, so refer it to the time-area products which are reported.
     flux_batch_results.comb_min_tap = np.full(len(combined_bins), min_tap, dtype=float)
     if limit_tap is not None:
         used, compared = [np.array([np.nansum(tap[beg:end]) for beg, end in combined_bins])
@@ -2274,8 +2281,8 @@ def fluxBatch(
         flux_batch_results.comb_reference_mag = reference[0]
 
         # Compute how the fluxes and the ZHR would change within the limits of the population index. The number of
-        #   meteors stays the same, while the exposure at +6.5 changes. The index has the least influence on the flux
-        #   at the limiting magnitude for the zenith.
+        #   meteors stays the same, while the time-area product at +6.5 changes. The index has the least influence on
+        #   the flux at the limiting magnitude for the zenith.
         limits = [(comb_flux, comb_flux_lm_m, comb_zhr)]
         zenith_limit = reference[0] - entryAngleLoss(comb_rad_elev, FluxConfig())
         for index_limit in (comb_index_lower, comb_index_upper):
@@ -2567,7 +2574,8 @@ def _addPanelLegend(ax, side_ax):
 
 
 def _massIndex(fbr, population_index):
-    """ Compute the mass index with the relation between the magnitudes and the masses which was measured for the shower.
+    """ Compute the mass index with the relation between the magnitudes and the masses which was measured for the
+    shower.
         The original calculation assumes that the mass is proportional to the peak brightness.
 
     Arguments:
@@ -2840,7 +2848,8 @@ def _plotActivityPanel(ax, fbr, groups, rate, rate_limits, model, title, ylabel)
 
 
 def _plotRatePanel(ax, fbr, rate, rate_limits, index_limits, label, ylabel, model=None):
-    """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index. Only the
+    """ Plot a flux or the ZHR with the statistical errors and with the uncertainty due to the population index. Only
+    the
         measured points are shown, because a curve fitted to them looks more certain than it is.
 
     Arguments:
@@ -3617,14 +3626,14 @@ if __name__ == "__main__":
     )
 
     arg_parser.add_argument('--block-geometry', action='store_true',
-        help='Compute the exposures from the limiting magnitude of the meteor detector in every part of the field, ' \
-            'and measure the population index. See Guides/FluxGeometry.md.')
+        help='Compute the time-area products from the limiting magnitude of the meteor detector in every part of the ' \
+            'field, and measure the population index. See Guides/FluxGeometry.md.')
 
     arg_parser.add_argument('--camera-table', metavar='CSV', type=str,
         help="CSV file with the numbers of meteors which the cameras recorded in other seasons, compared to the "
-            "numbers expected from all cameras. The exposure of every camera is multiplied by the ratio. If the batch "
-            "only contains one season, its numbers are added to the file, which is created if it doesn't exist. This "
-            "requires --block-geometry.")
+            "numbers expected from all cameras. The time-area product of every camera is multiplied by the ratio. If "
+            "the batch only contains one season, its numbers are added to the file, which is created if it doesn't "
+            "exist. This requires --block-geometry.")
 
     arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
         help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
@@ -3642,7 +3651,7 @@ if __name__ == "__main__":
     # Parse the command line arguments
     fluxbatch_cml_args = arg_parser.parse_args()
 
-    # The factors of the cameras are only defined for the exposures of the per-block geometry
+    # The factors of the cameras are only defined for the time-area products of the per-block geometry
     if (fluxbatch_cml_args.camera_table is not None) and not fluxbatch_cml_args.block_geometry:
         arg_parser.error("--camera-table requires --block-geometry")
 

@@ -87,7 +87,8 @@ def test_radiant_elevation_measured_index():
     # The elevation has no influence on the reference magnitude and so on the measurement of the index
     assert offset[0] == pytest.approx(offset[1])
 
-    # Refer the exposures to +6.5 magnitude, as it's done for the stations. The limit is where the index is constant.
+    # Refer the time-area products to +6.5 magnitude, as it's done for the stations. The limit is where the index is
+    #   constant.
     limit = 3.0
     area = area*table_index**(limit - 6.5)
     edges, ones = np.radians([10., 10.1, 10.2]), np.ones(2)
@@ -140,7 +141,7 @@ def test_inside_area_limits(beg, end, counted):
     # It's 60 degrees away from it, and the meteors move too slowly or too fast
     (90., 6e3), (90., 7e4)])
 def test_no_block_area(elev, speed):
-    """ All angular cuts failing gives no exposure and an undefined reference magnitude. """
+    """ All angular cuts failing gives no time-area product and an undefined reference magnitude. """
 
     blocks = (np.array([100]), np.array([0]), np.ones(1), np.zeros(1), np.radians([30.]),
         np.ones(1), np.array([1e5]))
@@ -170,7 +171,7 @@ def test_compact_batch():
     # All areas are used if there is no period
     (np.nan, np.nan, [1, 1, 1, 1, 1, 1])])
 def test_activity_period(sol_beg, sol_end, expected):
-    """ There is no exposure outside the activity period, also if it includes the solar longitude of 0. """
+    """ There is no time-area product outside the activity period, also if it includes the solar longitude of 0. """
 
     edges = np.radians(359.2 + 0.2*np.arange(7))
     row = (edges, [], np.arange(6), 2.*np.ones(6), np.ones(6), 45.*np.ones(6))
@@ -208,7 +209,7 @@ def test_batch_end_of_activity(monkeypatch, tmp_path, block_geometry, numbers, p
     monkeypatch.setattr(FluxBatch, 'computeBatchFluxParallel',
         lambda *a, **k: ([], [('XX0001', row)], station_points, [2.]))
 
-    # Every bin needs the exposure of 12 steps, so a third one can only be completed after the end
+    # Every bin needs the time-area product of 12 steps, so a third one can only be completed after the end
     fbr = FluxBatch.fluxBatch(Config(), 'KCG', Flux.calculateMassIndex(2.), [], min_meteors=50, min_tap=12,
         min_bin_duration=0., block_geometry=block_geometry, measure_index=False, metadata_dir=str(tmp_path))
     np.testing.assert_array_equal(fbr.comb_num_meteors, numbers)
@@ -217,7 +218,7 @@ def test_batch_end_of_activity(monkeypatch, tmp_path, block_geometry, numbers, p
 
 
 def test_batch_reference(monkeypatch, tmp_path):
-    """ Pool reference magnitudes by exposure and save one table. """
+    """ Pool reference magnitudes by time-area product and save one table. """
 
     grid = np.arange(5)*0.01
     rows = []
@@ -226,7 +227,7 @@ def test_batch_reference(monkeypatch, tmp_path):
         rows.append(('XX0001', (grid, [datetime.datetime(2021, 8, 12)], np.arange(4), weight*1e9*values, values,
             4*values, 45*values, 90*values, 20*values, 6e4*values, mag*values)))
 
-    # Isolate the combination step with two cameras of unequal exposure.
+    # Isolate the combination step with two cameras of unequal time-area product.
     monkeypatch.setattr(FluxBatch, 'computeTimeIntervalsParallel', lambda *a, **k: [])
     monkeypatch.setattr(FluxBatch, 'loadShower', lambda *a, **k: SimpleNamespace(name='PER'))
     monkeypatch.setattr(FluxBatch, 'calculateFixedBins', lambda *a, **k: (grid, []))
@@ -342,8 +343,8 @@ def test_batch_errors(monkeypatch, tmp_path, elevation, cameras):
 def test_batch_with_changing_index(monkeypatch, tmp_path):
     """ Measure the index of simulated cameras, use it for every bin and leave the gaps out of the bins. """
 
-    # Simulate the counts of 30 cameras with an index of 1.7, while the exposures are computed for a power law with
-    #   2.0. There are fewer bright meteors than for a power law, and no observations in the middle.
+    # Simulate the counts of 30 cameras with an index of 1.7, while the time-area products are computed for a power law
+    #   with 2.0. There are fewer bright meteors than for a power law, and no observations in the middle.
     rng = np.random.default_rng(5)
     grid = np.radians(np.arange(140., 141.001, 0.0035))
     n_bins = len(grid) - 1
@@ -386,7 +387,7 @@ def test_batch_with_changing_index(monkeypatch, tmp_path):
     np.testing.assert_allclose(np.average(fbr.comb_flux_lm_m, weights=fbr.comb_ta_prod),
         flux_6_5*Flux.cumulativeFluxRatio(fbr.lm_m_mean, 1.7), rtol=0.1)
 
-    # No bin extends over the gap, and the exposures and meteors in the bins add up
+    # No bin extends over the gap, and the time-area products and meteors in the bins add up
     assert np.all(fbr.comb_sol_bin_ends <= fbr.comb_sol_bins[1:] + 1e-9)
     gap = np.argmax(np.diff(fbr.comb_sol))
     assert fbr.comb_sol_bin_ends[gap] < 140.43 and fbr.comb_sol_bins[gap + 1] > 140.57
@@ -436,7 +437,7 @@ def test_batch_without_stations(monkeypatch, tmp_path):
 
 
 def test_smallest_exposure(monkeypatch, tmp_path):
-    """ The measured index changes the exposure at +6.5, but not the length of the bins. """
+    """ The measured index changes the time-area product at +6.5, but not the length of the bins. """
 
     grid = np.radians(np.arange(140., 140.5, 0.01))
     values = np.ones(len(grid) - 1)
@@ -451,12 +452,12 @@ def test_smallest_exposure(monkeypatch, tmp_path):
         for measure in (False, True)]
 
     # Three cameras with 1000 km^2 h each reach the limit after two bins. All record the same number of meteors, so the
-    #   measured index is lower than the given one and the exposure is larger.
+    #   measured index is lower than the given one and the time-area product is larger.
     for fbr in results:
         np.testing.assert_array_equal(np.diff(fbr.combined_bins, axis=1), 2)
     assert np.min(results[1].comb_ta_prod/results[0].comb_ta_prod) > 1.1
 
-    # The limit in the graph is on the scale of the exposures. Here every bin has just reached it.
+    # The limit in the graph is on the scale of the time-area products. Here every bin has just reached it.
     for fbr in results:
         np.testing.assert_allclose(fbr.comb_ta_prod/1e9, fbr.comb_min_tap)
     assert np.all(results[1].comb_min_tap > results[0].comb_min_tap)
@@ -750,7 +751,8 @@ def test_bright_sky_efficiency():
 
 
 def test_bright_sky_exposure(monkeypatch):
-    """ A bin under a bright sky has a smaller exposure than the same bin under a dark sky, at the same limit. """
+    """ A bin under a bright sky has a smaller time-area product than the same bin under a dark sky, at the same limit.
+    """
 
     # Keep the radiant away from the centre of the field
     monkeypatch.setattr(Flux, 'raDec2AltAz', lambda *args: (0., 45.))
@@ -775,7 +777,7 @@ def test_bright_sky_exposure(monkeypatch):
         limits.append(result[14][0])
         references.append(result[0].reference_mag_data[0])
 
-    # The area and the exposure shrink by the lost share, the limit stays
+    # The area and the time-area product shrink by the lost share, the limit stays
     efficiency = Flux.brightSkyEfficiency(10., 0., flux_config)
     assert exposures[0] > 0
     np.testing.assert_allclose(exposures[1]/exposures[0], efficiency, rtol=1e-6)
@@ -933,7 +935,7 @@ def test_constant_rate():
     mean, error, evidence = FluxBatch.testConstantRate(rate, ones, ones, no_errors, rate, 2)
     np.testing.assert_allclose((mean, error, evidence), (2, 1, 1 - np.log(2)))
 
-    # The second point has three times the exposure
+    # The second point has three times the time-area product
     mean, error, _ = FluxBatch.testConstantRate(rate, np.array([1., 3.]), ones, no_errors, rate, 2)
     np.testing.assert_allclose((mean, error), (2.5, np.sqrt(2.5*(0.25**2 + 0.75**2))))
 
@@ -1405,7 +1407,7 @@ def test_zhr_domain():
 
 
 def test_reference_round_trip(tmp_path):
-    """ The reference and exposure must survive both ECSV and SQLite at full precision. """
+    """ The reference and time-area product must survive both ECSV and SQLite at full precision. """
 
     import datetime
 
@@ -1426,7 +1428,7 @@ def test_reference_round_trip(tmp_path):
 
 
 def test_geometry_cache_key():
-    """ Nearby indices with identical printed file names must use distinct exposure tables. """
+    """ Nearby indices with identical printed file names must use distinct time-area product tables. """
 
     grid = ([], np.arange(5)*0.01)
     cfg = Flux.FluxConfig()
@@ -1587,7 +1589,7 @@ def test_verbose_masked_bin(monkeypatch):
 
     import datetime
 
-    # Keep the radiant well away from the centre so only the mask removes the exposure.
+    # Keep the radiant well away from the centre so only the mask removes the time-area product.
     monkeypatch.setattr(Flux, 'raDec2AltAz', lambda *args: (0., 45.))
     shower = SimpleNamespace(name='PER', computeApparentRadiant=lambda *args, **kwargs: (0., 0., 59000.))
     platepar = SimpleNamespace(lat=45., lon=15., F_scale=20.)

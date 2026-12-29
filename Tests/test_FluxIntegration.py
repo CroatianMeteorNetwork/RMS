@@ -198,7 +198,7 @@ def test_vector_area_preserves_scalar_corrections():
 
 
 def test_zero_count_and_unobserved_bins():
-    """ An observed zero has a finite upper bound. No exposure gives no rate. """
+    """ An observed zero has a finite upper bound. No time-area product gives no rate. """
 
     from Utils.FluxBatch import combineFixedBinsAndComputeFlux
 

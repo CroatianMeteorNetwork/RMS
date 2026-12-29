@@ -45,7 +45,8 @@ def simulateCounts(index, meteors=60, n_cameras=40, n_bins=200, seasons=(0,), sc
         time_bin, camera = [x.ravel() for x in np.meshgrid(np.arange(n_bins), np.arange(n_cameras), indexing='ij')]
         sol = 100 + 5*time_bin/n_bins
 
-        # The limiting magnitudes also change a bit during the night. The exposures are computed for the table index.
+        # The limiting magnitudes also change a bit during the night. The time-area products are computed for the table
+        #   index.
         mag = camera_mag[camera] + 0.2*rng.standard_normal(len(camera))
         exposure = rng.uniform(0.5, 1.5, len(camera))*TABLE_INDEX**(mag - 6.5)
 

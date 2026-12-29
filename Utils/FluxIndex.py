@@ -1,18 +1,19 @@
 """ Measure the population index of a meteor shower from the numbers of meteors seen by different cameras.
 
     A camera with a fainter limiting magnitude sees more meteors, and the population index says how many more. All
-    cameras which observe at the same time are under the same shower, so the shares of the meteors they record depend
-    on their exposures, on their limiting magnitudes and on the index, but not on the activity. Only cameras observing
-    at the same time are compared, which means that no assumption about the activity profile is needed, and no
+    cameras which observe at the same time are under the same shower, so the shares of the meteors they record depend on
+    their time-area products, on their limiting magnitudes and on the index, but not on the activity. Only cameras
+    observing at the same time are compared, which means that no assumption about the activity profile is needed, and no
     magnitudes of individual meteors are used.
 
-    Let E be the exposure of a camera computed with the index r0 and M its reference magnitude, i.e. the exposure
-    weighted limiting magnitude of its field. For a different index r the exposure is E*(r/r0)**(M - 6.5). If N meteors
-    were recorded by all cameras in one time bin, the number of each camera follows a multinomial distribution with
-    the probabilities p = E*exp(x*M)/sum(E*exp(x*M)), x = ln(r/r0). The most likely x is found from all time bins.
+    Let E be the time-area product of a camera computed with the index r0 and M its reference magnitude, i.e. the
+    time-area product weighted limiting magnitude of its field. For a different index r the time-area product is
+    E*(r/r0)**(M - 6.5). If N meteors were recorded by all cameras in one time bin, the number of each camera follows a
+    multinomial distribution with the probabilities p = E*exp(x*M)/sum(E*exp(x*M)), x = ln(r/r0). The most likely x is
+    found from all time bins.
 
-    There are fewer bright meteors than a power law predicts. The exposures E already take this into account, so the
-    index doesn't depend on the limiting magnitudes of the cameras. It's valid at +1.5 and for fainter meteors.
+    There are fewer bright meteors than a power law predicts. The time-area products E already take this into account,
+    so the index doesn't depend on the limiting magnitudes of the cameras. It's valid at +1.5 and for fainter meteors.
 
     The method and its tests are described in Guides/FluxGeometry.md.
 """
@@ -70,8 +71,8 @@ EXTRA_SCATTERS = (0.0, 0.03, 0.06, 0.1, 0.15, 0.2)
 
 
 # Numbers of meteors of all cameras, one entry per camera and time bin: solar longitude (deg), index of the time bin,
-#   index of the camera, meteors, exposure (m^2 h), reference magnitude and season, i.e. one return of the shower seen
-#   from one part of the world. Only equal time bins are compared.
+#   index of the camera, meteors, time-area product (m^2 h), reference magnitude and season, i.e. one return of the
+#   shower seen from one part of the world. Only equal time bins are compared.
 CameraCounts = collections.namedtuple('CameraCounts',
     ['sol', 'time_bin', 'camera', 'meteors', 'exposure', 'reference_mag', 'season'])
 
@@ -114,7 +115,7 @@ def measureIndexIntervals(counts, edges):
     """ Measure ln(r/r0) in intervals of solar longitude from cameras observing at the same time.
 
     Arguments:
-        counts: [CameraCounts] Meteors of all cameras, with the exposures computed for the index r0.
+        counts: [CameraCounts] Meteors of all cameras, with the time-area products computed for the index r0.
         edges: [ndarray] Edges of the intervals in degrees of solar longitude.
 
     Return:
@@ -252,7 +253,7 @@ class PopulationIndex(object):
         it's used as it is, and the measurements are only kept for comparison.
 
         Arguments:
-            table_index: [float] Population index in the shower table, for which the exposures were computed.
+            table_index: [float] Population index in the shower table, for which the time-area products were computed.
 
         Keyword arguments:
             counts: [CameraCounts] Meteors of all cameras. If None, the table value is used.

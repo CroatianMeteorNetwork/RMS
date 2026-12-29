@@ -131,7 +131,7 @@ def test_custom_binning(tmp_path, monkeypatch, binning, expected):
 def test_empty_automatic_window(tmp_path, monkeypatch, result):
     """ Leave an existing product intact if there is no accepted flux bin. """
 
-    # Simulate a quiet night that does not reach the minimum exposure.
+    # Simulate a quiet night that does not reach the minimum time-area product.
     config = makeNight(tmp_path)
     shower = makeShower("GEM")
     catalog = SimpleNamespace(showerObjectFromCode=lambda code: shower)

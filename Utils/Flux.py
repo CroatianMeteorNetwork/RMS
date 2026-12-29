@@ -75,12 +75,12 @@ FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 
 # Version of the per-block geometry. It names the folders and is written in the tables of the flux products
-#   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
+#   computed with it. Change it whenever the time-area product changes, so old and new tables are never combined.
 BLOCK_GEOMETRY = 'block-v8'
 
-# Versions of RMS (time of the last commit, as in the FTPdetectinfo files) since which a neural network rejects the false
-#   detections, and since which the intensity filter is off for all stations with this network. Between them, it was only
-#   off if the configuration file already contained the option of the network.
+# Versions of RMS (time of the last commit, as in the FTPdetectinfo files) since which a neural network rejects the
+#   false detections, and since which the intensity filter is off for all stations with this network. Between them, it
+#   was only off if the configuration file already contained the option of the network.
 ML_FILTER_VERSION = '20221113_140013'
 INTENSITY_FILTER_OFF_VERSION = '20261229_125847'
 
@@ -218,8 +218,8 @@ class FluxConfig(object):
         #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors
         #   brighter than a certain magnitude is thus 1 + entry_angle_loss*log10(r), where r is the index at this
         #   magnitude. The longer duration is in the limiting magnitude of the detector (duration_loss). The value
-        #   (2.05 +- 0.04) was measured with the numbers of 1.7 million meteors of nine showers while their radiants were
-        #   rising and setting. Light curves of more sensitive cameras give 2.1 to 2.3.
+        #   (2.05 +- 0.04) was measured with the numbers of 1.7 million meteors of nine showers while their radiants
+        #   were rising and setting. Light curves of more sensitive cameras give 2.1 to 2.3.
         self.entry_angle_loss = 2.05
 
         # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
@@ -276,14 +276,14 @@ class FluxConfig(object):
 
 
     def zenithExponent(self, population_index):
-        """ Exponent of the sine of the radiant elevation, by which the number of meteors falls when the radiant is lower.
+        """ Exponent of the sine of the radiant elevation, which describes how the number of meteors falls with it.
 
         Arguments:
             population_index: [float] Population index.
 
         Return:
-            [float] The same value for all showers with the earlier geometry. With the per-block geometry it follows from
-                the entry angle.
+            [float] The same value for all showers with the earlier geometry. With the per-block geometry it follows
+                from the entry angle.
         """
 
         if self.block_geometry:
@@ -2878,8 +2878,8 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
     if centre_range is None:
         return result
 
-    # r = 10**((s - 1)/2.5). Differentiating log exposure with respect to log r gives
-    #   the exposure-weighted magnitude offset. Exclude zero throughput before taking logs.
+    # r = 10**((s - 1)/2.5). Differentiating log time-area product with respect to log r gives
+    #   the magnitude offset weighted by the time-area product. Exclude zero throughput before taking logs.
     #   The radiant elevation is left out, so that it has no influence on the measurement of the population index.
     offset = np.nan
     if result[0] > 0:
@@ -3295,7 +3295,7 @@ def computeFluxCorrectionsOnBins(
             # Compute the nominal flux at the bin LM (meteors/1000km^2/h)
             collection_area_lm_6_5 = collection_area/population_index**(6.5 - lm_m)
 
-            # Count limits remain defined for logging even when the mask removes all exposure.
+            # Count limits remain defined for logging even when the mask removes all time-area product.
             num_ci_lower, num_ci_upper = poissonCountBounds(len(bin_meteor_list), confidence_interval)
 
             # A fully masked field has no measurable flux, including when the count is zero.
@@ -4005,7 +4005,8 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
         else:
             meteor_ht = 1000*ref_height
 
-        # The earlier geometry computes the collecting area at the height of the velocity model, also if a height is given
+        # The earlier geometry computes the collecting area at the height of the velocity model, also if a height is
+        #   given
         area_height = ref_height if block_geometry else None
 
 

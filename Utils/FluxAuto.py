@@ -447,7 +447,12 @@ Information about the data is provided in a section below: <a href="#about">Abou
     </p>
 
     <p>
-        When a plot on the front page is clicked, a full plot including additional metadata will open. It also shows the flux extrapolated to a limiting meteor magnitude of +6.5, where the equivalent meteoroid mass follows from the brightness and from how long the meteors of the same shower shine (or those of other showers at the same speed), for a luminous efficiency of 0.7% (Subasinghe and Campbell-Brown, 2018), the number of meteors and cameras, the time-area product (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the radiant, the phase of the Moon and the limiting magnitude of the cameras.
+        When a plot on the front page is clicked, a full plot including additional metadata will open. It also shows the
+        flux extrapolated to a limiting meteor magnitude of +6.5, where the equivalent meteoroid mass follows from the
+        brightness and from how long the meteors of the same shower shine (or those of other showers at the same speed),
+        for a luminous efficiency of 0.7% (Subasinghe and Campbell-Brown, 2018), the number of meteors and cameras, the
+        time-area product (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the
+        radiant, the phase of the Moon and the limiting magnitude of the cameras.
     </p>""".format(VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED)
 
     # Define the website footer
@@ -610,8 +615,8 @@ def fluxAutoRun(config, data_path, ref_dt, days_prev=2, days_next=1, all_prev_ye
             directory.
         skip_allyear: [bool] Skip computing the flux with all years.
         publication_quality: [bool] Produce plots in publication quality. False by default.
-        block_geometry: [bool] Compute the exposures from the limiting magnitude of the meteor detector in every part of
-            the field, and measure the population index. False by default.
+        block_geometry: [bool] Compute the time-area products from the limiting magnitude of the meteor detector in
+            every part of the field, and measure the population index. False by default.
         camera_table_file: [str] File in the metadata directory with the numbers of meteors which the cameras recorded
             in all seasons, used for the factors of the cameras with the per-block geometry. It's updated with the
             numbers of the reference year.
@@ -1139,8 +1144,8 @@ if __name__ == "__main__":
         help="Give the time in the YYYYMMDD_hhmmss.uuuuuu format at which the flux will be computed (instead of now).")
 
     arg_parser.add_argument('--block-geometry', action='store_true',
-        help="Compute the exposures from the limiting magnitude of the meteor detector in every part of the field, " \
-            "and measure the population index. See Guides/FluxGeometry.md.")
+        help="Compute the time-area products from the limiting magnitude of the meteor detector in every part of the " \
+            "field, and measure the population index. See Guides/FluxGeometry.md.")
 
     arg_parser.add_argument('--flux-cache', metavar='DB', type=str,
         help="Optional local SQLite file for reusing decoded fixed-bin ECSV tables across runs.")
