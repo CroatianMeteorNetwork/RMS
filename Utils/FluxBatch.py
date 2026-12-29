@@ -41,10 +41,10 @@ from RMS.QueuedPool import QueuedPool
 
 # Errors of the flux which last for hours and are common to the cameras observing at the time, e.g. because of thin
 #   clouds: standard deviation relative to the flux, and how long they last as a standard deviation in degrees of solar
-#   longitude. They were measured from the scatter of the points around the smooth curves of 24 seasons. FluxCameras has
-#   the errors of the single cameras and of the countries.
-COMMON_ERROR = 0.07
-COMMON_ERROR_DURATION = 0.07
+#   longitude (0.055 deg are 1.3 hours). They were measured together with the errors of the single cameras and of the
+#   countries in FluxCameras, from the scatter of 20,035 points around the smooth curves of 59 seasons.
+COMMON_ERROR = 0.046
+COMMON_ERROR_DURATION = 0.055
 
 # Countries in the Americas and in Asia and the Pacific, as the first two letters of the station codes. All others are
 #   in Europe and Africa. These three parts of the world observe at different times of the day. The stations in

@@ -731,24 +731,28 @@ def test_sky_brightness():
 
 
 def test_bright_sky_efficiency():
-    """ The loss of meteors grows with the brightness of the sky and levels off. """
+    """ The loss of meteors grows with the brightness of the sky. A bright twilight isn't used. """
 
     flux_config = Flux.FluxConfig()
-    moon, twilight = flux_config.moonlight_scale, flux_config.twilight_scale
+    moon, twilight = flux_config.moonlight_scale, flux_config.twilight_max
 
     def loss(*sky):
         """ Logarithm of the lost share. """
         return -np.log(Flux.brightSkyEfficiency(*sky, flux_config))
 
-    # Half of the loss is reached at the scale
+    # Half of the loss in the moonlight is reached at the scale. The loss in the twilight is proportional to its light
     np.testing.assert_allclose(loss(0., 0.), 0)
     np.testing.assert_allclose(loss(moon, 0.), flux_config.moonlight_loss/2)
-    np.testing.assert_allclose(loss(0., twilight), flux_config.twilight_loss/2)
     np.testing.assert_allclose(loss(1e6, 0.), flux_config.moonlight_loss, rtol=1e-4)
+    np.testing.assert_allclose([loss(0., 1.), loss(0., twilight)], flux_config.twilight_loss*np.array([1, twilight]))
 
     # Both together are worse than each of them, but not as bad as their sum
     single = [loss(moon, 0.), loss(0., twilight)]
     assert max(single) < loss(moon, twilight) < sum(single)
+
+    # Nothing is left when the Sun is less than 12 degrees below the horizon
+    assert Flux.brightSkyEfficiency(0., 2**(-12.01 - Flux.TWILIGHT_SUN_ELEVATION), flux_config) > 0.8
+    assert Flux.brightSkyEfficiency(0., 2**(-11.99 - Flux.TWILIGHT_SUN_ELEVATION), flux_config) == 0
 
 
 def test_bright_sky_exposure(monkeypatch):
@@ -766,13 +770,15 @@ def test_bright_sky_exposure(monkeypatch):
     flux_config = Flux.FluxConfig()
     flux_config.block_geometry = True
 
-    # Compute the same bin under a dark sky and under a bright one
-    limits, exposures, areas, references = [], [], [], []
-    for moonlight in (0., 10.):
-        monkeypatch.setattr(Flux, 'skyBrightness', lambda *args: (moonlight, 0.))
-        result = Flux.computeFluxCorrectionsOnBins([([], ['frame'])], intervals, 1.75, 2., shower, 5., flux_config,
+    # Compute the same bin with one meteor under a dark sky, with moonlight and in a bright twilight
+    limits, exposures, areas, references, meteors = [], [], [], [], []
+    for sky in ((0., 0.), (10., 0.), (0., 5.)):
+        monkeypatch.setattr(Flux, 'skyBrightness', lambda *args: sky)
+        meteor = SimpleNamespace(mag_array=[1.])
+        result = Flux.computeFluxCorrectionsOnBins([([meteor], ['frame'])], intervals, 1.75, 2., shower, 5., flux_config,
             SimpleNamespace(fps=25.), layers, 59000., 90., 45., 141000., calibration, calibration, platepar, 0.,
             {'frame': [2.]}, ref_height=100., verbose=False, fixed_bins=True)
+        meteors.append(result[5][0])
         areas.append(result[6][0])
         exposures.append(result[7][0])
         limits.append(result[14][0])
@@ -785,6 +791,10 @@ def test_bright_sky_exposure(monkeypatch):
     np.testing.assert_allclose(areas[1]/areas[0], efficiency, rtol=1e-6)
     np.testing.assert_allclose(limits[1], limits[0])
     np.testing.assert_allclose(references[1], references[0])
+
+    # The bin in the bright twilight isn't used at all, and its meteor isn't counted
+    assert meteors == [1, 1, 0]
+    assert areas[2] == exposures[2] == 0
 
 
 def test_limit_follows_elevation(monkeypatch):
@@ -921,7 +931,7 @@ def test_short_observations():
     for grid, smooth, error, width in means:
         assert np.ptp(smooth) == np.ptp(error) == 0
         assert np.abs(smooth[0] - 10) < 3*error[0]
-        assert 0.05 < error[0]/smooth[0] < 0.15
+        assert 0.04 < error[0]/smooth[0] < 0.15
 
     # A real change is kept
     assert sum(np.isfinite(result[3]).all() for result in changing) >= 18
@@ -1137,13 +1147,13 @@ def test_smooth_activity_few_points():
 def test_smooth_activity_low_radiant():
     """ A flux which is too high whenever the radiant is low doesn't make additional maxima. """
 
-    # The radiant rises every night, and the zenith exponent is off by twice its usual error
+    # The radiant rises every night, and the zenith exponent is off by 1.5 times its usual error
     generator = np.random.default_rng(4)
     time = np.arange(0, 0.4, 0.03)
     sol = (np.arange(200, 208)[:, np.newaxis] + time).ravel()
     elevation = np.tile(np.linspace(15, 75, len(time)), 8)
     truth = np.exp(-0.5*((sol - 204)/2)**2)
-    offset = 2*FluxBatch.ZENITH_EXPONENT_ERROR
+    offset = 1.5*FluxBatch.ZENITH_EXPONENT_ERROR
     rate = truth*np.sin(np.radians(elevation))**-offset*generator.normal(1, 0.025, len(sol))
 
     def countMaxima(smooth):

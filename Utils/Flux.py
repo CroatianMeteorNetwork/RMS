@@ -231,13 +231,16 @@ class FluxConfig(object):
 
         # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
         #   the number under the bright sky. It was measured with cameras which observed at the same time under skies
-        #   of different brightness. The loss grows with the brightness up to these values, and half of it is reached
-        #   when the additional light is as many times brighter than the dark sky as the scale says. The changes of
-        #   the photometric zero point are not included.
-        self.moonlight_loss = 0.40
+        #   of different brightness. The changes of the photometric zero point are not included.
+        # The loss in the moonlight grows up to this value, and half of it is reached when the moonlight is as many
+        #   times brighter than the dark sky as the scale says.
+        self.moonlight_loss = 0.35
         self.moonlight_scale = 5.0
-        self.twilight_loss = 0.72
-        self.twilight_scale = 8.0
+        # The loss in the twilight is proportional to its brightness relative to the dark sky
+        self.twilight_loss = 0.05
+        # Observations in a brighter twilight aren't used, because its loss isn't known well. The Sun is then 12 deg
+        #   below the horizon.
+        self.twilight_max = 4.0
 
         # Minimum distance of the end of the meteor to the radiant (deg)
         self.rad_dist_min = 15
@@ -278,7 +281,7 @@ class FluxConfig(object):
             'trail_loss_start', 'trail_loss', 'min_patch_intensity_multiplier', 'intensity_filter_reference',
             'intensity_filter_offset', 'intensity_filter_trail_start', 'intensity_filter_duration_loss',
             'detection_best', 'detection_steepness', 'intensity_filter_steepness', 'detection_scatter',
-            'entry_angle_loss', 'moonlight_loss', 'moonlight_scale', 'twilight_loss', 'twilight_scale', 'ang_vel_max')
+            'entry_angle_loss', 'moonlight_loss', 'moonlight_scale', 'twilight_loss', 'twilight_max', 'ang_vel_max')
         return {name: float(getattr(self, name)) for name in names}
 
 
@@ -2681,11 +2684,15 @@ def brightSkyEfficiency(moonlight, twilight, flux_config):
         flux_config: [FluxConfig]
 
     Return:
-        [float] Number of detected meteors relative to the number under a dark sky.
+        [float] Number of detected meteors relative to the number under a dark sky. Zero if the twilight is too bright
+            to use the observations.
     """
 
+    if twilight > flux_config.twilight_max:
+        return 0.0
+
     moonlight_loss = flux_config.moonlight_loss*moonlight/(moonlight + flux_config.moonlight_scale)
-    twilight_loss = flux_config.twilight_loss*twilight/(twilight + flux_config.twilight_scale)
+    twilight_loss = flux_config.twilight_loss*twilight
 
     # When the Moon shines during the twilight, the larger loss counts most
     return np.exp(-np.hypot(moonlight_loss, twilight_loss))
@@ -3082,15 +3089,27 @@ def computeFluxCorrectionsOnBins(
             continue
 
 
-        # If the elevation of the radiant is below the limit, skip this bin
-        if radiant_elev < flux_config.rad_elev_limit:
+        # A part of the meteors is lost when the Moon or the twilight light up the sky
+        sky_efficiency = 1.0
+        if flux_config.block_geometry:
+            moonlight, twilight = skyBrightness(jd_mean, platepar.lat, platepar.lon, azim_mid, elev_mid)
+            sky_efficiency = brightSkyEfficiency(moonlight, twilight, flux_config)
+
+
+        # If the elevation of the radiant is below the limit or if the twilight is too bright, skip this bin
+        if (radiant_elev < flux_config.rad_elev_limit) or (sky_efficiency == 0):
 
             if verbose:
-                log.info(
-                    "!!! Mean radiant elevation below {:.2f} deg threshold, skipping time bin!".format(
-                        flux_config.rad_elev_limit
+
+                if sky_efficiency == 0:
+                    log.info("!!! The twilight is too bright, skipping time bin!")
+
+                else:
+                    log.info(
+                        "!!! Mean radiant elevation below {:.2f} deg threshold, skipping time bin!".format(
+                            flux_config.rad_elev_limit
+                        )
                     )
-                )
 
 
             # Add zeros to the flux table
@@ -3287,14 +3306,10 @@ def computeFluxCorrectionsOnBins(
 
             if flux_config.block_geometry:
 
-                # A part of the meteors is lost when the Moon or the twilight light up the sky, as if the area was
-                #   smaller
-                moonlight, twilight = skyBrightness(jd_mean, platepar.lat, platepar.lon, azim_mid, elev_mid)
-                efficiency = brightSkyEfficiency(moonlight, twilight, flux_config)
-
-                # The transition between recorded and missed meteors at the limiting magnitude is gradual
+                # The transition between recorded and missed meteors at the limiting magnitude is gradual. The meteors
+                #   which are lost under a bright sky count as if the area was smaller
                 curve_factor, curve_offset = detectionCurveFactor(population_index, vertical_speed, flux_config)
-                efficiency *= curve_factor
+                efficiency = sky_efficiency*curve_factor
 
                 collection_area *= efficiency
                 total_corr_avg *= efficiency
