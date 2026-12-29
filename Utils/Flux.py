@@ -2426,8 +2426,8 @@ def meteorLMOffsets(vertical_speed, trail, flux_config):
     """ Differences between the limiting magnitude and the photometric zero point for a meteor at 100 km.
 
     Arguments:
-        vertical_speed: [float] Speed at which the meteor crosses the atmosphere in metres per second, i.e. the speed
-            multiplied with the sine of the radiant elevation.
+        vertical_speed: [float or ndarray] Speed at which the meteor crosses the atmosphere in metres per second, i.e.
+            the speed multiplied with the sine of the radiant elevation.
         trail: [float or ndarray] Length of the trail during one frame in star widths (FWHM).
         flux_config: [FluxConfig]
 
@@ -2437,7 +2437,7 @@ def meteorLMOffsets(vertical_speed, trail, flux_config):
     """
 
     # The faster a meteor crosses the atmosphere, the fewer frames show it
-    duration = np.log10(max(1., vertical_speed/(1000*flux_config.duration_loss_start)))
+    duration = np.log10(np.maximum(1., vertical_speed/(1000*flux_config.duration_loss_start)))
 
     # The detector is less sensitive to short meteors and to trails longer than two star widths
     detector = flux_config.meteor_limit_offset - flux_config.duration_loss*duration \
@@ -2463,18 +2463,19 @@ def meteorLMModel(p0, vertical_speed, fwhm, flux_config):
     fixed brightness on the image, so the limit follows the photometric zero point one to one.
 
     Arguments:
-        p0: [float] Photometric zeropoint.
-        vertical_speed: [float] Speed at which the meteor crosses the atmosphere in metres per second.
-        fwhm: [float] Width of the stars (FWHM) in pixels.
+        p0: [float or ndarray] Photometric zeropoint.
+        vertical_speed: [float or ndarray] Speed at which the meteor crosses the atmosphere in metres per second.
+        fwhm: [float or ndarray] Width of the stars (FWHM) in pixels.
         flux_config: [FluxConfig]
 
     Return:
-        lm: [float] Limiting magnitude in the band of the camera, at which half of the detectable meteors are recorded.
+        lm: [float or ndarray] Limiting magnitude in the band of the camera, at which half of the detectable meteors are
+            recorded.
     """
 
     # A meteor has to be found by the detector and must not be rejected by the filter, so the brighter limit counts. The
     #   light is spread over more pixels if the image is less sharp.
-    offset = min(meteorLMOffsets(vertical_speed, 0., flux_config))
+    offset = np.minimum(*meteorLMOffsets(vertical_speed, 0., flux_config))
 
     return p0 + offset - flux_config.fwhm_loss*np.log10(fwhm/flux_config.meteor_reference_fwhm)
 
@@ -2485,7 +2486,7 @@ def meteorLMLoss(distance, trail, vertical_speed, flux_config):
     Arguments:
         distance: [float or ndarray] Distance of the meteor in metres.
         trail: [float or ndarray] Length of the trail during one frame in star widths (FWHM).
-        vertical_speed: [float] Speed at which the meteor crosses the atmosphere in metres per second.
+        vertical_speed: [float or ndarray] Speed at which the meteor crosses the atmosphere in metres per second.
         flux_config: [FluxConfig]
 
     Return:
@@ -2496,7 +2497,7 @@ def meteorLMLoss(distance, trail, vertical_speed, flux_config):
     distance_loss = (5 + flux_config.distance_loss)*np.log10(distance/1e5)
 
     # A short trail costs nothing
-    trail_loss = min(meteorLMOffsets(vertical_speed, 0., flux_config)) \
+    trail_loss = np.minimum(*meteorLMOffsets(vertical_speed, 0., flux_config)) \
         - np.minimum(*meteorLMOffsets(vertical_speed, trail, flux_config))
 
     return distance_loss, trail_loss
