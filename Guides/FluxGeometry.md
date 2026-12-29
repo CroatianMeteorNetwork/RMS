@@ -27,8 +27,8 @@ The option is off by default. The usual calculation gives the same numbers as be
   threshold in the middle for grey masks.
 - Combined bins can be exactly as long as the shortest duration. Rounding errors often made them one step longer.
 
-**Contents:** [Running it](#running-it) · [Exposure of a camera](#exposure-of-a-camera) · [Limiting magnitude for
-meteors](#limiting-magnitude-for-meteors) · [Population index](#population-index) · [Magnitude
+**Contents:** [Running it](#running-it) · [Time-area product of a camera](#time-area-product-of-a-camera) · [Limiting
+magnitude for meteors](#limiting-magnitude-for-meteors) · [Population index](#population-index) · [Magnitude
 distribution](#magnitude-distribution) · [Fluxes and ZHR](#fluxes-and-zhr) · [Calibration of the
 ZHR](#calibration-of-the-zhr) · [Masses](#masses) · [Overview graph and table](#overview-graph-and-table) ·
 [Results](#results) · [Checks](#checks) · [What remains open](#what-remains-open) · [Changes to the earlier
@@ -70,11 +70,11 @@ python -m Utils.FluxAuto /scratch/nights --time 20251214_000000.000000 --shower 
 - Without explicit output folders the products of FluxAuto go to `block-v6` in the data directory. Explicit folders are
   used as given, so don't share them with the usual products.
 
-## Exposure of a camera
+## Time-area product of a camera
 
 The field of view is divided into blocks. A meteor of the shower which appears in a block at the distance $R$ is
 recorded if its magnitude at 100 km is brighter than the limiting magnitude $m$ of the block, see the next section. The
-exposure of the camera, expressed as the area in which all meteors brighter than +6.5 would be recorded, is
+time-area product of the camera, for all meteors brighter than +6.5, is
 
 $$
 E = t \, \sin h \sum_i A_i \, w_i \, r^{\,m_i - 6.5} ,
@@ -83,19 +83,19 @@ $$
 where $A_i$ is the area of block $i$ on a layer of the atmosphere, $w_i$ the share of the meteors at this height, $r$
 the population index, $h$ the elevation of the radiant and $t$ the clear time. All magnitudes are those which the
 meteors would have with the radiant at the zenith. Otherwise they are fainter, see [Entry angle](#entry-angle).
-Cameras with bright limits have a slightly smaller exposure, see [Magnitude distribution](#magnitude-distribution). The
-flux of all meteors brighter than +6.5 is the number of recorded meteors divided by the sum of the exposures of all
-cameras.
+Cameras with bright limits have a slightly smaller time-area product, see
+[Magnitude distribution](#magnitude-distribution). The flux of all meteors brighter than +6.5 is the number of recorded
+meteors divided by the sum of the time-area products of all cameras.
 
 Blocks closer than 15° to the radiant, slower than 4° per second or lower than 20° above the horizon are left out, and
 so are the meteors with their middle in them.
 
 Meteors are only assigned to a shower inside its activity period in the shower table. The first and the last nights also
-cover the time outside of it, so the exposures before the beginning and after the end of the period don't count either.
-Otherwise the flux at both ends of the activity would be too low.
+cover the time outside of it, so the time-area products before the beginning and after the end of the period don't count
+either. Otherwise the flux at both ends of the activity would be too low.
 
-The mean of $m_i$ weighted by the exposure is the *mean LM of the field*, $\bar m$. Changing the index changes the
-exposure by $r^{\,\bar m - 6.5}$, so the flux at $\bar m$ doesn't depend on the index in the first order.
+The mean of $m_i$ weighted by the time-area product is the *mean LM of the field*, $\bar m$. Changing the index changes
+the time-area product by $r^{\,\bar m - 6.5}$, so the flux at $\bar m$ doesn't depend on the index in the first order.
 
 ## Limiting magnitude for meteors
 
@@ -108,36 +108,63 @@ have much more noise. A limit for meteors has to be measured with meteors.
 
 Meteors recorded from several sites have a known position and brightness. For each of them, and for each camera which
 had it in its field of view, we asked whether this camera recorded it as well. The brightness comes from the cameras at
-least at two other sites, so it's independent of the tested camera. There are 116,122 such views by 481 cameras from
-eleven nights in five regions between 2021 and 2026, mostly of Geminids and Perseids.
+least at two other sites, so it's independent of the tested camera. There are 483,006 such views of 68,794 meteors of
+all speeds, from 1,061 cameras in 28 countries on 118 nights since November 2022, which were chosen at random. The
+meteors were matched directly between the stations. The trajectories can't be used, because they leave out most meteors
+with fewer than six points, and these are the ones close to the limit.
 
-The share of recorded meteors rises from 0 to 93% within about 1.5 mag. The magnitude at which half of them are recorded
-is
+The share of recorded meteors rises from 0 to 95.5% within about 1.5 mag. The magnitude at which half of the detectable
+meteors are recorded is
 
 $$
-m = p_0 - 7.15 - 0.124\,k - 5.65 \log_{10}\frac{R}{100\,\mathrm{km}}
-- 0.5 \max\left(0,\; 2.5 \log_{10}\frac{T}{2.5}\right) - V - X ,
+m = p - 6.82 - 5 \log_{10}\frac{R}{100\,\mathrm{km}} - 1.50 \log_{10}\frac{T}{2} - 1.61 \log_{10}\frac{w}{2.2\,\mathrm{px}}
+- 1.23 \log_{10}\frac{v \sin h}{25\,\mathrm{km/s}} - 0.86\,V - 0.38\,(\chi - 1) ,
 $$
+
+where the terms with $T$ and with $v \sin h$ are zero for values below 2 and 25 km/s.
 
 | Symbol | Meaning |
 |---|---|
-| $p_0$ | photometric zero point |
-| $k$ | `min_patch_intensity_multiplier`, which rejects faint meteors by their peak brightness (0 with the machine learning filter, 2.5 was the default between March 2020 and November 2022) |
-| $R$ | distance. 5 of the 5.65 is the inverse square law |
+| $p$ | $10.35 + 0.95\,(p_0 - 10.35)$, where $p_0$ is the photometric zero point |
+| $R$ | distance of the meteor, with the inverse square law |
 | $T$ | trail during one frame in units of the star width (FWHM) |
-| $V, X$ | vignetting and extinction |
+| $w$ | star width (FWHM) in pixels |
+| $v \sin h$ | speed at which the meteor crosses the atmosphere, from the speed $v$ and the elevation $h$ of the radiant |
+| $V$ | vignetting in the calibration of the camera (mag) |
+| $\chi$ | air mass, 1 at the zenith and 2.9 at an elevation of 20° |
 
-The settings are in `FluxConfig` in `Utils/Flux.py`. For population indices around 1.9 a sharp limit at $m$ gives the
-same number of meteors as the measured, gradual one within 2%.
+**Intensity filter.** Until November 2022, RMS rejected detections by their peak brightness
+(`min_patch_intensity_multiplier` $k$). Many stations used this filter until December 2026. It needs a certain
+brightness on the image, so it has a limit of its own: −6.82 is replaced by $-7.60 - 2.5 \log_{10}(k/2.5)$, the trail
+only counts from 4 star widths, and the factor of the vertical speed is 0.49. A meteor has to pass both, so the brighter
+one of the two limits is used. With a multiplier of 1 or less the filter has no effect.
+
+The settings are in `FluxConfig` in `Utils/Flux.py`. The recorded share at the magnitude $M$ is
+$0.955/(1 + e^{4.75 (M + z - m)})$, where $z$ is a scatter of 0.25 mag between meteors of the same magnitude (the
+steepness is 5.23 with the filter). For population indices around 2 a sharp limit at $m$ gives the same number of
+meteors as this curve within 5%, and `detectionCurveFactor` corrects the rest.
 
 ### What it means
 
-- The limit follows the photometric zero point one to one. The detector needs a fixed brightness on the image, about 720
-  levels in one frame under a dark sky.
-- Only half of the drop in the surface brightness of a long trail is lost, because a longer trail is easier to find.
-- The focal length of the lens makes no difference if the zero point is the same. Cameras with 6 mm lenses have the same
-  limit as those with 4 mm lenses within 0.1 mag.
-- Single cameras scatter by 0.37 mag around the formula. That averages out in the network.
+- The detector needs a fixed brightness on the image, so the limit follows the photometric zero point. The share of 0.95
+  is slightly below one because the more sensitive cameras have a little more noise, and because the zero points of
+  single nights have random errors. It matters for the population index, which comes from the comparison of cameras with
+  different limits: with a share of one, $\ln r$ would be about 5% too low.
+- About 60% of the drop in the surface brightness of a long trail is lost, because a longer trail is easier to find.
+- A meteor which crosses the atmosphere quickly is visible on fewer frames. The factor of 1.23 is the one of a detector
+  whose signal to noise ratio grows with the square root of the number of frames (1.25).
+- The focal length of the lens makes no difference if the zero point is the same.
+- **Vignetting.** Most calibrations contain a fixed coefficient which is too large. The same meteor recorded at
+  different places in the images of several cameras shows that 74% of it is real for the magnitudes, and the brightness
+  of 246,000 stars gives a similar number. For the detection it's 86%.
+- **Horizon.** The loss of 0.38 mag per air mass is larger than the extinction alone (about 0.2 mag), because the sky
+  close to the horizon is also brighter.
+- Single cameras scatter by about 0.2 mag around the formula. That averages out in the network.
+
+The formula was tested with 272,995 views of 36,874 meteors from 34 other nights. The cameras recorded 68.8% of them,
+and 68.1% were expected. This is a difference of 0.02 mag. It stays below 0.1 mag for all speeds, distances, elevations
+and places in the image. The exceptions are trails longer than 9 star widths (0.2 mag) and stars narrower than 1.8 px
+(0.3 to 0.6 mag), together 3% of the views.
 
 ### Entry angle
 
@@ -146,56 +173,46 @@ which enters at a low angle spreads its light over a longer path, so the same me
 limiting magnitude $m$ of every block is therefore lowered by
 
 $$
-1.4 \, \log_{10} \frac{1}{\sin h} ,
+2.0 \, \log_{10} \frac{1}{\sin h} ,
 $$
 
-which is 0.42 mag at an elevation of 30° (`entryAngleLoss`). The number of meteors thus falls as $\sin^{\gamma} h$ with
-the zenith exponent
+which is 0.6 mag at an elevation of 30° (`entryAngleLoss`). A single body without fragmentation would have 2.5. Without
+the effect of the duration (the term with $v \sin h$ above) the number of meteors falls as $\sin^{\gamma} h$ with the
+zenith exponent
 
 $$
-\gamma = 1 + 1.4 \, \log_{10} r .
+\gamma = 1 + 2.0 \, \log_{10} r .
 $$
 
 Here $r$ is the index at the limiting magnitude of the camera. It's larger for cameras with a bright limit, see
 [Magnitude distribution](#magnitude-distribution), and so is the exponent.
 
-- **Measurement.** The rates of single cameras while the radiant rises and sets, compared with all others at the time
-  (63 seasons of nine showers, 3.2 million meteors). One number is enough for all showers. The fit gives 1.44 ± 0.03, or
-  1.38 ± 0.06 if the change of the index is fitted together with it, and 1.40 ± 0.05 is used. The fit is much better
-  than the one with the same exponent for all showers ($-2 \ln L$ is 970 lower). It's even better than a fit with a free
-  exponent for every shower (690 lower), because the exponent also depends on the limit of the camera.
-- **The dependence on the limit.** For cameras with a limit around 0 the exponent is 0.16 ± 0.03 higher than for those
-  with a limit around +2. The change of the index alone gives 0.12 ± 0.03. This is a third measurement of the change of
-  the index, besides the two below. It gives 0.14 ± 0.03 per magnitude.
-- **Other measurements.** Visual meteors gave 1.08 (Jenniskens 1994, A&A 287, 990) and photographic ones 1.53 (Bellot
-  Rubio 1995, A&A 301, 602). The light curves of more sensitive cameras confirm the cause: meteors with the same peak
-  last longer when they enter at a low angle. But they give a larger value of 2.1 to 2.3, and this difference isn't
-  explained. The value from the rates is used, because it makes the fluxes independent of the time of the day.
+- **Measurement.** The rates of single cameras while the radiant rises and sets, compared with all others at the same
+  time: 1.7 million meteors of nine showers in 36 seasons since November 2022. The fit gives 2.01 ± 0.04. With this
+  value the cameras record as many meteors as expected within 1% for all elevations of the radiant from 15° to 90°.
+- **Why the duration matters.** A meteor of a fast shower is visible on fewer frames when the radiant is high. That hides
+  a part of the loss at low angles. If it's left out, the constant is only 1.4, and it falls with the speed, from 1.6
+  for the slow showers to 1.0 for the Leonids (see the table). With the duration there is no trend with the speed.
+- **Other measurements.** The light curves of more sensitive cameras give 2.1: meteors with the same energy last longer
+  when they enter at a low angle, and their peak is fainter by the same factor. Visual meteors gave 1.08 (Jenniskens
+  1994, A&A 287, 990) and photographic ones 1.53 (Bellot Rubio 1995, A&A 301, 602), both without the duration.
 
-| Shower | Mean limit | $r$ at this limit | Measured exponent | $1 + 1.4 \log_{10} r$ |
-|---|---|---|---|---|
-| PER | +0.8 | 1.69 | 1.34 ± 0.02 | 1.32 |
-| LEO | +0.9 | 1.72 | 1.25 ± 0.04 | 1.33 |
-| LYR | +1.1 | 1.88 | 1.38 ± 0.03 | 1.38 |
-| QUA | +1.2 | 1.91 | 1.46 ± 0.06 | 1.39 |
-| GEM | +1.4 | 1.93 | 1.43 ± 0.02 | 1.40 |
-| ORI | +0.9 | 2.07 | 1.43 ± 0.02 | 1.44 |
-| ETA | +0.8 | 2.12 | 1.48 ± 0.02 | 1.46 |
-| SDA | +1.3 | 2.14 | 1.50 ± 0.02 | 1.46 |
-| URS | +1.3 | 2.19 | 1.44 ± 0.06 | 1.48 |
+| Shower | Speed (km/s) | Constant | Without the duration |
+|---|---|---|---|
+| URS | 33 | 1.75 ± 0.09 | 1.63 ± 0.11 |
+| GEM | 35 | 1.98 ± 0.02 | 1.58 ± 0.02 |
+| SDA | 41 | 2.02 ± 0.02 | 1.64 ± 0.02 |
+| QUA | 41 | 1.93 ± 0.07 | 1.55 ± 0.07 |
+| LYR | 47 | 1.83 ± 0.09 | 1.30 ± 0.07 |
+| PER | 59 | 2.23 ± 0.04 | 1.38 ± 0.02 |
+| ETA | 65 | 2.03 ± 0.02 | 1.37 ± 0.06 |
+| ORI | 66 | 1.98 ± 0.01 | 1.25 ± 0.06 |
+| LEO | 70 | 1.64 ± 0.03 | 0.95 ± 0.02 |
 
-The exponents differ from the law by up to 0.08. An error of 0.1 is used.
+For single showers the exponent differs from the law by 0.03 on average and by 0.08 at most. An error of 0.1 is used.
 
 Before, 1.5 was used for all showers (Molau & Barentsen 2013). This made the Perseids up to 20% too strong while the
 radiant was low.
-
-### Brightness cut
-
-The views of triangulated meteors gave a loss of 0.44 mag for cameras with a multiplier above 1.5. The numbers of
-meteors of cameras which observed at the same time gave less, and so did two more checks (see [Checks](#checks)). The
-formula uses the limit from the triangulated meteors for the cameras with a multiplier of 2.5, and the numbers of
-simultaneous cameras for the difference between the settings. The cameras without the cut are thus 0.13 mag less
-sensitive than the triangulated meteors say.
 
 ### Moonlight and twilight
 
@@ -266,8 +283,8 @@ f = \frac{16 + \sum w\,n}{16 + \sum w\,x}, \quad w = e^{-|\Delta t|/1~\mathrm{yr
 $$
 
 The sums go over the other seasons of the camera, where a season is one shower in one year. $n$ is the number of meteors
-which the camera recorded. $x$ is the number expected from its exposure and from the smooth activity curve of all
-cameras. Seasons which are $\Delta t$ away in time count less, because a camera can change. Visual observers have a
+which the camera recorded. $x$ is the number expected from its time-area product and from the smooth activity curve of
+all cameras. Seasons which are $\Delta t$ away in time count less, because a camera can change. Visual observers have a
 perception coefficient for the same reason.
 
 - **The season itself is never used for its own factor**, so a curve can't influence itself.
@@ -303,11 +320,11 @@ cameras in the country and record half of the expected number, in all showers an
 ## Population index
 
 A more sensitive camera sees more meteors, and the population index says how many more. All cameras observing in the
-same 5 minutes are under the same shower. The way they share the recorded meteors depends on their exposures and
-limiting magnitudes and on the index, but not on the activity. `Utils/FluxIndex.py` finds the index which makes the
+same 5 minutes are under the same shower. The way they share the recorded meteors depends on their time-area products
+and limiting magnitudes and on the index, but not on the activity. `Utils/FluxIndex.py` finds the index which makes the
 shares most likely. No magnitudes of single meteors are used. The index is defined for meteors of +1.5 and fainter. The
-exposures already contain the smaller number of bright meteors, so the index doesn't depend on the limits of the
-cameras.
+time-area products already contain the smaller number of bright meteors, so the index doesn't depend on the limits of
+the cameras.
 
 Only cameras in the same part of the world are compared (Europe and Africa, the Americas, Asia and the Pacific). Each of
 these parts has its own set of cameras and only sees some hours of the activity. If they are compared with each other,
@@ -408,7 +425,7 @@ $$
 
 which is `cumulativeFluxRatio` in the code. It's used in three places:
 
-- In the exposures. Without it, the index and the flux at +6.5 of showers which were observed with bright limits come
+- In the time-area products. Without it, the index and the flux at +6.5 of showers which were observed with bright limits come
   out too high, for example by 10% and by a factor of 1.6 for the Perseids. The flux at the limit of the cameras changes
   by a few percent only.
 - In the flux at the limit of the cameras.
@@ -703,7 +720,7 @@ for most showers, and about 2 for the Ursids and Leonids, because of the index.
 - **Perseids 2021.** The highest and narrowest peak in the graph is the outburst one and a half days after the yearly
   maximum. The other years are alike, except for 2026 with a short peak about ten hours before the usual maximum.
 - **Leonids 2025 and 2026.** In both years there was a short peak on 15 November (solar longitudes of 232.8° to 233.0°
-  and 232.7° to 232.8°). In 2025 the same cameras recorded 3.4 ± 0.4 times more meteors per exposure than in the same
+  and 232.7° to 232.8°). In 2025 the meteor rate of the same cameras was 3.4 ± 0.4 times higher than in the same
   hours of the night before, and 2.0 ± 0.3 times more than in the night after. In 2026 the share of the Leonids among
   the meteors triangulated by the GMN rose from 7 to 36%.
 
@@ -759,18 +776,21 @@ then. These showers had an exceptional year:
 
 ## Checks
 
-**Scale, by counting the meteors of whole regions.** The flux was determined a second time without the exposures of
-single cameras. All detections at the same time and place were combined to single meteors, and corrected for the meteors
-which no camera recorded. The fluxes from shallow and deep parts of the area have to agree, which gives the error of the
-limiting magnitude for each night. For twelve region-nights in 2023, 2025 and 2026 it's −0.16 mag on average with a
+**Scale, by counting the meteors of whole regions.** The flux was determined a second time without the time-area
+products of single cameras. All detections at the same time and place were combined to single meteors, and corrected for
+the meteors which no camera recorded. The fluxes from shallow and deep parts of the area have to agree, which gives the
+error of the limiting magnitude for each night. For twelve region-nights in 2023, 2025 and 2026 it's −0.16 mag on average with a
 scatter of 0.24 mag. Single cameras agree with this count within about 10% for the Geminids and are about 15% lower for
 the Perseids.
 
 **Positions of the meteors in the field.** If the limit was wrong for distant, low or fast meteors, their share would
-differ from the expected one. For 37,283 meteors of 1,185 clear nights chosen at random, the recorded and the expected
-numbers agree within 6% for all elevations, distances from 90 to 300 km and angular speeds up to 35° per second. Only
-the loss due to vignetting and extinction is about 20% smaller than assumed: 10% more meteors than expected are recorded
-where the loss is 1 mag, and 6% fewer where there is none. This cancels out in the flux.
+differ from the expected one. For 345,317 meteors of nine showers, from every fifth clear night since November 2022, the
+recorded and the expected numbers agree within 2% for all places in the image up to a vignetting of 1 mag, within 3% for
+all vertical speeds, and within 5% for elevations below 60° and distances of 120 to 300 km. Meteors closer than 110 km
+are 11 to 19% more frequent than expected, but they are only 4.5% of all. With the vignetting and the extinction of the
+calibration files the differences were 8 to 23%. This test uses no magnitudes. The limit changes by about 2 mag within
+the field of a single camera, so the same numbers also give the population index: 1.82 on average, while the comparison
+of different cameras gave 1.79.
 
 **Cameras at the same place.** All cameras of a site see the same shower through the same clouds, so they have to
 measure the same flux. Around the maxima of the Geminids and Perseids of 2026, their fluxes scatter by 60% with the
@@ -879,11 +899,11 @@ times.
    formula.
 4. **Clouds.** Thin clouds in a part of the field reduce the number of meteors before the interval is rejected. On two
    nights in 2023 the cameras in Croatia recorded only 70% of the bright Perseids, most likely for this reason.
-5. **Machine learning filter.** RMS sets `min_patch_intensity_multiplier` to 0 if the filter is on **and** its library
-   is installed on the computer. Compute the fluxes on a computer with this library. Otherwise the limiting magnitudes
-   of cameras with the filter are up to 0.3 mag too bright. Old station configs without this option are treated as
-   cameras without the cut, although the software of that time used 1.0. This makes the exposure 8% too large for 4% of
-   the nights, most of them in 2019.
+5. **Machine learning filter.** For nights processed with RMS versions since December 2026, RMS sets
+   `min_patch_intensity_multiplier` to 0 if the neural network is on **and** its library is installed on the computer.
+   Compute the fluxes on a computer with this library. Otherwise the limiting magnitudes of stations with an old
+   configuration file are too bright. For older nights the setting follows from the version of RMS in the FTPdetectinfo
+   file and from the configuration file of the night.
 6. **Very short and long lenses.** Nearly all of the meteors used for the limit were seen by cameras with 15 to 36
    px/deg at 25 frames per second. The formula also fits the numbers of meteors of cameras with longer lenses, but these
    cameras record only about 3% of the meteors.

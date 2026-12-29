@@ -561,7 +561,8 @@ def test_missing_flux_calibration():
 
 
 def test_meteor_limit():
-    """ The limit of the detector follows the zero point. The star width and the vertical speed make a small difference.
+    """ The limit of the detector follows the zero point, by slightly less than one to one. The star width and the
+        vertical speed make a small difference.
     """
 
     # Reference values, a better zero point, a meteor on half as many frames and stars which are twice as wide. The
@@ -569,7 +570,7 @@ def test_meteor_limit():
     flux_config = Flux.FluxConfig()
     limits = [Flux.meteorLMModel(p0, speed, fwhm, flux_config)
         for p0, speed, fwhm in [(10., 25e3, 2.2), (11., 25e3, 2.2), (10., 5e4, 2.2), (10., 25e3, 4.4), (10., 1e4, 2.2)]]
-    np.testing.assert_allclose(limits, [3.24, 4.24, 2.873, 2.728, 3.24], atol=1e-3)
+    np.testing.assert_allclose(limits, [3.1975, 4.1475, 2.827, 2.713, 3.1975], atol=1e-3)
 
     # It has to be brighter than the limit for stars, which is judged on averages of many frames
     assert limits[0] < Flux.stellarLMModel(10.) - 2
@@ -587,12 +588,12 @@ def test_intensity_filter():
         limits.append(Flux.meteorLMModel(10., 2e4, 2.2, flux_config)
             - Flux.meteorLMLoss(1e5, np.array([1., 4., 8.]), 2e4, flux_config)[1])
 
-    np.testing.assert_allclose(limits, [[3.24, 2.776, 2.313], [3.24, 2.776, 2.313], [2.995, 2.776, 2.313],
-        [2.44, 2.44, 1.976], [2.242, 2.242, 1.779]], atol=1e-3)
+    np.testing.assert_allclose(limits, [[3.1975, 2.746, 2.294], [3.1975, 2.746, 2.294], [2.972, 2.746, 2.294],
+        [2.4175, 2.4175, 1.966], [2.2195, 2.2195, 1.768]], atol=1e-3)
 
     # The number of frames is less important if the brightness on the image decides
     slow, fast = [Flux.meteorLMModel(10., speed, 2.2, flux_config) for speed in (25e3, 5e4)]
-    assert slow - fast == pytest.approx(0.1355, abs=1e-3)
+    assert slow - fast == pytest.approx(0.1475, abs=1e-3)
 
 
 @pytest.mark.parametrize('version, options, expected', [
@@ -812,7 +813,7 @@ def test_limit_follows_elevation(monkeypatch):
         slow = Flux.meteorLMModel(10., 1e4, 2., flux_config) - sum(Flux.meteorLMLoss(141000., trail, 1e4, flux_config))
         changes.append(table.meteor_lm_data[0] - slow)
 
-    np.testing.assert_allclose(changes, [-0.447, 0.], atol=1e-3)
+    np.testing.assert_allclose(changes, [-0.4505, 0.], atol=1e-3)
 
 
 def test_smooth_activity():
