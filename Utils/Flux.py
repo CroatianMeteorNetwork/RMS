@@ -3426,6 +3426,65 @@ def _blockDirectory(mass_index, ref_height, ht_std_percent, default_fwhm, forced
         BLOCK_GEOMETRY, float(mass_index), ref_height, ht_std_percent, default_fwhm, spacing, phase, limit)
 
 
+def findContinuedMeteors(jd_beg, jd_end, azim_beg, elev_beg, azim_end, elev_end, max_gap=0.5, max_offset=2.0):
+    """ Find the detections which are the second part of a meteor that the same camera already detected.
+
+    A meteor which crosses the boundary between two FF files is detected in both of them, and a meteor with a
+    gap in its light curve can be split as well. It should only be counted once.
+
+    Arguments:
+        jd_beg: [ndarray] Julian dates of the beginnings.
+        jd_end: [ndarray] Julian dates of the ends.
+        azim_beg: [ndarray] Azimuths of the beginnings in degrees.
+        elev_beg: [ndarray] Elevations of the beginnings in degrees.
+        azim_end: [ndarray] Azimuths of the ends in degrees.
+        elev_end: [ndarray] Elevations of the ends in degrees.
+
+    Keyword arguments:
+        max_gap: [float] Largest time between the end of the first and the beginning of the second part in
+            seconds.
+        max_offset: [float] Largest distance of the second part from the path of the first one in degrees.
+
+    Return:
+        [ndarray of bool] True for a detection which continues an earlier one.
+    """
+
+    jd_beg, jd_end = np.asarray(jd_beg, dtype=float), np.asarray(jd_end, dtype=float)
+    continued = np.zeros(len(jd_beg), dtype=bool)
+
+    # Compute the unit vectors of the beginnings and the ends
+    vectors = []
+    for azim, elev in ((azim_beg, elev_beg), (azim_end, elev_end)):
+        azim, elev = np.radians(np.asarray(azim, dtype=float)), np.radians(np.asarray(elev, dtype=float))
+        vectors.append(np.column_stack((np.cos(elev)*np.sin(azim), np.cos(elev)*np.cos(azim), np.sin(elev))))
+    beg, end = vectors
+
+    # Compare every detection with the ones which ended just before it began
+    for i in np.argsort(jd_beg):
+        gap = 86400*(jd_beg[i] - jd_end)
+
+        for j in np.nonzero((np.abs(gap) < max_gap) & (jd_beg < jd_beg[i]))[0]:
+
+            normal = np.cross(beg[j], end[j])
+            length = np.linalg.norm(normal)
+            if length == 0:
+                continue
+
+            # The second part has to be on the great circle of the first one and move in the same direction
+            distance = max(abs(beg[i].dot(normal)), abs(end[i].dot(normal)))/length
+            if (distance > np.sin(np.radians(max_offset))) or ((end[i] - beg[i]).dot(end[j] - beg[j]) <= 0):
+                continue
+
+            # It also has to begin where the meteor was at that time
+            moved = np.degrees(np.arccos(np.clip([beg[j].dot(end[j]), end[j].dot(beg[i])], -1, 1)))
+            expected = moved[0]*max(gap[j], 0)/max(86400*(jd_end[j] - jd_beg[j]), 0.04)
+            if abs(moved[1] - expected) < max_offset + 0.3*expected:
+                continued[i] = True
+                break
+
+    return continued
+
+
 def _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, platepar, flux_config):
     """ Check that the middle of a meteor is inside the limits of the collecting area.
 
@@ -3815,6 +3874,20 @@ def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_en
                 filtered_associations[key] = associations[key]
 
         associations = filtered_associations
+
+
+        # Count a meteor only once if it was detected in two parts, e.g. at the end of one FF file and at the
+        #   beginning of the next one
+        if associations:
+            keys = list(associations)
+            meteors = [associations[key][0] for key in keys]
+            continued = findContinuedMeteors([m.jd_array[0] for m in meteors], [m.jd_array[-1] for m in meteors],
+                [m.beg_azim for m in meteors], [m.beg_alt for m in meteors], [m.end_azim for m in meteors],
+                [m.end_alt for m in meteors])
+            associations = {key: associations[key] for key, second in zip(keys, continued) if not second}
+
+            if np.any(continued):
+                log.info("Meteors detected in two parts and only counted once: {:d}".format(np.sum(continued)))
 
 
         ### Go through all time bins within the observation period ###

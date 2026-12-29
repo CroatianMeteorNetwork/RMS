@@ -1540,3 +1540,27 @@ def test_verbose_masked_bin(monkeypatch):
         calibration, platepar, 0., stars, ref_height=100., verbose=True, fixed_bins=True)
     assert result[7] == [0.]
     assert np.isnan(result[2:5]).all()
+
+
+def test_continued_meteors():
+    """ A meteor which was detected in two FF files is one meteor, while other meteors at the same time stay. """
+
+    # A meteor which moves by 10 degrees per second along the horizon, split after 0.4 s with one lost frame
+    second = 1/86400.
+    jd = 2460000 + second*np.array([0, 0.44, 0.44, 0.44, 3.0])
+    beg_azim = np.array([100., 104.4, 104.4, 150., 130.])
+    end_azim = np.array([104., 107.4, 101.4, 153., 133.])
+    beg_elev = np.zeros(5)
+
+    # The other detections move backwards, are somewhere else, or begin too late
+    args = [jd, jd + second*np.array([0.4, 0.3, 0.3, 0.3, 0.3]), beg_azim, beg_elev, end_azim, beg_elev]
+    assert Flux.findContinuedMeteors(*args).tolist() == [False, True, False, False, False]
+
+    # The order of the detections doesn't matter, and a parallel meteor three degrees away isn't a second part
+    order = np.array([4, 1, 3, 0, 2])
+    assert Flux.findContinuedMeteors(*[arg[order] for arg in args]).tolist() == [False, True, False, False, False]
+    args[3], args[5] = [np.array([0, 3., 0, 0, 0])]*2
+    assert not Flux.findContinuedMeteors(*args).any()
+
+    # Nothing to compare
+    assert len(Flux.findContinuedMeteors([], [], [], [], [], [])) == 0
