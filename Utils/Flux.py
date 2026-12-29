@@ -42,6 +42,7 @@ from RMS.Astrometry.ApplyAstrometry import (
     xyToRaDecPP,
 )
 from RMS.Astrometry.ApplyRecalibrate import applyRecalibrate, loadRecalibratedPlatepar, recalibrateSelectedFF
+from RMS.Astrometry.AtmosphericExtinction import atmosphericExtinctionCorrection
 from RMS.Astrometry.Conversions import AEH2Range, J2000_JD, areaGeoPolygon, date2JD, datetime2JD, jd2Date, \
     raDec2AltAz, trueRaDec2ApparentAltAz
 from RMS.ExtractStars import extractStarsAndSave
@@ -157,35 +158,41 @@ class FluxConfig(object):
         # Opt in only when using a separate set of flux products.
         self.block_geometry = False
 
-        # Limiting magnitude of the meteor detector, used by the per-block geometry. Its numbers come from 171,000
-        #   views of 27,000 meteors of all speeds, where the brightness of the meteor is known from at least two other
+        # Limiting magnitude of the meteor detector, used by the per-block geometry. Its numbers come from 483,000
+        #   views of 69,000 meteors of all speeds, where the brightness of the meteor is known from at least two other
         #   sites. The meteors were matched directly between the stations, because the trajectory software leaves out
         #   the short ones. The numbers are not adjusted to any published rates.
 
         # Difference between the limiting magnitude and the photometric zero point, for a slow meteor at 100 km which
         #   leaves no trail during a frame, and for stars with the reference width (FWHM). The focal length of the lens
         #   makes no difference if the zero point is the same.
-        self.meteor_limit_offset = -6.64
+        self.meteor_limit_offset = -6.83
         self.meteor_reference_fwhm = 2.2
 
         # A meteor which crosses the atmosphere faster is visible on fewer frames. The loss (mag) per factor of 10 in
         #   the vertical speed begins at this speed (km/s). It's the same as for a detector whose signal to noise ratio
         #   grows with the square root of the number of frames (1.25).
         self.duration_loss_start = 25.0
-        self.duration_loss = 1.23
+        self.duration_loss = 1.24
 
         # Loss (mag) per factor of 10 in the width of the stars. The light of wider stars and meteors is spread over
         #   more pixels.
-        self.fwhm_loss = 1.25
+        self.fwhm_loss = 1.68
 
-        # Loss (mag) per factor of 10 in the distance, on top of the inverse square law
-        self.distance_loss = 1.42
+        # Share of the vignetting in the calibration files by which the image really gets darker towards the corners.
+        #   The coefficient of most calibrations is a fixed value which is too large. The number follows from meteors
+        #   which were recorded by several cameras, each of them at a different place in the image.
+        self.vignetting_share = 0.76
+
+        # Loss (mag) per air mass towards the horizon, relative to the zenith. It's larger than the extinction alone,
+        #   because the sky close to the horizon is also brighter.
+        self.horizon_loss = 0.40
 
         # Trails longer than this number of star widths (FWHM) per frame are harder to detect. The loss (mag) per factor
         #   of 10 in the length is smaller than the drop in the surface brightness (2.5), because a longer trail is
         #   easier to find.
         self.trail_loss_start = 2.0
-        self.trail_loss = 1.55
+        self.trail_loss = 1.53
 
         # Until November 2022, RMS rejected detections by their peak brightness (min_patch_intensity_multiplier). It has
         #   been replaced by a neural network, but many stations used both until December 2026. This intensity filter
@@ -195,17 +202,17 @@ class FluxConfig(object):
         #   station.
         self.min_patch_intensity_multiplier = 0.0
         self.intensity_filter_reference = 2.5
-        self.intensity_filter_offset = -7.51
+        self.intensity_filter_offset = -7.61
         self.intensity_filter_trail_start = 4.0
-        self.intensity_filter_duration_loss = 0.36
+        self.intensity_filter_duration_loss = 0.49
 
         # Share of the meteors which are recorded, as a function of their magnitude: the highest share, the steepness of
         #   the curve (per mag) without and with the intensity filter, and the scatter (mag) between meteors of the same
         #   magnitude, because some of them are easier to detect. The limiting magnitude is in the middle of the curve.
-        self.detection_best = 0.96
-        self.detection_steepness = 3.99
-        self.intensity_filter_steepness = 4.61
-        self.detection_scatter = 0.29
+        self.detection_best = 0.955
+        self.detection_steepness = 4.69
+        self.intensity_filter_steepness = 5.25
+        self.detection_scatter = 0.25
 
         # A meteoroid which enters the atmosphere at a low angle produces a longer and fainter meteor. This is the loss
         #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors
@@ -260,7 +267,7 @@ class FluxConfig(object):
         """
 
         names = ('meteor_limit_offset', 'meteor_reference_fwhm', 'duration_loss_start', 'duration_loss', 'fwhm_loss',
-            'distance_loss', 'trail_loss_start', 'trail_loss', 'min_patch_intensity_multiplier',
+            'vignetting_share', 'horizon_loss', 'trail_loss_start', 'trail_loss', 'min_patch_intensity_multiplier',
             'intensity_filter_reference', 'intensity_filter_offset', 'intensity_filter_trail_start',
             'intensity_filter_duration_loss', 'detection_best', 'detection_steepness', 'intensity_filter_steepness',
             'detection_scatter', 'entry_angle_loss', 'moonlight_loss', 'moonlight_scale', 'twilight_loss',
@@ -2493,14 +2500,42 @@ def meteorLMLoss(distance, trail, vertical_speed, flux_config):
         [tuple] Losses in magnitudes due to the distance (zero at 100 km) and due to the trail.
     """
 
-    # The inverse square law and the additional loss of distant meteors
-    distance_loss = (5 + flux_config.distance_loss)*np.log10(distance/1e5)
+    # The brightness falls with the square of the distance
+    distance_loss = 5*np.log10(distance/1e5)
 
     # A short trail costs nothing
     trail_loss = np.minimum(*meteorLMOffsets(vertical_speed, 0., flux_config)) \
         - np.minimum(*meteorLMOffsets(vertical_speed, trail, flux_config))
 
     return distance_loss, trail_loss
+
+
+def blockSensitivity(elevation, sensitivity, platepar, flux_config):
+    """ Sensitivity to meteors in the parts of the image, relative to the image centre at the zenith.
+
+    The stored sensitivities contain the vignetting and the extinction of the calibration. For meteors, only a share of
+    this vignetting is real, and the loss towards the horizon is larger than the extinction.
+
+    Arguments:
+        elevation: [ndarray] Elevations of the blocks above the horizon in degrees.
+        sensitivity: [ndarray] Stored sensitivities of the blocks.
+        platepar: [Platepar instance] Calibration with which the sensitivities were computed.
+        flux_config: [FluxConfig]
+
+    Return:
+        [ndarray] Sensitivities of the blocks for the detection of meteors.
+    """
+
+    # Air mass above the one at the zenith. It does not depend on the height of the station.
+    zenith_extinction = atmosphericExtinctionCorrection(90., platepar.elev)
+    extinction = atmosphericExtinctionCorrection(np.asarray(elevation, dtype=float), platepar.elev)
+    air_mass = extinction/zenith_extinction - 1
+
+    # Separate the vignetting from the extinction, which was computed with the scale of the calibration
+    loss = -2.5*np.log10(sensitivity)
+    vignetting = np.maximum(loss - platepar.extinction_scale*(extinction - zenith_extinction), 0)
+
+    return 10**(-0.4*(flux_config.vignetting_share*vignetting + flux_config.horizon_loss*air_mass))
 
 
 def detectionCurveFactor(population_index, vertical_speed, flux_config):
@@ -2949,6 +2984,12 @@ def computeFluxCorrectionsOnBins(
     # Camera geometry stays fixed as the radiant moves through the night.
     blocks = _areaBlocks(col_areas_ht)
     heights, layer, areas = blocks[:3]
+
+    # The sensitivity to meteors changes over the image in a different way than the calibration says
+    if flux_config.block_geometry:
+        sensitivity = blockSensitivity(np.degrees(blocks[4]), blocks[5], platepar, flux_config)
+        blocks = blocks[:5] + (sensitivity,) + blocks[6:]
+
     area_per_height = np.bincount(layer, weights=areas, minlength=len(heights))
 
     # Compute corrections and flux in all given bins

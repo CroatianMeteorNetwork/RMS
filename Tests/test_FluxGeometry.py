@@ -27,14 +27,13 @@ def test_block_response():
     for s in (1.5, 1.75, 2.):
         r = Flux.calculatePopulationIndex(s)
         assert r == pytest.approx(10**((s - 1)/2.5))
-        # The loss begins at a certain length of the trail, distant meteors lose more than the inverse square, and
+        # The loss begins at a certain length of the trail, the brightness falls with the square of the distance, and
         #   the radiant at 30 degrees reduces the number of meteors.
-        fall = 2 + 0.4*cfg.distance_loss
-        response = np.array([(cfg.trail_loss_start/4.)**(0.4*cfg.trail_loss), 0.8/2**fall])
+        response = np.array([(cfg.trail_loss_start/4.)**(0.4*cfg.trail_loss), 0.8/2**2])
         expected = 0.5**(1 + cfg.entry_angle_loss*np.log10(r))*np.array([10., 30.])*response**(s - 1)
         for distance, speed in [(1e5, 0.4), (3e5, 0.1)]:
             trail = scale*np.degrees(speed)/cfg.trail_loss_start
-            centre = (1e5/distance)**fall/max(1., trail)**(0.4*cfg.trail_loss)
+            centre = (1e5/distance)**2/max(1., trail)**(0.4*cfg.trail_loss)
             result = Flux._effectiveArea(blocks, np.ones(1), 0., 30., 4e4, speed, s, cfg,
                 centre_range=distance, trail_scale=scale)
             assert result[0]*centre**(s - 1) == pytest.approx(expected.sum())
@@ -569,7 +568,7 @@ def test_meteor_limit():
     flux_config = Flux.FluxConfig()
     limits = [Flux.meteorLMModel(p0, speed, fwhm, flux_config)
         for p0, speed, fwhm in [(10., 25e3, 2.2), (11., 25e3, 2.2), (10., 5e4, 2.2), (10., 25e3, 4.4), (10., 1e4, 2.2)]]
-    np.testing.assert_allclose(limits, [3.36, 4.36, 2.990, 2.984, 3.36], atol=1e-3)
+    np.testing.assert_allclose(limits, [3.17, 4.17, 2.797, 2.664, 3.17], atol=1e-3)
 
     # It has to be brighter than the limit for stars, which is judged on averages of many frames
     assert limits[0] < Flux.stellarLMModel(10.) - 2
@@ -587,12 +586,12 @@ def test_intensity_filter():
         limits.append(Flux.meteorLMModel(10., 2e4, 2.2, flux_config)
             - Flux.meteorLMLoss(1e5, np.array([1., 4., 8.]), 2e4, flux_config)[1])
 
-    np.testing.assert_allclose(limits, [[3.36, 2.893, 2.427], [3.36, 2.893, 2.427], [3.045, 2.893, 2.427],
-        [2.49, 2.49, 2.023], [2.292, 2.292, 1.825]], atol=1e-3)
+    np.testing.assert_allclose(limits, [[3.17, 2.709, 2.249], [3.17, 2.709, 2.249], [2.945, 2.709, 2.249],
+        [2.39, 2.39, 1.929], [2.192, 2.192, 1.731]], atol=1e-3)
 
     # The number of frames is less important if the brightness on the image decides
     slow, fast = [Flux.meteorLMModel(10., speed, 2.2, flux_config) for speed in (25e3, 5e4)]
-    assert slow - fast == pytest.approx(0.108, abs=1e-3)
+    assert slow - fast == pytest.approx(0.1475, abs=1e-3)
 
 
 @pytest.mark.parametrize('version, options, expected', [
@@ -629,8 +628,32 @@ def test_meteor_limit_losses():
     """ Distant meteors and long trails are harder to detect, a trail of two star widths costs nothing. """
 
     distance, trail = Flux.meteorLMLoss(np.array([1e5, 2e5, 1e6]), np.array([0., 2., 20.]), 4e4, Flux.FluxConfig())
-    np.testing.assert_allclose(distance, [0., 1.933, 6.42], atol=1e-3)
-    np.testing.assert_allclose(trail, [0., 0., 1.55], atol=1e-3)
+    np.testing.assert_allclose(distance, [0., 1.505, 5.], atol=1e-3)
+    np.testing.assert_allclose(trail, [0., 0., Flux.FluxConfig().trail_loss], atol=1e-3)
+
+
+@pytest.mark.parametrize('scale, height', [(0.6, 200.), (1., 1500.), (0., 0.)])
+def test_block_sensitivity(scale, height):
+    """ The vignetting and the extinction are separated again and replaced by the losses of the meteors. """
+
+    flux_config = Flux.FluxConfig()
+    platepar = SimpleNamespace(extinction_scale=scale, elev=height)
+
+    # Sensitivities as they are stored with the blocks, for a known vignetting
+    elevation = np.array([90., 90., 30., 20.])
+    vignetting = np.array([0., 1., 0., 0.5])
+    extinction = scale*(Flux.atmosphericExtinctionCorrection(elevation, height)
+        - Flux.atmosphericExtinctionCorrection(90., height))
+    stored = 10**(-0.4*(vignetting + extinction))
+
+    # The air mass is almost 1/sin(elevation)
+    loss = -2.5*np.log10(Flux.blockSensitivity(elevation, stored, platepar, flux_config))
+    air_mass = np.array([0., 0., 1., 1.92])
+    expected = flux_config.vignetting_share*vignetting + flux_config.horizon_loss*air_mass
+    np.testing.assert_allclose(loss, expected, atol=2e-3)
+
+    # A block slightly brighter than the centre has no negative vignetting
+    assert Flux.blockSensitivity(np.array([90.]), np.array([1.01]), platepar, flux_config)[0] == pytest.approx(1.)
 
 
 @pytest.mark.parametrize('multiplier', [0., 2.5])
@@ -732,7 +755,7 @@ def test_bright_sky_exposure(monkeypatch):
     # Keep the radiant away from the centre of the field
     monkeypatch.setattr(Flux, 'raDec2AltAz', lambda *args: (0., 45.))
     shower = SimpleNamespace(name='PER', computeApparentRadiant=lambda *args, **kwargs: (0., 80., 59000.))
-    platepar = SimpleNamespace(lat=45., lon=15., F_scale=15.6)
+    platepar = SimpleNamespace(lat=45., lon=15., elev=200., F_scale=15.6, extinction_scale=0.6)
     layers = {100000: {0: [1e9, 90., 45., 1., 141000.]}}
     start = datetime.datetime(2021, 12, 19)
     intervals = [(start, start + datetime.timedelta(minutes=5))]
@@ -766,7 +789,7 @@ def test_limit_follows_elevation(monkeypatch):
 
     monkeypatch.setattr(Flux, 'skyBrightness', lambda *args: (0., 0.))
     shower = SimpleNamespace(name='PER', computeApparentRadiant=lambda *args, **kwargs: (0., 0., 59000.))
-    platepar = SimpleNamespace(lat=45., lon=15., F_scale=15.6)
+    platepar = SimpleNamespace(lat=45., lon=15., elev=200., F_scale=15.6, extinction_scale=0.6)
     layers = {100000: {0: [1e9, 90., 45., 1., 141000.]}}
     start = datetime.datetime(2021, 12, 19)
     intervals = [(start, start + datetime.timedelta(minutes=5))]
@@ -787,7 +810,7 @@ def test_limit_follows_elevation(monkeypatch):
         slow = Flux.meteorLMModel(10., 1e4, 2., flux_config) - sum(Flux.meteorLMLoss(141000., trail, 1e4, flux_config))
         changes.append(table.meteor_lm_data[0] - slow)
 
-    np.testing.assert_allclose(changes, [-0.450, 0.], atol=1e-3)
+    np.testing.assert_allclose(changes, [-0.454, 0.], atol=1e-3)
 
 
 def test_smooth_activity():
