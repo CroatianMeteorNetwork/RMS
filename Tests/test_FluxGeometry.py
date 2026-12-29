@@ -131,13 +131,21 @@ def test_inside_area_limits(beg, end, counted):
     # The slowest meteors move by less than 4 deg/s everywhere, so none of them are counted
     assert not Flux._insideAreaLimits(meteor, 0., 60., 5e3, 1e5, *args)
 
+    # Meteors which are faster than 30 deg/s aren't counted either
+    assert not Flux._insideAreaLimits(meteor, 0., 60., 3e5, 1e5, *args)
 
-def test_no_block_area():
+
+@pytest.mark.parametrize("elev, speed", [
+    # The block is at the radiant
+    (30., 4e4),
+    # It's 60 degrees away from it, and the meteors move too slowly or too fast
+    (90., 6e3), (90., 7e4)])
+def test_no_block_area(elev, speed):
     """ All angular cuts failing gives no exposure and an undefined reference magnitude. """
 
     blocks = (np.array([100]), np.array([0]), np.ones(1), np.zeros(1), np.radians([30.]),
         np.ones(1), np.array([1e5]))
-    result = Flux._effectiveArea(blocks, np.ones(1), 0., 30., 4e4, 0.4, 1.75, Flux.FluxConfig(),
+    result = Flux._effectiveArea(blocks, np.ones(1), 0., elev, speed, 0.4, 1.75, Flux.FluxConfig(),
         centre_range=1e5, trail_scale=1.)
     assert result[0] == 0
     assert np.isnan(result[-1])
@@ -553,12 +561,15 @@ def test_missing_flux_calibration():
 
 
 def test_meteor_limit():
-    """ The limit of the detector follows the zero point. The star width and the speed make a small difference. """
+    """ The limit of the detector follows the zero point. The star width and the vertical speed make a small difference.
+    """
 
+    # Reference values, a better zero point, a meteor on half as many frames and stars which are twice as wide. The
+    #   speed makes no difference if there are enough frames.
     flux_config = Flux.FluxConfig()
     limits = [Flux.meteorLMModel(p0, speed, fwhm, flux_config)
-        for p0, speed, fwhm in [(10., 4e4, 2.2), (11., 4e4, 2.2), (10., 2e4, 2.2), (10., 4e4, 4.4)]]
-    np.testing.assert_allclose(limits, [3.21, 4.21, 3.297, 2.801], atol=1e-3)
+        for p0, speed, fwhm in [(10., 25e3, 2.2), (11., 25e3, 2.2), (10., 5e4, 2.2), (10., 25e3, 4.4), (10., 1e4, 2.2)]]
+    np.testing.assert_allclose(limits, [3.36, 4.36, 2.990, 2.984, 3.36], atol=1e-3)
 
     # It has to be brighter than the limit for stars, which is judged on averages of many frames
     assert limits[0] < Flux.stellarLMModel(10.) - 2
@@ -573,15 +584,15 @@ def test_intensity_filter():
     for multiplier in (0., 1., 1.5, 2.5, 3.):
         flux_config = Flux.FluxConfig()
         flux_config.min_patch_intensity_multiplier = multiplier
-        limits.append(Flux.meteorLMModel(10., 4e4, 2.2, flux_config)
-            - Flux.meteorLMLoss(1e5, np.array([1., 4., 8.]), 4e4, flux_config)[1])
+        limits.append(Flux.meteorLMModel(10., 2e4, 2.2, flux_config)
+            - Flux.meteorLMLoss(1e5, np.array([1., 4., 8.]), 2e4, flux_config)[1])
 
-    np.testing.assert_allclose(limits, [[3.21, 2.755, 2.301], [3.21, 2.755, 2.301], [2.965, 2.755, 2.301],
-        [2.41, 2.41, 1.955], [2.212, 2.212, 1.757]], atol=1e-3)
+    np.testing.assert_allclose(limits, [[3.36, 2.893, 2.427], [3.36, 2.893, 2.427], [3.045, 2.893, 2.427],
+        [2.49, 2.49, 2.023], [2.292, 2.292, 1.825]], atol=1e-3)
 
-    # The speed doesn't matter if the brightness on the image decides
-    flux_config.min_patch_intensity_multiplier = 2.5
-    assert Flux.meteorLMModel(10., 2e4, 2.2, flux_config) == Flux.meteorLMModel(10., 7e4, 2.2, flux_config)
+    # The number of frames is less important if the brightness on the image decides
+    slow, fast = [Flux.meteorLMModel(10., speed, 2.2, flux_config) for speed in (25e3, 5e4)]
+    assert slow - fast == pytest.approx(0.108, abs=1e-3)
 
 
 @pytest.mark.parametrize('version, options, expected', [
@@ -618,8 +629,8 @@ def test_meteor_limit_losses():
     """ Distant meteors and long trails are harder to detect, a trail of two star widths costs nothing. """
 
     distance, trail = Flux.meteorLMLoss(np.array([1e5, 2e5, 1e6]), np.array([0., 2., 20.]), 4e4, Flux.FluxConfig())
-    np.testing.assert_allclose(distance, [0., 1.912, 6.35], atol=1e-3)
-    np.testing.assert_allclose(trail, [0., 0., 1.51], atol=1e-3)
+    np.testing.assert_allclose(distance, [0., 1.933, 6.42], atol=1e-3)
+    np.testing.assert_allclose(trail, [0., 0., 1.55], atol=1e-3)
 
 
 @pytest.mark.parametrize('multiplier', [0., 2.5])
@@ -748,6 +759,35 @@ def test_bright_sky_exposure(monkeypatch):
     np.testing.assert_allclose(areas[1]/areas[0], efficiency, rtol=1e-6)
     np.testing.assert_allclose(limits[1], limits[0])
     np.testing.assert_allclose(references[1], references[0])
+
+
+def test_limit_follows_elevation(monkeypatch):
+    """ A meteor from a low radiant is visible for longer, so the detector finds fainter meteors. """
+
+    monkeypatch.setattr(Flux, 'skyBrightness', lambda *args: (0., 0.))
+    shower = SimpleNamespace(name='PER', computeApparentRadiant=lambda *args, **kwargs: (0., 0., 59000.))
+    platepar = SimpleNamespace(lat=45., lon=15., F_scale=15.6)
+    layers = {100000: {0: [1e9, 90., 45., 1., 141000.]}}
+    start = datetime.datetime(2021, 12, 19)
+    intervals = [(start, start + datetime.timedelta(minutes=5))]
+    calibration = {'frame': SimpleNamespace(mag_lev=10.)}
+    flux_config = Flux.FluxConfig()
+    flux_config.block_geometry = True
+
+    # The radiant is 80 and 25 degrees above the horizon, so the vertical speeds are 58 and 25 km/s
+    changes = []
+    for elev in (80., 25.):
+        monkeypatch.setattr(Flux, 'trueRaDec2ApparentAltAz', lambda *args, **kwargs: (0., elev))
+        table = Flux.computeFluxCorrectionsOnBins([([], ['frame'])], intervals, 1.75, 2., shower, 5., flux_config,
+            SimpleNamespace(fps=25.), layers, 59000., 90., 45., 141000., calibration, calibration, platepar, 0.,
+            {'frame': [2.]}, ref_height=100., verbose=False, fixed_bins=True)[0]
+
+        # Compare the limit in the middle of the field with that for a slow meteor
+        trail = 15.6*table.ang_vel_data[0]/(25*2.)
+        slow = Flux.meteorLMModel(10., 1e4, 2., flux_config) - sum(Flux.meteorLMLoss(141000., trail, 1e4, flux_config))
+        changes.append(table.meteor_lm_data[0] - slow)
+
+    np.testing.assert_allclose(changes, [-0.450, 0.], atol=1e-3)
 
 
 def test_smooth_activity():

@@ -75,7 +75,7 @@ FLUX_TIME_INTERVALS_JSON = "flux_time_intervals.json"
 
 # Version of the per-block geometry. It names the folders and is written in the tables of the flux products
 #   computed with it. Change it whenever the exposure changes, so old and new tables are never combined.
-BLOCK_GEOMETRY = 'block-v7'
+BLOCK_GEOMETRY = 'block-v8'
 
 # Versions of RMS (time of the last commit, as in the FTPdetectinfo files) since which a neural network rejects the false
 #   detections, and since which the intensity filter is off for all stations with this network. Between them, it was only
@@ -157,54 +157,60 @@ class FluxConfig(object):
         # Opt in only when using a separate set of flux products.
         self.block_geometry = False
 
-        # Limiting magnitude of the meteor detector, used by the per-block geometry. Its numbers come from 105,000
-        #   views of 18,000 meteors of all speeds, where the brightness of the meteor is known from at least two other
-        #   sites. They are not adjusted to any published rates.
+        # Limiting magnitude of the meteor detector, used by the per-block geometry. Its numbers come from 171,000
+        #   views of 27,000 meteors of all speeds, where the brightness of the meteor is known from at least two other
+        #   sites. The meteors were matched directly between the stations, because the trajectory software leaves out
+        #   the short ones. The numbers are not adjusted to any published rates.
 
-        # Difference between the limiting magnitude and the photometric zero point, for a meteor at 100 km with the
-        #   reference speed which leaves no trail during a frame, and for stars with the reference width (FWHM). The
-        #   focal length of the lens makes no difference if the zero point is the same.
-        self.meteor_limit_offset = -6.79
-        self.meteor_reference_speed = 40.0
+        # Difference between the limiting magnitude and the photometric zero point, for a slow meteor at 100 km which
+        #   leaves no trail during a frame, and for stars with the reference width (FWHM). The focal length of the lens
+        #   makes no difference if the zero point is the same.
+        self.meteor_limit_offset = -6.64
         self.meteor_reference_fwhm = 2.2
 
-        # Loss (mag) per factor of 10 in the speed and in the width of the stars. The light of wider stars and meteors
-        #   is spread over more pixels.
-        self.speed_loss = 0.29
-        self.fwhm_loss = 1.36
+        # A meteor which crosses the atmosphere faster is visible on fewer frames. The loss (mag) per factor of 10 in
+        #   the vertical speed begins at this speed (km/s). It's the same as for a detector whose signal to noise ratio
+        #   grows with the square root of the number of frames (1.25).
+        self.duration_loss_start = 25.0
+        self.duration_loss = 1.23
+
+        # Loss (mag) per factor of 10 in the width of the stars. The light of wider stars and meteors is spread over
+        #   more pixels.
+        self.fwhm_loss = 1.25
 
         # Loss (mag) per factor of 10 in the distance, on top of the inverse square law
-        self.distance_loss = 1.35
+        self.distance_loss = 1.42
 
         # Trails longer than this number of star widths (FWHM) per frame are harder to detect. The loss (mag) per factor
         #   of 10 in the length is smaller than the drop in the surface brightness (2.5), because a longer trail is
         #   easier to find.
         self.trail_loss_start = 2.0
-        self.trail_loss = 1.51
+        self.trail_loss = 1.55
 
         # Until November 2022, RMS rejected detections by their peak brightness (min_patch_intensity_multiplier). It has
         #   been replaced by a neural network, but many stations used both until December 2026. This intensity filter
-        #   needs a certain brightness on the image, so the speed makes no difference, and only trails longer than four
-        #   star widths per frame make the meteor too faint. The threshold is proportional to the multiplier, and the
-        #   offset was measured with the usual one. The multiplier is read from the configuration of the station.
+        #   needs a certain brightness on the image, so the number of frames is less important, and only trails longer
+        #   than four star widths per frame make the meteor too faint. The threshold is proportional to the multiplier,
+        #   and the offset was measured with the usual one. The multiplier is read from the configuration of the
+        #   station.
         self.min_patch_intensity_multiplier = 0.0
         self.intensity_filter_reference = 2.5
-        self.intensity_filter_offset = -7.59
+        self.intensity_filter_offset = -7.51
         self.intensity_filter_trail_start = 4.0
+        self.intensity_filter_duration_loss = 0.36
 
         # Share of the meteors which are recorded, as a function of their magnitude: the highest share, the steepness of
         #   the curve (per mag) without and with the intensity filter, and the scatter (mag) between meteors of the same
         #   magnitude, because some of them are easier to detect. The limiting magnitude is in the middle of the curve.
-        self.detection_best = 0.90
-        self.detection_steepness = 4.84
-        self.intensity_filter_steepness = 4.43
-        self.detection_scatter = 0.27
+        self.detection_best = 0.96
+        self.detection_steepness = 3.99
+        self.intensity_filter_steepness = 4.61
+        self.detection_scatter = 0.29
 
         # A meteoroid which enters the atmosphere at a low angle produces a longer and fainter meteor. This is the loss
-        #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors is
-        #   thus 1 + entry_angle_loss*log10(r), where r is the index at the limiting magnitude of the camera. The value
-        #   was measured with 1.5 million meteors of nine showers (1.40 +/- 0.05). Photographic meteors gave 1.53
-        #   (Bellot Rubio 1995, A&A 301, 602).
+        #   (mag) per factor of 10 in the sine of the radiant elevation. The zenith exponent of the number of meteors
+        #   brighter than a certain magnitude is thus 1 + entry_angle_loss*log10(r), where r is the index at this
+        #   magnitude. The longer duration is in the limiting magnitude of the detector (duration_loss).
         self.entry_angle_loss = 1.4
 
         # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over
@@ -222,6 +228,10 @@ class FluxConfig(object):
 
         # Minimum meteor angular velocity in the middle of the FOV (deg/s)
         self.ang_vel_min = 4.0
+
+        # Maximum angular velocity (deg/s), only used by the per-block geometry. The detector leaves out faster objects
+        #   on purpose. Its limit was 35 deg/s for a long time, and it already misses more of the meteors just below.
+        self.ang_vel_max = 30.0
 
         # Subdivide the time bin into the given number of subbins
         self.sub_time_bins = 2
@@ -247,11 +257,12 @@ class FluxConfig(object):
             [dict] Names and values of the settings.
         """
 
-        names = ('meteor_limit_offset', 'meteor_reference_speed', 'meteor_reference_fwhm', 'speed_loss', 'fwhm_loss',
+        names = ('meteor_limit_offset', 'meteor_reference_fwhm', 'duration_loss_start', 'duration_loss', 'fwhm_loss',
             'distance_loss', 'trail_loss_start', 'trail_loss', 'min_patch_intensity_multiplier',
-            'intensity_filter_reference', 'intensity_filter_offset', 'intensity_filter_trail_start', 'detection_best',
-            'detection_steepness', 'intensity_filter_steepness', 'detection_scatter', 'entry_angle_loss',
-            'moonlight_loss', 'moonlight_scale', 'twilight_loss', 'twilight_scale')
+            'intensity_filter_reference', 'intensity_filter_offset', 'intensity_filter_trail_start',
+            'intensity_filter_duration_loss', 'detection_best', 'detection_steepness', 'intensity_filter_steepness',
+            'detection_scatter', 'entry_angle_loss', 'moonlight_loss', 'moonlight_scale', 'twilight_loss',
+            'twilight_scale', 'ang_vel_max')
         return {name: float(getattr(self, name)) for name in names}
 
 
@@ -354,7 +365,7 @@ class FluxMeasurements(object):
             flux_6_5_lm_ci_upper: [float] Upper confidence limit on the rate at +6.5.
 
         Keyword arguments:
-            reference_mag: [float] Exposure-weighted reference magnitude for per-block geometry.
+            reference_mag: [float] Reference magnitude for per-block geometry, weighted with the time-area product.
         """
 
 
@@ -2409,11 +2420,12 @@ def findIntensityFilterMultiplier(config, ftpdetectinfo_path):
     return parser.getfloat(section, 'min_patch_intensity_multiplier', fallback=0. if network else 1.)
 
 
-def meteorLMOffsets(v_init, trail, flux_config):
+def meteorLMOffsets(vertical_speed, trail, flux_config):
     """ Differences between the limiting magnitude and the photometric zero point for a meteor at 100 km.
 
     Arguments:
-        v_init: [float] Speed at the top of the atmosphere in metres per second.
+        vertical_speed: [float] Speed at which the meteor crosses the atmosphere in metres per second, i.e. the speed
+            multiplied with the sine of the radiant elevation.
         trail: [float or ndarray] Length of the trail during one frame in star widths (FWHM).
         flux_config: [FluxConfig]
 
@@ -2422,9 +2434,11 @@ def meteorLMOffsets(v_init, trail, flux_config):
             filter of older configuration files. The second one is infinite if the station doesn't use the filter.
     """
 
-    # The detector is less sensitive to fast meteors and to trails longer than two star widths
-    detector = flux_config.meteor_limit_offset \
-        - flux_config.speed_loss*np.log10(v_init/(1000*flux_config.meteor_reference_speed)) \
+    # The faster a meteor crosses the atmosphere, the fewer frames show it
+    duration = np.log10(max(1., vertical_speed/(1000*flux_config.duration_loss_start)))
+
+    # The detector is less sensitive to short meteors and to trails longer than two star widths
+    detector = flux_config.meteor_limit_offset - flux_config.duration_loss*duration \
         - flux_config.trail_loss*np.log10(np.maximum(1., trail/flux_config.trail_loss_start))
 
     # The threshold of the filter is proportional to the multiplier
@@ -2432,14 +2446,14 @@ def meteorLMOffsets(v_init, trail, flux_config):
     if multiplier <= 0:
         return detector, np.full_like(detector, np.inf)
 
-    intensity_filter = flux_config.intensity_filter_offset \
+    intensity_filter = flux_config.intensity_filter_offset - flux_config.intensity_filter_duration_loss*duration \
         - 2.5*np.log10(multiplier/flux_config.intensity_filter_reference) \
         - flux_config.trail_loss*np.log10(np.maximum(1., trail/flux_config.intensity_filter_trail_start))
 
     return detector, intensity_filter
 
 
-def meteorLMModel(p0, v_init, fwhm, flux_config):
+def meteorLMModel(p0, vertical_speed, fwhm, flux_config):
     """ Limiting magnitude of the meteor detector for a meteor at 100 km which leaves no trail during a frame.
 
     The stellar limiting magnitude is judged on averages of 256 frames, which have much less noise than the few
@@ -2448,7 +2462,7 @@ def meteorLMModel(p0, v_init, fwhm, flux_config):
 
     Arguments:
         p0: [float] Photometric zeropoint.
-        v_init: [float] Speed at the top of the atmosphere in metres per second.
+        vertical_speed: [float] Speed at which the meteor crosses the atmosphere in metres per second.
         fwhm: [float] Width of the stars (FWHM) in pixels.
         flux_config: [FluxConfig]
 
@@ -2458,18 +2472,18 @@ def meteorLMModel(p0, v_init, fwhm, flux_config):
 
     # A meteor has to be found by the detector and must not be rejected by the filter, so the brighter limit counts. The
     #   light is spread over more pixels if the image is less sharp.
-    offset = min(meteorLMOffsets(v_init, 0., flux_config))
+    offset = min(meteorLMOffsets(vertical_speed, 0., flux_config))
 
     return p0 + offset - flux_config.fwhm_loss*np.log10(fwhm/flux_config.meteor_reference_fwhm)
 
 
-def meteorLMLoss(distance, trail, v_init, flux_config):
+def meteorLMLoss(distance, trail, vertical_speed, flux_config):
     """ Loss of the limiting magnitude of the meteor detector due to the distance and the motion of the meteor.
 
     Arguments:
         distance: [float or ndarray] Distance of the meteor in metres.
         trail: [float or ndarray] Length of the trail during one frame in star widths (FWHM).
-        v_init: [float] Speed at the top of the atmosphere in metres per second.
+        vertical_speed: [float] Speed at which the meteor crosses the atmosphere in metres per second.
         flux_config: [FluxConfig]
 
     Return:
@@ -2480,13 +2494,13 @@ def meteorLMLoss(distance, trail, v_init, flux_config):
     distance_loss = (5 + flux_config.distance_loss)*np.log10(distance/1e5)
 
     # A short trail costs nothing
-    trail_loss = min(meteorLMOffsets(v_init, 0., flux_config)) \
-        - np.minimum(*meteorLMOffsets(v_init, trail, flux_config))
+    trail_loss = min(meteorLMOffsets(vertical_speed, 0., flux_config)) \
+        - np.minimum(*meteorLMOffsets(vertical_speed, trail, flux_config))
 
     return distance_loss, trail_loss
 
 
-def detectionCurveFactor(population_index, v_init, flux_config):
+def detectionCurveFactor(population_index, vertical_speed, flux_config):
     """ Compare the number of recorded meteors with the number of all meteors brighter than the limiting magnitude.
 
     A part of the bright meteors is missed, and some meteors fainter than the limiting magnitude are recorded. The share
@@ -2495,7 +2509,7 @@ def detectionCurveFactor(population_index, v_init, flux_config):
 
     Arguments:
         population_index: [float] Population index.
-        v_init: [float] Speed at the top of the atmosphere in metres per second.
+        vertical_speed: [float] Speed at which the meteor crosses the atmosphere in metres per second.
         flux_config: [FluxConfig]
 
     Return:
@@ -2505,8 +2519,8 @@ def detectionCurveFactor(population_index, v_init, flux_config):
                 magnitude and the limiting magnitude.
     """
 
-    # The curve is a bit less steep if the limit is set by the intensity filter
-    detector, intensity_filter = meteorLMOffsets(v_init, 0., flux_config)
+    # The curve is a bit steeper if the limit is set by the intensity filter
+    detector, intensity_filter = meteorLMOffsets(vertical_speed, 0., flux_config)
     steepness = flux_config.detection_steepness
     if intensity_filter < detector:
         steepness = flux_config.intensity_filter_steepness
@@ -2795,6 +2809,8 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
     # Excluded blocks have zero area but still contribute to the historical diagnostics.
     excluded = (np.degrees(rad_dist) < flux_config.rad_dist_min) | (
         np.degrees(ang_vel) < flux_config.ang_vel_min)
+    if centre_range is not None:
+        excluded |= np.degrees(ang_vel) > flux_config.ang_vel_max
     weighted_area = weights[layer[active]]*np.where(excluded, 0.0, area[active])
 
     sin_elev = np.sin(np.radians(radiant_elev))
@@ -2807,8 +2823,9 @@ def _effectiveArea(blocks, weights, radiant_azim, radiant_elev, v_init, ang_vel_
     else:
         # The centre limiting magnitude already includes the losses due to the distance and the trail.
         #   Replace them by the local ones.
-        centre_loss = meteorLMLoss(centre_range, trail_scale*np.degrees(ang_vel_mid), v_init, flux_config)
-        local_loss = meteorLMLoss(distance, trail_scale*np.degrees(ang_vel), v_init, flux_config)
+        vertical_speed = v_init*sin_elev
+        centre_loss = meteorLMLoss(centre_range, trail_scale*np.degrees(ang_vel_mid), vertical_speed, flux_config)
+        local_loss = meteorLMLoss(distance, trail_scale*np.degrees(ang_vel), vertical_speed, flux_config)
         range_corr, speed_corr = [10**(0.4*(centre - local)) for centre, local in zip(centre_loss, local_loss)]
 
         # The sensitivity, range and trailing change the limiting magnitude, so their effect on the number of
@@ -3160,10 +3177,12 @@ def computeFluxCorrectionsOnBins(
             # Add a loss due to minimum number of frames used
             lm_s += frame_min_loss
 
-            # The per-block geometry uses the measured limit of the meteor detector instead of the one for stars
+            # The per-block geometry uses the measured limit of the meteor detector instead of the one for stars. It
+            #   depends on how fast the meteors cross the atmosphere, and thus on the elevation of the radiant.
+            vertical_speed = v_init*np.sin(np.radians(radiant_elev))
             lm_detector = lm_s
             if flux_config.block_geometry:
-                lm_detector = meteorLMModel(mag_lev_bin, v_init, fwhm_bin_mean, flux_config)
+                lm_detector = meteorLMModel(mag_lev_bin, vertical_speed, fwhm_bin_mean, flux_config)
 
 
 
@@ -3195,7 +3214,8 @@ def computeFluxCorrectionsOnBins(
             geometry = {}
             if flux_config.block_geometry:
                 geometry = dict(centre_range=r_mid, trail_scale=platepar.F_scale/(config.fps*fwhm_bin_mean))
-                losses = meteorLMLoss(r_mid, geometry['trail_scale']*np.degrees(ang_vel_mid), v_init, flux_config)
+                losses = meteorLMLoss(r_mid, geometry['trail_scale']*np.degrees(ang_vel_mid), vertical_speed,
+                    flux_config)
                 d_m_range, d_m_ang_vel_loss = [-loss for loss in losses]
 
 
@@ -3218,7 +3238,7 @@ def computeFluxCorrectionsOnBins(
                 efficiency = brightSkyEfficiency(moonlight, twilight, flux_config)
 
                 # The transition between recorded and missed meteors at the limiting magnitude is gradual
-                curve_factor, curve_offset = detectionCurveFactor(population_index, v_init, flux_config)
+                curve_factor, curve_offset = detectionCurveFactor(population_index, vertical_speed, flux_config)
                 efficiency *= curve_factor
 
                 collection_area *= efficiency
@@ -3489,8 +3509,8 @@ def _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, pla
     """ Check that the middle of a meteor is inside the limits of the collecting area.
 
     The area leaves out the parts of the field of view which are close to the horizon or the radiant, or where
-    the meteors move too slowly. The meteors have to be selected in the same way, otherwise they are counted
-    over a different part of the sky than the one the flux is computed for.
+    the meteors move too slowly or too fast. The meteors have to be selected in the same way, otherwise they are
+    counted over a different part of the sky than the one the flux is computed for.
 
     Arguments:
         meteor: [MeteorSingleStation object] Meteor with the apparent begin and end coordinates.
@@ -3524,7 +3544,7 @@ def _insideAreaLimits(meteor, radiant_azim, radiant_elev, v_init, meteor_ht, pla
     ang_vel = v_init*np.sin(rad_dist)/distance
 
     return bool((np.degrees(rad_dist) >= flux_config.rad_dist_min)
-        and (np.degrees(ang_vel) >= flux_config.ang_vel_min))
+        and (flux_config.ang_vel_min <= np.degrees(ang_vel) <= flux_config.ang_vel_max))
 
 
 def computeFlux(config, dir_path, ftpdetectinfo_path, shower_code, dt_beg, dt_end, mass_index, \
