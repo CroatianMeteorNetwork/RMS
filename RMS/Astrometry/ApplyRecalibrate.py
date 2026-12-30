@@ -1716,6 +1716,12 @@ def recalibrateIndividualFFsAndApplyAstrometry(
                 ff_name, config.fps, meteor_meas, working_platepar, add_calstatus=True
             )
 
+            # Leave out a detection without a single positive intensity, it can't be calibrated
+            if len(meteor_picks) == 0:
+                log.info('No positive intensities in detection {:d} on {:s}, leaving it out'.format(
+                    int(meteor_No), ff_name))
+                continue
+
             meteor_output_list.append([ff_name, meteor_No, rho, phi, meteor_picks])
 
             # Compute the error of the calibration at the meteor, and keep the largest one of the FF file
