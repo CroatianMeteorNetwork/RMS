@@ -419,10 +419,10 @@ magnitude 0 and 2.9 at −2, so there are fewer bright meteors than a power law 
 magnitude toward bright meteors. There are two independent measurements:
 
 - **The numbers of meteors** of cameras which observed at the same time, without any magnitudes. 2.2 million meteors of
-  nine showers give 0.09 ± 0.02. Cameras with a limit of −0.5 record 21 ± 3% fewer meteors than they would with a
+  nine showers give 0.08 ± 0.02. Cameras with a limit of −0.5 record 21 ± 3% fewer meteors than they would with a
   constant index, and cameras with a limit of −1.0 25 ± 5% fewer. The same cameras also see less of a shower with a low
   radiant, because the meteors are fainter there. This change of the zenith exponent with the limit of the camera gives
-  0.15 ± 0.03. For limits between +1.5 and +2.7 the index still falls by 0.05 ± 0.02 per magnitude. More sensitive
+  0.15 ± 0.03. For limits between +1.5 and +2.7 the index still falls by 0.04 ± 0.02 per magnitude. More sensitive
   cameras don't find a lower index for meteors down to +5, so it's constant there.
 - **The magnitudes** of 1.8 million meteors, corrected for saturation. They give 0.18 ± 0.01 for meteors which are 0.75
   to 1.5 mag brighter than the limit of the camera, and 0.10 ± 0.02 for meteors which are 2 to 3 mag brighter. A part of
@@ -730,8 +730,8 @@ because of the index and its change with the magnitude.
 - **Eta Aquariids.** Their ZHR was 45 to 46 from 2021 to 2024, 40 ± 3 in 2025 and 34 ± 3 in 2026.
 - **Quadrantids.** Their maximum really changes from year to year, by up to a factor of four.
 - **Orionids.** They became weaker in 2024 and 2025 and have now 63% of the earlier maxima.
-- **2026.** The Lyrids, eta Aquariids, Southern delta Aquariids and Perseids were 9 to 23% weaker than in the other
-  years. The cameras aren't the reason, see [Changes from year to year](#checks).
+- **2026.** The Lyrids, eta Aquariids, Southern delta Aquariids and Perseids were 8 to 23% weaker than in the other
+  years. At least a part of this is caused by the cameras and isn't real, see [Changes from year to year](#checks).
 - **Perseids 2021.** The highest and narrowest peak in the graph is the outburst one and a half days after the yearly
   maximum. The other years are alike, except for 2026 with a short peak about ten hours before the usual maximum.
 - **Leonids 2025 and 2026.** In both years there was a short peak on 15 November (solar longitudes of 232.8° to 233.0°
@@ -799,8 +799,8 @@ cameras which observed at the time:
 
 | | Different meteors, expected | recorded | Cameras per meteor, expected | recorded |
 |---|---|---|---|---|
-| Geminids 2025 | 39,224 | 39,415 | 2.26 | 2.30 |
-| Perseids 2024 | 28,500 | 27,930 | 2.79 | 2.85 |
+| Geminids 2025 | 39,558 | 39,415 | 2.26 | 2.30 |
+| Perseids 2024 | 28,588 | 27,930 | 2.77 | 2.85 |
 
 **Positions of the meteors in the field.** If the limit was wrong for distant, low or fast meteors, their share would
 differ from the expected one. For 338,174 meteors of nine showers, from every fifth clear night since November 2022, the
@@ -812,9 +812,9 @@ single camera, so the same numbers also give the population index: 1.80 on avera
 different cameras.
 
 **Two halves of the network.** The stations were divided into two groups at random, and all fluxes and indices were
-computed separately for each of them. The maxima of 62 seasons differ by 1.4 ± 1.3% on average and scatter by 11%, less
-than the 12% expected from their errors. The indices of seven showers differ by at most 0.09, and those of the short
-Quadrantids and Ursids by 0.17 and 0.22.
+computed separately for each of them. The maxima of 62 seasons differ by 0.5 ± 1.3% on average and scatter by 10%, less
+than the 12% expected from their errors. The indices of seven showers differ by at most 0.08, and those of the short
+Quadrantids and Ursids by 0.17 and 0.21.
 
 **Regions.** The cameras of north-western Europe, central Europe, the Mediterranean, North America and the southern
 hemisphere record the same number of Geminids, Perseids, Orionids and Southern delta Aquariids relative to the expected
@@ -861,11 +861,13 @@ the point.
   the Moon should cause if this isn't corrected, and by −0.10 ± 0.18 times this loss after the correction. So the
   correction removes the whole effect. The scatter between the years falls from 14 to 7% for the Perseids and from 15 to
   10% for the Southern delta Aquariids.
-- **Cameras.** The sensitivity of the network would also change the number of sporadic meteors. Every camera was
-  compared with itself in other years, for the same season and the same hours. From 2023 to 2026 (8,300 clear nights of
-  331 cameras) the numbers of single years differ by 2% or less. In April to August 2026, when four showers were weaker,
-  they were 2 ± 2% higher than in the other years. Before November 2022 the test doesn't work, because the false
-  detections weren't removed yet.
+- **Cameras.** An error in the sensitivity would also change the flux of the sporadic meteors, which should be the same
+  every year. It was computed from November 2022 to October 2026 with the same detection law, from 3.2 million meteors
+  which two or more stations recorded. It's the same within 4% in the first three years, but 15% lower in the last one
+  (from November 2025). The meteoroids can't be the reason, because the decrease is 6% for the cameras in the United
+  Kingdom and 30% for those in the United States and Canada. In this year the same cameras also recorded 6 ± 1% fewer
+  meteors per clear hour than in the same seasons before, although 2 ± 1% more were expected. So the sensitivity of some
+  cameras was overestimated, and the showers of 2026 can be too weak by about 10%. The reason isn't known yet.
 - **Time of the day.** The points of all years were compared with the mean profile in blocks of three hours of universal
   time. Only 0 to 3% of a daily variation is left for the Geminids, Lyrids, Southern delta Aquariids, Perseids, Leonids
   and eta Aquariids, and 4 ± 1% for the Orionids. The Ursids (13 ± 5%) and Quadrantids (11 ± 5%) are too short for this
