@@ -117,8 +117,8 @@ The share of recorded meteors rises from 0 to 95.6% within about 1.5 mag. The ma
 meteors are recorded is
 
 $$
-m = p - 6.81 - 5 \log_{10}\frac{R}{100\,\mathrm{km}} - 1.52 \log_{10}\frac{T}{2} - 1.62 \log_{10}\frac{w}{2.2\,\mathrm{px}}
-- 1.24 \log_{10}\frac{v \sin h}{25\,\mathrm{km/s}} - 0.86\,V - 0.41\,(\chi - 1) ,
+m = p - 6.81 - 5 \log_{10}\frac{R}{100\,\mathrm{km}} - 1.52 \log_{10}\frac{T}{2}
+- 1.62 \log_{10}\frac{w}{2.2\,\mathrm{px}} - 1.24 \log_{10}\frac{v \sin h}{25\,\mathrm{km/s}} - 0.86\,V - 0.41\,(\chi - 1) ,
 $$
 
 where the terms with $T$ and with $v \sin h$ are zero for values below 2 and 25 km/s.
@@ -312,7 +312,7 @@ year after every run. The factors are 1 as long as there is no such file. `Utils
 `--camera-table`, and adds the numbers if the batch only contains one season. Runs with a given index don't change the
 file, because a wrong index looks like a difference between the cameras.
 
-The factors were tested with seasons which weren't used for them (8,734 seasons of 1,535 cameras, nine showers from 2020
+The factors were tested with seasons which weren't used for them (8,719 seasons of 1,536 cameras, nine showers from 2020
 to 2026):
 
 | Scatter | Without factors | With factors |
@@ -374,10 +374,10 @@ The index changes in four of the nine showers:
 
 | Shower | Index outside the dip | Lowest index | Solar longitude | Odds for a change |
 |---|---|---|---|---|
-| GEM | 2.15 | 1.62 ± 0.05 | 262.5° ± 0.1° | more than 1000 to 1 |
-| LEO | 1.89 | 1.46 ± 0.05 | 236.9° ± 0.2° | more than 1000 to 1 |
-| PER | 1.79 | 1.55 ± 0.04 | 139.1° ± 0.7° | more than 1000 to 1 |
-| SDA | 2.22 | 2.00 ± 0.06 | 127.0° ± 0.6° | more than 1000 to 1 |
+| GEM | 2.16 | 1.62 ± 0.05 | 262.5° ± 0.1° | more than 1000 to 1 |
+| LEO | 1.90 | 1.46 ± 0.05 | 236.9° ± 0.2° | more than 1000 to 1 |
+| PER | 1.79 | 1.56 ± 0.04 | 139.1° ± 0.7° | more than 1000 to 1 |
+| SDA | 2.22 | 2.01 ± 0.06 | 127.0° ± 0.7° | more than 1000 to 1 |
 
 The odds say how much more probable the measurements are with a dip than with a constant index. Odds of 3 to 1 are weak
 evidence and those above 20 to 1 are strong. The errors don't contain the 7% which are common to the whole shower.
@@ -385,26 +385,28 @@ evidence and those above 20 to 1 are strong. The errors don't contain the 7% whi
 - **Geminids.** The dip is certain. It comes half a day after the maximum of the activity.
 - **Leonids.** The dip is certain as well. It follows the maximum by about one day.
 - **Perseids and Southern delta Aquariids.** The index is lowest close to the maximum. The change is small and lasts for
-  days, about as long as the activity itself. If the estimated share of meteors which are aligned with the radiant by
-  chance is taken out (see [Checks](#checks)), the change of the Perseids stays certain, and the odds are 150 to 1 for
-  the Southern delta Aquariids.
-- **eta Aquariids.** The index rises from 1.97 to 2.20 ± 0.09 ten days after the maximum (more than 1000 to 1). Few
-  cameras observe at that time.
+  days, about as long as the activity itself. Other meteors which are aligned with the radiant by chance cause the same
+  kind of change, because they have a higher index and their share is the lowest at the maximum. This share was
+  determined with the trajectories of the same meteors. Without them the change of the Southern delta Aquariids
+  disappears (odds of 2.5 to 1), and the one of the Perseids is only half as large (240 to 1). The changes of the
+  Geminids and Leonids stay certain.
+- **eta Aquariids.** The index rises from 1.98 to 2.20 ± 0.09 ten days after the maximum (730 to 1). Few cameras observe
+  at that time.
 - **Other showers.** The index of the Quadrantids and Lyrids is constant within the errors. The Ursids may have a higher
-  index shortly before the maximum and the Orionids a lower one after it (30 to 40 to 1).
+  index shortly before the maximum and the Orionids a lower one after it (60 and 30 to 1).
 
 The index of the nine showers:
 
 | Shower | Measured index (±1σ) | Shower table | From the brightness of the meteors at +1.5 |
 |---|---|---|---|
-| QUA | 1.82 (1.69–1.97) | 2.10 | 2.06 |
-| LYR | 1.84 (1.71–1.99) | 2.10 | 2.23 |
-| ETA | 2.04 (1.89–2.21) | 2.10 | 1.98 |
-| SDA | 2.11 (1.96–2.28) | 2.30 | 2.24 |
-| PER | 1.60 (1.49–1.73) | 2.00 | 1.83 |
-| ORI | 2.02 (1.87–2.18) | 2.20 | 1.94 |
-| LEO | 1.70 (1.58–1.84) | 2.90 | 1.40 |
-| GEM | 1.90 (1.76–2.05) | 1.90 | 1.99 |
+| QUA | 1.83 (1.69–1.97) | 2.10 | 2.06 |
+| LYR | 1.85 (1.72–2.00) | 2.10 | 2.23 |
+| ETA | 2.05 (1.90–2.22) | 2.10 | 1.98 |
+| SDA | 2.12 (1.96–2.28) | 2.30 | 2.24 |
+| PER | 1.61 (1.49–1.74) | 2.00 | 1.83 |
+| ORI | 2.03 (1.88–2.19) | 2.20 | 1.94 |
+| LEO | 1.71 (1.59–1.85) | 2.90 | 1.40 |
+| GEM | 1.91 (1.77–2.05) | 1.90 | 1.99 |
 | URS | 2.09 (1.93–2.26) | 1.70 | 2.25 |
 
 The last column is an independent check. It comes from the measured magnitudes of 1.8 million meteors. The indices of
@@ -700,8 +702,8 @@ where $\lambda$ is the solar longitude (`showerActivity`). Far from the maximum,
 Jenniskens (1994, A&A 287, 990). The maximum is round, because the measured ones are: the pointed maximum of the double
 exponential is excluded by 70 seasons of the major showers ($-2 \ln L$ is 250 higher). The components were fitted to the
 ZHRs of all seasons of a shower together, and every season could be higher or lower as a whole. Known short outbursts
-were left out. Most of the earlier curves were too high, for example 55 instead of 15 for the Orionids and 134 instead
-of 72 for the Perseids. The dial shows the highest sum of all showers in the next 24 hours.
+were left out. Most of the earlier curves were too high, for example 55 instead of 16 for the Orionids and 134 instead
+of 73 for the Perseids. The dial shows the highest sum of all showers in the next 24 hours.
 
 **Sporadic meteors.** The yearly graph and the dial add a ZHR of 10 for them (`background_sporadic_zhr`), instead of 25
 before. It was measured with the trajectories of 2025: the number of sporadic meteors relative to the number of members
@@ -723,11 +725,11 @@ about 15% for the flux at the limiting magnitude of the cameras. The flux at +6.
 because of the index and its change with the magnitude.
 
 - **Showers which are the same every year.** The maxima of the Geminids differ by only 4% between the years (standard
-  deviation), those of the Perseids and Lyrids by 7%, and those of the Southern delta Aquariids and Leonids by 10 to
-  11%. The known errors alone make 3 to 5%.
-- **Eta Aquariids.** They have become weaker since 2021, from a ZHR of 48 to 33.
+  deviation), those of the Perseids and Lyrids by 7%, and those of the Southern delta Aquariids and Leonids by 9 to 11%.
+  The known errors alone make 3 to 5%.
+- **Eta Aquariids.** Their ZHR was 45 to 46 from 2021 to 2024, 40 ± 3 in 2025 and 34 ± 3 in 2026.
 - **Quadrantids.** Their maximum really changes from year to year, by up to a factor of four.
-- **Orionids.** They became weaker in 2024 and 2025 and have now 62% of the earlier maxima.
+- **Orionids.** They became weaker in 2024 and 2025 and have now 63% of the earlier maxima.
 - **2026.** The Lyrids, eta Aquariids, Southern delta Aquariids and Perseids were 9 to 23% weaker than in the other
   years. The cameras aren't the reason, see [Changes from year to year](#checks).
 - **Perseids 2021.** The highest and narrowest peak in the graph is the outburst one and a half days after the yearly
@@ -745,22 +747,22 @@ to 2026, and the ZHRs and indices from the fluxes of 2020 to 2026:
 
 | Shower | Maximum | ZHR | Index | Members | Maximum in the graphs (years) |
 |---|---|---|---|---|---|
-| e-Velids (EVE) | 254.7° | 3.0 | 2.1 | 71% | 4.2 (5) |
-| phi-Piscids (PPS) | 93.2° | 1.6 | 1.8 | 68% | 2.3 (4) |
-| Comae Berenicids (COM) | 268.1° | 1.4 | 1.8 | 76% | 1.8 (6) |
-| December kappa-Draconids (DKD) | 250.9° | 1.4 | 2.1 | 80% | 1.7 (5) |
-| delta-Piscids (DPI) | 91.2° | 1.3 | 1.8 | 58% | 2.2 (2) |
-| November Orionids (NOO) | 247.7° | 1.2 | 2.1 | 80% | 1.5 (7) |
-| October Ursae Majorids (OCU) | 202.2° | 1.2 | 1.7 | 75% | 1.6 (6) |
-| eta-Lyrids (ELY) | 50.0° | 1.1 | 1.9 | 84% | 1.4 (6) |
-| c-Andromedids (CAN) | 106.3° | 1.0 | 1.8 | 68% | 1.4 (3) |
-| Northern June Aquilids (NZC) | 102.5° | 0.9 | 2.1 | 65% | 1.4 (5) |
-| h-Virginids (HVI) | 39.1° | 0.9 | 2.1 | 58% | 1.5 (1) |
-| Southern June Aquilids (SZC) | 103.0° | 0.7 | 2.0 | 56% | 1.3 (2) |
-| December theta-Pyxidids (DTP) | 249.7° | 0.7 | 1.6 | 53% | 1.2 (4) |
-| July Pegasids (JPE) | 109.0° | 0.6 | 1.8 | 64% | 1.0 (5) |
-| January xi-Ursae Majorids (XUM) | 298.6° | 0.5 | 1.8 | 66% | 0.8 (1) |
-| gamma-Ursae Minorids (GUM) | 299.6° | 0.4 | 2.2 | 67% | 0.6 (1) |
+| e-Velids (EVE) | 254.7° | 3.0 | 2.0 | 71% | 4.2 (6) |
+| phi-Piscids (PPS) | 93.2° | 1.6 | 1.9 | 68% | 2.4 (5) |
+| Comae Berenicids (COM) | 268.1° | 1.4 | 1.7 | 76% | 1.9 (7) |
+| December kappa-Draconids (DKD) | 250.9° | 1.4 | 2.0 | 80% | 1.7 (6) |
+| delta-Piscids (DPI) | 91.2° | 1.3 | 1.6 | 58% | 2.2 (4) |
+| October Ursae Majorids (OCU) | 202.2° | 1.3 | 1.6 | 75% | 1.7 (7) |
+| November Orionids (NOO) | 247.7° | 1.2 | 2.2 | 80% | 1.5 (7) |
+| eta-Lyrids (ELY) | 50.0° | 1.1 | 1.9 | 84% | 1.3 (6) |
+| c-Andromedids (CAN) | 106.3° | 0.9 | 1.8 | 68% | 1.3 (4) |
+| Northern June Aquilids (NZC) | 102.5° | 0.8 | 2.3 | 65% | 1.3 (5) |
+| Southern June Aquilids (SZC) | 103.0° | 0.7 | 2.2 | 56% | 1.2 (4) |
+| July Pegasids (JPE) | 109.0° | 0.7 | 1.8 | 64% | 1.1 (6) |
+| December theta-Pyxidids (DTP) | 249.7° | 0.6 | 1.5 | 53% | 1.2 (6) |
+| h-Virginids (HVI) | 39.1° | 0.5 | 2.2 | 58% | 0.9 (3) |
+| January xi-Ursae Majorids (XUM) | 298.6° | 0.5 | 1.8 | 66% | 0.7 (4) |
+| gamma-Ursae Minorids (GUM) | 299.6° | 0.4 | 2.0 | 67% | 0.6 (4) |
 
 *Members: share of the meteors assigned to the shower at the maximum which belong to it according to their
 trajectories. The ZHR is that of the members alone. The last column has the median of the maxima in the graphs, which
@@ -773,19 +775,20 @@ assigned to them are members. The same is true for some showers which have been 
 Austrinids (PAU, 18%), the Andromedids (AND, 34%), the Southern mu Sagittariids (SSG, 39%), and the kappa Cygnids (KCG),
 Draconids (DRA) and Aurigids (AUR) in years without an outburst.
 
-Most small showers repeat well. For example, the maxima of the sigma Hydrids were between 2.7 and 3.1 in all seven
+Most small showers repeat well. For example, the maxima of the sigma Hydrids were between 2.9 and 3.2 in all seven
 years. The rates of the smallest showers are somewhat too high until 2022, because RMS removed fewer false detections
 then. These showers had an exceptional year:
 
 - **Southern Taurids of 2022 and 2025.** They had a second maximum in the first week of November (solar longitudes of
-  221.6° and 223.2°) with a ZHR of 5.7 ± 0.3 and 5.4 ± 0.3. In the five other years the ZHR was about 2 at the same
-  time. The usual activity in `share/flux_activity.csv` is without these two years.
-- **kappa Cygnids of 2021.** The ZHR was 4.4 ± 0.2, compared to 0.9 to 1.3 in the other years. They were active from
+  221.7° and 223.0°) with a ZHR of 5.4 ± 0.3 and 4.5 ± 0.2. In the five other years the ZHR was 1.6 to 1.9 at the
+  same time. The usual activity in `share/flux_activity.csv` is without these two years.
+- **kappa Cygnids of 2021.** The ZHR was 3.9 ± 0.1, compared to 0.8 to 2.0 in the other years. They were active from
   124° to 158°, so this is their activity period in the list now.
-- **October Draconids of 2024.** A ZHR of 31 ± 5 at 195.10°.
-- **h-Virginids of 2020.** A ZHR of 4.6 ± 0.6 at 39.89°, compared to 1.5 in 2025.
-- **September epsilon Perseids of 2026.** A ZHR of 14 ± 3 at 167.21°, compared to 1.7 to 2.6 in the other years.
-- **delta Normids of 2026.** A ZHR of 19 ± 8 at 334.71°, compared to 1.1 in 2024.
+- **October Draconids of 2024.** A ZHR of 31 ± 4 at 195.11°.
+- **h-Virginids of 2020.** A ZHR of 3.2 ± 0.4 at 39.84°, compared to at most 1.6 in the other years.
+- **September epsilon Perseids of 2026.** A ZHR of 13 ± 3 at 167.21°, compared to 1.7 to 3.2 in the other years.
+- **delta Normids of 2026.** A ZHR of 15 ± 4 at 334.70°, compared to 1.1 to 1.3 before.
+- **October Camelopardalids of 2026.** A ZHR of 10.9 ± 2.0 at 192.61°, compared to 4.0 to 7.6 in the other years.
 
 ## Checks
 
@@ -800,29 +803,22 @@ cameras which observed at the time:
 | Perseids 2024 | 28,500 | 27,930 | 2.79 | 2.85 |
 
 **Positions of the meteors in the field.** If the limit was wrong for distant, low or fast meteors, their share would
-differ from the expected one. For 345,317 meteors of nine showers, from every fifth clear night since November 2022, the
-recorded and the expected numbers agree within 2% for all places in the image up to a vignetting of 1 mag, within 3% for
-all vertical speeds, and within 5% for elevations below 60° and distances of 120 to 300 km. Meteors closer than 110 km
-are 11 to 19% more frequent than expected, but they are only 4.5% of all. With the vignetting and the extinction of the
-calibration files the differences were 8 to 23%. This test uses no magnitudes. The limit changes by about 2 mag within
-the field of a single camera, so the same numbers also give the population index: 1.82 on average, while the comparison
-of different cameras gave 1.79.
+differ from the expected one. For 338,174 meteors of nine showers, from every fifth clear night since November 2022, the
+recorded and the expected numbers agree within 3% for all places in the image and all vertical speeds, within 4% for
+elevations below 60°, and within 5% for distances of 110 to 300 km. Meteors closer than 110 km are 10 to 18% more
+frequent than expected, but they are only 4.7% of all. With the vignetting and the extinction of the calibration files
+the differences were up to 20%. This test uses no magnitudes. The limit changes by about 2 mag within the field of a
+single camera, so the same numbers also give the population index: 1.80 on average, the same as the comparison of
+different cameras.
 
 **Two halves of the network.** The stations were divided into two groups at random, and all fluxes and indices were
 computed separately for each of them. The maxima of 62 seasons differ by 1.4 ± 1.3% on average and scatter by 11%, less
 than the 12% expected from their errors. The indices of seven showers differ by at most 0.09, and those of the short
 Quadrantids and Ursids by 0.17 and 0.22.
 
-**All nights.** The formula for the limiting magnitude was fitted to 127 nights and then tested with all clear nights
-since November 2022, in which 5.2 million views of meteors were also covered by cameras at two or more other sites. The
-cameras recorded 68.5% of them and 67.5% were expected. The differences correspond to 0.07 mag or less in all years and
-months, and for all speeds, distances and elevations. Cameras with and without the brightness cut (`k`) differ by 0.02
-mag. The formula is wrong for unusual cameras only: those with stars narrower than 1.7 px are less sensitive by 0.5 mag,
-and those with more than 30 px/deg by 0.13 mag. The factors of the cameras correct this.
-
 **Regions.** The cameras of north-western Europe, central Europe, the Mediterranean, North America and the southern
 hemisphere record the same number of Geminids, Perseids, Orionids and Southern delta Aquariids relative to the expected
-one within 8%, except for the Geminids in the south (15% more). The cameras in Asia record 15 to 37% fewer in all
+one within 9%, except for the Geminids in the south (18% more). The cameras in Asia record 16 to 33% fewer in all
 nine showers. Most of them are in South Korea, and the 39 cameras described [above](#sensitivity-of-single-cameras)
 are a part of them. The factors correct this.
 
@@ -853,7 +849,7 @@ would be too low by half. That's why FluxAuto doesn't use these bins.
 The bins of the curve were tested in the same way. Compared to the bins of the graph, they change the maxima of the
 major showers without an outburst by less than their errors. But during the Leonid outburst of 2026, which lasted for
 two hours, the curve is off by 10% on average instead of 19%. An outburst like that of the September epsilon Perseids
-of 2026, which was above half of its maximum for only an hour, is still flattened by 37%.
+of 2026, which was above half of its maximum for only an hour, is still flattened by about a third.
 
 If the activity changes faster than the curve can follow, a point can be far from the curve although its value is well
 known. The error of the curve follows from these differences, but they count only up to three times the known error of
@@ -861,10 +857,10 @@ the point.
 
 **Changes from year to year.** Three tests show how far the maxima of different years can be compared:
 
-- **Moon.** In 46 seasons without outbursts, the logarithm of the maximum changes by −1.12 ± 0.16 times the loss which
-  the Moon should cause if this isn't corrected, and by −0.12 ± 0.16 times this loss after the correction. So the
-  correction removes the whole effect. The scatter between the years falls from 9 to 2% for the Geminids and from 14 to
-  7% for the Perseids.
+- **Moon.** In 46 seasons without outbursts, the logarithm of the maximum changes by −1.11 ± 0.18 times the loss which
+  the Moon should cause if this isn't corrected, and by −0.10 ± 0.18 times this loss after the correction. So the
+  correction removes the whole effect. The scatter between the years falls from 14 to 7% for the Perseids and from 15 to
+  10% for the Southern delta Aquariids.
 - **Cameras.** The sensitivity of the network would also change the number of sporadic meteors. Every camera was
   compared with itself in other years, for the same season and the same hours. From 2023 to 2026 (8,300 clear nights of
   331 cameras) the numbers of single years differ by 2% or less. In April to August 2026, when four showers were weaker,
@@ -878,12 +874,13 @@ the point.
 **Meteors of other sources.** Meteors are assigned to a shower by their direction and angular speed at a single site.
 According to the GMN trajectories of 7,000 station nights, at least 96% of the members are recognized (89% for the
 Northern Taurids and 95% for the kappa Cygnids). Some other meteors just happen to be aligned with the radiant. They
-aren't subtracted. Around the maximum they are 2 to 6% of the meteors assigned to a major shower.
+aren't subtracted. Around the maximum they are 2 to 6% of the meteors assigned to a major shower, and 18% for the
+Leonids.
 
 There are about equally many of them for every shower. In 30 small showers, the assigned meteors which weren't members
 according to the trajectories correspond to a ZHR of 0.5 (0.3 to 0.9 for two thirds of the showers). The fits of the
-usual activity contain a constant background, which gives the same on average without any trajectories: 0.5 (0.2 to
-0.8). This has three consequences:
+usual activity contain a constant background, which gives nearly the same on average without any trajectories: 0.4 (0.2
+to 0.6). This has three consequences:
 
 - The flux of a shower with a ZHR of 2 is about 25% too high, and that of a shower with a ZHR of 20 only 3%.
 - The activity curves don't fall to zero before and after a shower, but to a ZHR of 0.5.
@@ -893,7 +890,7 @@ These meteors are equally frequent at all elevations of the radiant. Their share
 for the Quadrantids. Sporadic meteors have a higher index (2.6), so the measured index is somewhat too high there.
 
 **Code.** A second program, which was written from the equations above and only shares the astrometry with RMS, computed
-the time-area products of 218 random station nights of the nine showers again. It uses cells of 10 x 10 pixels instead
+the time-area products of 224 random station nights of the nine showers again. It uses cells of 10 x 10 pixels instead
 of 20 blocks. The ratio of the results is 1.000 ± 0.001 on average, and single nights differ by 1.3%.
 
 Without the option, the usual calculation gave the same areas and numbers of meteors as before for 410 of 446 clear
@@ -916,7 +913,7 @@ times.
    limits between +1.5 and +2.7 don't settle it: they give a fall of 0.05 ± 0.02 per magnitude in $\ln r$. Radar
    measurements around +7 which exclude sporadic meteors (Kipreos et al. 2025) give mass indices for five showers which
    are lower than those here by 0.20 on average (0.10 to 0.36). If the index falls evenly between the two, the flux at
-   +6.5 is too high by 22% for the Geminids and by up to 94% for the Southern delta Aquariids. The flux at the limit of
+   +6.5 is too high by 23% for the Geminids and by up to 96% for the Southern delta Aquariids. The flux at the limit of
    the cameras isn't affected.
 3. **Clouds.** Thin clouds in a part of the field reduce the number of meteors before the interval is rejected. On two
    nights in 2023 the cameras in Croatia recorded only 70% of the bright Perseids, most likely for this reason.
@@ -925,9 +922,8 @@ times.
    Compute the fluxes on a computer with this library. Otherwise the limiting magnitudes of stations with an old
    configuration file are too bright. For older nights the setting follows from the version of RMS in the FTPdetectinfo
    file and from the configuration file of the night.
-5. **Unusual cameras.** The formula makes cameras too sensitive if their stars are narrower than 1.7 px (by 0.5 mag) or
-   if they have more than 30 px/deg (by 0.13 mag). Their factors correct this, but a new camera of this kind has no
-   factor yet.
+5. **Unusual cameras.** The formula makes cameras too sensitive if their stars are narrower than 1.8 px (by 0.3 to
+   0.6 mag). Their factors correct this, but a new camera of this kind has no factor yet.
 6. **Magnitudes of single cameras.** Some cameras measure the same meteors up to 1 mag fainter than others, relative to
    the stars. The factors correct the numbers of meteors, but not these magnitudes. Bright images explain a part of it.
    Settings of the cameras like the noise reduction may be another reason, because they treat a moving meteor
