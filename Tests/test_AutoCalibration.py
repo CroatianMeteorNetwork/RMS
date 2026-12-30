@@ -1681,6 +1681,36 @@ def test_photometry_refit_keeps_the_astrometry_exactly(monkeypatch):
     _assertSameAstrometry(before, refitted)
 
 
+def test_photometry_refit_takes_a_sample_of_many_chunks(monkeypatch):
+    """ A window of short chunks has hundreds of them. The photometric offset is refitted on a sample spread over
+        the whole window, so the refit doesn't hold up the next files, and it is as good as with all of them. """
+
+    # Many chunks whose photometric offset changes slowly over the window by 0.2 mag, around 10.0
+    n_chunks = 300
+    chunks = _vignettedChunks(monkeypatch, 0.0008, n_chunks=n_chunks, n_stars=60)
+    for i, (_, _, stars) in enumerate(chunks):
+        stars[:, ac.STAR_INTENSITY] *= 10**(0.4*0.2*(i/(n_chunks - 1.0) - 0.5))
+
+    # The chunks which are recalibrated are recorded
+    recalibrated = []
+    monkeypatch.setattr(ac, 'recalibrateChunk', lambda pp, name, stars, cat, config, ff, jd=None:
+                        recalibrated.append(name) or (pp, True))
+
+    # Only the offset is refitted
+    config = cr.Config()
+    config.min_matched_stars = 3
+    config.auto_calibration_fit_vignetting = False
+    platepar = _platepar()
+    platepar.vignetting_coeff = 0.0008
+    platepar.mag_lev = 5.0
+    refitted, _ = ac.refitPhotometry(platepar, chunks, None, config)
+
+    # The offset of the middle of the window, from a few chunks which include its first and its last one
+    assert refitted.mag_lev == pytest.approx(10.0, abs=0.03)
+    assert len(recalibrated) <= 2*ac.MAX_HELD_OUT
+    assert {chunks[0][0], chunks[-1][0]} <= set(recalibrated)
+
+
 def test_sky_is_photometric():
     """ A sky is not photometric if the zero points of the chunks scatter, if they are much fainter than the
         platepar's, or if few chunks are clear; the measured values are given with the limits which
