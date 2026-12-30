@@ -226,7 +226,7 @@ class FluxConfig(object):
         #   brighter than a certain magnitude is thus 1 + entry_angle_loss*log10(r), where r is the index at this
         #   magnitude. The longer duration is in the limiting magnitude of the detector (duration_loss). The value was
         #   measured with the numbers of 1.7 million meteors of nine showers while their radiants were rising and
-        #   setting (2.01 +- 0.04). Light curves of more sensitive cameras give 2.1.
+        #   setting (2.00 +- 0.04). Light curves of more sensitive cameras give 2.1.
         self.entry_angle_loss = 2.00
 
         # Loss of meteors in moonlight and in twilight, given as the logarithm of the number under a dark sky over

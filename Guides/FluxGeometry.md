@@ -188,7 +188,7 @@ Here $r$ is the index at the limiting magnitude of the camera. It's larger for c
 [Magnitude distribution](#magnitude-distribution), and so is the exponent.
 
 - **Measurement.** The rates of single cameras while the radiant rises and sets, compared with all others at the same
-  time: 1.0 million meteors of nine showers in 36 seasons since November 2022. The fit gives 2.00 ± 0.04. With this
+  time: 1.7 million meteors of nine showers in 36 seasons since November 2022. The fit gives 2.00 ± 0.04. With this
   value the cameras record as many meteors as expected within 1.5% for all elevations of the radiant from 15° to 90°.
 - **Why the duration matters.** A meteor of a fast shower is visible on fewer frames when the radiant is high. That
   hides a part of the loss at low angles. If it's left out, the constant is only 1.4, and it falls with the speed, from
