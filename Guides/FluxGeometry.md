@@ -113,19 +113,19 @@ all speeds, from 1,061 cameras in 28 countries on 118 nights since November 2022
 meteors were matched directly between the stations. The trajectories can't be used, because they leave out most meteors
 with fewer than six points, and these are the ones close to the limit.
 
-The share of recorded meteors rises from 0 to 95.5% within about 1.5 mag. The magnitude at which half of the detectable
+The share of recorded meteors rises from 0 to 95.6% within about 1.5 mag. The magnitude at which half of the detectable
 meteors are recorded is
 
 $$
-m = p - 6.82 - 5 \log_{10}\frac{R}{100\,\mathrm{km}} - 1.50 \log_{10}\frac{T}{2} - 1.61 \log_{10}\frac{w}{2.2\,\mathrm{px}}
-- 1.23 \log_{10}\frac{v \sin h}{25\,\mathrm{km/s}} - 0.86\,V - 0.38\,(\chi - 1) ,
+m = p - 6.81 - 5 \log_{10}\frac{R}{100\,\mathrm{km}} - 1.52 \log_{10}\frac{T}{2} - 1.62 \log_{10}\frac{w}{2.2\,\mathrm{px}}
+- 1.24 \log_{10}\frac{v \sin h}{25\,\mathrm{km/s}} - 0.86\,V - 0.41\,(\chi - 1) ,
 $$
 
 where the terms with $T$ and with $v \sin h$ are zero for values below 2 and 25 km/s.
 
 | Symbol | Meaning |
 |---|---|
-| $p$ | $10.35 + 0.95\,(p_0 - 10.35)$, where $p_0$ is the photometric zero point |
+| $p$ | $10.35 + 0.94\,(p_0 - 10.35)$, where $p_0$ is the photometric zero point |
 | $R$ | distance of the meteor, with the inverse square law |
 | $T$ | trail during one frame in units of the star width (FWHM) |
 | $w$ | star width (FWHM) in pixels |
@@ -135,30 +135,30 @@ where the terms with $T$ and with $v \sin h$ are zero for values below 2 and 25 
 
 **Intensity filter.** Until November 2022, RMS rejected detections by their peak brightness
 (`min_patch_intensity_multiplier` $k$). Many stations used this filter until December 2026. It needs a certain
-brightness on the image, so it has a limit of its own: −6.82 is replaced by $-7.60 - 2.5 \log_{10}(k/2.5)$, the trail
-only counts from 4 star widths, and the factor of the vertical speed is 0.49. Both have to keep a meteor, so the
+brightness on the image, so it has a limit of its own: −6.81 is replaced by $-7.60 - 2.5 \log_{10}(k/2.5)$, the trail
+only counts from 4 star widths, and the factor of the vertical speed is 0.48. Both have to keep a meteor, so the
 brighter one of the two limits is used. With a multiplier of 1 or less the filter has no effect.
 
 The settings are in `FluxConfig` in `Utils/Flux.py`. The recorded share at the magnitude $M$ is
-$0.955/(1 + e^{4.75 (M + z - m)})$, where $z$ is a scatter of 0.25 mag between meteors of the same magnitude (the
-steepness is 5.23 with the filter). For population indices around 2 a sharp limit at $m$ gives the same number of
+$0.956/(1 + e^{4.71 (M + z - m)})$, where $z$ is a scatter of 0.26 mag between meteors of the same magnitude (the
+steepness is 5.19 with the filter). For population indices around 2 a sharp limit at $m$ gives the same number of
 meteors as this curve within 5%, and `detectionCurveFactor` corrects the rest.
 
 ### What it means
 
-- The detector needs a fixed brightness on the image, so the limit follows the photometric zero point. The share of 0.95
+- The detector needs a fixed brightness on the image, so the limit follows the photometric zero point. The share of 0.94
   is slightly below one because the more sensitive cameras have a little more noise, and because the zero points of
   single nights have random errors. It matters for the population index, which comes from the comparison of cameras with
-  different limits: with a share of one, $\ln r$ would be about 5% too low.
+  different limits: with a share of one, $\ln r$ would be about 6% too low.
 - About 60% of the drop in the surface brightness of a long trail is lost, because a longer trail is easier to find.
-- A meteor which crosses the atmosphere quickly is visible on fewer frames. The factor of 1.23 is the one of a detector
+- A meteor which crosses the atmosphere quickly is visible on fewer frames. The factor of 1.24 is the one of a detector
   whose signal to noise ratio grows with the square root of the number of frames (1.25).
 - The focal length of the lens makes no difference if the zero point is the same.
 - **Vignetting.** Most calibrations contain a fixed coefficient which is too large. The same meteor recorded at
   different places in the images of several cameras shows that 74% of it is real for the magnitudes, and the brightness
   of 246,000 stars gives a similar number. For the detection it's 86%.
-- **Horizon.** The loss of 0.38 mag per air mass is larger than the extinction alone (about 0.2 mag), because the sky
-  close to the horizon is also brighter.
+- **Horizon.** The loss of 0.41 mag per air mass is larger than the extinction alone (0.25 mag according to the
+  stars), because the sky close to the horizon is also brighter.
 - Single cameras scatter by about 0.2 mag around the formula. That averages out in the network.
 
 The formula was tested with 272,995 views of 36,874 meteors from 34 other nights. The cameras recorded 68.8% of them,
@@ -892,9 +892,13 @@ usual activity contain a constant background, which gives the same on average wi
 These meteors are equally frequent at all elevations of the radiant. Their share is larger in the wings, up to a third
 for the Quadrantids. Sporadic meteors have a higher index (2.6), so the measured index is somewhat too high there.
 
-**Code.** The tables of 24 station nights with all settings agree with an independent calculation. Without the option
-all numbers of the usual calculation are identical to those before (40 station nights), except for nights which end with
-a clear period of 60 to 90 minutes and nights with wrong stored collecting areas.
+**Code.** A second program, which was written from the equations above and only shares the astrometry with RMS, computed
+the time-area products of 218 random station nights of the nine showers again. It uses cells of 10 x 10 pixels instead
+of 20 blocks. The ratio of the results is 1.000 ± 0.001 on average, and single nights differ by 1.3%.
+
+Without the option, the usual calculation gave the same areas and numbers of meteors as before for 410 of 446 clear
+periods (350 station nights). The others had wrong stored collecting areas, or some of their meteors belong to one of
+the new showers. Meteors which were detected in two parts are now counted once, which removes 1.7% of them.
 
 **Stored collecting areas.** Of 22,331 archived nights with stored areas, 670 didn't agree with their mask and platepar.
 For 473 of them, most from the Perseids of 2019 and the Quadrantids of 2022, the areas covered only about 60% of the
