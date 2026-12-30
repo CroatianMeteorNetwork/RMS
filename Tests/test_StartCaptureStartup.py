@@ -1,4 +1,6 @@
-""" Tests for StartCapture startup robustness: archive-missing marker, EACCES lock fallback, and QueuedPool config. """
+""" Tests for StartCapture startup robustness: archive-missing marker, EACCES lock fallback, QueuedPool config, and
+    trying again when the system refuses to start a process of the capture.
+"""
 
 from __future__ import print_function, division, absolute_import
 
@@ -8,6 +10,8 @@ import datetime
 import errno
 import json
 import logging
+import multiprocessing
+import multiprocessing.forkserver
 import os
 from types import SimpleNamespace
 
@@ -282,3 +286,184 @@ def testUnusablePlateparIsReportedAsWarning(tmp_path, monkeypatch, caplog, optio
         assert rp.getPlatepar(config, str(tmp_path))[0] is None
 
     assert message in caplog.text
+
+
+### Processes the system refuses to start ###
+
+class _FakeTime(object):
+    """ Stand-in for the time module, whose clock is moved only by sleep(). """
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        """ Return the time of the clock (s). """
+        return self.now
+
+    def time(self):
+        """ Return the time of the clock (s). """
+        return self.now
+
+    def sleep(self, seconds):
+        """ Move the clock by the given time (s). """
+        self.now += seconds
+
+
+class _RefusedStart(object):
+    """ Function which fails the given number of times before it calls the wrapped one. """
+
+    def __init__(self, func, failures, error=None):
+        self.func = func
+        self.failures = failures
+        self.error = error if error is not None else OSError(errno.ENOMEM, "Cannot allocate memory")
+        self.calls = 0
+
+    def __call__(self, *args, **kwargs):
+        """ Raise the error or call the wrapped function. """
+
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise self.error
+
+        return self.func(*args, **kwargs)
+
+
+@pytest.fixture
+def start_capture(monkeypatch):
+    """ The StartCapture module with a stand-in clock (sc.time) and a plain logger. """
+
+    import RMS.StartCapture as sc
+
+    monkeypatch.setattr(sc, "log", logging.getLogger("test_startcapture"), raising=False)
+    monkeypatch.setattr(sc, "time", _FakeTime())
+    monkeypatch.setattr(sc, "STOP_CAPTURE", False)
+
+    return sc
+
+
+def _setFlag(flag):
+    """ Target of the test process: set the shared flag. """
+
+    flag.value = 1
+
+
+@pytest.mark.parametrize("method",
+    [m for m in ("fork", "forkserver") if m in multiprocessing.get_all_start_methods()])
+def testRefusedProcessIsStartedAgain(start_capture, monkeypatch, caplog, method):
+    """ The same process object must start and run after the system refused to start it twice. """
+
+    sc = start_capture
+
+    context = multiprocessing.get_context(method)
+    flag = context.Value("i", 0, lock=False)
+    process = context.Process(target=_setFlag, args=(flag, ))
+
+    # Refuse the call which makes the new process
+    if method == "fork":
+        refused = _RefusedStart(os.fork, 2)
+        monkeypatch.setattr(os, "fork", refused)
+    else:
+        refused = _RefusedStart(multiprocessing.forkserver.connect_to_new_process, 2)
+        monkeypatch.setattr(multiprocessing.forkserver, "connect_to_new_process", refused)
+
+    time_start = sc.time.now
+    with caplog.at_level(logging.WARNING):
+        sc.startWithRetry(process.start, "test process")
+
+    process.join(30)
+    assert process.exitcode == 0
+    assert flag.value == 1
+
+    # It waited 5 s and 10 s, and the log tells about it
+    assert refused.calls == 3
+    assert sc.time.now - time_start == pytest.approx(15)
+    assert "Cannot allocate memory" in caplog.text
+    assert "2 failed tries" in caplog.text
+
+
+def testRefusedStartIsGivenUp(start_capture):
+    """ A process which never starts must raise its error after the time limit, not be retried forever. """
+
+    sc = start_capture
+
+    refused = _RefusedStart(None, 10**6)
+    time_start = sc.time.now
+
+    with pytest.raises(OSError):
+        sc.startWithRetry(refused, "test process")
+
+    waited = sc.time.now - time_start
+    assert sc.PROCESS_START_TIMEOUT <= waited <= sc.PROCESS_START_TIMEOUT + sc.PROCESS_START_MAX_WAIT
+
+    # The waits get longer, so there are not many tries
+    assert refused.calls < 50
+
+
+def testCtrlCEndsTheRetries(start_capture, monkeypatch):
+    """ Ctrl+C during a wait must end it within a second, with one last try. """
+
+    sc = start_capture
+
+    # Press Ctrl+C after 8 s, during the second wait
+    time_start = sc.time.now
+    sleep = sc.time.sleep
+
+    def _sleepAndStop(seconds):
+        sleep(seconds)
+        if sc.time.now - time_start >= 8:
+            sc.STOP_CAPTURE = True
+
+    monkeypatch.setattr(sc.time, "sleep", _sleepAndStop)
+
+    refused = _RefusedStart(None, 10**6)
+    with pytest.raises(OSError):
+        sc.startWithRetry(refused, "test process")
+
+    assert refused.calls == 3
+    assert sc.time.now - time_start <= 9
+
+
+def testOtherErrorsAreNotRetried(start_capture):
+    """ An error in the code is not a refused start, it must be raised at once. """
+
+    refused = _RefusedStart(None, 10**6, error=TypeError("cannot pickle"))
+    with pytest.raises(TypeError):
+        start_capture.startWithRetry(refused, "test process")
+
+    assert refused.calls == 1
+
+
+def testDetectorAndCompressorAreStartedAgain(start_capture, monkeypatch, tmp_path):
+    """ The queue process and the worker of the detector, and the compressor, must all be tried again. """
+
+    sc = start_capture
+
+    started = []
+
+    class _Pool(object):
+        def startPool(self):
+            started.append("worker")
+
+    class _Compressor(object):
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            started.append("compressor")
+
+    make_pool = _RefusedStart(lambda *args, **kwargs: _Pool(), 1)
+    start_pool = _RefusedStart(_Pool.startPool, 1)
+    start_compressor = _RefusedStart(_Compressor.start, 1)
+    monkeypatch.setattr(_Pool, "startPool", lambda self: start_pool(self))
+    monkeypatch.setattr(_Compressor, "start", lambda self: start_compressor(self))
+    monkeypatch.setattr(sc, "QueuedPool", make_pool)
+    monkeypatch.setattr(sc, "Compressor", _Compressor)
+    monkeypatch.setattr(sc, "startNightCalibration", lambda *args: None)
+
+    config = SimpleNamespace(data_dir=str(tmp_path), capture_resume_flag_file=".resume", postprocess_delay=0,
+        continuous_capture=False)
+
+    sc.startNightCompression(config, str(tmp_path), (None, None, None, None), 3600, video_file="test.mp4")
+
+    assert started == ["worker", "compressor"]
+    assert [make_pool.calls, start_pool.calls, start_compressor.calls] == [2, 2, 2]
