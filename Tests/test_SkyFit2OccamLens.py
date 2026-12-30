@@ -497,6 +497,31 @@ def testHeldOutCheckUsesTheLens(skyfit2, plateTool, monkeypatch):
     assert rmsd < 0.01
 
 
+def testTooFewStarsForTheCamera(skyfit2, plateTool, monkeypatch):
+    """ The RMSD and the status bar say when the lens needs more stars, which the residuals do not show. """
+
+    from RMS.Astrometry import OccamLens
+
+    pt = plateTool
+    tab = pt.tab.param_manager
+    pairStars(skyfit2, pt, 8)
+    tab.occam_lens.click()
+    pt.fitPickedStars()
+    assert "FEW STARS" not in tab.rmsd_label.text()
+    assert "pair more" not in pt.status_bar.currentMessage()
+
+    # The same stars, as if they left the lens too uncertain
+    monkeypatch.setattr(OccamLens, "MAX_UNCERTAINTY", 0.0)
+    pt.fitPickedStars()
+    assert "FEW STARS" in tab.rmsd_label.text()
+    assert "pair more" in pt.status_bar.currentMessage()
+
+    # The distortion types do not have this check
+    tab.occam_lens.click()
+    pt.fitPickedStars()
+    assert "FEW STARS" not in tab.rmsd_label.text()
+
+
 @pytest.mark.parametrize("modifier_names", [("ControlModifier",), ("ControlModifier", "ShiftModifier")])
 def testPairsWhichGiveNoLensLeaveThePlatepar(skyfit2, plateTool, monkeypatch, messages, modifier_names):
     """ A fit which fails says so, and leaves the platepar as it was and the window ready for another. With

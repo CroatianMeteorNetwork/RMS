@@ -19129,9 +19129,12 @@ class PlateTool(QtWidgets.QMainWindow):
             jd: [float] Julian date of the image that is fitted.
 
         Return:
-            (img_stars, catalog_stars): [tuple of ndarrays] The image coordinates (x, y, intensity) and the
-                sky coordinates (ra, dec, mag) of the pairs, the latter for the platepar after the fit.
+            (img_stars, catalog_stars, too_few): [tuple of ndarrays and bool] The image coordinates (x, y,
+                intensity) and the sky coordinates (ra, dec, mag) of the pairs, the latter for the platepar
+                after the fit. And whether the Occam-Bayes lens needs more stars for this camera.
         """
+
+        too_few = False
 
         # The ground references prepared for the model of the fit, with the aberration modelled. Only the
         #   station and the refraction and aberration settings of the platepar are used for them, and the
@@ -19151,10 +19154,10 @@ class PlateTool(QtWidgets.QMainWindow):
             if (not self.fit_only_pointing) and self.occam_lens:
 
                 # Tell the user how well the stars determine the lens, which the residuals do not show
-                lens_msg = str(fitAstrometryOccam(self.platepar, jd, img_stars, catalog_stars,
-                    fit_by='SkyFit2'))
-                print(lens_msg)
-                self.status_bar.showMessage(lens_msg)
+                lens = fitAstrometryOccam(self.platepar, jd, img_stars, catalog_stars, fit_by='SkyFit2')
+                too_few = lens.needsMoreStars()
+                print(lens)
+                self.status_bar.showMessage(str(lens))
 
             else:
                 self.platepar.fitAstrometry(jd, img_stars, catalog_stars,
@@ -19165,7 +19168,7 @@ class PlateTool(QtWidgets.QMainWindow):
             if self.geo_points_obj is not None:
                 self.geo_points_obj.update(self.platepar, jd)
 
-        return img_stars, np.array(self.paired_stars.skyCoords())
+        return img_stars, np.array(self.paired_stars.skyCoords()), too_few
 
 
     def fitPickedStars(self):
@@ -19201,7 +19204,7 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Fit the platepar to paired stars, with the paired catalog stars and image coordinates separately
         try:
-            img_stars, catalog_stars = self.fitPairs(jd)
+            img_stars, catalog_stars, too_few = self.fitPairs(jd)
 
         # Pairs which make no sense give no lens, and the platepar is left as it was
         except OccamLensError as e:
@@ -19351,9 +19354,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Overfitting check via held-out cross-validation (console detail). Runs on every fit.
         overfit = self.reportOverfit(rmsd_img)
 
-        # Update RMSD display in the Fit Parameters tab (red on either health-check failure)
+        # Update RMSD display in the Fit Parameters tab (red on any health-check failure)
         self.tab.param_manager.updateRMSD(rmsd_img, rmsd_angular, angular_error_label,
-                                          fwdrev_mismatch=fwdrev_mismatch, overfit=overfit)
+                                          fwdrev_mismatch=fwdrev_mismatch, overfit=overfit, too_few=too_few)
 
         # Update fit residuals in the station tab when geopoints are used
         if self.geo_points_obj is not None:

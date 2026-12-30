@@ -3014,8 +3014,8 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         box.addWidget(QtWidgets.QLabel("Residuals:"))
 
         # RMSD display label with color coding. Shows the simple px RMSD; the forward/reverse
-        # consistency and held-out overfitting checks run internally on every fit and turn this
-        # label red when either trips (the detailed numbers are printed to the console).
+        # consistency, held-out overfitting and too few stars checks run internally on every fit and
+        # turn this label red when any trips (the detailed numbers are printed to the console).
         self.rmsd_label = QtWidgets.QLabel("--")
         self.rmsd_label.setStyleSheet("font-weight: bold; font-size: 12pt;")
         box.addWidget(self.rmsd_label)
@@ -3688,17 +3688,19 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.updateRestoreDefaultsButton()
 
     def updateRMSD(self, rmsd_img, rmsd_angular, angular_error_label, fwdrev_mismatch=False,
-                   overfit=False):
+                   overfit=False, too_few=False):
         """Update the RMSD display with color coding based on pixel RMSD.
 
         The label shows the plain RMSD (reverse residual in px and forward residual in angular
-        units). Two health checks run internally on every fit and, when either trips, override the
+        units). Three health checks run internally on every fit and, when any trips, override the
         color to red so a good-looking RMSD can't hide a broken fit (the detailed numbers behind
-        both checks are printed to the console):
+        the checks are printed to the console):
             - fwdrev_mismatch: the forward and reverse distortion mappings disagree, so the catalog
               overlay will be off even though the reverse RMSD looks fine.
             - overfit: the held-out (cross-validated) RMSD is much worse than in-sample, i.e. the
               model is fitting centroid noise rather than the true distortion.
+            - too_few: the Occam-Bayes lens needs more stars for this camera, for example because its
+              optical centre is far from the middle of the image.
 
         Thresholds are normalized to 1280x720 resolution:
             - < 0.2 px: Excellent (green)
@@ -3729,6 +3731,8 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
             flags.append("MAPPING MISMATCH")
         if overfit:
             flags.append("OVERFIT")
+        if too_few:
+            flags.append("FEW STARS")
         if flags:
             text += "  " + " / ".join(flags)
             color = "#DC143C"
