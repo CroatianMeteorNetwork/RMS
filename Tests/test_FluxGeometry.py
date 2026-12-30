@@ -626,6 +626,24 @@ def test_filter_of_older_nights(tmp_path, version, options, expected):
     assert Flux.findIntensityFilterMultiplier(config, str(tmp_path/'missing.txt')) == 9.
 
 
+@pytest.mark.parametrize('processed, options, expected', [
+    ('2020-11-12 16:26:45.201165 UTC', 'min_patch_intensity_multiplier: 2.5', 2.5),
+    ('2023-07-28 11:46:25.258146 UTC', 'min_patch_intensity_multiplier: 2.5', 2.5),
+    ('2023-07-28 11:46:25.258146 UTC', 'min_patch_intensity_multiplier: 2.5\nml_filter: 0.85', 0.),
+    ('2027-01-05 06:00:00.123456 UTC', 'min_patch_intensity_multiplier: 2.5', 9.),
+])
+def test_filter_without_version(tmp_path, processed, options, expected):
+    """ Some stations don't know their version of RMS, but it can't be newer than the time of the processing. """
+
+    config_path = tmp_path/'.config'
+    config_path.write_text('[MeteorDetection]\n{:s}\n'.format(options))
+    ftp_path = tmp_path/'FTPdetectinfo_XX0001.txt'
+    ftp_path.write_text('Meteor Count = 000000\n-----\nProcessed with RMS 1.0   on {:s}\n'.format(processed))
+
+    config = SimpleNamespace(config_file_name=str(config_path), min_patch_intensity_multiplier=9.)
+    assert Flux.findIntensityFilterMultiplier(config, str(ftp_path)) == expected
+
+
 def test_meteor_limit_losses():
     """ Distant meteors and long trails are harder to detect, a trail of two star widths costs nothing. """
 

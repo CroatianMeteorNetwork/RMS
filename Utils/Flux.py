@@ -2414,13 +2414,21 @@ def findIntensityFilterMultiplier(config, ftpdetectinfo_path):
         [float] Multiplier. Zero if the filter was off.
     """
 
-    # The header contains the time of the last commit, e.g. "Processed with RMS 1.0 20230729_181428 066b66b..."
+    # The header contains the time of the last commit and the time of the processing, e.g. "Processed with RMS 1.0
+    #   20230729_181428 066b66b... on 2023-07-30 04:12:05.123456 UTC"
     version = ''
     if os.path.isfile(ftpdetectinfo_path):
         with open(ftpdetectinfo_path) as f:
             for line in itertools.islice(f, 11):
-                if line.startswith('Processed with RMS') and len(line.split()) > 4:
-                    version = line.split()[4]
+                words = line.split()[4:]
+                if (not line.startswith('Processed with RMS')) or (not words):
+                    continue
+
+                version = words[0]
+
+                # Some stations don't know their commit. Their version can't be newer than the time of the processing
+                if (version == 'on') and (len(words) > 2):
+                    version = "{:s}_{:s}".format(words[1].replace('-', ''), words[2][:8].replace(':', ''))
 
     # The present version reads the option correctly. This is also the best guess if the version isn't known.
     if (not version[:8].isdigit()) or (version >= INTENSITY_FILTER_OFF_VERSION):
