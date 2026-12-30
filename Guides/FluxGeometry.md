@@ -192,22 +192,22 @@ Here $r$ is the index at the limiting magnitude of the camera. It's larger for c
   value the cameras record as many meteors as expected within 1.5% for all elevations of the radiant from 15° to 90°.
 - **Why the duration matters.** A meteor of a fast shower is visible on fewer frames when the radiant is high. That
   hides a part of the loss at low angles. If it's left out, the constant is only 1.4, and it falls with the speed, from
-  1.6 for the slow showers to 1.0 for the Leonids (see the table). With the duration there is no trend with the speed.
+  1.7 for the slow showers to 0.95 for the Leonids (see the table). With the duration there is no trend with the speed.
 - **Other measurements.** The light curves of more sensitive cameras give 2.1: meteors with the same energy last longer
   when they enter at a low angle, and their peak is fainter by the same factor. Visual meteors gave 1.08 (Jenniskens
   1994, A&A 287, 990) and photographic ones 1.53 (Bellot Rubio 1995, A&A 301, 602), both without the duration.
 
 | Shower | Speed (km/s) | Constant | Without the duration |
 |---|---|---|---|
-| URS | 33 | 1.74 ± 0.08 | 1.63 ± 0.11 |
-| GEM | 35 | 1.96 ± 0.01 | 1.58 ± 0.02 |
-| SDA | 41 | 2.01 ± 0.02 | 1.64 ± 0.02 |
-| QUA | 41 | 1.96 ± 0.08 | 1.55 ± 0.07 |
-| LYR | 47 | 1.80 ± 0.08 | 1.30 ± 0.07 |
-| PER | 59 | 2.21 ± 0.04 | 1.38 ± 0.02 |
-| ETA | 65 | 2.03 ± 0.02 | 1.37 ± 0.06 |
-| ORI | 66 | 1.98 ± 0.01 | 1.25 ± 0.06 |
-| LEO | 70 | 1.62 ± 0.03 | 0.95 ± 0.02 |
+| URS | 33 | 1.74 ± 0.08 | 1.62 ± 0.07 |
+| GEM | 35 | 1.96 ± 0.01 | 1.69 ± 0.03 |
+| SDA | 41 | 2.01 ± 0.02 | 1.65 ± 0.02 |
+| QUA | 41 | 1.96 ± 0.08 | 1.73 ± 0.08 |
+| LYR | 47 | 1.80 ± 0.08 | 1.24 ± 0.05 |
+| PER | 59 | 2.21 ± 0.04 | 1.48 ± 0.01 |
+| ETA | 65 | 2.03 ± 0.02 | 1.33 ± 0.06 |
+| ORI | 66 | 1.98 ± 0.01 | 1.23 ± 0.07 |
+| LEO | 70 | 1.62 ± 0.03 | 0.95 ± 0.04 |
 
 For single showers the exponent differs from the law by 0.06 on average. Only the one of the Ursids is lower by more
 than 0.1 (0.17 ± 0.05). An error of 0.1 is used.
