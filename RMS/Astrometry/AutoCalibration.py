@@ -861,6 +861,21 @@ def candidateIsBetter(candidate, current):
     return False, 'not clearly better (worst zone {:+.2f})'.format(gain)
 
 
+def canBeImproved(current):
+    """ Whether a candidate can be clearly better than a good platepar at all (see candidateIsBetter): its worst zone
+        has to match MIN_WORST_ZONE_GAIN of its stars more, but not more than all of them.
+
+    Arguments:
+        current: [CalibrationScore] Score of the current platepar.
+
+    Return:
+        [bool] False if the worst zone of the current platepar matches too many stars to be beaten.
+    """
+
+    # A platepar without a zone which can be judged (nan) is not ruled out
+    return not (current.worstZoneShare() + MIN_WORST_ZONE_GAIN > 1)
+
+
 def candidateIsFarBetter(candidate, current):
     """ Whether a candidate which is better than a failing platepar (see candidateIsBetter) is so much better that
         it is installed right away, on trial, instead of waiting for the confirmation on later chunks.
@@ -1816,6 +1831,9 @@ RETRY_MINUTES = 10
 #   by this factor since the last attempt (e.g. a new camera with short files, whose first attempt had few chunks)
 RETRY_EVIDENCE_GROWTH = 1.5
 
+# The periodic check doubles its interval with every fit on the same good platepar, up to this many minutes (a day)
+MAX_CHECK_MINUTES = 1440
+
 # A candidate which would replace a platepar has to be confirmed on the chunks of a later file, at least this many
 #   minutes after the chunks it was fitted on. A platepar installed on trial (see TRIAL_MATCH_RATIO) is tested on
 #   the chunks of as many minutes after its fit: it is kept if it is good, the previous platepar is put back if
@@ -1894,7 +1912,7 @@ def readState(output_dir):
     """
 
     state = {'files': [], 'star_counts': [], 'judged': None, 'last_attempt_jd': None, 'pending': None,
-             'trial': None, 'installs': [], 'history': [], 'sky_night': None, 'sky_nights': []}
+             'trial': None, 'installs': [], 'history': [], 'sky_night': None, 'sky_nights': [], 'checks': None}
 
     # The saved state replaces the defaults
     path = statePath(output_dir)
@@ -2440,18 +2458,30 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
         #   the last attempt) makes no decision, so the decisions never go back to an older window
         astrometry_fails = (current is None) or (not result['current']['astrometry_ok'])
         photometry_only = (not astrometry_fails) and (not result['current']['photometry_ok'])
+        good = (not astrometry_fails) and (not photometry_only)
         last = state.get('last_attempt_jd')
         interval = config.auto_calibration_interval
-        if astrometry_fails or photometry_only:
+        if not good:
             interval = RETRY_MINUTES
         more_evidence = astrometry_fails \
             and (len(window) >= RETRY_EVIDENCE_GROWTH*state.get('last_attempt_clear', 0))
 
+        # A fit takes a minute or more and the next files wait for it, but it seldom finds a better platepar than
+        #   a good one. The interval doubles with every fit on the same platepar, and starts over with a new one
+        version = _mtime(platepar_path)
+        checks = state.get('checks') or {}
+        n_checks = checks.get('fits', 0) if (checks.get('platepar_mtime') == version) else 0
+        if good and (n_checks > 1):
+            interval = min(interval*2**min(n_checks - 1, 10), max(interval, MAX_CHECK_MINUTES))
+
         # A file older than the last attempt by less than LATE_MINUTES is a late worker; a much older one is older
         #   data processed again, which is judged as new
         late = (last is not None) and (last - LATE_MINUTES/1440.0 < end_jd < last)
-        if late or ((last is not None) and (end_jd >= last) and (end_jd - last < interval/1440.0)
-                    and (not more_evidence)):
+        waits = (last is not None) and (end_jd >= last) and (end_jd - last < interval/1440.0) \
+            and (not more_evidence)
+
+        # No candidate is fitted either if none can win against the platepar in use
+        if late or waits or (good and (not canBeImproved(current_score))):
             result['action'] = 'judged'
             writeState(output_dir, state)
             return _saveFileResult(results_dir, result)
@@ -2459,6 +2489,8 @@ def autoCalibrateFile(results_dir, config, output_dir, platepar_path, mask=None,
         # Record the attempt
         state['last_attempt_jd'] = end_jd
         state['last_attempt_clear'] = len(window)
+        if good:
+            state['checks'] = {'platepar_mtime': version, 'fits': n_checks + 1}
 
         # A platepar whose photometry alone fails keeps its astrometry, no candidate is fitted for it: only
         #   its photometry is refitted, which waits for the confirmation on a later file as a candidate does.

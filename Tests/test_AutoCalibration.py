@@ -321,6 +321,9 @@ def camera(tmp_path, monkeypatch):
 ZERO_POINT = 10.0
 BAD_VIGNETTING = 0.0012
 
+# The share of a platepar which is good, but not so good that no candidate could be better (see canBeImproved)
+GOOD_SHARE = 0.87
+
 
 def _writePlatepar(path, share, vignetting_coeff=None):
     """ Write a platepar which scores the given share in the camera fixture (and fails its photometry with
@@ -357,10 +360,10 @@ def test_first_platepar_is_installed(camera):
 
 
 def test_good_platepar_is_kept_and_checked_periodically(camera, tmp_path):
-    """ A good platepar is kept, and a better one is looked for every interval. """
+    """ A good platepar is kept, and a better one is looked for after the interval. """
 
     config, output_dir, state, process = camera
-    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+    good = _writePlatepar(str(tmp_path/'good.cal'), GOOD_SHARE)
 
     # A candidate which is not better is not used
     assert process('file1', good)['action'] == 'candidate not better'
@@ -371,6 +374,76 @@ def test_good_platepar_is_kept_and_checked_periodically(camera, tmp_path):
     assert state['fits'] == 1
     process('file4', good)
     assert state['fits'] == 2
+
+
+def test_checks_of_a_good_platepar_get_rarer(camera, tmp_path):
+    """ The time between the fits of a candidate doubles while the same good platepar is in use, up to a day, and
+        starts over with another platepar. """
+
+    config, output_dir, state, process = camera
+    good = _writePlatepar(str(tmp_path/'good.cal'), GOOD_SHARE)
+
+    # A file every 31 minutes (the time moves by 10 with every file), the minutes at which a candidate is fitted
+    fitted = []
+    for i in range(160):
+        fits = state['fits']
+        process('file{:d}'.format(i), good)
+        state['jd'] += 21/1440.0
+        if state['fits'] > fits:
+            fitted.append(31*i)
+
+    # The first file after 30, 60, 120, 240, 480 and 960 minutes, and then after a day
+    assert list(np.diff(fitted)) == [31, 62, 124, 248, 496, 961, 1457, 1457]
+
+    # Another platepar is checked on the first file, which is more than 30 minutes after the last fit, and again after
+    #   the first interval
+    _writePlatepar(good, GOOD_SHARE)
+    os.utime(good, (1e9, 1e9))
+    fits = state['fits']
+    process('new1', good)
+    state['jd'] += 21/1440.0
+    process('new2', good)
+    assert state['fits'] == fits + 2
+
+
+def test_no_candidate_is_fitted_if_none_can_win(camera, tmp_path):
+    """ No candidate is fitted for a platepar whose worst zone matches almost all stars, as none can match clearly
+        more. It is still judged, and a candidate is fitted right away when it fails. """
+
+    config, output_dir, state, process = camera
+    best = _writePlatepar(str(tmp_path/'best.cal'), 0.95)
+
+    # Judged on every file, never fitted
+    for i in range(12):
+        result = process('file{:d}'.format(i), best)
+        assert (result['action'] == 'judged') and result['current']['ok']
+    assert state['fits'] == 0
+
+    # The camera moved
+    _writePlatepar(best, 0.2)
+    process('moved', best)
+    assert state['fits'] == 1
+
+
+@pytest.mark.parametrize('worst, improvable', [(0.95, False), (0.91, False), (0.9, True), (0.8, True)])
+def test_can_be_improved(worst, improvable):
+    """ A platepar can only be improved if a candidate which matches all stars is clearly better. """
+
+    current = _score([worst] + [0.95]*7)
+    assert ac.canBeImproved(current) is improvable
+    if not improvable:
+        assert not ac.candidateIsBetter(_score([1.0]*8), current)[0]
+
+
+def test_good_platepar_is_replaced_by_a_clearly_better_one(camera, tmp_path):
+    """ A candidate which is clearly better than a good platepar replaces it after the confirmation. """
+
+    config, output_dir, state, process = camera
+    good = _writePlatepar(str(tmp_path/'good.cal'), 0.8)
+
+    assert process('file1', good)['action'] == 'candidate waits for the confirmation'
+    process('file2', good)
+    assert process('file3', good)['action'] == 'installed the confirmed candidate'
 
 
 @pytest.fixture
@@ -404,7 +477,7 @@ def test_good_platepar_is_not_judged_on_every_short_file(shortFiles, tmp_path):
         MonitorProcessFrameInterface._needsCalibration). """
 
     config, output_dir, state, scores, process = shortFiles
-    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+    good = _writePlatepar(str(tmp_path/'good.cal'), GOOD_SHARE)
 
     # Judged on the first file (with the periodic fit), and again 5 minutes later
     actions, judged = [], []
@@ -456,7 +529,7 @@ def test_candidate_is_confirmed_in_time_with_short_files(shortFiles, tmp_path):
         if the platepar in use was judged a minute before. """
 
     config, output_dir, state, scores, process = shortFiles
-    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+    good = _writePlatepar(str(tmp_path/'good.cal'), GOOD_SHARE)
     assert process('file0', good)['action'] == 'candidate not better'
 
     # A candidate fitted on the chunks up to now
@@ -889,7 +962,7 @@ def test_older_file_finishing_late_makes_no_decision(camera, tmp_path):
         no platepar is fitted, installed or put on trial from its older window. """
 
     config, output_dir, state, process = camera
-    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+    good = _writePlatepar(str(tmp_path/'good.cal'), GOOD_SHARE)
 
     # A newer file makes the periodic attempt
     state['jd'] += 30/1440.0
@@ -916,7 +989,7 @@ def test_fit_is_hinted_with_the_pointing_of_a_good_platepar(camera, tmp_path):
     assert state['fit_kwargs'].get('position_hint') is None
 
     # A good platepar: a hint around its pointing, with a radius of a few fields of view
-    good = _writePlatepar(str(tmp_path/'good.cal'), 0.95)
+    good = _writePlatepar(str(tmp_path/'good.cal'), GOOD_SHARE)
     state['jd'] += 60/1440.0
     process('file1', good)
     hint = state['fit_kwargs'].get('position_hint')
