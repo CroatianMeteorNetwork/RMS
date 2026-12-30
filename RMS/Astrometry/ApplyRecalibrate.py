@@ -2208,6 +2208,12 @@ def recalibrateIndividualFFsAndApplyAstrometry(
                 ff_name, fps_meteor, meteor_meas, working_platepar, add_calstatus=True, **brightShiftOptions(config)
             )
 
+            # Leave out a detection without a single positive intensity, it can't be calibrated
+            if len(meteor_picks) == 0:
+                log.info('No positive intensities in detection {:d} on {:s}, leaving it out'.format(
+                    int(meteor_No), ff_name))
+                continue
+
             # Carry the per-meteor fps so the rewritten FTPdetectinfo header reflects the measured fps
             meteor_output_list.append([ff_name, meteor_No, rho, phi, meteor_picks, fps_meteor])
 
