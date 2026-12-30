@@ -110,7 +110,7 @@ class CoordinateFilter:
 
             valid_flags[valid_flags] &= mask_ok
 
-        filtered_coords = coords[valid_flags]
+        filtered_coords = coords_array[valid_flags]
 
         return filtered_coords, valid_flags
 
@@ -220,6 +220,37 @@ def saveImage(img_path, img, add_timestamp=False):
         my_image.save(img_path)
 
 
+def saveLiveImage(data_dir, station_id, image, timestamp, daytime=False):
+    """ Save live.jpg in the data directory, the latest image of the camera with the station and the time on it. The
+        file is replaced at once, so a program which reads it never gets a part of an image.
+
+    Arguments:
+        data_dir: [str] Data directory of the station.
+        station_id: [str] Station code.
+        image: [ndarray] Grayscale image, or a colour image with the BGR order of OpenCV. It is not changed.
+        timestamp: [float] Unix time of the image (s).
+
+    Keyword arguments:
+        daytime: [bool] True for the image of a saved frame by day, False (default) for the maxpixel at night. The
+            two are written by different processes, so each has its own temporary file.
+    """
+
+    # A copy in memory order, which OpenCV needs to draw on, with the RGB order in which images are saved
+    if len(image.shape) == 3:
+        image = image[:, :, ::-1]
+    image = np.array(image, order='C')
+
+    # Draw the station and the time on the image
+    text = station_id + " " + time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(timestamp)) + " UTC"
+    cv2.putText(image, text, (10, image.shape[0] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1,
+        cv2.LINE_AA)
+
+    # Write the whole image under another name first, and then replace the last image with it
+    temp_path = os.path.join(data_dir, 'live_tmp_{:s}.jpg'.format('day' if daytime else 'night'))
+    saveImage(temp_path, image)
+    os.replace(temp_path, os.path.join(data_dir, 'live.jpg'))
+
+
 def binImage(img, bin_factor, method='avg'):
     """ Bin the given image. The binning has to be a factor of 2, e.g. 2, 4, 8, etc.
     This is just a wrapper function for a cythonized function that does the binning.
@@ -286,6 +317,10 @@ try:
         """
 
         height, width = img_avg_sub.shape
+        # np.bool_ (NOT the builtin bool): this function is @njit-compiled and
+        # Numba cannot type the Python builtin as a dtype - dtype=bool raises a
+        # TypingError on first call wherever numba is installed. np.bool_ exists
+        # on both NumPy 1 and 2 (only the np.bool alias ever went away).
         img_thresh = np.zeros((height, width), dtype=np.bool_)
 
         for i in range(height):
@@ -387,6 +422,31 @@ def thresholdFF(ff, k1, j1, mask=None, mask_ave_bright=False):
     return thresholdImg(ff.maxpixel, ff.avepixel, ff.stdpixel, k1, j1, ff=True, mask=mask, \
         mask_ave_bright=mask_ave_bright)
 
+
+
+def effectiveBitDepth(img, bit_depth):
+    """ Return the bit depth that the given image data can actually have.
+
+    The configured bit depth describes the camera, but the data may be stored at a lower depth (e.g. live
+    capture always produces 8-bit FF files). Scaling thresholds, cutoffs or the gamma white point with a
+    bit depth larger than the image data type can hold would make every pixel look faint, so for integer
+    images the bit depth is capped at the number of bits of the data type. Floating-point images carry no
+    such information, so the configured value is used for them.
+
+    Arguments:
+        img: [ndarray] Image data.
+        bit_depth: [int] Configured bit depth (e.g. config.bit_depth).
+
+    Return:
+        [int] Effective bit depth of the image data.
+    """
+
+    # Cap the bit depth at the size of the integer data type
+    if np.issubdtype(img.dtype, np.integer):
+        return min(int(bit_depth), 8*img.dtype.itemsize)
+
+    # Floating-point images keep the configured bit depth
+    return int(bit_depth)
 
 
 def gammaCorrectionScalar(intensity, gamma, bp=0, wp=255):

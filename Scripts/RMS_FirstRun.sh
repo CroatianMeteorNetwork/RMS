@@ -1,6 +1,6 @@
 #!/bin/bash
 
-echo "Waiting a few seconds for the system to initialize..."
+echo "$(date): waiting 10 seconds to init the Pi..."
 echo ""
 echo "IMPORTANT: RMS will first update itself."
 echo "Do not touch any file during the update and do not close this window."
@@ -17,6 +17,12 @@ RMSCONFIG=~/source/RMS/.config
 
 # Auto run enable flag file
 RMSAUTORUNFILE=~/.rmsautorunflag
+
+# The Desktop directory has another name if the system is not in English
+DESKTOP=~/Desktop
+if [ ! -d "$DESKTOP" ] && command -v xdg-user-dir > /dev/null; then
+    DESKTOP="$(xdg-user-dir DESKTOP)"
+fi
 
 # RMS_StartCapture.sh handles both the legacy and the multi-camera data
 # structure, so the same launcher is used before and after a conversion
@@ -59,7 +65,7 @@ else
 
     echo ""
     echo "Updating to the latest version of RMS..."
-    bash $RMSUPDATESCRIPT
+    bash "$RMSUPDATESCRIPT"
 
     # If the configuration was done, run recording
     bash $RMSSTARTCAPTURE
@@ -287,7 +293,7 @@ if [[ "$key" = "" ]]; then
   fi
 
   # Link the public SSH key to desktop
-  ln -sf ~/.ssh/id_rsa.pub ~/Desktop/id_rsa.pub
+  ln -sf ~/.ssh/id_rsa.pub "$DESKTOP/id_rsa.pub"
 
   echo ""
   echo "A file called id_rsa.pub appeared on Desktop, please send this file to Denis "
@@ -299,7 +305,7 @@ fi
 
 echo ""
 echo "Updating to the latest version of RMS..."
-bash $RMSUPDATESCRIPT
+bash "$RMSUPDATESCRIPT"
 
 echo ""
 echo "4) Station configuration"
@@ -448,4 +454,4 @@ read -n1 -r -p 'Press ENTER when you are ready to start camera data capture... '
 echo ""
 
 # If the configuration was done, run recording
-bash $RMSSTARTCAPTURE
+bash "$RMSSTARTCAPTURE"

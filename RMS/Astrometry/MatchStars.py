@@ -18,6 +18,12 @@ def matchStars(stars_list, cat_x_array, cat_y_array, cat_good_indices, max_radiu
 
     Return:
         matched_indices: [ndarray] (K, 3) array of (image_star_index, catalog_star_index, distance).
+
+    Every image star is given its nearest catalog star on its own, so the matching is not one-to-one: two
+    image stars can be matched to the same catalog star. The caller (matchStarsResiduals in CheckFit) only
+    uses the pairs for the residuals and the number of matches, so this does not matter there. Only matches
+    closer than max_radius are kept (a star exactly at max_radius is not matched). Both are the same as in
+    the brute-force Cython matchStars this function replaces.
     """
 
     if len(cat_good_indices) == 0 or len(stars_list) == 0:

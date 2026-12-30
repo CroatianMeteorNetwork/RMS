@@ -29,7 +29,7 @@ log = getLogger("rmslogger")
 # --------------------------------------------------------------------
 #  Timelapse generation from FF files (meteors)
 # --------------------------------------------------------------------
-def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, hires=False):
+def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, hires=False, gamma=0.77):
     """Generate a high-quality MP4 movie from FF files.
 
     Arguments:
@@ -43,6 +43,8 @@ def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, h
             *dir_path* is used. None by default.
         hires: [bool] Produce a higher-resolution movie (lower CRF). False by
             default.
+        gamma: [float] Gamma of the video, values below 1 make it brighter.
+            0.77 by default.
 
     Return:
         None
@@ -167,7 +169,7 @@ def generateTimelapse(dir_path, keep_images=False, fps=None, output_file=None, h
             '-crf', str(crf),
             '-g','15',
             '-movflags', 'faststart',
-            '-vf', '"hqdn3d=4:3:6:4.5,lutyuv=y=gammaval(0.77)"',
+            '-vf', '"hqdn3d=4:3:6:4.5,lutyuv=y=gammaval({})"'.format(gamma),
             mp4_path]
 
     log.info("")
@@ -221,8 +223,34 @@ IMAGE_PATTERN = re.compile(
 ONE_DAY = timedelta(days=1)
 
 
-def _buildName(station, t0, t1, suffix):
-    """Return the timelapse base filename derived from start/end timestamps.
+def frameTimesPaths(video_path):
+    """ The paths where the frametimes JSON file of a timelapse is written (see generateTimelapseFromFrames): the
+        MP4 suffix replaced by the JSON suffix for the default names, or the JSON suffix appended to the name of the
+        video for other names. RMS.Formats.FrameTimes reads the file.
+
+    Arguments:
+        video_path: [str] Path to the video file.
+
+    Return:
+        paths: [list of str] Candidate paths of the JSON file, the most likely first.
+    """
+
+    dir_path, file_name = os.path.split(video_path)
+
+    paths = []
+
+    # A default name: <station>_<start>_to_<end>_frames_timelapse.mp4 -> ..._frametimes.json
+    if file_name.endswith(MP4_SUFFIX):
+        paths.append(os.path.join(dir_path, file_name[:-len(MP4_SUFFIX)] + TS_JSON_SUFFIX))
+
+    # Any other name: <name>.mp4 -> <name>_frametimes.json
+    paths.append(os.path.join(dir_path, os.path.splitext(file_name)[0] + '_' + TS_JSON_SUFFIX))
+
+    return paths
+
+
+def buildFrameName(station, t0, t1, suffix):
+    """Return the timelapse/frame-archive base filename derived from start/end timestamps.
 
     Arguments:
         station: [str] Station identifier.
@@ -243,7 +271,10 @@ def _buildName(station, t0, t1, suffix):
     )
 
 
-def _timestampFromName(fname):
+_buildName = buildFrameName
+
+
+def timestampFromFrameName(fname):
     """Extract the UTC timestamp embedded in the filename.
 
     Arguments:
@@ -257,6 +288,9 @@ def _timestampFromName(fname):
         raise ValueError("Bad filename: {}".format(fname))
     stamp = "{}{}{}".format(m.group("date"), m.group("time"), m.group("msec"))
     return datetime.strptime(stamp, "%Y%m%d%H%M%S%f")  # no tzinfo
+
+
+_timestampFromName = timestampFromFrameName
 
 
 def _modeFromName(fname):
@@ -777,8 +811,13 @@ def generateTimelapseFromFrames(image_files,
             # Record timestamp data (only for frames that are successfully processed)
             timestamp_data[str(processed_count)] = "_".join(os.path.basename(img_path).split('.')[0].split('_')[1:])
 
+            # The tenths of a second from the milliseconds in the name (truncated, as the seconds), so the time on
+            #   the image agrees with the frame times file
+            msec = image_name_parts[3][:3] if len(image_name_parts) > 3 else ''
+            tenths = ".{:d}".format(int(msec)//100) if msec.isdigit() else ''
+
             # Add timestamp with outline for better visibility
-            text = station_id + " " + extracted_time.strftime("%Y-%m-%d %H:%M:%S") + " UTC"
+            text = station_id + " " + extracted_time.strftime("%Y-%m-%d %H:%M:%S") + tenths + " UTC"
             position = (10, image.shape[0] - 6)
             font = cv2.FONT_HERSHEY_SIMPLEX
             font_scale = 0.4
@@ -814,10 +853,7 @@ def generateTimelapseFromFrames(image_files,
     
     # Create a temporary timestamp JSON file
     # note that if an output video filename was provided, then it may not contain MP4_SUFFIX
-    if MP4_SUFFIX in video_path:
-        timestamp_path = video_path.replace(MP4_SUFFIX, TS_JSON_SUFFIX)
-    else: 
-        timestamp_path = video_path.replace('.mp4', '_' + TS_JSON_SUFFIX)
+    timestamp_path = frameTimesPaths(video_path)[0]
     temp_timestamp_path = os.path.join(output_dir, "{}_temp_timestamps.json".format(output_name))
     
     try:

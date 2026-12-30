@@ -45,13 +45,16 @@ import traceback
 import argparse
 
 from RMS.ConfigReader import parse
-from RMS.Misc import niceFormat, isRaspberryPi, sanitise, getRMSStyleFileName, getRmsRootDir, UTCFromTimestamp
+from RMS.Misc import niceFormat, isRaspberryPi, sanitise, getRMSStyleFileName, getRmsRootDir, \
+    UTCFromTimestamp
+from RMS.Misc import runGitCommand, GitCommandTimeout, hostReachable, gitProxyConfigured, gitUrlHost, \
+    gitUrlHostAndPort, sanitiseGitUrl, anonymousHttpsGitUrl, GIT_ALLOWED_HOSTS, \
+    GIT_NETWORK_TIMEOUT, GIT_LOCAL_TIMEOUT
+from RMS.Logger import getLogger
 from RMS.Formats.FFfits import filenameToDatetimeStr
 from RMS.Formats.Platepar import Platepar
-from RMS.CaptureDuration import captureDuration
-from RMS.CaptureModeSwitcher import SWITCH_HORIZON_DEG
+from RMS.CaptureDuration import captureDuration, SWITCH_HORIZON_DEG
 from RMS.Formats.FTPdetectinfo import findFTPdetectinfoFile, readFTPdetectinfo
-from RMS.Logger import getLogger
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
@@ -60,16 +63,21 @@ import subprocess
 
 import dvrip as dvr
 
-# File locking for the per-night working JSON (POSIX only; degrade gracefully elsewhere)
+# File locking for the per-night working JSON: fcntl on POSIX, msvcrt on Windows
 try:
     import fcntl
 except ImportError:
     fcntl = None
 
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 # Get the logger from the main module
 log = getLogger("rmslogger")
 
-DEBUG_PRINT = False
+# Set by the __main__ block: the camera is only queried if it answers a ping
 RUNNING_FROM_CONSOLE = False
 
 OBSERVATION_SUMMARY_WORKING_NAME_JSON = "observation_summary_working.json"
@@ -80,6 +88,17 @@ OBSERVATIONS_TABLE_NAME = "observations"
 OBSERVATION_DB_FILE_NAME = "observation.db"
 NIGHT_DATA_DIR_COL = "night_data_dir"
 
+# Keys recorded only while the night is captured: by startObservationSummaryReport (session start,
+#   station, hardware, commit, storage, camera) and by the capture itself (media_backend in
+#   BufferedCapture, dropped_frames and late_frames in StartCapture). A reprocess cannot recreate them, so
+#   they are the only keys carried over from the final summary when the working one has to be recreated.
+#   Every other key is recomputed by the reprocess, and carrying it over could leave a stale value from the
+#   earlier run behind (e.g. photometry_good, which is only written when the photometric fit is attempted)
+OBSERVATION_SUMMARY_SESSION_KEYS = (
+    'start_time', 'duration_from_start_of_observation', 'stationID', 'hardware_version',
+    'commit_date', 'commit_hash', 'storage_total_gb', 'storage_used_gb', 'storage_free_gb',
+    'captured_directories', 'camera_information', 'camera_firmware_version',
+    'camera_firmware_build_date', 'media_backend', 'dropped_frames', 'late_frames')
 
 def pingOnce(host):
     """Quickly detect if a host is pingable
@@ -152,7 +171,7 @@ def getObsDBConn(config, force_delete=False):
         if len(tables) > 0:
             return conn
     except:
-        print(f"{OBSERVATIONS_TABLE_NAME} does not exist")
+        log.info(f"{OBSERVATIONS_TABLE_NAME} does not exist")
 
 
     sql_command = ""
@@ -207,6 +226,41 @@ def addRequiredColumns(conn, d):
 
     return set(getColumns(conn))
 
+def getLatestObservationRecord(conn, completed_only=False):
+    """Get the most recent observation summary record from the database.
+
+    Arguments:
+        conn: connection to database.
+
+    Keyword arguments:
+        completed_only: [bool] Only a night whose summary was finalized (its total_fits is set at the end of the
+            night, see finalizeObservationSummary), not the night being recorded. False by default.
+
+    Return:
+        [dict or None] The latest record as a column name -> value dict, or None if there is none.
+    """
+
+    # The latest night, the one being recorded included unless only finalized nights are asked for. A database
+    #   without the column of the finalized summary has no finalized night
+    where = ""
+    if completed_only:
+        if "total_fits" not in getColumns(conn):
+            return None
+        where = " WHERE total_fits IS NOT NULL AND total_fits != ''"
+
+    cursor = conn.execute(
+        f"SELECT * FROM {OBSERVATIONS_TABLE_NAME}{where} ORDER BY {NIGHT_DATA_DIR_COL} DESC LIMIT 1")
+
+    row = cursor.fetchone()
+
+    if row is None:
+        return None
+
+    columns = [description[0] for description in cursor.description]
+
+    return dict(zip(columns, row))
+
+
 def storeDictInDB(conn, d, debug=False):
     """Store the dict d in the observation summary database, create new columns if needed.
 
@@ -257,7 +311,7 @@ def storeDictInDB(conn, d, debug=False):
 
     if debug:
         for c, v in zip(columns, values):
-            print(f"{c:40} -> {repr(v)}")
+            log.debug(f"{c:40} -> {repr(v)}")
 
     sql_command = ""
     sql_command += f"INSERT INTO {OBSERVATIONS_TABLE_NAME} ({', '.join(columns)})\n"
@@ -266,8 +320,8 @@ def storeDictInDB(conn, d, debug=False):
 
     # Show the SQL with placeholders
     if debug:
-        print(sql_command)
-        print(values)
+        log.debug(sql_command)
+        log.debug(values)
 
     try:
         conn.execute(sql_command, values)
@@ -342,8 +396,7 @@ def getObservationDurationContinuous(config, start_time):
         """
 
     # convert start_time to a python object
-    if DEBUG_PRINT:
-        print("Passed a start time of {}".format(start_time))
+    log.debug("Start time given: {}".format(start_time))
 
     # Initialize sun and observer
     o = ephem.Observer()
@@ -359,8 +412,6 @@ def getObservationDurationContinuous(config, start_time):
     advanced = 0
     try:
         while o.next_setting(s).datetime() < o.next_rising(s).datetime() and advanced < max_advance_minutes:
-            if DEBUG_PRINT:
-                print("{} is not at night time".format(start_time))
             start_time += datetime.timedelta(minutes=1)
             advanced += 1
             o.date = start_time
@@ -371,8 +422,8 @@ def getObservationDurationContinuous(config, start_time):
         # refined. The duration block below falls back to duration=0.
         log.warning("Polar day/night: no Sun setting/rising; cannot refine continuous-capture start time")
 
-    if DEBUG_PRINT:
-        print("Advanced time to {}".format(o.date))
+    # One line for the whole search, not one per minute it advanced
+    log.debug("Advanced time by {:d} minutes to {}".format(advanced, o.date))
 
     # Compute duration
     try:
@@ -386,10 +437,9 @@ def getObservationDurationContinuous(config, start_time):
         duration_ephem = 0
         end_time_ephem = None
 
-    if DEBUG_PRINT:
-        print("start_time_ephem {}".format(start_time_ephem))
-        print("duration_ephem {:.1f} hours".format(duration_ephem/3600))
-        print("end_time_ephem {}".format(end_time_ephem))
+    log.debug("start_time_ephem {}".format(start_time_ephem))
+    log.debug("duration_ephem {:.1f} hours".format(duration_ephem/3600))
+    log.debug("end_time_ephem {}".format(end_time_ephem))
 
     return start_time_ephem, duration_ephem, end_time_ephem
 
@@ -513,6 +563,39 @@ def timeSyncStatus(config, d, force_client=None):
 
     return ahead_ms
 
+
+def parseObsTimestamp(value):
+    """Parse an observation-database timestamp, or return None if there isn't one.
+
+    The observation-DB time columns are not NULL before they are first written --
+    they hold 0 -- so checking the row for None is not enough. str(0) is '0', and
+    strptime('0', "%Y-%m-%d %H:%M:%S") raises ValueError.
+
+    Arguments:
+        value: the raw column value (may be None, 0, or a timestamp string).
+
+    Return:
+        [datetime] the parsed time, or None if the column holds no usable timestamp.
+    """
+
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if (not text) or (text == "0"):
+        return None
+
+    # With and without microseconds
+    for time_format in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(text, time_format)
+        except ValueError:
+            continue
+
+    return None
+
+
 def getDaysSinceLastDetection(config, data_dir, d=None, debug=False):
     """Get the number of days since the last meteor detection
 
@@ -538,26 +621,30 @@ def getDaysSinceLastDetection(config, data_dir, d=None, debug=False):
         log.info("Last fits file for session SQL")
         log.info(last_fits_file_for_session_sql)
 
+    conn = None
     try:
         conn = getObsDBConn(config)
         result = conn.execute(last_fits_file_for_session_sql, (os.path.basename(data_dir),)).fetchone()
-        if result is None:
-            return "Unknown"
-        else:
-            result = str(result[0])
+
         log.info(f"SQL query is \n {last_fits_file_for_session_sql}")
         log.info(f"SQL query result is \n {result}")
-        # Keep microseconds
-        if '.' in result:
-            time_last_fits_file_for_session = datetime.datetime.strptime(result,  "%Y-%m-%d %H:%M:%S.%f")
-        else:
-            time_last_fits_file_for_session = datetime.datetime.strptime(result, "%Y-%m-%d %H:%M:%S")
-        conn.close()
+
+        # time_last_fits_file holds 0 until the session's first FITS file is recorded,
+        # so the row can exist while the column carries no timestamp. There is simply
+        # nothing to measure from yet -- that is not an error.
+        time_last_fits_file_for_session = parseObsTimestamp(result[0] if result else None)
+
+        if time_last_fits_file_for_session is None:
+            return "Unknown"
 
     except Exception as e:
         log.error('Failed to calculate time since last detection:' + repr(e))
         log.error("".join(traceback.format_exception(*sys.exc_info())))
         return "Error"
+
+    finally:
+        if conn is not None:
+            conn.close()
 
 
     last_detection_time_for_session_sql = ""
@@ -574,25 +661,36 @@ def getDaysSinceLastDetection(config, data_dir, d=None, debug=False):
 
     log.info("Write dict to db before doing SQL")
 
+    conn = None
     try:
         conn = getObsDBConn(config)
         storeDictInDB(conn,d, debug=False)
 
         cursor = conn.execute(last_detection_time_for_session_sql)
-        result =  cursor.fetchone()[0]
-        last_detection_time_for_session = datetime.datetime.strptime(result, "%Y-%m-%d %H:%M:%S")
+        row = cursor.fetchone()
+
+        # A station with no detections yet matches no row at all, so fetchone() returns
+        # None -- indexing straight into it raised TypeError. As above, the column may
+        # also carry no timestamp. Either way there is no last detection to measure to.
+        last_detection_time_for_session = parseObsTimestamp(row[0] if row else None)
+
+        if last_detection_time_for_session is None:
+            return "Unknown"
 
         # Guard against missing fits files causing negative time since last detection
         seconds_since_last_detection = max((time_last_fits_file_for_session - last_detection_time_for_session).total_seconds(), 0)
 
         # Express the gap in solar days (24 h), which is the intuitive unit for "days since".
         days_since_last_detection = seconds_since_last_detection / (60 * 60 * 24.0)
-        conn.close()
 
     except Exception as e:
         log.error('Failed to calculate time since last detection:' + repr(e))
         log.error("".join(traceback.format_exception(*sys.exc_info())))
         return "Error"
+
+    finally:
+        if conn is not None:
+            conn.close()
 
     log.info(f"Time since last detection is {days_since_last_detection} days")
 
@@ -720,26 +818,31 @@ def timestampFromNTP(addr='time.cloudflare.com'):
         addr: [str] optional, address of ntp server to use.
 
     Return:
-        adjusted_time: [float] time in seconds since epoch.
-        estimated_network_delay: [float] estimated network delay (average of outgoing and return legs).
+        adjusted_time: [float] Estimate of the remote clock's time (seconds since epoch) at the moment
+            the reply was received, or None on failure.
+        estimated_network_delay: [float] Estimated network delay (average of outgoing and return legs),
+            or None on failure.
+        addr: [str] The NTP server address that was queried.
     """
 
 
     REF_TIME_1970 = 2208988800  # Reference time
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     client.settimeout(5)
-    data = b'\x1b' + 47 * b'\0'
+    data = b'\x1b' + 47*b'\0'
     try:
         local_clock_transmit_timestamp = time.time()
         client.sendto(data, (addr, 123))
         data, address = client.recvfrom(1024)
         local_clock_receive_timestamp = time.time()
     except socket.timeout:
-        print("NTP request timed out")
-        return None, None
+        log.warning("NTP request timed out")
+        return None, None, addr
     except Exception as e:
-        print("NTP request failed: {}".format(e))
-        return None, None
+        log.warning("NTP request failed: {}".format(e))
+        return None, None, addr
+    finally:
+        client.close()
     if data:
 
         # For NTP the fractional seconds is a 32 bit counter
@@ -758,18 +861,20 @@ def timestampFromNTP(addr='time.cloudflare.com'):
         local_clock_measured_response_time = (local_clock_receive_timestamp - local_clock_transmit_timestamp)
         remote_clock_measured_processing_time = (remote_clock_time_transmit_timestamp - remote_clock_time_receive_timestamp)
 
-        if DEBUG_PRINT:
-            print("Rx Fractional {}, Tx fractional {}".format(remote_clock_time_receive_timestamp_fractional_seconds, remote_clock_time_transmit_timestamp_fractional_seconds))
+        log.debug("Rx Fractional {}, Tx fractional {}".format(remote_clock_time_receive_timestamp_fractional_seconds, remote_clock_time_transmit_timestamp_fractional_seconds))
         # Next calculation assumes that remote and local clock are running at identical rates
         estimated_network_delay = local_clock_measured_response_time - remote_clock_measured_processing_time
         if estimated_network_delay < 0:
             return None, None, addr
 
-        # Now calculate estimated clock offsets
+        # Now calculate estimated clock offsets. The offset is remote minus local (standard NTP
+        #   theta = ((T2 - T1) + (T3 - T4))/2), so the remote clock's time at the moment the reply
+        #   arrived is the local receive time plus the offset. Adding the offset to the remote
+        #   transmit time instead counted it twice
         clock_offset_out_leg = remote_clock_time_receive_timestamp - local_clock_transmit_timestamp
         clock_offset_return_leg = remote_clock_time_transmit_timestamp - local_clock_receive_timestamp
         estimated_offset = (clock_offset_out_leg + clock_offset_return_leg)/2
-        adjusted_time = remote_clock_time_transmit_timestamp + estimated_offset
+        adjusted_time = local_clock_receive_timestamp + estimated_offset
         return adjusted_time, estimated_network_delay, addr
     else:
         return None, None, addr
@@ -831,8 +936,7 @@ def getEphemTimesFromCaptureDirectory(config, capture_directory):
     """
 
     capture_directory_full_path = os.path.join(config.data_dir, config.captured_dir, capture_directory)
-    if DEBUG_PRINT:
-        print("Capture directory full path: {}".format(capture_directory_full_path))
+    log.debug("Capture directory full path: {}".format(capture_directory_full_path))
     config_file_name = getattr(config, "config_file_name", None)
     if config_file_name:
         nightly_config_filename = os.path.basename(config_file_name)
@@ -845,15 +949,10 @@ def getEphemTimesFromCaptureDirectory(config, capture_directory):
         night_config_path = config_file_name or os.path.join(capture_directory_full_path, ".config")
 
     night_config = parse(night_config_path)
-    if DEBUG_PRINT:
-        print("Making a time from {}".format(capture_directory))
+    log.debug("Making a time from {}".format(capture_directory))
     capture_directory_start_time = filenameToDatetimeStr(os.path.basename(capture_directory))
-    if DEBUG_PRINT:
-        print("Capture directory start time: {}".format(capture_directory_start_time))
-        print("Type is {}".format(type(capture_directory_start_time)))
     capture_directory_start_time = datetime.datetime.strptime(capture_directory_start_time, "%Y-%m-%d %H:%M:%S.%f")
-    if DEBUG_PRINT:
-        print("Capture directory start time: {}".format(capture_directory_start_time))
+    log.debug("Capture directory start time: {}".format(capture_directory_start_time))
     start_time, duration, end_time = getObservationDuration(night_config, capture_directory_start_time)
 
     return start_time, duration, end_time
@@ -861,9 +960,10 @@ def getEphemTimesFromCaptureDirectory(config, capture_directory):
 def countKeyStringsInLogs(session_start, config, key_string="Traceback (most recent call last)"):
     """Count the number of occurences of key_string in log files from the current session.
 
-    Scans all log files in the log directory that were modified after the session's
-    start_time (from the observation database) for lines containing 'Traceback
-    (most recent call last)'.
+    Scans the station's log files (log_<stationID>_...) in the log directory that were modified
+    after the session's start_time (from the observation database) for lines containing key_string.
+    The logs of the other tools in the same directory (reprocess_log_..., detection_log_...,
+    checkfit_log_...) are not counted.
 
     Arguments:
         session_start: [datetime] Time object for session start
@@ -886,7 +986,10 @@ def countKeyStringsInLogs(session_start, config, key_string="Traceback (most rec
     log_pattern = "log_{}_".format(config.stationID)
 
     for filename in sorted(os.listdir(log_dir)):
-        if not filename.endswith(".log") or log_pattern not in filename:
+
+        # Only the station's own logs count. The logs of the other tools in the same directory carry the
+        #   same name after their prefix (e.g. reprocess_log_<stationID>_...)
+        if not filename.endswith(".log") or not filename.startswith(log_pattern):
             continue
 
         filepath = os.path.join(log_dir, filename)
@@ -1035,47 +1138,182 @@ def nightSummaryData(config, night_data_dir):
             fits_file_shortfall_as_time, fits_file_shortfall_as_time_ephemeris, \
             time_first_fits_file, time_last_fits_file, total_expected_fits, total_expected_fits_ephemeris
 
-def updateCommitHistoryDirectory(remote_urls, target_directory):
+def filterCloneableRemotes(remote_list, allowed_hosts=GIT_ALLOWED_HOSTS):
+
+    """ Keep only the remotes which can be cloned anonymously, i.e. without any chance of a
+        credential prompt.
+
+        Only remotes on known hosts and without embedded credentials are kept, as a remote on an
+        unknown host may well be a private fork which would ask for credentials. An ssh remote on
+        an allowed host is rewritten to its anonymous https equivalent, so that checkouts which
+        were cloned over ssh are still covered, without ever needing a key or a passphrase.
+
+    Arguments:
+        remote_list: [list] list of [remote_name, url] pairs, as returned by getRemoteUrls.
+
+    Keyword arguments:
+        allowed_hosts: [tuple of str] host names from which cloning is allowed.
+
+    Return:
+        [list] list of [remote_name, url] pairs with anonymous https URLs.
+    """
+
+    # Compare host names in lower case, as they are not case sensitive
+    allowed_hosts_lower = [host.lower() for host in allowed_hosts]
+
+    cloneable_remotes = []
+
+    for remote_name, url in remote_list:
+
+        # A remote on an unknown host is skipped without even looking at it
+        host = gitUrlHost(url)
+
+        if (host is None) or (host.lower() not in allowed_hosts_lower):
+            log.debug("Skipping git remote {:s}, the host {:s} is not in the list of allowed hosts"
+                      .format(remote_name, str(host)))
+            continue
+
+        # Rewrite the URL so that it can be cloned without any credentials
+        https_url = anonymousHttpsGitUrl(url)
+
+        if https_url is None:
+            log.debug("Skipping git remote {:s}, its URL cannot be used anonymously".format(remote_name))
+            continue
+
+        # Two remotes can point at the same repository, so keep the list unique
+        if [remote_name, https_url] not in cloneable_remotes:
+            cloneable_remotes.append([remote_name, https_url])
+
+    return cloneable_remotes
+
+
+def updateCommitHistoryDirectory(remote_urls, target_directory, timeout=GIT_NETWORK_TIMEOUT):
 
     """ Clone only the commit history of a remote repository.
 
+        Every git operation runs with the interactive prompts disabled and with a hard timeout, so
+        that an unhealthy remote can never block the processing chain.
+
     Arguments:
-        remote_urls: [url] the remote url to be cloned/
+        remote_urls: [list] list of [remote_name, url] pairs to be cloned/fetched.
         target_directory: [path] the directory into which to clone.
+
+    Keyword arguments:
+        timeout: [float] hard timeout of every git operation which touches the network, in seconds.
 
     Return:
         commit_repo_directory: [path] directory of the repository
     """
 
+    # Keep only the remotes which can be cloned without any chance of a credential prompt
+    remote_urls = filterCloneableRemotes(remote_urls)
 
-    if os.path.exists(target_directory):
-        shutil.rmtree(target_directory)
+    # Without a usable remote there is nothing to measure the lag against
+    if len(remote_urls) == 0:
+        raise RuntimeError("No anonymously cloneable git remote was found")
 
-    os.makedirs(target_directory)
-    first_remote = True
-    for remote_url in remote_urls:
-        local_name, url = remote_url[0], remote_url[1]
+    if not os.path.exists(target_directory):
+        os.makedirs(target_directory)
 
-        if first_remote:
-            first_remote = False
-            p = subprocess.Popen(["git", "clone", url, "--filter=blob:none", "--no-checkout"], cwd=target_directory,
-                             stdout=subprocess.PIPE)
-            p.wait()
-            # this first remote might have been pulled in with the wrong local_name so rename it
-            commit_repo_directory = os.path.join(target_directory, os.listdir(target_directory)[0])
-            downloaded_remote_name = subprocess.check_output(["git", "remote"], cwd = commit_repo_directory).strip().decode('utf-8')
+    # Clone into a directory named here, so that the location of the clone does not have to be
+    # guessed from a directory listing afterwards
+    clone_directory = os.path.join(target_directory, "commit_history")
 
-            if downloaded_remote_name != local_name:
-                p = subprocess.Popen(["git", "remote", "rename", downloaded_remote_name, local_name], cwd = commit_repo_directory)
-                p.wait()
+    # Clear out anything left over from an earlier run
+    if os.path.exists(clone_directory):
+        shutil.rmtree(clone_directory)
 
-        else:
-            # this is not the first remote so add another remote
+    # Set once the first remote has been cloned successfully
+    commit_repo_directory = None
 
-            p = subprocess.Popen(["git", "remote", "add", local_name, url], cwd = commit_repo_directory)
-            p.wait()
-            p = subprocess.Popen(["git", "fetch", "--filter=blob:none", local_name], cwd = commit_repo_directory)
-            p.wait()
+    # Behind a proxy the host may not be reachable directly, while git still gets through. The git
+    # timeout alone bounds the clone then
+    check_reachability = not gitProxyConfigured()
+
+    if not check_reachability:
+        log.info("A proxy is configured for git, the git hosts are not checked for reachability")
+
+    for local_name, url in remote_urls:
+
+        host, port = gitUrlHostAndPort(url)
+
+        # Fail fast if the host cannot even be reached, instead of waiting out the git timeout
+        if check_reachability and (not hostReachable(host, port)):
+            log.warning("Skipping git remote {:s}, the host {:s} is not reachable".format(
+                local_name, str(host)))
+            continue
+
+        try:
+
+            if commit_repo_directory is None:
+
+                # Clone the commit history of the first reachable remote. The blob filter and the
+                # missing checkout keep this down to a few MB, as only the commit dates are needed.
+                returncode, _, stderr = runGitCommand(
+                    ["clone", url, "--filter=blob:none", "--no-checkout", clone_directory],
+                    timeout=timeout, network=True)
+
+                # Try the next remote if this one did not work, from a clean directory
+                if returncode != 0:
+                    log.warning("Cloning the commit history from {:s} failed with code {:d}: {:s}"
+                                .format(sanitiseGitUrl(url), returncode, stderr.strip()[:500]))
+                    shutil.rmtree(clone_directory, ignore_errors=True)
+                    continue
+
+                commit_repo_directory = clone_directory
+
+                # This first remote might have been pulled in with the wrong local name, so rename it
+                returncode, stdout, _ = runGitCommand(["remote"], cwd=commit_repo_directory,
+                                                      timeout=GIT_LOCAL_TIMEOUT)
+                downloaded_remote_name = stdout.strip()
+
+                # The rename only matters for matching up the branch names later on
+                if (returncode == 0) and (len(downloaded_remote_name) > 0) \
+                        and (downloaded_remote_name != local_name):
+
+                    runGitCommand(["remote", "rename", downloaded_remote_name, local_name],
+                                  cwd=commit_repo_directory, timeout=GIT_LOCAL_TIMEOUT)
+
+            else:
+
+                # The history is already there, so only add the additional remote and fetch it. A
+                # failure here is not fatal, as the lag can still be measured against the remote
+                # which was cloned first.
+                returncode, _, stderr = runGitCommand(["remote", "add", local_name, url],
+                                                      cwd=commit_repo_directory,
+                                                      timeout=GIT_LOCAL_TIMEOUT)
+
+                # There is nothing to fetch from if the remote could not be added
+                if returncode != 0:
+                    log.warning("Adding the git remote {:s} failed: {:s}".format(
+                        local_name, stderr.strip()[:500]))
+                    continue
+
+                # Pull in the commit history of this remote as well
+                returncode, _, stderr = runGitCommand(["fetch", "--filter=blob:none", local_name],
+                                                      cwd=commit_repo_directory, timeout=timeout,
+                                                      network=True)
+
+                # Only note the failure, the remote cloned first is still usable
+                if returncode != 0:
+                    log.warning("Fetching the git remote {:s} failed: {:s}".format(
+                        local_name, stderr.strip()[:500]))
+
+        # A remote which went quiet halfway through should not hold up the whole night
+        except GitCommandTimeout as e:
+            log.warning("Git operation on the remote {:s} timed out: {:s}".format(local_name, repr(e)))
+
+            # A clone killed on the timeout leaves a partial directory behind, which the clone from the
+            # next remote would refuse to overwrite
+            if commit_repo_directory is None:
+                shutil.rmtree(clone_directory, ignore_errors=True)
+
+            continue
+
+    # Every remote was unreachable or refused the clone
+    if commit_repo_directory is None:
+        raise RuntimeError("Could not clone the commit history from any git remote")
+
     return commit_repo_directory
 
 def getCommit(repo):
@@ -1088,10 +1326,15 @@ def getCommit(repo):
         commit: [string] latest commit hash
     """
 
-    commit = subprocess.check_output(["git", "log", "-n 1", "--pretty=format:%H"], cwd=repo).decode(
-        "utf-8")
+    # Ask for the hash of the newest commit only
+    returncode, stdout, stderr = runGitCommand(["log", "-n 1", "--pretty=format:%H"], cwd=repo,
+                                               timeout=GIT_LOCAL_TIMEOUT)
 
-    return commit
+    # An empty or broken repository, nothing further can be measured
+    if returncode != 0:
+        raise RuntimeError("Could not read the latest local commit: " + stderr.strip()[:500])
+
+    return stdout
 
 def getDateOfCommit(repo, commit):
     """Get the date of a commit
@@ -1106,7 +1349,18 @@ def getDateOfCommit(repo, commit):
 
     if commit is None:
         return datetime.datetime.strptime("2000-01-01 00:00:00 +00:00", "%Y-%m-%d %H:%M:%S %z")
-    commit_date  = subprocess.check_output(["git", "show", "-s", "--format=%ci", commit], cwd=repo).decode('utf8').replace("\n","")
+
+    # Ask for the committer date in the ISO like format
+    returncode, stdout, stderr = runGitCommand(["show", "-s", "--format=%ci", commit], cwd=repo,
+                                               timeout=GIT_LOCAL_TIMEOUT)
+
+    # The commit is not in this repository
+    if returncode != 0:
+        raise RuntimeError("Could not read the date of the commit {:s}: {:s}".format(
+            str(commit), stderr.strip()[:500]))
+
+    commit_date = stdout.replace("\n", "")
+
     return datetime.datetime.strptime(commit_date, "%Y-%m-%d %H:%M:%S %z")
 
 def getRemoteUrls(repo):
@@ -1118,7 +1372,13 @@ def getRemoteUrls(repo):
         list of [remote, url] where remote is the local name of a remote and URL is the URL of the remote
     """
 
-    urls_and_remotes = subprocess.check_output(["git", "remote", "-v"], cwd=repo).decode("utf-8").split("\n")
+    # List every remote together with its fetch and push URL
+    returncode, stdout, stderr = runGitCommand(["remote", "-v"], cwd=repo, timeout=GIT_LOCAL_TIMEOUT)
+
+    if returncode != 0:
+        raise RuntimeError("Could not read the git remotes: " + stderr.strip()[:500])
+
+    urls_and_remotes = stdout.split("\n")
     url_remote_list_to_return = []
     for url_and_remote in urls_and_remotes:
         url_and_remote = url_and_remote.split("\t")
@@ -1140,8 +1400,11 @@ def getBranchOfCommit(repo, commit):
         local_branch: [str] A local branch where a commit exists.
     """
 
-    local_branch = subprocess.check_output(["git", "branch", "-a", "--contains", commit], cwd=repo).decode(
-         "utf-8").split("\n")[0].replace("*", "").strip()
+    # List every branch holding this commit and take the first one
+    _, stdout, _ = runGitCommand(["branch", "-a", "--contains", commit], cwd=repo,
+                                 timeout=GIT_LOCAL_TIMEOUT)
+
+    local_branch = stdout.split("\n")[0].replace("*", "").strip()
     return local_branch
 
 def getLatestCommit(repo, commit_branch):
@@ -1158,7 +1421,10 @@ def getLatestCommit(repo, commit_branch):
     if commit_branch.startswith("remotes/"):
         commit_branch = commit_branch[len("remotes/"):]
 
-    commit_list = subprocess.check_output(["git", "branch", "-r", "-v"], cwd=repo).decode("utf-8").split("\n")
+    # List the remote branches together with the hash they point at
+    _, stdout, _ = runGitCommand(["branch", "-r", "-v"], cwd=repo, timeout=GIT_LOCAL_TIMEOUT)
+
+    commit_list = stdout.split("\n")
     commit = None
     for branch in commit_list:
 
@@ -1180,74 +1446,94 @@ def getRemoteBranchNameForCommit(repo, commit):
         commit: [str] commit hash.
 
     Return:
-        remote_branch_name: [str] the full name of the remote branch where commit exists.
+        remote_branch_name: [str] the full name of the remote branch where commit exists, None if none is found.
     """
 
-
-    # This is the simple case, our latest commit is the HEAD
-
-    local_branch_list = []
+    # Every remote branch holding the commit. Symbolic references are dropped: git lists these as
+    # "origin/HEAD -> origin/master", which is not a name that can be handed to any later git call. Match on the
+    # spaced arrow, since a branch may legally be named a->b
+    contains = []
     try:
-        local_branch_list = subprocess.check_output(["git", "branch", "-r", "--points-at", commit], cwd=repo).decode(
-            "utf-8").split("\n")
-    except:
-        pass
+        _, stdout, _ = runGitCommand(["branch", "-r", "--contains", commit], cwd=repo, timeout=GIT_LOCAL_TIMEOUT)
+        contains = [c.strip() for c in stdout.split("\n") if c.strip() and (" -> " not in c)]
 
-    remote_branch_name = None
-    for branch in local_branch_list:
-        branch_stripped = branch.strip()
-        if branch_stripped.startswith("remotes/"):
-            remote_branch_name = branch_stripped
+    except Exception as e:
+        log.debug("Could not list the branches containing the commit: " + repr(e))
 
-    # If we are not at the HEAD, then get all the branches which contain the commit.
-
-    # 2. Branches that *contain* the commit
-    try:
-        contains = subprocess.check_output(
-            ["git", "branch", "-r", "--contains", commit],
-            cwd=repo
-        ).decode().splitlines()
-    except Exception:
-        contains = []
-
-    contains = [c.strip() for c in contains if c.strip()]
+    # The main branches are almost certainly the ones the station follows, otherwise the first one holding it
+    for preferred in ["origin/master", "origin/prerelease"]:
+        if preferred in contains:
+            return preferred
 
     if contains:
-        # If the branch is origin/main or origin/pre-release; then that is almost certainly where we are
-        for preferred in ["origin/master", "origin/prerelease"]:
-            if preferred in contains:
-                return preferred
         return contains[0]
 
-    # Fall back return
+    # Fall back to a remote branch whose tip is the commit itself
+    remote_branch_name = None
+    try:
+        _, stdout, _ = runGitCommand(["branch", "-r", "--points-at", commit], cwd=repo, timeout=GIT_LOCAL_TIMEOUT)
+        for branch in stdout.split("\n"):
+            if branch.strip() and (" -> " not in branch):
+                remote_branch_name = branch.strip()
+
+    except Exception as e:
+        log.debug("Could not list the branches pointing at the commit: " + repr(e))
+
     return remote_branch_name
 
-def daysBehind():
+def daysBehind(timeout=GIT_NETWORK_TIMEOUT):
     """Measure how far behind the latest commit on the active branch is behind a branch with that commit on the remote
     repository.
 
-    Arguments:
-        syscon: [config] RMS config object.
+    Keyword arguments:
+        timeout: [float] hard timeout of every git operation which touches the network, in seconds.
 
     Return:
-        number of days behind the latest remote commit that the latest local commit is on the active branch.
+        (days_behind, remote_branch): number of days behind the latest remote commit that the latest
+            local commit is on the active branch, and the remote branch it was measured against.
+            (None, None) if the lag could not be determined.
     """
 
-    latest_local_commit = getCommit(os.getcwd())
-    latest_local_date = getDateOfCommit(os.getcwd(), latest_local_commit)
+    repo_directory = getRmsRootDir()
+
+    # Find out when the code running on this station was committed
+    latest_local_commit = getCommit(repo_directory)
+    latest_local_date = getDateOfCommit(repo_directory, latest_local_commit)
+
+    remote_urls = getRemoteUrls(repo_directory)
+
+    # The commit history is only needed for this measurement, so keep it out of the way
     target_directory_obj = tempfile.TemporaryDirectory()
-    target_directory = target_directory_obj.name
-    remote_urls = getRemoteUrls(os.getcwd())
-    commit_repo_directory = updateCommitHistoryDirectory(remote_urls, target_directory)
-    remote_branch_of_commit = getRemoteBranchNameForCommit(commit_repo_directory, latest_local_commit)
-    if not remote_branch_of_commit is None:
+
+    try:
+
+        commit_repo_directory = updateCommitHistoryDirectory(remote_urls, target_directory_obj.name,
+                                                             timeout=timeout)
+
+        # Find the remote branch which the local commit sits on
+        remote_branch_of_commit = getRemoteBranchNameForCommit(commit_repo_directory, latest_local_commit)
+
+        # This happens on a local branch which was never pushed
+        if remote_branch_of_commit is None:
+            log.warning("The latest local commit was not found on any remote branch, "
+                        "the repository lag could not be measured")
+            return None, None
+
+        # The lag is the age difference between the local commit and the tip of that branch
         latest_remote_date = getDateOfCommit(commit_repo_directory, remote_branch_of_commit)
         days_behind = (latest_remote_date - latest_local_date).total_seconds()/(60 * 60 * 24)
-        target_directory_obj.cleanup()
+
         return days_behind, remote_branch_of_commit
-    else:
-        target_directory_obj.cleanup()
-        return "Unable to determine"
+
+    finally:
+
+        # Always remove the temporary clone, also when the measurement failed
+        try:
+            target_directory_obj.cleanup()
+
+        except Exception as e:
+            log.debug("Could not clean up the temporary commit history directory: " + repr(e))
+
 
 def serialize(config, format_nicely=True, as_json=False, night_directory=None, drop_keys_list=None, ordering=None, final=False):
     """ Returns the data from the most recent observation session as either colon
@@ -1560,9 +1846,14 @@ def getObservationSummaryDict(data_dir, final=False, config=None):
         else:
             return {}
 
+    # Absolute and without a trailing separator, so the dict keeps pointing at this directory whatever
+    # the working directory is later, and basename() gives the directory name
+    if data_dir is not None:
+        data_dir = os.path.abspath(data_dir)
+
     json_name = OBSERVATION_SUMMARY_NAME_JSON if final else OBSERVATION_SUMMARY_WORKING_NAME_JSON
 
-    observation_summary_json_path = os.path.join(data_dir, getRMSStyleFileName(data_dir, json_name))
+    observation_summary_json_path = getRMSStyleFileName(data_dir, json_name)
     if os.path.exists(observation_summary_json_path):
         if os.path.isfile(observation_summary_json_path):
             with open(observation_summary_json_path, "r") as f:
@@ -1577,6 +1868,10 @@ def getObservationSummaryDict(data_dir, final=False, config=None):
                             type(d).__name__))
 
                     log.info(f"Loaded {os.path.basename(observation_summary_json_path)}")
+
+                    # The file holds the path it was first written with, which may be relative or
+                    # from before the directory was moved. Later saves go to d['night_data_dir'].
+                    d['night_data_dir'] = data_dir
 
                 except:
                     # Don't silently delete - back up the unparseable/invalid file so data is
@@ -1594,8 +1889,34 @@ def getObservationSummaryDict(data_dir, final=False, config=None):
 
             return d
 
-    log.info("Creating a new observation summary dictionary")
-    d = {'night_data_dir': data_dir}
+    # No working file. finalizeObservationSummary removes it once the final JSON is written, so a
+    # night reprocessed after that (e.g. archiving failed after the summary was finalized) must
+    # take the capture-time values from the final summary. Starting empty would overwrite the final
+    # summary without them, as only the capture records them (OBSERVATION_SUMMARY_SESSION_KEYS).
+    # Only those keys are carried over; the reprocess recomputes the rest
+    d = {}
+    final_json_path = getRMSStyleFileName(data_dir, OBSERVATION_SUMMARY_NAME_JSON)
+    if (not final) and os.path.isfile(final_json_path):
+        try:
+            with open(final_json_path, "r") as f:
+                final_d = json.load(f)
+
+            if isinstance(final_d, dict):
+                d = dict((key, final_d[key]) for key in OBSERVATION_SUMMARY_SESSION_KEYS
+                    if key in final_d)
+
+            if d:
+                log.info("Seeding the observation summary from {}".format(os.path.basename(final_json_path)))
+
+        except Exception as e:
+            log.warning("Could not read {} to seed the observation summary: {}".format(
+                os.path.basename(final_json_path), repr(e)))
+            d = {}
+
+    if not d:
+        log.info("Creating a new observation summary dictionary")
+
+    d['night_data_dir'] = data_dir
     saveObservationSummaryDict(d, data_dir)
 
     return d
@@ -1606,10 +1927,10 @@ def saveObservationSummaryDict(d, night_dir=None):
     The working JSON is read-modify-written by several processes (the capture child writes
     media_backend while the main process writes the start-of-session values, and Reprocess runs
     later). To avoid lost updates and torn reads (the failure class behind issue #882) this:
-      - takes an exclusive file lock (POSIX; degrades gracefully where fcntl is unavailable),
+      - takes an exclusive file lock (fcntl on POSIX, msvcrt on Windows),
       - merges the in-memory dict on top of whatever is already on disk (so concurrent writers
         adding distinct keys do not clobber each other),
-      - writes to a temp file and atomically replaces the target.
+      - writes to a temp file of its own (named by the process) and atomically replaces the target.
     The caller's dict is updated in place to stay consistent with what was written.
 
     Arguments:
@@ -1628,17 +1949,25 @@ def saveObservationSummaryDict(d, night_dir=None):
         log.warning("saveObservationSummaryDict: no night_data_dir available; skipping save")
         return
 
+    night_dir = os.path.abspath(night_dir)
+
     if not os.path.isdir(night_dir):
         log.warning("saveObservationSummaryDict: night_data_dir does not exist, skipping save: {}".format(night_dir))
         return
 
-    observation_summary_json_path = os.path.join(night_dir, getRMSStyleFileName(night_dir, OBSERVATION_SUMMARY_WORKING_NAME_JSON))
+    observation_summary_json_path = getRMSStyleFileName(night_dir, OBSERVATION_SUMMARY_WORKING_NAME_JSON)
+
+    # The empty lock file is never removed, on purpose. A writer blocked in flock() holds the old file open,
+    #   so if the file were deleted after a write, it would get the lock on the deleted file while the next
+    #   writer creates and locks a new one, and the two would write at the same time. There is also no last
+    #   write to remove it after (capture, its child processes and Reprocess all write). It has 0 bytes, is
+    #   not archived or uploaded, and goes away with the night directory.
     lock_path = observation_summary_json_path + ".lock"
 
     lock_f = open(lock_path, "w")
+    locked = False
     try:
-        if fcntl is not None:
-            fcntl.flock(lock_f, fcntl.LOCK_EX)
+        locked = _lockFile(lock_f)
 
         # Merge with whatever is already on disk; in-memory values win for the keys they set.
         merged = {}
@@ -1654,7 +1983,8 @@ def saveObservationSummaryDict(d, night_dir=None):
         d.clear()
         d.update(merged)
 
-        tmp_path = observation_summary_json_path + ".tmp"
+        # The temporary file is the writer's own, so concurrent writers never share one
+        tmp_path = "{:s}.{:d}.tmp".format(observation_summary_json_path, os.getpid())
         with open(tmp_path, "w") as f:
             json.dump(merged, f, default=lambda o: o.__dict__, indent=4, sort_keys=True)
             f.flush()
@@ -1666,12 +1996,62 @@ def saveObservationSummaryDict(d, night_dir=None):
         log.error("".join(traceback.format_exception(*sys.exc_info())))
 
     finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(lock_f, fcntl.LOCK_UN)
-            except Exception:
-                pass
+        if locked:
+            _unlockFile(lock_f)
         lock_f.close()
+
+
+def _lockFile(lock_f, timeout=30.0):
+    """ Take an exclusive lock of an open file: fcntl on POSIX, msvcrt on Windows (whose blocking lock gives up
+        after 10 s, so the non-blocking lock is retried until the timeout).
+
+    Arguments:
+        lock_f: [file] The open lock file.
+
+    Keyword arguments:
+        timeout: [float] Seconds to wait for the lock on Windows. 30 by default.
+
+    Return:
+        [bool] True if the file is locked, False if no locking is available or the lock could not be taken (the
+            write goes ahead unlocked, as before).
+    """
+
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_f, fcntl.LOCK_EX)
+            return True
+
+        if msvcrt is not None:
+
+            # The first byte of the file is locked
+            lock_f.seek(0)
+            t_end = time.time() + timeout
+            while True:
+                try:
+                    msvcrt.locking(lock_f.fileno(), msvcrt.LK_NBLCK, 1)
+                    return True
+                except OSError:
+                    if time.time() > t_end:
+                        raise
+                    time.sleep(0.05)
+
+    except Exception as e:
+        log.warning("Locking the observation summary failed: " + repr(e))
+
+    return False
+
+
+def _unlockFile(lock_f):
+    """ Release the lock taken by _lockFile. """
+
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            lock_f.seek(0)
+            msvcrt.locking(lock_f.fileno(), msvcrt.LK_UNLCK, 1)
+    except Exception:
+        pass
 
 def startObservationSummaryReport(config, night_data_dir, duration, force_delete=False):
     """ Enters the parameters known at the start of observation into the database.
@@ -1714,9 +2094,9 @@ def startObservationSummaryReport(config, night_data_dir, duration, force_delete
                         UTCFromTimestamp.utcfromtimestamp(repo.head.object.committed_date).strftime('%Y%m%d_%H%M%S'))
             addObsParam(d, "commit_hash", repo.head.object.hexsha)
         else:
-            print("RMS Git repository not found. Skipping Git-related information.")
+            log.info("RMS Git repository not found. Skipping Git-related information.")
     except:
-        print("Error getting Git information. Skipping Git-related information.")
+        log.warning("Error getting Git information. Skipping Git-related information.")
     
     # Get the disk usage info (only in Python 3.3+) for the data_dir disc
     if (sys.version_info.major > 2) and (sys.version_info.minor > 2):
@@ -1789,7 +2169,7 @@ def finalizeObservationSummary(config, night_data_dir, platepar=None):
     try:
         timeSyncStatus(config, d)
     except Exception as e:
-        print(repr(e))
+        log.warning("Time synchronisation status not available: {}".format(repr(e)))
 
 
     platepar_path = os.path.join(config.config_file_path, config.platepar_name)
@@ -1829,9 +2209,19 @@ def finalizeObservationSummary(config, night_data_dir, platepar=None):
 
     try:
         days_behind, remote_branch = daysBehind()
-        addObsParam(d, "repository_lag_remote_days", days_behind)
-        addObsParam(d, "remote_branch", os.path.basename(remote_branch))
-    except:
+
+        # The lag could not be measured, e.g. GitHub was unreachable
+        if days_behind is None:
+            addObsParam(d, "repository_lag_remote_days", "Not determined")
+
+        else:
+            addObsParam(d, "repository_lag_remote_days", days_behind)
+
+            if remote_branch is not None:
+                addObsParam(d, "remote_branch", os.path.basename(remote_branch))
+
+    except Exception as e:
+        log.warning("Could not determine the repository lag: " + repr(e))
         addObsParam(d, "repository_lag_remote_days", "Not determined")
 
     # Persist the values gathered so far so getDaysSinceLastDetection can query time_last_fits_file.

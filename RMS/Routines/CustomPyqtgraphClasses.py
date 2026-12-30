@@ -2,6 +2,7 @@ from __future__ import division, absolute_import, unicode_literals
 
 import pyqtgraph as pg
 import numpy as np
+from pyqtgraph.graphicsItems.ScatterPlotItem import drawSymbol
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 # Import the correct version of pyqtgraph function module, depending on the version
@@ -13,6 +14,7 @@ except ImportError:
     
 from RMS.Astrometry.Conversions import AER2LatLonAlt
 from RMS.Formats.FFfile import reconstructFrame as reconstructFrameFF
+from RMS.Formats.FRbin import validFRName
 from RMS.Routines import Image
 from RMS.Routines.DebruijnSequence import findAllInDeBruijnSequence, generateDeBruijnSequence
 from RMS.Routines.SkyFitHelp import HELP_STYLE, buildHelpHome, buildHelpTopic, shortcutsTopicId
@@ -20,6 +22,7 @@ from RMS.Routines.SkyFitHelp import HELP_STYLE, buildHelpHome, buildHelpTopic, s
 import time
 import re
 import sys
+import unicodedata
 
 
 class _CornerHelpOverlay(QtCore.QObject):
@@ -37,7 +40,7 @@ class _CornerHelpOverlay(QtCore.QObject):
         self.button.raise_()
 
     def eventFilter(self, obj, event):
-        if obj is self.host and event.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
+        if obj is self.host and event.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Show):
             self.reposition()
         return False
 
@@ -97,8 +100,8 @@ class ScaledSizeHelper:
         btn = QtWidgets.QToolButton()
         btn.setText("i")
         btn.setToolTip(tooltip)
-        btn.setCursor(QtCore.Qt.PointingHandCursor)
-        btn.setFocusPolicy(QtCore.Qt.NoFocus)
+        btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         d = max(self.scaledHeight(1.0), 13)
         btn.setFixedSize(d, d)
         btn.setStyleSheet(
@@ -132,15 +135,36 @@ class ScaledSizeHelper:
 def qmessagebox(message="", title="Error", message_type="warning"):
     msg = QtWidgets.QMessageBox()
     if message_type == "warning":
-        msg.setIcon(QtWidgets.QMessageBox.Warning)
+        msg.setIcon(QtWidgets.QMessageBox.Icon.Warning)
     elif message_type == "error":
-        msg.setIcon(QtWidgets.QMessageBox.Critical)
+        msg.setIcon(QtWidgets.QMessageBox.Icon.Critical)
     else:
-        msg.setIcon(QtWidgets.QMessageBox.Information)
+        msg.setIcon(QtWidgets.QMessageBox.Icon.Information)
     msg.setText(message)
     msg.setWindowTitle(title)
-    msg.setStandardButtons(QtWidgets.QMessageBox.Ok)
-    msg.exec_()
+    msg.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+    msg.exec()
+
+
+def mouseEventPos(event):
+    """ Position of a mouse event in the coordinates of its widget.
+
+    Qt6 deprecates QMouseEvent.pos() in favour of position(), which the Qt5 bindings don't have, so position() is
+    used when it is available.
+
+    Arguments:
+        event: [QMouseEvent] Mouse event.
+
+    Return:
+        [QPoint] Position of the event in the widget (px).
+    """
+
+    # Qt6 position (QPointF), rounded to the widget pixel as pos() gives it
+    if hasattr(event, 'position'):
+        return event.position().toPoint()
+
+    # Qt5 position
+    return event.pos()
 
 
 class QHSeparationLine(QtWidgets.QFrame):
@@ -149,9 +173,9 @@ class QHSeparationLine(QtWidgets.QFrame):
     super().__init__()
     self.setMinimumWidth(1)
     self.setFixedHeight(20)
-    self.setFrameShape(QtWidgets.QFrame.HLine)
-    self.setFrameShadow(QtWidgets.QFrame.Sunken)
-    self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Minimum)
+    self.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+    self.setFrameShadow(QtWidgets.QFrame.Shadow.Sunken)
+    self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Minimum)
     return
 
 
@@ -161,9 +185,13 @@ class Plus(QtGui.QPainterPath):
     ex. item.setSymbol(Plus())
 
     Consists of two lines with no fill making a plus sign
+
+    Keyword arguments:
+        dotted: [bool] Draw the lines from their ends to the centre, so that dotted lines start with a dot
+            at every end and no line is drawn twice. False by default.
     """
 
-    def __init__(self):
+    def __init__(self, dotted=False):
         QtGui.QPainterPath.__init__(self)
         points = np.asarray([
             (-0.5, 0),
@@ -172,10 +200,16 @@ class Plus(QtGui.QPainterPath):
             (0, -0.5),
         ])
 
-        for i in range(0, len(points), 2):
-            self.moveTo(*points[i])
-            self.lineTo(*points[i + 1])
-        self.closeSubpath()
+        if dotted:
+            for point in points:
+                self.moveTo(*point)
+                self.lineTo(0, 0)
+
+        else:
+            for i in range(0, len(points), 2):
+                self.moveTo(*points[i])
+                self.lineTo(*points[i + 1])
+            self.closeSubpath()
 
 
 class Cross(QtGui.QPainterPath):
@@ -350,7 +384,7 @@ class TextItemList(pg.GraphicsObject):
         # Get scene once for efficiency
         try:
             scene = self.parentItem().scene()
-        except:
+        except Exception:
             scene = None
 
         # Remove all items (iterate in reverse to avoid O(n²) from pop(0))
@@ -359,7 +393,7 @@ class TextItemList(pg.GraphicsObject):
             if scene is not None:
                 try:
                     scene.removeItem(item)
-                except:
+                except Exception:
                     pass
             item.setParentItem(None)
 
@@ -373,7 +407,7 @@ class TextItemList(pg.GraphicsObject):
         item = self.text_list.pop(i)
         try:
             self.parentItem().scene().removeItem(item)
-        except:
+        except Exception:
             pass
         item.setParentItem(None)
 
@@ -412,10 +446,10 @@ class TextItem(pg.TextItem):
         pg.TextItem.__init__(self, text, color, html, anchor, border, fill, angle, rotateAxis)
         if interaction:
             self.textItem.setOpenExternalLinks(True)
-            self.textItem.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
+            self.textItem.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextBrowserInteraction)
         else:
             self.textItem.setOpenExternalLinks(False)
-            self.textItem.setTextInteractionFlags(QtCore.Qt.NoTextInteraction)
+            self.textItem.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.NoTextInteraction)
 
     def setInteraction(self, enabled):
         """
@@ -426,10 +460,10 @@ class TextItem(pg.TextItem):
         """
         if enabled:
             self.textItem.setOpenExternalLinks(True)
-            self.textItem.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
+            self.textItem.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextBrowserInteraction)
         else:
             self.textItem.setOpenExternalLinks(False)
-            self.textItem.setTextInteractionFlags(QtCore.Qt.NoTextInteraction)
+            self.textItem.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.NoTextInteraction)
 
     def setAlign(self, align):
         """
@@ -472,6 +506,21 @@ class ViewBox(pg.ViewBox):
             super().mousePressEvent(event)
         else:
             event.accept()  
+
+    def mouseDragEvent(self, ev, axis=None):
+        """ Block pyqtgraph's pan/zoom drags while panning is disabled.
+
+        Gating the press alone is not enough. If panning gets disabled in the middle of a drag
+        (e.g. SHIFT is pressed to start coloring photometry after the button is already down),
+        pyqtgraph has already picked this ViewBox as the drag item and keeps sending drag events
+        here, which would pan the image while the pixels are being painted.
+        """
+
+        if not self.panning_enabled:
+            ev.ignore()
+            return
+
+        super().mouseDragEvent(ev, axis=axis)
 
 
     def wheelEventModified(self, ev, axis=None):
@@ -573,7 +622,7 @@ class ImageItem(pg.ImageItem):
         maxpixel = self.img_handle.loadChunk().maxpixel
 
         # adding background to FR files
-        if self.img_handle.name()[:2] == 'FR':
+        if validFRName(self.img_handle.name()):
             original_index = self.img_handle.current_ff_index
             original_time = self.img_handle.currentTime()
             for index in range(len(self.img_handle.ff_list)):
@@ -601,7 +650,7 @@ class ImageItem(pg.ImageItem):
         avepixel = self.img_handle.loadChunk().avepixel
 
         # adding background to FR files
-        if self.img_handle.name()[:2] == 'FR':
+        if validFRName(self.img_handle.name()):
             original_index = self.img_handle.current_ff_index
             original_time = self.img_handle.currentTime()
             for index in range(len(self.img_handle.ff_list)):
@@ -684,7 +733,13 @@ class ImageItem(pg.ImageItem):
         self.img_handle = img_handle
         self.reloadImage()
 
-    def loadFrame(self):
+    def frameImage(self):
+        """ The current frame as it is shown: on the background of the FF file for an FR file, with the dark and
+            the flat applied. The image which is shown does not change.
+
+        Return:
+            [ndarray] The frame (first index is x), or None if the input has no frames (DFN images).
+        """
 
         # Load the frame
         frame = self.img_handle.loadFrame(avepixel=True)
@@ -692,7 +747,7 @@ class ImageItem(pg.ImageItem):
         if frame is not None:
 
             # Adding background to FR files
-            if self.img_handle.name()[:2] == 'FR':
+            if validFRName(self.img_handle.name()):
 
                 # Save the original frame number
                 current_frame = self.img_handle.current_frame
@@ -733,6 +788,14 @@ class ImageItem(pg.ImageItem):
             if self.flat_struct is not None:
                 frame = Image.applyFlat(frame, self.flat_struct)
 
+        return frame
+
+    def loadFrame(self):
+        """ Show the current frame. The shown image stays if the input has no frames (DFN images). """
+
+        frame = self.frameImage()
+
+        if frame is not None:
             self.setImage(frame)
             self.img_showing = 'frame'
 
@@ -757,8 +820,10 @@ class ImageItem(pg.ImageItem):
             return 0, 255
 
         # Ignore the top 10% of the image pixel brightness (from the maximum) to avoid auto leveling on
-        #  saturated pixels
-        max_level = np.max(self.image)
+        #  saturated pixels. Cast to a Python int: under NumPy 2 (NEP 50) the
+        # narrow array scalar no longer promotes, and 99*65535 overflows
+        # uint16 - which silently broke auto-levels on 16-bit imagery.
+        max_level = int(np.max(self.image))
         ignore_level = (100 - ignoretopperc)*max_level/100
         
         img_filtered = self.image[self.image < ignore_level]
@@ -920,6 +985,7 @@ class CursorItem(pg.GraphicsObject):
         self._center = QtCore.QPoint(0, 0)
         self._r = r
         self.mode = 0
+        self.color = None
         self.thickness = thickness
 
         self.pxmode = pxmode
@@ -935,6 +1001,16 @@ class CursorItem(pg.GraphicsObject):
                         2 is a single filled in red circle
         """
         self.mode = mode
+        self.update()
+
+    def setColor(self, color):
+        """
+        Set the colour of the picking and the photometry cursor (modes 0 and 2)
+
+        Arguments:
+            color [tuple]: (R, G, B), None for the default colours
+        """
+        self.color = color
         self.update()
 
     @property
@@ -970,25 +1046,27 @@ class CursorItem(pg.GraphicsObject):
 
         painter = QtGui.QPainter(self.picture)
         if self.mode == 0:
-            pen = QtGui.QPen(QtCore.Qt.yellow, self.thickness, QtCore.Qt.SolidLine)
+            pen = QtGui.QPen(QtGui.QColor(*(self.color or (255, 255, 0))), self.thickness,
+                             QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
-            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QtCore.QPoint(0, 0), r, r)
 
             # pen.setStyle(Qt.DotLine)
             painter.setPen(pen)
             painter.drawEllipse(QtCore.QPoint(0, 0), 2*r, 2*r)
-            painter.setPen(QtGui.QPen(QtCore.Qt.blue, 2*self.thickness))
+            painter.setPen(QtGui.QPen(QtCore.Qt.GlobalColor.blue, 2*self.thickness))
             painter.drawPoint(QtCore.QPoint(0, 0))
         elif self.mode == 1:
-            pen = QtGui.QPen(QtGui.QColor(128, 0, 128), self.thickness, QtCore.Qt.SolidLine)
+            pen = QtGui.QPen(QtGui.QColor(128, 0, 128), self.thickness, QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
-            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QtCore.QPoint(0, 0), 2*r, 2*r)
         else:
-            pen = QtGui.QPen(QtGui.QColor(255, 0, 0), self.thickness, QtCore.Qt.SolidLine)
+            color = self.color or (255, 0, 0)
+            pen = QtGui.QPen(QtGui.QColor(*color), self.thickness, QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
-            painter.setBrush(QtGui.QColor(255, 0, 0, 100))
+            painter.setBrush(QtGui.QColor(*color, 100))
             painter.drawEllipse(QtCore.QPoint(0, 0), r, r)
         painter.end()
 
@@ -1034,7 +1112,7 @@ class PointingIndicator(pg.GraphicsObject):
         super().__init__()
 
         # Keep the glyph a constant device-pixel size, anchored at setPos()
-        self.setFlag(QtGui.QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setFlag(QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
 
         self.arrow_length = float(arrow_length)
 
@@ -1046,6 +1124,11 @@ class PointingIndicator(pg.GraphicsObject):
         self.step_px = 0.0         # one WASD step in screen pixels
         self.precision = 0         # decimals for the Az/Alt readout (FOV-dependent)
         self.valid_zenith = True   # False when the centre is at/near the zenith
+
+        # Device pixels per image pixel along X, which the bounds depend on. It is kept from one notification
+        #   of a geometry change (setData, refresh) to the next, because Qt requires the bounds to change only
+        #   after prepareGeometryChange, while the live value changes with every zoom
+        self.device_scale_x = 1.0
 
         # Colours (muted, so the glyph stays unobtrusive over the image)
         self.arrow_color = QtGui.QColor(170, 175, 180)
@@ -1059,6 +1142,11 @@ class PointingIndicator(pg.GraphicsObject):
 
 
     def setData(self, angle, east_angle, azimuth, elevation, step_px, precision, valid_zenith):
+
+        # Qt has to be notified before anything the bounds depend on (step_px, device_scale_x) changes, so that
+        #   it can drop the old bounds from the scene index
+        self.prepareGeometryChange()
+
         self.angle = float(angle)
         self.east_angle = float(east_angle)
         self.azimuth = float(azimuth)
@@ -1066,14 +1154,21 @@ class PointingIndicator(pg.GraphicsObject):
         self.step_px = float(step_px)
         self.precision = int(precision)
         self.valid_zenith = bool(valid_zenith)
-        self.prepareGeometryChange()
+
+        # Device scale at the current zoom, then repaint
+        self.device_scale_x = self._deviceScaleX()
         self.update()
 
 
     def refresh(self):
         """ Recompute geometry and repaint. Connect this to the view's range-change signal so the
             step bar (which scales with zoom) is redrawn with up-to-date bounds. """
+
+        # Notify Qt before the device scale which the bounds depend on is updated
         self.prepareGeometryChange()
+
+        # Device scale at the new zoom, then repaint
+        self.device_scale_x = self._deviceScaleX()
         self.update()
 
 
@@ -1095,14 +1190,14 @@ class PointingIndicator(pg.GraphicsObject):
 
     def boundingRect(self):
         # Cover the arrow (plus arrowhead and text margin) and the horizontal step bar (zoom-scaled)
-        bar_half = 0.5*self.step_px*self._deviceScaleX()
+        bar_half = 0.5*self.step_px*self.device_scale_x
         reach = max(self.arrow_length + 34.0, bar_half + 24.0, 122.0)
         return QtCore.QRectF(-reach, -reach, 2*reach, 2*reach)
 
 
     def paint(self, painter, option, widget=None):
 
-        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
 
         L = self.arrow_length
 
@@ -1112,12 +1207,12 @@ class PointingIndicator(pg.GraphicsObject):
         # the middle is North, little notches mark West and East (+/- 90 deg), and a longer notch slides to
         # the current azimuth. The compass spans +/-180 deg over the bar (the ends are South).
         if self.step_px > 0.5:
-            half = 0.5*self.step_px*self._deviceScaleX()
+            half = 0.5*self.step_px*self.device_scale_x
             ea = np.radians(self.east_angle)
             ux, uy = np.cos(ea), -np.sin(ea)         # unit toward East along the horizon (device coords)
             px_, py_ = -uy, ux                       # unit perpendicular (for the notch ticks)
 
-            pen = QtGui.QPen(self.step_color, 2.0, QtCore.Qt.SolidLine)
+            pen = QtGui.QPen(self.step_color, 2.0, QtCore.Qt.PenStyle.SolidLine)
             painter.setPen(pen)
             painter.drawLine(QtCore.QPointF(-half*ux, -half*uy), QtCore.QPointF(half*ux, half*uy))
             # End caps
@@ -1136,13 +1231,13 @@ class PointingIndicator(pg.GraphicsObject):
                                      QtCore.QPointF(bx + length*px_, by + length*py_))
 
                 # Little reference notches: West (-90 deg) and East (+90 deg) at +/- half the bar
-                ref_pen = QtGui.QPen(self.step_color, 1.5, QtCore.Qt.SolidLine)
+                ref_pen = QtGui.QPen(self.step_color, 1.5, QtCore.Qt.PenStyle.SolidLine)
                 _notch(-0.5, 3.0, ref_pen)
                 _notch(+0.5, 3.0, ref_pen)
 
                 # Current-azimuth notch (azimuth wrapped to +/-180 deg, mapped over the bar)
                 az_frac = (((self.azimuth + 180.0)%360.0) - 180.0)/180.0
-                _notch(az_frac, 6.0, QtGui.QPen(self.notch_color, 2.2, QtCore.Qt.SolidLine))
+                _notch(az_frac, 6.0, QtGui.QPen(self.notch_color, 2.2, QtCore.Qt.PenStyle.SolidLine))
 
         # Az/Alt readout, in the middle just left of the optical-axis plus (right-aligned, two lines).
         # 'Az' = azimuth (+E of due N), 'Alt' = altitude/elevation. The decimal precision scales with the
@@ -1157,9 +1252,9 @@ class PointingIndicator(pg.GraphicsObject):
         painter.setPen(QtGui.QPen(self.text_color))
         # Two well-separated lines straddling the centre (Alt above, Az below)
         painter.drawText(QtCore.QRectF(tx, -30.0, tw, th),
-                         QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, alt_str)
+                         QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter, alt_str)
         painter.drawText(QtCore.QRectF(tx, 2.0, tw, th),
-                         QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, az_str)
+                         QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter, az_str)
 
         # Direction in device coordinates (screen-up = device -Y)
         ang = np.radians(self.angle)
@@ -1167,16 +1262,16 @@ class PointingIndicator(pg.GraphicsObject):
 
         if not self.valid_zenith:
             # Near the zenith the direction is undefined: draw a dashed ring instead of an arrow
-            pen = QtGui.QPen(self.arrow_color, 1.6, QtCore.Qt.DashLine)
+            pen = QtGui.QPen(self.arrow_color, 1.6, QtCore.Qt.PenStyle.DashLine)
             painter.setPen(pen)
-            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QtCore.QPointF(0.0, 0.0), 0.5*L, 0.5*L)
             return
 
         # Shaft (originates from the centre of the optical-axis plus, points toward the zenith)
         x1, y1 = L*dx, L*dy
-        pen = QtGui.QPen(self.arrow_color, 2.2, QtCore.Qt.SolidLine)
-        pen.setCapStyle(QtCore.Qt.RoundCap)
+        pen = QtGui.QPen(self.arrow_color, 2.2, QtCore.Qt.PenStyle.SolidLine)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
         painter.drawLine(QtCore.QPointF(0.0, 0.0), QtCore.QPointF(x1, y1))
 
@@ -1196,7 +1291,7 @@ class PointingIndicator(pg.GraphicsObject):
         perp = ang + np.pi/2.0
         pwx, pwy = np.cos(perp), -np.sin(perp)
         nw = 6.0
-        painter.setPen(QtGui.QPen(self.notch_color, 2.2, QtCore.Qt.SolidLine))
+        painter.setPen(QtGui.QPen(self.notch_color, 2.2, QtCore.Qt.PenStyle.SolidLine))
         painter.drawLine(QtCore.QPointF(px - nw*pwx, py - nw*pwy),
                          QtCore.QPointF(px + nw*pwx, py + nw*pwy))
 
@@ -1214,12 +1309,12 @@ class HistogramLUTWidget(pg.HistogramLUTWidget):
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
         modifier = QtWidgets.QApplication.keyboardModifiers()
-        pos = self.vb.mapSceneToView(event.pos())
-        if self.item.region.movable and modifier == QtCore.Qt.ControlModifier:
+        pos = self.vb.mapSceneToView(mouseEventPos(event))
+        if self.item.region.movable and modifier == QtCore.Qt.KeyboardModifier.ControlModifier:
             self.item.exitAutoLevels()
-            if event.button() == QtCore.Qt.LeftButton:
+            if event.button() == QtCore.Qt.MouseButton.LeftButton:
                 self.setLevels(pos.y(), self.getLevels()[1])
-            elif event.button() == QtCore.Qt.RightButton:
+            elif event.button() == QtCore.Qt.MouseButton.RightButton:
                 self.setLevels(self.getLevels()[0], pos.y())
 
         # Set focus back on the image window
@@ -1261,11 +1356,16 @@ class HistogramLUTItem(pg.HistogramLUTItem):
         """
         Switch between auto levels and manual levels
         """
+        # Save the manual levels and switch to the auto levels
         if not self.auto_levels:
             self.saved_manual_levels = self.getLevels()
             self.setLevels(*self.imageItem().getAutolevels())
-        else:
+
+        # Back to the saved manual levels (none are saved if the auto levels were set without this toggle, then
+        #   the current levels are kept)
+        elif self.saved_manual_levels is not None:
             self.setLevels(*self.saved_manual_levels)
+
         self.auto_levels = not self.auto_levels
 
     def exitAutoLevels(self):
@@ -1329,6 +1429,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.settings = SettingsWidget(gui)
         self.help = HelpWidget(gui)
         self.debruijn = DebruijnSequenceManager(gui)
+        self.annotations = AnnotationsWidget(gui)
 
         self.index = 0
         self.maximized = True
@@ -1342,7 +1443,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.addTab(self.help, 'ⓘ Help')
 
         self.setCurrentIndex(self.index)  # redundant
-        self.setTabPosition(QtWidgets.QTabWidget.East)
+        self.setTabPosition(QtWidgets.QTabWidget.TabPosition.East)
 
         # Set the initial width once the tabs exist and the bar is on the East side, so the
         # measurement in barWidth() is meaningful
@@ -1355,7 +1456,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
             on the main widget
         """
 
-        if event.key() == QtCore.Qt.Key_Escape:
+        if event.key() == QtCore.Qt.Key.Key_Escape:
             self.gui.view_widget.setFocus()
 
 
@@ -1377,7 +1478,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         bar_width = self.tabBar().sizeHint().width()
 
         # Frame drawn on either side of the tab pane
-        frame = 2*self.style().pixelMetric(QtWidgets.QStyle.PM_DefaultFrameWidth, None, self)
+        frame = 2*self.style().pixelMetric(QtWidgets.QStyle.PixelMetric.PM_DefaultFrameWidth, None, self)
 
         return bar_width + frame
 
@@ -1401,15 +1502,33 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         else:
             self.setFixedWidth(self.minimizedWidth())
 
-    def onTabBarClicked(self, index):
+    def showTab(self, index):
+        """ Open the tab at the given index, maximized, and run the tab change logic of the GUI (e.g. leaving the
+        Mask tab) through sigTabChanged. Unlike a click on the open tab, this never collapses the panel.
+
+        Arguments:
+            index: [int] Index of the tab to open.
+        """
+
         old_index = self.index
-        if index != self.index:
-            self.index = index
-            self.maximized = True
-            # Wider for Help, normal for everything else
-            self.applyTabWidth()
-            # Emit signal for tab change
+
+        # Open the tab maximized, and keep the index of the open tab in sync
+        self.setCurrentIndex(index)
+        self.index = index
+        self.maximized = True
+
+        # Wider for Help, normal for everything else
+        self.applyTabWidth()
+
+        # Emit signal for tab change
+        if index != old_index:
             self.sigTabChanged.emit(old_index, index)
+
+    def onTabBarClicked(self, index):
+
+        # Clicking another tab opens it, clicking the open tab collapses or expands the panel
+        if index != self.index:
+            self.showTab(index)
         else:
             self.maximized = not self.maximized
             self.applyTabWidth()
@@ -1418,19 +1537,48 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.gui.view_widget.setFocus()
 
 
+    def _showWidgetAfterRebuild(self, widget):
+        """ Open the given tab page again after the tabs were rebuilt for another mode.
+
+        The indices of the tabs change when the tabs of a mode are removed or inserted, so the page is looked up
+        by its widget. Reopening the old index would open another tab without its tab change logic (e.g. leaving
+        the Mask tab). The first tab is opened if the page is not in the new mode.
+
+        Arguments:
+            widget: [QWidget] The page which was open before the rebuild, or None.
+        """
+
+        # Find the page in the new tabs, or fall back to the first tab
+        index = self.indexOf(widget) if widget is not None else -1
+        if index < 0:
+            index = 0
+
+        # Open it and keep the index of the open tab in sync
+        self.index = index
+        self.setCurrentIndex(index)
+        self.applyTabWidth()
+
     def onSkyFit(self):
+
+        # The page open before the tabs are rebuilt
+        current_widget = self.currentWidget()
 
         # Remove ManualReduction-specific tabs
         self.removeTabText('Debruijn')
+        self.removeTabText('Annotations')
 
         # Add Skyfit-specific tabs
         self.insertTab(1, self.param_manager, "Fit Parameters")
         self.insertTab(2, self.geolocation, "Station")
         self.settings.onSkyFit()
 
-        self.setCurrentIndex(self.index)
+        # Keep the same page open
+        self._showWidgetAfterRebuild(current_widget)
 
     def onManualReduction(self):
+
+        # The page open before the tabs are rebuilt
+        current_widget = self.currentWidget()
 
         # Remove Skyfit-specific tabs
         self.removeTabText("Fit Parameters")
@@ -1438,10 +1586,12 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.settings.onManualReduction()
 
         # Add ManualReduction-specific tabs
+        self.insertTab(1, self.annotations, 'Annotations')
         if self.gui.img.img_handle.input_type == 'dfn':
             self.insertTab(1, self.debruijn, 'Debruijn')
 
-        self.setCurrentIndex(self.index)
+        # Keep the same page open
+        self._showWidgetAfterRebuild(current_widget)
 
     def removeTabText(self, text):
         """
@@ -1474,7 +1624,7 @@ class HelpWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self._history = []
 
         layout = QtWidgets.QVBoxLayout()
-        layout.setAlignment(QtCore.Qt.AlignTop)
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         layout.setContentsMargins(*self.scaledMargins(0.5, 0.25))
         layout.setSpacing(self.scaledSpacing(0.25))
         self.setLayout(layout)
@@ -1618,8 +1768,8 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.table.setColumnWidth(2, self.scaledWidth(5))   # value
         self.table.setHorizontalHeaderLabels(['break', 'time', 'value'])
         # self.table.verticalHeader().hide()
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.currentCellChanged.connect(self.onCurrentCellChanged)
         self.table.cellChanged.connect(self.onCellChanged)
         self.updateTable()
@@ -1650,12 +1800,12 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
         if test is None:
             msg = QtWidgets.QMessageBox()
             msg.setWindowTitle('DFN Manual Reduction Error')
-            msg.setIcon(QtWidgets.QMessageBox.Information)
+            msg.setIcon(QtWidgets.QMessageBox.Icon.Information)
             msg.setText('Sequence is incorrect')
             msg.setInformativeText('Inputted sequence must be a sequence of 11 or 10. '
                                    'The inputted sequence does not.')
-            msg.setStandardButtons(QtWidgets.QMessageBox.Ok)
-            msg.exec_()
+            msg.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+            msg.exec()
             return
 
         forward, backward = findAllInDeBruijnSequence(test, self.sequence, unknowns=True, reverse=reversed)
@@ -1667,11 +1817,12 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
             msg.setWindowTitle('DFN Manual Reduction Solution Selection')
             msg.setText('There are multiple possible matches of the given sequence to the De Bruijn Sequence.\n'
                         'Select one.')
-            msg.setStandardButtons(QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel)
+            msg.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok
+                                   | QtWidgets.QMessageBox.StandardButton.Cancel)
             msg.buttons()[0].setDisabled(True)
             table = QtWidgets.QTableWidget(len(forward) + len(backward), 4)
-            table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-            table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+            table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+            table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
             table.setHorizontalHeaderLabels(['break', 'start time', 'direction', 'pattern'])
             table.setColumnWidth(0, self.scaledWidth(8))
             table.setColumnWidth(3, self.scaledWidth(22))
@@ -1684,21 +1835,21 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
                 break_ = 2*frame + (not paired_first_bit)
 
                 item1 = QtWidgets.QTableWidgetItem(str(break_))
-                item1.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item1.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 0, item1)
 
                 item2 = QtWidgets.QTableWidgetItem(
                     self.gui.img.img_handle.currentFrameTime(dt_obj=True, frame_no=break_).strftime("%H:%M:%S.%f")[:-3])
-                item2.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item2.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 1, item2)
 
                 item3 = QtWidgets.QTableWidgetItem('forward')
-                item3.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item3.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 2, item3)
 
                 item4 = QtWidgets.QTableWidgetItem(
                     ''.join(str(x) for x in self.sequence[frame - 4:frame + len(test) + 4]))
-                item4.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item4.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 3, item4)
 
             for row, frame in enumerate(backward[::-1]):
@@ -1706,24 +1857,24 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
                 break_ = 1024 - 2*frame - (not paired_first_bit) - self.table.rowCount() + 1
 
                 item1 = QtWidgets.QTableWidgetItem(str(break_))
-                item1.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item1.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 0, item1)
 
                 item2 = QtWidgets.QTableWidgetItem(
                     self.gui.img.img_handle.currentFrameTime(dt_obj=True, frame_no=break_).strftime("%H:%M:%S.%f")[:-3])
-                item2.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item2.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 1, item2)
 
                 item3 = QtWidgets.QTableWidgetItem('backward')
-                item3.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item3.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 2, item3)
 
                 item4 = QtWidgets.QTableWidgetItem(
                     ''.join(str(x) for x in self.sequence[::-1][frame - 4:frame + len(test) + 4]))
-                item4.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item4.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, 3, item4)
 
-            result = msg.exec_()
+            result = msg.exec()
             if result == msg.standardButton(msg.buttons()[0]):
                 index = table.currentIndex().row()
                 if index < len(forward):
@@ -1745,11 +1896,11 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
             print('Neither were found')
             msg = QtWidgets.QMessageBox()
             msg.setWindowTitle('DFN Manual Reduction Error')
-            msg.setIcon(QtWidgets.QMessageBox.Information)
+            msg.setIcon(QtWidgets.QMessageBox.Icon.Information)
             msg.setText('Sequence could not be found')
             msg.setInformativeText('The sequence given is incorrect.')
-            msg.setStandardButtons(QtWidgets.QMessageBox.Ok)
-            msg.exec_()
+            msg.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+            msg.exec()
             return
 
         self.gui.img.setFrame(f(self.gui.img.getFrame()))
@@ -1847,12 +1998,12 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
                 self.table.insertRow(row)
 
                 item1 = QtWidgets.QTableWidgetItem(str(frame))
-                item1.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item1.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 self.table.setItem(row, 0, item1)
 
                 item2 = QtWidgets.QTableWidgetItem(
                     self.gui.img.img_handle.currentFrameTime(dt_obj=True, frame_no=frame).strftime("%H:%M:%S.%f")[:-3])
-                item2.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item2.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
                 self.table.setItem(row, 1, item2)
 
                 item3 = QtWidgets.QTableWidgetItem(str(value))
@@ -1863,12 +2014,12 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.table.insertRow(row)
 
         item1 = QtWidgets.QTableWidgetItem(str(frame))
-        item1.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+        item1.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
         self.table.setItem(row, 0, item1)
 
         item2 = QtWidgets.QTableWidgetItem(
             self.gui.img.img_handle.currentFrameTime(dt_obj=True, frame_no=frame).strftime("%H:%M:%S.%f")[:-3])
-        item2.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+        item2.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
         self.table.setItem(row, 1, item2)
 
         item3 = QtWidgets.QTableWidgetItem(str(value))
@@ -1900,6 +2051,568 @@ class DebruijnSequenceManager(QtWidgets.QWidget, ScaledSizeHelper):
             self.gui.updatePicks()
 
 
+# Colours of the main fragment (0, the colour of the normal picks) and of the additional fragments. The first six
+#   of those are also told apart with the common kinds of colour blindness, and all are visible on the dark sky.
+#   Yellow is not among them, as it is the colour of the cursor which picks the main fragment
+FRAGMENT_COLORS = [
+    (255, 0, 0),      # Red
+    (0, 255, 255),    # Cyan
+    (150, 205, 0),    # Lime
+    (170, 60, 255),   # Violet
+    (100, 160, 210),  # Steel blue
+    (255, 160, 150),  # Salmon
+    (225, 130, 255),  # Pink
+    (0, 150, 90),     # Green
+    (255, 200, 90),   # Light orange
+]
+
+# Symbols of the picks. The number of fragments is not limited, so when all colours are taken by the additional
+#   fragments, they are used again with the next symbol
+FRAGMENT_SYMBOLS = [Plus(), Cross(), 'o', 's', 't', 'd']
+
+# Colour of the cursor which picks the main fragment
+MAIN_CURSOR_COLOR = (255, 255, 0)
+
+# Largest fragment number which can be typed in, against typing errors
+MAX_TYPED_FRAGMENT = 999
+
+# Largest number of characters in the note of a pick
+MAX_NOTE_LENGTH = 140
+
+
+def noteCharacters(text):
+    """ Leave out the characters which some programs can't read in the ECSV file. A comma or a # makes np.loadtxt, which
+        WMPL uses, fail on the whole file, and how other special characters are read depends on the computer.
+
+    Arguments:
+        text: [str] Text as it was typed or read from a file.
+
+    Return:
+        [str] Plain text on one line, without accents, commas, # and double quotes.
+    """
+
+    # Letters with accents keep the letter
+    text = unicodedata.normalize('NFD', text).encode('ascii', 'ignore').decode('ascii')
+
+    return re.sub(r'[^\x20-\x7E]|[,#"]', '', text)
+
+
+def cleanNote(note):
+    """ The note of a pick as it is saved in the ECSV file.
+
+    Arguments:
+        note: [str] Note.
+
+    Return:
+        [str] Note with only the allowed characters and length.
+    """
+
+    return noteCharacters(note)[:MAX_NOTE_LENGTH].strip()
+
+
+def fragmentStyle(fragment_id):
+    """ Colour and symbol of a fragment. The first 48 additional fragments all look different. After that the styles
+        start again, so the number is always shown too.
+
+    Arguments:
+        fragment_id: [int] Number of the fragment, 0 for the main one.
+
+    Return:
+        color, symbol, repeat: [tuple, QPainterPath or str, int] Colour (R, G, B), symbol of the picks, and how many
+            times the colour is used by the fragments before this one.
+    """
+
+    if fragment_id == 0:
+        return FRAGMENT_COLORS[0], FRAGMENT_SYMBOLS[0], 0
+
+    repeat, color_index = divmod(fragment_id - 1, len(FRAGMENT_COLORS) - 1)
+
+    return FRAGMENT_COLORS[1 + color_index], FRAGMENT_SYMBOLS[repeat%len(FRAGMENT_SYMBOLS)], repeat
+
+
+def drawFragmentSymbol(painter, fragment_id, x, y, size, width):
+    """ Draw the symbol of a fragment in its colour, as it is drawn on the image.
+
+    Arguments:
+        painter: [QPainter] Painter to draw with.
+        fragment_id: [int] Number of the fragment, 0 for the main one.
+        x, y: [float] Position of the centre (px).
+        size: [float] Size of the symbol (px).
+        width: [float] Width of the lines (px).
+    """
+
+    color, symbol, _ = fragmentStyle(fragment_id)
+
+    painter.save()
+    painter.translate(x, y)
+    drawSymbol(painter, symbol, size, pg.mkPen(color, width=width), pg.mkBrush(None))
+    painter.restore()
+
+
+class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
+    """ Manual reduction tab for picking the fragments of a fireball and marking its flares. The normal picks are the
+        main fragment (0). While another fragment is selected, picking and colouring work on that fragment, and the
+        picks of the main one stay as they are.
+    """
+
+    def __init__(self, gui):
+        QtWidgets.QWidget.__init__(self)
+        self.gui = gui
+
+        layout = QtWidgets.QVBoxLayout()
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+        self.setLayout(layout)
+
+        # Tab help button (top-right)
+        self.addCornerHelpButton('mr_annotations', "Help: the Annotations tab")
+
+        layout.addWidget(QtWidgets.QLabel('Fragment to pick (tap or hold N)'))
+        self.fragment = QtWidgets.QComboBox()
+        self.fragment.setToolTip("Left click, right click and SHIFT + click on the image work on this fragment. "
+            "Tap N to go to the next one, or hold N and choose one on the wheel. Give a fragment the same number "
+            "at all stations of the event. The first and the last frame of its picks are shown after their number.")
+        self.fragment.addItem(self.fragmentIcon(0), '', 0)
+        self.fragment.currentIndexChanged.connect(self.onFragmentChanged)
+        layout.addWidget(self.fragment)
+
+        # The fragments are only matched between the stations by their numbers, so a wrong number has to be easy to
+        #   correct after the picking
+        self.change_number = QtWidgets.QPushButton('Change its number...')
+        self.change_number.setToolTip("Give the picks of this fragment another number, e.g. to match the other "
+            "stations. If the new number is taken, the two fragments change places. A fragment without picks is "
+            "just selected by its number.")
+        self.change_number.clicked.connect(self.onChangeNumber)
+        layout.addWidget(self.change_number)
+
+        layout.addWidget(QtWidgets.QLabel('Main fragment pick on this frame'))
+
+        self.flare = QtWidgets.QCheckBox('Flare (B)')
+        self.flare.setToolTip("Mark this pick as part of a flare. Mark every frame of the flare: "
+            "consecutive marked picks are one flare. To separate two flares, leave a pick between them "
+            "unmarked.")
+        self.flare.clicked.connect(self.onAnnotationChanged)
+        layout.addWidget(self.flare)
+
+        self.trajectory_use = QtWidgets.QCheckBox('Use in main trajectory (X)')
+        self.trajectory_use.setToolTip("Untick to keep this pick in the ECSV file, e.g. for the light curve, but "
+            "leave it out of the trajectory (e.g. a saturated flare).")
+        self.trajectory_use.clicked.connect(self.onAnnotationChanged)
+        layout.addWidget(self.trajectory_use)
+
+        # The keyboard stays with the image after a click in this tab. Otherwise SPACE (the next frame) would toggle
+        #   the last clicked checkbox instead
+        for widget in (self.fragment, self.change_number, self.flare, self.trajectory_use):
+            widget.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+
+        layout.addWidget(QtWidgets.QLabel('Note on this pick'))
+        self.note = QtWidgets.QLineEdit()
+        self.note.setMaxLength(MAX_NOTE_LENGTH)
+        self.note.setToolTip("Note on the pick of the selected fragment on this frame, saved in the ECSV file. "
+                             "ENTER or ESC return to the keyboard shortcuts.")
+        self.note.textEdited.connect(self.onNoteEdited)
+        self.note.returnPressed.connect(self.note.clearFocus)
+        layout.addWidget(self.note)
+
+        self.updateAnnotations()
+
+    @staticmethod
+    def fragmentIcon(fragment_id):
+        """ Icon of a fragment in the list, with its symbol on the image. The main fragment is picked with a yellow
+            cursor, so it is a red dot with a yellow ring.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 0 for the main one.
+
+        Return:
+            [QIcon] The icon.
+        """
+
+        pixmap = QtGui.QPixmap(16, 16)
+        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pixmap)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+
+        if fragment_id > 0:
+            drawFragmentSymbol(painter, fragment_id, 8, 8, 11, 3)
+
+        else:
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            for color, radius in ((MAIN_CURSOR_COLOR, 6), (FRAGMENT_COLORS[0], 3.5)):
+                painter.setBrush(QtGui.QColor(*color))
+                painter.drawEllipse(QtCore.QPointF(8, 8), radius, radius)
+
+        painter.end()
+
+        return QtGui.QIcon(pixmap)
+
+    def selectedFragment(self):
+        """ Number of the selected fragment, 0 for the main one. """
+
+        return self.fragment.currentData()
+
+    def pickedFrames(self):
+        """ Frames of the picks of every fragment which has any, as {fragment number: list of frames}. """
+
+        # Without data (SkyFit2 started with no input) there are no picks
+        if not self.gui.hasData():
+            return {}
+
+        frames = {fragment_id: list(self.gui.goodPicks(fragment_id)) for fragment_id in self.gui.allPicks()}
+        return {fragment_id: frames[fragment_id] for fragment_id in sorted(frames) if frames[fragment_id]}
+
+    def fragmentNumbers(self, *others):
+        """ Numbers of the fragments to choose from: all with picks and the next free number. The numbers up to 9 are
+            always there, as a fragment can have a higher number at the other stations.
+
+        Arguments:
+            others: [int] More numbers to include.
+
+        Return:
+            [list] Sorted numbers, 0 is the main fragment.
+        """
+
+        picked = list(self.pickedFrames())
+        return sorted(set(picked + [max(picked + [0]) + 1] + list(range(10)) + list(others)))
+
+    def selectFragment(self, fragment_id):
+        """ Select the fragment to pick.
+
+        Arguments:
+            fragment_id: [int] Number of the fragment, 0 for the main one.
+        """
+
+        # A number which is not in the list yet is added to it
+        self.updateList(fragment_id)
+        self.fragment.setCurrentIndex(self.fragment.findData(fragment_id))
+
+    def nextFragment(self):
+        """ Select the next fragment which has picks. After the last one comes a new one, and then the main one. """
+
+        picked = list(self.pickedFrames())
+        following = [k for k in picked + [max(picked + [0]) + 1] if k > self.selectedFragment()]
+        self.selectFragment(following[0] if following else 0)
+
+    def updateList(self, *others):
+        """ Show the fragments in the list, with how many picks they have and on which frames.
+
+        Arguments:
+            others: [int] Numbers which have to be in the list, next to the selected one.
+        """
+
+        frames = self.pickedFrames()
+        numbers = self.fragmentNumbers(self.selectedFragment(), *others)
+
+        # The selected fragment stays the same when others are added or removed
+        self.fragment.blockSignals(True)
+
+        for i in reversed(range(self.fragment.count())):
+            if self.fragment.itemData(i) not in numbers:
+                self.fragment.removeItem(i)
+
+        for i, number in enumerate(numbers):
+            if self.fragment.itemData(i) != number:
+                self.fragment.insertItem(i, self.fragmentIcon(number), '', number)
+
+            text = str(number) if number else '0 - Main'
+            if number in frames:
+                text += ' ({:d} picks, {:d}-{:d})'.format(len(frames[number]), frames[number][0], frames[number][-1])
+
+            self.fragment.setItemText(i, text)
+
+        self.fragment.blockSignals(False)
+
+    def currentPick(self, fragment_id=0):
+        """ The pick of a fragment on the current frame, which can be annotated.
+
+        Keyword arguments:
+            fragment_id: [int] Number of the fragment. 0 by default (the main fragment).
+
+        Return:
+            [dict] The pick, or None if there is none.
+        """
+
+        # Without data (SkyFit2 started with no input) there is no current frame
+        if not self.gui.hasData():
+            return None
+
+        # The gaps of the DFN shutter are not annotated
+        pick = self.gui.getCurrentPick(fragment_id)
+        return pick if pick and (pick['x_centroid'] is not None) and (pick['mode'] == 1) else None
+
+    def updateAnnotations(self):
+        """ Show the picks of every fragment, and the annotations of the pick on the current frame. """
+
+        self.updateList()
+
+        # Only the main fragment is annotated, so only while it is selected
+        fragment_id = self.selectedFragment()
+        pick = self.currentPick() if (fragment_id == 0) else None
+
+        self.flare.setEnabled(pick is not None)
+        self.flare.setChecked((pick is not None) and pick.get('flare', False))
+
+        self.trajectory_use.setEnabled(pick is not None)
+        self.trajectory_use.setChecked((pick is not None) and pick.get('trajectory_use', True))
+
+        self.change_number.setEnabled(fragment_id > 0)
+
+        # The pick of any fragment can have a note. If the field is switched off while it has the keyboard, Qt would
+        #   give it to the next button, which SPACE would press then
+        pick = self.currentPick(fragment_id)
+        if pick is None:
+            self.note.clearFocus()
+        self.note.setEnabled(pick is not None)
+
+        # Setting the text moves the cursor, so it is only done for another note
+        note = pick.get('note', '') if pick else ''
+        if self.note.text() != note:
+            self.note.setText(note)
+
+    def onNoteEdited(self, text):
+        """ Store the note in the pick of the selected fragment on the current frame.
+
+        Arguments:
+            text: [str] Text in the field.
+        """
+
+        # Leave out the characters which can't be saved. The cursor stays where the text was typed
+        note = noteCharacters(text)
+        if note != text:
+            cursor = self.note.cursorPosition() - (len(text) - len(note))
+            self.note.setText(note)
+            self.note.setCursorPosition(max(cursor, 0))
+
+        pick = self.currentPick(self.selectedFragment())
+        if pick is not None:
+            pick['note'] = note
+
+    def onFragmentChanged(self):
+        """ Show the selected fragment in this tab, the info panel, the cursors and the coloured pixels. """
+
+        self.updateAnnotations()
+
+        if not self.gui.hasData():
+            return
+
+        fragment_id = self.selectedFragment()
+        for cursor in (self.gui.cursor, self.gui.cursor2):
+            cursor.setColor(fragmentStyle(fragment_id)[0] if fragment_id else None)
+
+        self.gui.updateLeftLabels()
+        self.gui.drawPhotometryColoring()
+
+    def onAnnotationChanged(self):
+        """ Store the checkbox states in the main fragment pick on the current frame. """
+
+        pick = self.currentPick()
+        if (pick is None) or (self.selectedFragment() != 0):
+            return
+
+        pick['flare'] = self.flare.isChecked()
+        pick['trajectory_use'] = self.trajectory_use.isChecked()
+
+        # Redraw the pick marker with the new annotation and refit the great circle without the picks not
+        #   used in the main trajectory
+        self.gui.updatePicks()
+        self.gui.updateGreatCircle()
+        self.gui.updateLeftLabels()
+
+        # The Kalman filter only takes the picks used in the trajectory, so this can enable or disable its button
+        if getattr(self.gui, 'astra_dialog', None) is not None:
+            self.gui.checkKalmanCanRun()
+
+    def onChangeNumber(self):
+        """ Ask for a new number of the selected fragment and change it. """
+
+        old = self.selectedFragment()
+        new, accepted = QtWidgets.QInputDialog.getInt(self, 'Change the fragment number',
+            'New number of fragment {:d}:'.format(old), old, 1, MAX_TYPED_FRAGMENT)
+
+        if accepted and (new != old):
+
+            # Without picks there is nothing to change, and a fragment which has the number keeps it
+            if old in self.pickedFrames():
+                self.gui.changeFragmentNumber(old, new)
+
+            self.selectFragment(new)
+
+
+class FragmentWheel(QtWidgets.QWidget, ScaledSizeHelper):
+    """ Wheel around the mouse with the numbers of all fragments, to choose the one to pick with a single key. A short
+        press of the key goes to the next fragment, and the wheel is shown while the key is held. The number closest to
+        the mouse is marked, the scroll wheel goes through them, and the marked one is taken when the key is released.
+
+        The wheel covers the whole image while it is shown, so that the image gets no clicks.
+    """
+
+    # Time after which a pressed key counts as held (ms)
+    HOLD_TIME = 250
+
+    # Movement of the mouse from which on it marks the numbers, so that a held key alone changes nothing (px)
+    MIN_MOVE = 10
+
+    def __init__(self, annotations, image_widget):
+        """
+        Arguments:
+            annotations: [AnnotationsWidget] The tab with the list of the fragments.
+            image_widget: [QWidget] Widget with the image, on which the wheel is shown.
+        """
+
+        QtWidgets.QWidget.__init__(self, image_widget)
+        self.annotations = annotations
+
+        # Numbers on the wheel, their positions around its centre (px), and the marked one
+        self.numbers, self.x, self.y = [], np.array([]), np.array([])
+        self.marked = 0
+
+        # Take the mouse without a pressed button, and keep it from the image below. The keyboard stays with the image
+        self.setMouseTracking(True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoMousePropagation)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.hide()
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.open)
+
+    def press(self):
+        """ The key was pressed: go to the next fragment, and show the wheel if the key is held. """
+
+        self.annotations.nextFragment()
+        self.timer.start(self.HOLD_TIME)
+
+    def release(self):
+        """ The key was released: take the marked fragment if the wheel is shown. """
+
+        self.timer.stop()
+        if not self.isHidden():
+            self.hide()
+            self.annotations.selectFragment(self.marked)
+
+    def open(self):
+        """ Show the wheel around the mouse, with the selected fragment marked. """
+
+        self.marked = self.annotations.selectedFragment()
+        self.numbers = self.annotations.fragmentNumbers(self.marked)
+        self.frames = self.annotations.pickedFrames()
+
+        # Place the numbers clockwise from the top. If they don't fit on one ring, they go on in the next ones
+        self.spacing = self.scaledHeight(2)
+        radius, radii, angles = 2.5*self.spacing, [], []
+        while len(radii) < len(self.numbers):
+            n_fit = int(2*np.pi*radius/self.spacing)
+            n_ring = min(n_fit, len(self.numbers) - len(radii))
+            angles += list(2*np.pi*np.arange(n_ring)/(n_fit if radii else n_ring))
+            radii += [radius]*n_ring
+            radius += self.spacing
+
+        self.x, self.y = np.array(radii)*np.sin(angles), -np.array(radii)*np.cos(angles)
+        self.radius = radii[-1] + 0.7*self.spacing
+
+        # Cover the image, and put the centre at the mouse, or as close to it as the whole wheel is visible
+        self.setGeometry(self.parentWidget().rect())
+        self.start = self.mapFromGlobal(QtGui.QCursor.pos())
+        self.center = [min(max(pos, min(self.radius, size/2)), size - min(self.radius, size/2))
+                       for pos, size in ((self.start.x(), self.width()), (self.start.y(), self.height()))]
+        self.moved, self.scrolled = False, 0
+
+        self.raise_()
+        self.show()
+
+    def mark(self, number):
+        """ Mark a number.
+
+        Arguments:
+            number: [int] Number of the fragment.
+        """
+
+        self.marked = number
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        """ Mark the number which is closest to the mouse. In the middle of the wheel, the marked one stays. """
+
+        pos = mouseEventPos(event)
+        self.moved = self.moved or (np.hypot(pos.x() - self.start.x(), pos.y() - self.start.y()) > self.MIN_MOVE)
+
+        x, y = pos.x() - self.center[0], pos.y() - self.center[1]
+        if self.moved and (np.hypot(x, y) > 1.5*self.spacing):
+            self.mark(self.numbers[np.argmin(np.hypot(self.x - x, self.y - y))])
+
+    def wheelEvent(self, event):
+        """ Go through the numbers with the scroll wheel. """
+
+        # A step of a scroll wheel is 120, touchpads send smaller parts. With some keys held, it scrolls sideways
+        self.scrolled += event.angleDelta().y() or event.angleDelta().x()
+        n_steps = int(self.scrolled/120)
+        self.scrolled -= 120*n_steps
+
+        self.mark(self.numbers[(self.numbers.index(self.marked) - n_steps)%len(self.numbers)])
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        """ A click also takes the marked fragment. """
+
+        self.release()
+
+    def changeEvent(self, event):
+        """ Close the wheel if another window is selected, as the release of the key is not seen then. """
+
+        if (event.type() == QtCore.QEvent.Type.ActivationChange) and (not self.isActiveWindow()):
+            self.timer.stop()
+            self.hide()
+
+        QtWidgets.QWidget.changeEvent(self, event)
+
+    def paintEvent(self, event):
+        """ Draw the wheel. """
+
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.translate(*self.center)
+
+        # Dark disc, on which the colours of the fragments are visible with any image
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor(20, 20, 20, 215))
+        painter.drawEllipse(QtCore.QPointF(0, 0), self.radius, self.radius)
+
+        font = QtGui.QFont(self.font())
+        font.setBold(True)
+        painter.setFont(font)
+
+        def drawText(x, y, width, text, color):
+            """ Draw a centred text. """
+
+            painter.setPen(color)
+            painter.drawText(QtCore.QRectF(x - width/2, y - self.spacing/2, width, self.spacing),
+                             QtCore.Qt.AlignmentFlag.AlignCenter, text)
+
+        # The numbers in circles of their colours. The marked one is filled, those without picks are only faint numbers
+        for number, x, y in zip(self.numbers, self.x, self.y):
+
+            color = QtGui.QColor(*fragmentStyle(number)[0])
+            if (number not in self.frames) and (number != self.marked):
+                color.setAlpha(110)
+
+            else:
+                painter.setPen(pg.mkPen(color, width=2))
+                painter.setBrush(color if (number == self.marked) else QtGui.QColor(0, 0, 0, 0))
+                painter.drawEllipse(QtCore.QPointF(x, y), 0.42*self.spacing, 0.42*self.spacing)
+
+            drawText(x, y, 2*self.spacing, str(number),
+                     QtGui.QColor(0, 0, 0) if (number == self.marked) else color)
+
+        # The marked fragment in the middle, with its symbol on the image and its picks
+        n_picks = len(self.frames.get(self.marked, []))
+        drawFragmentSymbol(painter, self.marked, 0, -0.75*self.spacing, 0.5*self.spacing, 2)
+        drawText(0, 0, 4*self.spacing, 'Fragment {:d}'.format(self.marked) if self.marked else 'Main fragment',
+                 QtGui.QColor(255, 255, 255))
+        drawText(0, 0.55*self.spacing, 4*self.spacing, '{:d} picks'.format(n_picks) if n_picks else 'no picks',
+                 QtGui.QColor(190, 190, 190))
+
+        painter.end()
+
+
 class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
     sigLocationChanged = QtCore.pyqtSignal()
@@ -1916,7 +2629,7 @@ class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.gui = gui
 
         full_layout = QtWidgets.QVBoxLayout()
-        full_layout.setAlignment(QtCore.Qt.AlignTop)
+        full_layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.setLayout(full_layout)
 
         # Tab help button (top-right)
@@ -1924,7 +2637,7 @@ class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         # Station geo position input boxes
         form = QtWidgets.QFormLayout()
-        form.setLabelAlignment(QtCore.Qt.AlignRight)
+        form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
 
         group = QtWidgets.QGroupBox('Station coordinates')
         group.setLayout(form)
@@ -1940,7 +2653,7 @@ class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.lat.setFixedWidth(self.scaledWidth(self.COORD_INPUT_CHARS))
         self.lat.valueModified.connect(self.onLatChanged)
         hbox.addWidget(self.lat)
-        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Lat'), hbox)
 
         hbox = QtWidgets.QHBoxLayout()
@@ -1952,7 +2665,7 @@ class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.lon.setFixedWidth(self.scaledWidth(self.COORD_INPUT_CHARS))
         self.lon.valueModified.connect(self.onLonChanged)
         hbox.addWidget(self.lon)
-        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Lon'), hbox)
 
         hbox = QtWidgets.QHBoxLayout()
@@ -1964,7 +2677,7 @@ class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.elev.setFixedWidth(self.scaledWidth(self.COORD_INPUT_CHARS))
         self.elev.valueModified.connect(self.onElevChanged)
         hbox.addWidget(self.elev)
-        hbox.addWidget(QtWidgets.QLabel('m', alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel('m', alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Elev'), hbox)
 
         form.addRow(QtWidgets.QLabel("Press Enter to accept value"))
@@ -2026,7 +2739,7 @@ class GeolocationWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.dist_box.valueModified.connect(self.onDistanceChanged)
         hbox.addWidget(QtWidgets.QLabel('Distance'))
         hbox.addWidget(self.dist_box)
-        hbox.addWidget(QtWidgets.QLabel('m', alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel('m', alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         box.addLayout(hbox)
         box.addWidget(QtWidgets.QLabel("Press Enter to accept value"))
 
@@ -2217,18 +2930,17 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
     sigRefractionToggled = QtCore.pyqtSignal()
     sigEqAspectToggled = QtCore.pyqtSignal()
     sigAsymmetryCorrToggled = QtCore.pyqtSignal()
+    sigDecenteringCorrToggled = QtCore.pyqtSignal()
     sigForceDistortionToggled = QtCore.pyqtSignal()
+    sigExactReverseToggled = QtCore.pyqtSignal()
     sigOnVignettingFixedToggled = QtCore.pyqtSignal()
     sigFitOnlyPointingToggled = QtCore.pyqtSignal()
     sigRestoreDefaultsPressed = QtCore.pyqtSignal()
 
-    # Default settings for SkyFit2 Fit Parameters tab
+    # Default settings for SkyFit2 Fit Parameters tab (the default model of the distortion comes from the config
+    #   file, see defaultModel)
     DEFAULT_FIXED_SCALE = False
     DEFAULT_REFRACTION = True
-    DEFAULT_EQUAL_ASPECT = True
-    DEFAULT_ASYMMETRY_CORR = True
-    DEFAULT_FORCE_DISTORTION_CENTRE = False
-    DEFAULT_DISTORTION_TYPE = "radial7-odd"
     DEFAULT_EXTINCTION_SCALE = 0.6
     DEFAULT_VIGNETTING_FIXED = True
 
@@ -2239,11 +2951,9 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         QtWidgets.QWidget.__init__(self)
         self.gui = gui
 
-        # Stash for coefficients that get hidden when reducing coefficient count
-        # This allows restoring them when toggling flags back
-        self._coeff_stash = {
-            'x_fwd': {}, 'x_rev': {}, 'y_fwd': {}, 'y_rev': {}
-        }
+        # Stash for coefficients that get hidden when reducing coefficient count so they can be restored
+        #   when toggling flags back. It belongs to one platepar object only
+        self.resetCoeffStash()
 
         full_layout = QtWidgets.QVBoxLayout()
         full_layout.setContentsMargins(*self.scaledMargins(0.5, 0.25))
@@ -2368,6 +3078,13 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         if not self.gui.platepar.distortion_type.startswith('radial'):
             self.asymmetryCorr.hide()
 
+        # Decentering of the radial distortion (a lens element off the optical axis, Brown-Conrady)
+        self.decenteringCorr = QtWidgets.QCheckBox('Decentering Correction')
+        self.decenteringCorr.released.connect(self.onDecenteringCorrToggled)
+        full_layout.addWidget(self.decenteringCorr)
+        if not self.gui.platepar.distortion_type.startswith('radial'):
+            self.decenteringCorr.hide()
+
         self.fdistortion = QtWidgets.QCheckBox('Force Distortion Centre')
         self.fdistortion.released.connect(self.onForceDistortionToggled)
         full_layout.addWidget(self.fdistortion)
@@ -2376,7 +3093,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
 
         # spin boxes
         form = QtWidgets.QFormLayout()
-        form.setLabelAlignment(QtCore.Qt.AlignRight)
+        form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
         full_layout.addLayout(form)
 
         hbox = QtWidgets.QHBoxLayout()
@@ -2388,7 +3105,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.az_centre.setFixedWidth(self.scaledWidth(self.PARAM_INPUT_CHARS))
         self.az_centre.valueModified.connect(self.onAzChanged)
         hbox.addWidget(self.az_centre)
-        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Azim'), hbox)
 
         hbox = QtWidgets.QHBoxLayout()
@@ -2400,7 +3117,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.alt_centre.setFixedWidth(self.scaledWidth(self.PARAM_INPUT_CHARS))
         self.alt_centre.valueModified.connect(self.onAltChanged)
         hbox.addWidget(self.alt_centre)
-        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Alt'), hbox)
 
         hbox = QtWidgets.QHBoxLayout()
@@ -2412,7 +3129,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.rotation_from_horiz.setFixedWidth(self.scaledWidth(self.PARAM_INPUT_CHARS))
         self.rotation_from_horiz.valueModified.connect(self.onRotChanged)
         hbox.addWidget(self.rotation_from_horiz)
-        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Horiz rot'), hbox)
 
         hbox = QtWidgets.QHBoxLayout()
@@ -2424,7 +3141,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.F_scale.setFixedWidth(self.scaledWidth(self.PARAM_INPUT_CHARS))
         self.F_scale.valueModified.connect(self.onScaleChanged)
         hbox.addWidget(self.F_scale)
-        hbox.addWidget(QtWidgets.QLabel('\'/px', alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel('\'/px', alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Scale'), hbox)
 
         form.addRow(QtWidgets.QLabel("Press Enter to accept value"))
@@ -2438,7 +3155,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         # self.lat.setFixedWidth(100)
         # self.lat.valueModified.connect(self.onLatChanged)
         # hbox.addWidget(self.lat)
-        # hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignLeft))
+        # hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         # form.addRow(QtWidgets.QLabel('Lat'), hbox)
 
         # hbox = QtWidgets.QHBoxLayout()
@@ -2450,7 +3167,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         # self.lon.setFixedWidth(100)
         # self.lon.valueModified.connect(self.onLonChanged)
         # hbox.addWidget(self.lon)
-        # hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignLeft))
+        # hbox.addWidget(QtWidgets.QLabel(u"\N{DEGREE SIGN}", alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         # form.addRow(QtWidgets.QLabel('Lon'), hbox)
 
         # hbox = QtWidgets.QHBoxLayout()
@@ -2462,13 +3179,24 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         # self.elev.setFixedWidth(100)
         # self.elev.valueModified.connect(self.onElevChanged)
         # hbox.addWidget(self.elev)
-        # hbox.addWidget(QtWidgets.QLabel('m', alignment=QtCore.Qt.AlignLeft))
+        # hbox.addWidget(QtWidgets.QLabel('m', alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         # form.addRow(QtWidgets.QLabel('Elev'), hbox)
 
         self.distortion_type = QtWidgets.QComboBox(self)
         self.distortion_type.addItems(self.gui.platepar.distortion_type_list)
         self.distortion_type.currentIndexChanged.connect(self.onIndexChanged)
         form.addRow(QtWidgets.QLabel('Distortion'), self.distortion_type)
+
+        # Sky to image as the exact inverse of the forward distortion, for every distortion type. The reverse
+        #   coefficients are then not used, and not shown
+        self.exactReverse = QtWidgets.QCheckBox('Exact Inverse')
+        self.exactReverse.setToolTip(
+            "Take the sky to the image as the exact inverse of the forward distortion (x_fwd, y_fwd)\n"
+            "instead of through the separately fitted reverse distortion (x_rev, y_rev),\n"
+            "which is then not used. Saved with the platepar.")
+        self.exactReverse.setChecked(getattr(self.gui.platepar, 'exact_reverse', False))
+        self.exactReverse.released.connect(self.onExactReverseToggled)
+        form.addRow(self.exactReverse)
 
 
         # Distortion buttons row - use widget container to prevent clipping
@@ -2509,11 +3237,11 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.extinction_scale.setFixedWidth(self.scaledWidth(self.PARAM_INPUT_CHARS - 4))
         self.extinction_scale.valueModified.connect(self.onExtinctionChanged)
         hbox.addWidget(self.extinction_scale)
-        hbox.addWidget(QtWidgets.QLabel('', alignment=QtCore.Qt.AlignLeft))
+        hbox.addWidget(QtWidgets.QLabel('', alignment=QtCore.Qt.AlignmentFlag.AlignLeft))
         form.addRow(QtWidgets.QLabel('Extinction'), hbox)
 
         hbox = QtWidgets.QHBoxLayout()
-        hbox.setAlignment(QtCore.Qt.AlignVCenter)
+        hbox.setAlignment(QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.vignetting_coeff = DoubleSpinBox()
         self.vignetting_coeff.setMinimum(0)
         self.vignetting_coeff.setMaximum(0.1)
@@ -2530,13 +3258,13 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         info_font.setBold(True)
         vignetting_info.setFont(info_font)
         vignetting_info.setStyleSheet("QToolButton { color: #0066cc; border: none; } QToolButton:hover { color: #0044aa; }")
-        vignetting_info.setCursor(QtCore.Qt.PointingHandCursor)
+        vignetting_info.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         vignetting_info.clicked.connect(self.showVignettingInfo)
         hbox.addWidget(vignetting_info)
         form.addRow(QtWidgets.QLabel("Vignetting"), hbox)
 
         hbox_fixed = QtWidgets.QHBoxLayout()
-        hbox_fixed.setAlignment(QtCore.Qt.AlignVCenter)
+        hbox_fixed.setAlignment(QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.vignetting_fixed = QtWidgets.QCheckBox('Fixed vignetting')
         self.vignetting_fixed.setChecked(True)
         self.vignetting_fixed.released.connect(self.onVignettingFixedToggled)
@@ -2548,7 +3276,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         info_font.setBold(True)
         vignetting_fixed_info.setFont(info_font)
         vignetting_fixed_info.setStyleSheet("QToolButton { color: #0066cc; border: none; } QToolButton:hover { color: #0044aa; }")
-        vignetting_fixed_info.setCursor(QtCore.Qt.PointingHandCursor)
+        vignetting_fixed_info.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         vignetting_fixed_info.clicked.connect(self.showVignettingFixedInfo)
         hbox_fixed.addWidget(vignetting_fixed_info)
         hbox_fixed.addStretch()
@@ -2578,12 +3306,32 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.updateRestoreDefaultsButton()
         self.sigRefractionToggled.emit()
 
+    def resetCoeffStash(self):
+        """ Forget the stashed coefficients and tie the stash to the current platepar.
+
+            Must be called whenever another platepar is loaded or the distortion is reset, otherwise the
+            zero coefficients of the new platepar would be filled with the old platepar's values.
+        """
+
+        self._coeff_stash = {
+            'x_fwd': {}, 'x_rev': {}, 'y_fwd': {}, 'y_rev': {}
+        }
+        self._coeff_stash_platepar = getattr(self.gui, 'platepar', None)
+
+    def _checkCoeffStashOwner(self):
+        """ Reset the stash if the GUI platepar is not the one the stash was filled from. """
+
+        if getattr(self, '_coeff_stash_platepar', None) is not getattr(self.gui, 'platepar', None):
+            self.resetCoeffStash()
+
     def _stashCurrentCoeffs(self):
         """Stash current coefficient values for later restoration.
 
         This saves non-zero coefficients to the stash so they can be restored
         when switching back to a distortion type/flags that need them.
         """
+        self._checkCoeffStashOwner()
+
         pp = self.gui.platepar
 
         # Only works for radial distortion types
@@ -2596,25 +3344,53 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         y_coeffs_fwd = pp.extractRadialCoeffs(pp.y_poly_fwd)
         y_coeffs_rev = pp.extractRadialCoeffs(pp.y_poly_rev)
 
+        # Only stash non-zero values, a zero means the coefficient is unused for the current type. With a
+        #   forced distortion centre the centre is not a fitted value (whatever extractRadialCoeffs reports
+        #   for it), so it must not replace a stashed free centre
         if x_coeffs_fwd is not None:
-            for key, val in x_coeffs_fwd.items():
-                if val != 0.0:
-                    self._coeff_stash['x_fwd'][key] = val
-            for key, val in x_coeffs_rev.items():
-                if val != 0.0:
-                    self._coeff_stash['x_rev'][key] = val
-            for key, val in y_coeffs_fwd.items():
-                if val != 0.0:
-                    self._coeff_stash['y_fwd'][key] = val
-            for key, val in y_coeffs_rev.items():
-                if val != 0.0:
-                    self._coeff_stash['y_rev'][key] = val
+            for stash_key, coeffs in (('x_fwd', x_coeffs_fwd), ('x_rev', x_coeffs_rev),
+                                      ('y_fwd', y_coeffs_fwd), ('y_rev', y_coeffs_rev)):
+                for key, val in coeffs.items():
+                    if pp.force_distortion_centre and (key in ('x0', 'y0')):
+                        continue
+                    if val != 0.0:
+                        self._coeff_stash[stash_key][key] = val
+
+    @staticmethod
+    def _isEmptyCoeff(pp, key, val):
+        """ Check if a radial coefficient holds no fitted value and may be restored from the stash.
+
+            Zero means unused. For the distortion centre, the forced centre value (0.5/(res/2), what
+            CyFunctions uses with force_distortion_centre, and what extractRadialCoeffs reports then) is not
+            a fitted value either.
+
+        Arguments:
+            pp: [Platepar] The platepar.
+            key: [str] Logical coefficient name ('x0', 'y0', 'k1', ...).
+            val: [float] Current value.
+
+        Return:
+            [bool] True if the value can be replaced by the stashed one.
+        """
+
+        if val == 0.0:
+            return True
+
+        if (key == 'x0') and pp.X_res:
+            return bool(np.isclose(val, 0.5/(pp.X_res/2.0)))
+
+        if (key == 'y0') and pp.Y_res:
+            return bool(np.isclose(val, 0.5/(pp.Y_res/2.0)))
+
+        return False
 
     def _restoreCoeffsFromStash(self):
         """Restore any zero coefficients from the stash.
 
         This restores stashed coefficient values where current values are zero.
         """
+        self._checkCoeffStashOwner()
+
         pp = self.gui.platepar
 
         # Only works for radial distortion types
@@ -2628,25 +3404,23 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         y_coeffs_rev = pp.extractRadialCoeffs(pp.y_poly_rev)
 
         if x_coeffs_fwd is not None:
-            # Restore stashed values where current value is zero
-            for key, val in self._coeff_stash['x_fwd'].items():
-                if x_coeffs_fwd.get(key, 0.0) == 0.0:
-                    x_coeffs_fwd[key] = val
-            for key, val in self._coeff_stash['x_rev'].items():
-                if x_coeffs_rev.get(key, 0.0) == 0.0:
-                    x_coeffs_rev[key] = val
-            for key, val in self._coeff_stash['y_fwd'].items():
-                if y_coeffs_fwd.get(key, 0.0) == 0.0:
-                    y_coeffs_fwd[key] = val
-            for key, val in self._coeff_stash['y_rev'].items():
-                if y_coeffs_rev.get(key, 0.0) == 0.0:
-                    y_coeffs_rev[key] = val
+
+            # Restore stashed values where the current value holds no fitted value
+            for stash_key, coeffs in (('x_fwd', x_coeffs_fwd), ('x_rev', x_coeffs_rev),
+                                      ('y_fwd', y_coeffs_fwd), ('y_rev', y_coeffs_rev)):
+                for key, val in self._coeff_stash[stash_key].items():
+                    if self._isEmptyCoeff(pp, key, coeffs.get(key, 0.0)):
+                        coeffs[key] = val
 
             # Rebuild coefficient arrays with restored values
             pp.x_poly_fwd = pp.buildRadialCoeffs(x_coeffs_fwd, pp.distortion_type)
             pp.x_poly_rev = pp.buildRadialCoeffs(x_coeffs_rev, pp.distortion_type)
             pp.y_poly_fwd = pp.buildRadialCoeffs(y_coeffs_fwd, pp.distortion_type)
             pp.y_poly_rev = pp.buildRadialCoeffs(y_coeffs_rev, pp.distortion_type)
+
+            # Never leave arrays of another length than the distortion type needs
+            pp.padDictParams()
+
             pp.x_poly = pp.x_poly_fwd
             pp.y_poly = pp.y_poly_fwd
 
@@ -2690,11 +3464,23 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         # Stash current coefficients before changing type (only for radial types)
         self._stashCurrentCoeffs()
 
+        # Switching between polynomial and radial, or between the all and odd radial powers, makes
+        #   setDistortionType reset the parameters: the k slots then mean other powers, so the stash must
+        #   not be put back
+        old_dist_type = pp.distortion_type
+        forced_reset = (new_dist_type[:4] != old_dist_type[:4])
+        if new_dist_type.startswith("radial") and (new_dist_type[-3:] != old_dist_type[-3:]):
+            forced_reset = True
+
         # Change the distortion type
         pp.setDistortionType(new_dist_type, reset_params=False)
 
+        if forced_reset:
+            self.resetCoeffStash()
+
         # Restore any zeros from stash (only for radial types)
-        self._restoreCoeffsFromStash()
+        else:
+            self._restoreCoeffsFromStash()
 
     def onEqualAspectToggled(self):
         new_value = self.eqAspect.isChecked()
@@ -2710,6 +3496,21 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
 
         # Emit signal to trigger display updates (connected to onFitParametersChanged)
         self.sigEqAspectToggled.emit()
+
+    def onDecenteringCorrToggled(self):
+        new_value = self.decenteringCorr.isChecked()
+        # Remap coefficients with stash to preserve/restore values when toggling
+        self._remapCoeffsWithStash('decentering_corr', new_value)
+
+        # Update GUI to reflect new poly_length and coefficient values
+        self.fit_parameters.changeNumberShown(self.gui.platepar.poly_length)
+        self.fit_parameters.updateValues()
+
+        # Update restore defaults button state
+        self.updateRestoreDefaultsButton()
+
+        # Emit signal to trigger display updates (connected to onFitParametersChanged)
+        self.sigDecenteringCorrToggled.emit()
 
     def onAsymmetryCorrToggled(self):
         new_value = self.asymmetryCorr.isChecked()
@@ -2740,6 +3541,17 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
 
         # Emit signal to trigger display updates (connected to onFitParametersChanged)
         self.sigForceDistortionToggled.emit()
+
+    def onExactReverseToggled(self):
+        """ Take the sky to the image as the exact inverse of the forward distortion, or through the reverse
+            one, and show the reverse coefficients only when they are used.
+        """
+
+        self.gui.platepar.exact_reverse = self.exactReverse.isChecked()
+        self.fit_parameters.showReverse(not self.gui.platepar.exact_reverse)
+
+        # Emit signal to trigger display updates (connected to onFitParametersChanged)
+        self.sigExactReverseToggled.emit()
 
     # def onLatChanged(self):
     #     self.gui.platepar.lat = self.lat.value()
@@ -2780,7 +3592,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
 
     def showVignettingInfo(self):
         msg = QtWidgets.QMessageBox(self)
-        msg.setIcon(QtWidgets.QMessageBox.Information)
+        msg.setIcon(QtWidgets.QMessageBox.Icon.Information)
         msg.setWindowTitle("Vignetting Coefficient")
         msg.setText("Vignetting coefficient (radians per pixel)")
         msg.setInformativeText(
@@ -2793,11 +3605,11 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
             "(see info next to Fixed Vignetting), or reach out to\n"
             "the GMN community for known good values for your lens."
         )
-        msg.exec_()
+        msg.exec()
 
     def showVignettingFixedInfo(self):
         msg = QtWidgets.QMessageBox(self)
-        msg.setIcon(QtWidgets.QMessageBox.Information)
+        msg.setIcon(QtWidgets.QMessageBox.Icon.Information)
         msg.setWindowTitle("Measuring Vignetting Coefficient")
         msg.setText("Measuring vignetting requires ideal conditions:")
         msg.setInformativeText(
@@ -2810,7 +3622,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
             "If these conditions are not met, it is best to leave\n"
             "Fixed Vignetting checked and use the default value."
         )
-        msg.exec_()
+        msg.exec()
 
     def onVignettingFixedToggled(self):
         self.gui.platepar.vignetting_fixed = self.vignetting_fixed.isChecked()
@@ -2896,10 +3708,12 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         if self.gui.platepar.distortion_type.startswith('radial'):
             self.eqAspect.show()
             self.asymmetryCorr.show()
+            self.decenteringCorr.show()
             self.fdistortion.show()
         else:
             self.eqAspect.hide()
             self.asymmetryCorr.hide()
+            self.decenteringCorr.hide()
             self.fdistortion.hide()
 
         # Update restore defaults button state
@@ -2918,8 +3732,18 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.F_scale.setValue(60/self.gui.platepar.F_scale)
         # Update platepar reference in distortion dialog in case a new platepar was loaded
         self.distortion_dialog.updatePlatepar(self.gui.platepar)
+
+        # A different platepar was loaded, so any stashed coefficients do not belong to it
+        self._checkCoeffStashOwner()
+
+        # Only show the platepar's distortion type. Letting the combo box fire onIndexChanged here would
+        #   apply a distortion type change (and the stash) to the platepar that was just loaded
+        self.distortion_type.blockSignals(True)
         self.distortion_type.setCurrentIndex(
             self.gui.platepar.distortion_type_list.index(self.gui.platepar.distortion_type))
+        self.distortion_type.blockSignals(False)
+        self.fit_parameters.changeNumberShown(self.gui.platepar.poly_length)
+        self.fit_parameters.updateValues()
         self.extinction_scale.setValue(self.gui.platepar.extinction_scale)
         
         self.vignetting_coeff.setValue(self.gui.platepar.vignetting_coeff)
@@ -2932,31 +3756,49 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.fit_only_pointing.setChecked(self.gui.fit_only_pointing)
         self.eqAspect.setChecked(self.gui.platepar.equal_aspect)
         self.asymmetryCorr.setChecked(self.gui.platepar.asymmetry_corr)
+        self.decenteringCorr.setChecked(getattr(self.gui.platepar, 'decentering_corr', False))
         self.fdistortion.setChecked(self.gui.platepar.force_distortion_centre)
+        self.exactReverse.setChecked(getattr(self.gui.platepar, 'exact_reverse', False))
 
         if self.gui.platepar.distortion_type.startswith('radial'):
             self.eqAspect.show()
             self.asymmetryCorr.show()
+            self.decenteringCorr.show()
             self.fdistortion.show()
         else:
             self.eqAspect.hide()
             self.asymmetryCorr.hide()
+            self.decenteringCorr.hide()
             self.fdistortion.hide()
 
         # Update restore defaults button state
         self.updateRestoreDefaultsButton()
 
+    def defaultModel(self):
+        """ The default model of the distortion: the one of the config file (platepar_distortion_type and the flags
+            after it), see AutoPlatepar.plateparModel.
+
+        Return:
+            [dict] The settings by the name of their platepar attribute.
+        """
+
+        from RMS.Astrometry.AutoPlatepar import plateparModel
+
+        return plateparModel(getattr(self.gui, 'config', None))
+
     def isAtDefaults(self):
         """Check if current settings match the defaults."""
         pp = self.gui.platepar
         gui = self.gui
+        model = self.defaultModel()
         return (gui.fixed_scale == self.DEFAULT_FIXED_SCALE and
                 gui.fit_only_pointing == False and
                 pp.refraction == self.DEFAULT_REFRACTION and
-                pp.equal_aspect == self.DEFAULT_EQUAL_ASPECT and
-                pp.asymmetry_corr == self.DEFAULT_ASYMMETRY_CORR and
-                pp.force_distortion_centre == self.DEFAULT_FORCE_DISTORTION_CENTRE and
-                pp.distortion_type == self.DEFAULT_DISTORTION_TYPE and
+                pp.equal_aspect == model['equal_aspect'] and
+                pp.asymmetry_corr == model['asymmetry_corr'] and
+                getattr(pp, 'decentering_corr', False) == model['decentering_corr'] and
+                pp.force_distortion_centre == model['force_distortion_centre'] and
+                pp.distortion_type == model['distortion_type'] and
                 pp.extinction_scale == self.DEFAULT_EXTINCTION_SCALE and
                 pp.vignetting_fixed == self.DEFAULT_VIGNETTING_FIXED)
 
@@ -2989,6 +3831,7 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         """Restore all default settings for the Fit Parameters tab."""
         pp = self.gui.platepar
         gui = self.gui
+        model = self.defaultModel()
 
         # Restore fixed scale
         if gui.fixed_scale != self.DEFAULT_FIXED_SCALE:
@@ -3007,25 +3850,34 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
             self.refraction.setChecked(self.DEFAULT_REFRACTION)
 
         # Restore equal aspect
-        if pp.equal_aspect != self.DEFAULT_EQUAL_ASPECT:
-            self._remapCoeffsWithStash('equal_aspect', self.DEFAULT_EQUAL_ASPECT)
-            self.eqAspect.setChecked(self.DEFAULT_EQUAL_ASPECT)
+        if pp.equal_aspect != model['equal_aspect']:
+            self._remapCoeffsWithStash('equal_aspect', model['equal_aspect'])
+            self.eqAspect.setChecked(model['equal_aspect'])
 
         # Restore asymmetry correction
-        if pp.asymmetry_corr != self.DEFAULT_ASYMMETRY_CORR:
-            self._remapCoeffsWithStash('asymmetry_corr', self.DEFAULT_ASYMMETRY_CORR)
-            self.asymmetryCorr.setChecked(self.DEFAULT_ASYMMETRY_CORR)
+        if pp.asymmetry_corr != model['asymmetry_corr']:
+            self._remapCoeffsWithStash('asymmetry_corr', model['asymmetry_corr'])
+            self.asymmetryCorr.setChecked(model['asymmetry_corr'])
+
+        # Restore decentering correction
+        if getattr(pp, 'decentering_corr', False) != model['decentering_corr']:
+            self._remapCoeffsWithStash('decentering_corr', model['decentering_corr'])
+            self.decenteringCorr.setChecked(model['decentering_corr'])
 
         # Restore force distortion centre
-        if pp.force_distortion_centre != self.DEFAULT_FORCE_DISTORTION_CENTRE:
-            self._remapCoeffsWithStash('force_distortion_centre', self.DEFAULT_FORCE_DISTORTION_CENTRE)
-            self.fdistortion.setChecked(self.DEFAULT_FORCE_DISTORTION_CENTRE)
+        if pp.force_distortion_centre != model['force_distortion_centre']:
+            self._remapCoeffsWithStash('force_distortion_centre', model['force_distortion_centre'])
+            self.fdistortion.setChecked(model['force_distortion_centre'])
 
         # Restore distortion type
-        if pp.distortion_type != self.DEFAULT_DISTORTION_TYPE:
-            self._changeDistortionTypeWithStash(self.DEFAULT_DISTORTION_TYPE)
-            self.distortion_type.setCurrentIndex(
-                pp.distortion_type_list.index(self.DEFAULT_DISTORTION_TYPE))
+        if pp.distortion_type != model['distortion_type']:
+            self._changeDistortionTypeWithStash(model['distortion_type'])
+            was_blocked = self.distortion_type.blockSignals(True)
+            try:
+                self.distortion_type.setCurrentIndex(
+                    pp.distortion_type_list.index(model['distortion_type']))
+            finally:
+                self.distortion_type.blockSignals(was_blocked)
             self.fit_parameters.changeNumberShown(pp.poly_length)
             self.fit_parameters.updateValues()
 
@@ -3044,10 +3896,12 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         if pp.distortion_type.startswith('radial'):
             self.eqAspect.show()
             self.asymmetryCorr.show()
+            self.decenteringCorr.show()
             self.fdistortion.show()
         else:
             self.eqAspect.hide()
             self.asymmetryCorr.hide()
+            self.decenteringCorr.hide()
             self.fdistortion.hide()
 
         # Update button state
@@ -3163,6 +4017,27 @@ class ArrayTabWidget(QtWidgets.QTabWidget, ScaledSizeHelper):
         for i in range(len(self.vars)):
             self.addTab(self.tabs[i], self.tab_names[i])
             self.setupTab(i)
+
+        # The reverse coefficients are not used with the exact inverse of the forward distortion
+        self.showReverse(not getattr(self.platepar, 'exact_reverse', False))
+
+    def showReverse(self, show):
+        """ Show or hide the tabs of the reverse distortion (x_poly_rev, y_poly_rev), which the exact
+            inverse of the forward distortion (platepar.exact_reverse) does not use. Hidden, they are taken
+            out of the tab bar, so the forward tabs come first.
+
+        Arguments:
+            show: [bool] Show the reverse tabs.
+        """
+
+        for i in (0, 1):
+            index = self.indexOf(self.tabs[i])
+
+            # Put the tab back in its place, or take it out
+            if show and (index < 0):
+                self.insertTab(i, self.tabs[i], self.tab_names[i])
+            elif (not show) and (index >= 0):
+                self.removeTab(index)
 
     def changeNumberShown(self, n):
         """
@@ -3299,20 +4174,34 @@ class DistortionDialog(QtWidgets.QDialog, ScaledSizeHelper):
 
     def resetToZero(self):
         """Reset distortion coefficients, preserving center/offset terms."""
-        # Determine how many leading indices to preserve (center coefficients)
-        # For radial distortion without force_distortion_centre, indices 0 and 1 are center x and y
-        # For polynomial distortion, index 0 is the offset
-        if self.platepar.distortion_type.startswith("radial") and not self.platepar.force_distortion_centre:
-            preserve_count = 2  # Preserve x_poly[0] and x_poly[1] for radial center
+        # Determine how many leading indices to preserve (center coefficients). For radial distortion
+        #   without force_distortion_centre, indices 0 and 1 are center x and y. With a forced centre
+        #   there is no centre in the array and index 0 is already a distortion term. For polynomial
+        #   distortion index 0 is the offset (in both X and Y)
+        is_radial = self.platepar.distortion_type.startswith("radial")
+        if is_radial:
+            preserve_count = 0 if self.platepar.force_distortion_centre else 2
         else:
-            preserve_count = 1  # Preserve index 0 only
+            preserve_count = 1
 
         for var in ['x_poly_rev', 'y_poly_rev', 'x_poly_fwd', 'y_poly_fwd']:
             poly = getattr(self.platepar, var)
+
             # For y_poly in radial, all values should be zero (no center there)
-            start_idx = preserve_count if var.startswith('x_') else 1
+            if var.startswith('x_'):
+                start_idx = preserve_count
+            else:
+                start_idx = 0 if is_radial else 1
+
             for i in range(start_idx, len(poly)):
                 poly[i] = 0.0
+
+        # The reset coefficients must not come back from the Fit Parameters stash on a later flag or
+        #   distortion type change
+        param_manager = getattr(getattr(self.parent_widget, 'tab', None), 'param_manager', None)
+        if param_manager is not None:
+            param_manager.resetCoeffStash()
+
         self.fit_parameters.updateValues()
         self.valueModified.emit()
 
@@ -3322,6 +4211,7 @@ class DistortionDialog(QtWidgets.QDialog, ScaledSizeHelper):
         self.fit_parameters.platepar = platepar
         self.fit_parameters.changeNumberShown(platepar.poly_length)
         self.fit_parameters.updateValues()
+        self.fit_parameters.showReverse(not getattr(platepar, 'exact_reverse', False))
 
     def changeNumberShown(self, n):
         """Change the number of coefficients shown."""
@@ -3343,6 +4233,8 @@ class StarDetectionWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigSaveToConfig = QtCore.pyqtSignal()
     sigCatalogLMChanged = QtCore.pyqtSignal(float)
     sigUseOverrideToggled = QtCore.pyqtSignal()
+    sigMarkStarsToggled = QtCore.pyqtSignal(bool)
+    sigClearMarks = QtCore.pyqtSignal()
     sigIntensityThresholdChanged = QtCore.pyqtSignal(int)
     sigNeighborhoodSizeChanged = QtCore.pyqtSignal(int)
     sigMaxStarsChanged = QtCore.pyqtSignal(int)
@@ -3396,12 +4288,12 @@ class StarDetectionWidget(QtWidgets.QWidget, ScaledSizeHelper):
             grid.addWidget(QtWidgets.QLabel(name), row, 0)
             val_label = QtWidgets.QLabel(default_str)
             val_label.setFixedSize(self.scaledWidth(6), self.scaledHeight(1))
-            val_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            val_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
             grid.addWidget(val_label, row, 1)
             row += 1
 
             # Row with slider spanning both columns
-            slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+            slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
             slider.setRange(min_val, max_val)
             slider.setValue(default)
             slider.valueChanged.connect(callback)
@@ -3497,6 +4389,20 @@ class StarDetectionWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.use_override_checkbox.released.connect(self.sigUseOverrideToggled.emit)
         layout.addWidget(self.use_override_checkbox)
 
+        # Mark the stars missed by the detection and remove false detections by hand
+        mark_layout = QtWidgets.QHBoxLayout()
+        self.mark_stars_checkbox = QtWidgets.QCheckBox('Mark Stars')
+        self.mark_stars_checkbox.setToolTip('Left click a star the detection missed to add it, right click a '
+            'detection to remove it. Used by the fit and Auto Fit, with or without the override.')
+        self.mark_stars_checkbox.toggled.connect(self.sigMarkStarsToggled.emit)
+        mark_layout.addWidget(self.mark_stars_checkbox)
+        self.clear_marks_button = QtWidgets.QPushButton('Clear Marks')
+        self.clear_marks_button.setToolTip('Undo the stars marked and the detections removed on the current '
+            'image')
+        self.clear_marks_button.clicked.connect(self.sigClearMarks.emit)
+        mark_layout.addWidget(self.clear_marks_button)
+        layout.addLayout(mark_layout)
+
         layout.addSpacing(self.scaledSpacing(0.3))
 
         # Status
@@ -3570,8 +4476,43 @@ class StarDetectionWidget(QtWidgets.QWidget, ScaledSizeHelper):
             self.status_label.setText('Using original CALSTARS')
             self.status_label.setStyleSheet(f"color: gray; font-size: 9pt; padding: {pad}px;")
 
+    def _setSliderQuietly(self, key, slider_value, label_text):
+        """ Show a value on a slider without emitting its change signal, widening the slider range if
+            the value is outside it.
+
+        Arguments:
+            key: [str] Slider key in self.sliders.
+            slider_value: [int] Slider position.
+            label_text: [str] Text of the value label.
+        """
+
+        slider = self.sliders[key]
+
+        # Never clamp a config value to the slider range; widen the range to include it instead
+        if slider_value > slider.maximum():
+            slider.setMaximum(slider_value)
+        if slider_value < slider.minimum():
+            slider.setMinimum(slider_value)
+
+        was_blocked = slider.blockSignals(True)
+        try:
+            slider.setValue(slider_value)
+        finally:
+            slider.blockSignals(was_blocked)
+
+        self.slider_labels[key].setText(label_text)
+
     def loadFromConfig(self, config):
-        """Initialize sliders from config values."""
+        """ Initialize the sliders from the config values (attributes missing from the config are
+            skipped).
+
+            Only the sliders are updated: no change signal is emitted, so the overrides keep the exact
+            config values instead of the slider's integer steps (e.g. int(0.57999*100) = 57), and loading
+            the config does not mark it as modified.
+
+        Arguments:
+            config: [Config] RMS configuration.
+        """
         if hasattr(config, 'intensity_threshold'):
             # Give the threshold slider a bit-depth-appropriate maximum before setting the
             # value, otherwise a high-bit-depth config threshold is silently clamped to the
@@ -3586,19 +4527,24 @@ class StarDetectionWidget(QtWidgets.QWidget, ScaledSizeHelper):
             thr_max = max(self.intensity_threshold_slider.maximum(), bitdepth_default_max,
                           int(config.intensity_threshold*3))
             self.intensity_threshold_slider.setMaximum(thr_max)
-            self.intensity_threshold_slider.setValue(config.intensity_threshold)
+            self._setSliderQuietly('intensity_threshold', int(round(config.intensity_threshold)),
+                                   str(config.intensity_threshold))
         if hasattr(config, 'neighborhood_size'):
-            self.neighborhood_size_slider.setValue(config.neighborhood_size)
+            self._setSliderQuietly('neighborhood_size', int(round(config.neighborhood_size)),
+                                   str(config.neighborhood_size))
         if hasattr(config, 'max_stars'):
-            self.max_stars_slider.setValue(config.max_stars)
+            self._setSliderQuietly('max_stars', int(round(config.max_stars)), str(config.max_stars))
         if hasattr(config, 'gamma'):
-            self.gamma_slider.setValue(int(config.gamma * 100))
+            self._setSliderQuietly('gamma', int(round(config.gamma*100)), '{:.2f}'.format(config.gamma))
         if hasattr(config, 'segment_radius'):
-            self.segment_radius_slider.setValue(config.segment_radius)
+            self._setSliderQuietly('segment_radius', int(round(config.segment_radius)),
+                                   str(config.segment_radius))
         if hasattr(config, 'max_feature_ratio'):
-            self.max_feature_ratio_slider.setValue(int(config.max_feature_ratio * 100))
+            self._setSliderQuietly('max_feature_ratio', int(round(config.max_feature_ratio*100)),
+                                   '{:.2f}'.format(config.max_feature_ratio))
         if hasattr(config, 'roundness_threshold'):
-            self.roundness_threshold_slider.setValue(int(config.roundness_threshold * 100))
+            self._setSliderQuietly('roundness_threshold', int(round(config.roundness_threshold*100)),
+                                   '{:.2f}'.format(config.roundness_threshold))
 
 
 class BrushCursorItem(pg.GraphicsObject):
@@ -3624,7 +4570,7 @@ class BrushCursorItem(pg.GraphicsObject):
 
     def paint(self, painter, option, widget=None):
         painter.setPen(self._pen)
-        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
         painter.drawEllipse(QtCore.QPointF(0, 0), self._radius, self._radius)
 
     def boundingRect(self):
@@ -3713,7 +4659,7 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.brush_size_label = QtWidgets.QLabel('Brush size:')
         brush_size_layout.addWidget(self.brush_size_label)
 
-        self.brush_size_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.brush_size_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.brush_size_slider.setRange(1, 200)
         self.brush_size_slider.setValue(20)
         self.brush_size_slider.valueChanged.connect(self._onBrushSizeChanged)
@@ -3809,7 +4755,8 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
                 '&bull; Left-click drag to mask<br>'
                 '&bull; Right-click drag to erase<br>'
                 '&bull; Shift+scroll to resize brush<br>'
-                '&bull; Ctrl+Z to undo last stroke')
+                '&bull; Ctrl+Z to undo last stroke<br>'
+                '&bull; Ctrl+Shift+Z to redo it')
 
         elif hasattr(self, 'draw_button') and self.draw_button.isChecked():
             self.instructions.setText(
@@ -3899,16 +4846,18 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         """Confirm and clear all polygons."""
         reply = QtWidgets.QMessageBox.question(self, 'Clear All',
             'Delete all mask polygons?',
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
-        if reply == QtWidgets.QMessageBox.Yes:
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
             self.sigClearPolygons.emit()
 
     def onClearBrush(self):
         """Confirm and clear all brush strokes."""
         reply = QtWidgets.QMessageBox.question(self, 'Clear Brush Strokes',
             'Delete all brush strokes?',
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
-        if reply == QtWidgets.QMessageBox.Yes:
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
             self.sigClearBrushStrokes.emit()
 
     def updateStatus(self, polygon_count, drawing_points=0, has_brush_strokes=False):
@@ -3967,6 +4916,7 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigStarNamesToggled = QtCore.pyqtSignal()
     sigApparentMagCorrToggled = QtCore.pyqtSignal()
     sigLabelMagLimitChanged = QtCore.pyqtSignal(float)
+    sigGeoMarkerScaleChanged = QtCore.pyqtSignal(float)
     sigConstellationToggled = QtCore.pyqtSignal()
     sigCalStarsToggled = QtCore.pyqtSignal()
     sigDistortionToggled = QtCore.pyqtSignal()
@@ -3984,6 +4934,11 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigLoadTLEPressed = QtCore.pyqtSignal()
     sigClearTLEPressed = QtCore.pyqtSignal()
     sigRedrawSatTracksPressed = QtCore.pyqtSignal()
+    sigWMPLSolutionsToggled = QtCore.pyqtSignal()
+    sigWMPLLegendToggled = QtCore.pyqtSignal()
+    sigWMPLSolutionToggled = QtCore.pyqtSignal(int)  # Emits the index of the solution
+    sigLoadWMPLPressed = QtCore.pyqtSignal()
+    sigRemoveWMPLPressed = QtCore.pyqtSignal(int)  # Emits the index of the selected solution
     sigCatalogChanged = QtCore.pyqtSignal(str)  # Emits the selected catalog filename
 
     def __init__(self, gui):
@@ -3991,7 +4946,7 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.gui = gui
 
         vbox = QtWidgets.QVBoxLayout()
-        vbox.setAlignment(QtCore.Qt.AlignTop)
+        vbox.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.setLayout(vbox)
 
         # Tab help button (top-right)
@@ -4038,6 +4993,26 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         label_mag_layout.addWidget(self.label_mag_spinbox)
         label_mag_layout.addStretch()
         vbox.addLayout(label_mag_layout)
+
+        # Geo point marker size multiplier (the base size is computed automatically from the size of
+        #   the image frame, this only scales it)
+        geo_marker_layout = QtWidgets.QHBoxLayout()
+        self.geo_marker_label = QtWidgets.QLabel('Geo Point Size:')
+        geo_marker_layout.addWidget(self.geo_marker_label)
+        self.geo_marker_spinbox = QtWidgets.QDoubleSpinBox()
+        self.geo_marker_spinbox.setRange(0.1, 5.0)
+        self.geo_marker_spinbox.setSingleStep(0.1)
+        self.geo_marker_spinbox.setDecimals(1)
+        self.geo_marker_spinbox.setToolTip('Scale the geo point markers relative to their '
+                                           'automatically computed size')
+        self.geo_marker_spinbox.valueChanged.connect(self.sigGeoMarkerScaleChanged.emit)
+        geo_marker_layout.addWidget(self.geo_marker_spinbox)
+        geo_marker_layout.addStretch()
+        vbox.addLayout(geo_marker_layout)
+
+        # Sync only after the layout is in place, as setting the visibility of a widget which has no
+        #   parent yet would briefly show it as a window of its own
+        self.updateGeoMarkerScale()
 
         self.show_constellations = QtWidgets.QCheckBox('Show Constellation Lines')
         self.show_constellations.released.connect(self.sigConstellationToggled.emit)
@@ -4133,6 +5108,33 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         vbox.addWidget(QHSeparationLine())
 
+        self.wmpl_solutions_chk = QtWidgets.QCheckBox('Show WMPL Solutions')
+        self.wmpl_solutions_chk.released.connect(self.sigWMPLSolutionsToggled.emit)
+        vbox.addWidget(self.wmpl_solutions_chk)
+
+        self.wmpl_legend_chk = QtWidgets.QCheckBox('Show Legend')
+        self.wmpl_legend_chk.released.connect(self.sigWMPLLegendToggled.emit)
+        self.updateShowWMPLSolutions()  # Initialize after both checkboxes are created
+        vbox.addWidget(self.wmpl_legend_chk)
+
+        # Loaded solutions, the checked ones are shown
+        self.wmpl_list = QtWidgets.QListWidget()
+        self.wmpl_list.itemChanged.connect(
+            lambda item: self.sigWMPLSolutionToggled.emit(self.wmpl_list.row(item)))
+        vbox.addWidget(self.wmpl_list)
+        self.updateWMPLSolutionList()  # Sync only after the list is in the layout, as it sets its visibility
+
+        self.load_wmpl_btn = QtWidgets.QPushButton("Load WMPL Report")
+        self.load_wmpl_btn.released.connect(self.sigLoadWMPLPressed.emit)
+        vbox.addWidget(self.load_wmpl_btn)
+
+        self.remove_wmpl_btn = QtWidgets.QPushButton("Remove Selected Solution")
+        self.remove_wmpl_btn.released.connect(
+            lambda: self.sigRemoveWMPLPressed.emit(self.wmpl_list.currentRow()))
+        vbox.addWidget(self.remove_wmpl_btn)
+
+        vbox.addWidget(QHSeparationLine())
+
 
         vbox.addWidget(QtWidgets.QLabel('Grid:'))
         hbox = QtWidgets.QHBoxLayout()
@@ -4168,8 +5170,7 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.lim_mag.setDecimals(1)
         self.updateLimMag()
         self.lim_mag.valueModified.connect(self.onLimMagChanged)
-        self.lim_mag_label = QtWidgets.QLabel('Lim Mag')
-        form.addRow(self.lim_mag_label, self.lim_mag)
+        form.addRow(QtWidgets.QLabel('Lim Mag'), self.lim_mag)
 
         self.apparent_mag_corr = QtWidgets.QCheckBox('Correct Mag for Ext./Vign.')
         self.apparent_mag_corr.setToolTip(
@@ -4210,6 +5211,19 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
     def updateShowStarNames(self):
         self.show_star_names.setChecked(self.gui.show_star_names)
+
+    def updateGeoMarkerScale(self):
+
+        # The control is only relevant when geo points are loaded, which can change when a state is
+        #   loaded into an already constructed GUI
+        show_control = self.gui.geo_points_obj is not None
+        self.geo_marker_label.setVisible(show_control)
+        self.geo_marker_spinbox.setVisible(show_control)
+
+        # Block the signals so that syncing the widget with the GUI state doesn't trigger a redraw
+        self.geo_marker_spinbox.blockSignals(True)
+        self.geo_marker_spinbox.setValue(self.gui.geo_marker_scale)
+        self.geo_marker_spinbox.blockSignals(False)
 
     def updateShowConstellations(self):
         self.show_constellations.setChecked(self.gui.show_constellations)
@@ -4258,6 +5272,32 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
     def updateTLELabel(self, text):
         self.tle_label.setText("TLE: " + text)
+
+    def updateShowWMPLSolutions(self):
+        self.wmpl_solutions_chk.setChecked(self.gui.show_wmpl_solutions)
+        self.wmpl_legend_chk.setChecked(self.gui.show_wmpl_legend)
+        # The legend can only be shown together with the solutions
+        self.wmpl_legend_chk.setEnabled(self.gui.show_wmpl_solutions)
+
+    def updateWMPLSolutionList(self):
+        # Rebuild the list without emitting the signals of the checkboxes
+        self.wmpl_list.blockSignals(True)
+        self.wmpl_list.clear()
+
+        for solution in self.gui.wmpl_solutions:
+            item = QtWidgets.QListWidgetItem(solution['symbol'][1] + ' ' + solution['name'])
+            item.setToolTip(solution['path'])
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.CheckState.Checked if solution['visible'] \
+                else QtCore.Qt.CheckState.Unchecked)
+            self.wmpl_list.addItem(item)
+
+        self.wmpl_list.blockSignals(False)
+
+        # The list is only as tall as its items, so it takes no space when no solutions are loaded
+        self.wmpl_list.setFixedHeight(self.wmpl_list.sizeHintForRow(0)*self.wmpl_list.count() \
+            + 2*self.wmpl_list.frameWidth())
+        self.wmpl_list.setVisible(self.wmpl_list.count() > 0)
 
     def updateImageGamma(self):
         self.img_gamma.setValue(self.gui.img.gamma)
@@ -4359,8 +5399,6 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.gui.photometry()
 
     def onSkyFit(self):
-        self.lim_mag.show()
-        self.lim_mag_label.show()
         self.apparent_mag_corr.show()
         self.std.show()
         self.std_label.show()
@@ -4389,8 +5427,6 @@ class SettingsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.updateShowCalStars()
 
     def onManualReduction(self):
-        self.lim_mag.hide()
-        self.lim_mag_label.hide()
         self.apparent_mag_corr.hide()
         self.std.hide()
         self.std_label.hide()
@@ -4430,11 +5466,11 @@ def valid_float_string(string):
 class FloatValidator(QtGui.QValidator):
     def validate(self, string, position):
         if valid_float_string(string):
-            state = QtGui.QValidator.Acceptable
+            state = QtGui.QValidator.State.Acceptable
         elif string == "" or string[position - 1] in 'e.-+':
-            state = QtGui.QValidator.Intermediate
+            state = QtGui.QValidator.State.Intermediate
         else:
-            state = QtGui.QValidator.Invalid
+            state = QtGui.QValidator.State.Invalid
         return state, string, position
 
     def fixup(self, text):
@@ -4460,7 +5496,7 @@ class DoubleSpinBox(QtWidgets.QDoubleSpinBox):
 
     def keyPressEvent(self, e):
         super().keyPressEvent(e)
-        if (e.key() == QtCore.Qt.Key_Return) or (e.key() == QtCore.Qt.Key_Enter):
+        if (e.key() == QtCore.Qt.Key.Key_Return) or (e.key() == QtCore.Qt.Key.Key_Enter):
             self.valueModified.emit()
 
 
@@ -4506,7 +5542,7 @@ class ScientificDoubleSpinBox(QtWidgets.QDoubleSpinBox):
 
     def keyPressEvent(self, e):
         super().keyPressEvent(e)
-        if e.key() == QtCore.Qt.Key_Return:
+        if e.key() == QtCore.Qt.Key.Key_Return:
             self.valueModified.emit()
 
 

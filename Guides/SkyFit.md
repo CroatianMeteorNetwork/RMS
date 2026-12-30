@@ -145,3 +145,18 @@ Congratulations, you have successfully performed the calibration procedure!
 If you have done the astrometry on another computer, you need to **copy the plate from the directory you were working in to the RMS source directory.** Astrometric parameters will be recalibrated automatically as long as the initial plate is close enough.
 
 **If you move the camera, the plate will have to be redone!** Fortunately the only parameters that will have to be changed are the reference RA, Dec, and possibly the position angle, while all other parameters shouldn't change.
+
+
+#### 8. The error of the calibration in the ECSV files
+
+When you save the picks of a meteor (**CTRL + S** in the manual reduction mode), the header of the ECSV file has the error of the astrometric calibration in the part of the image where the meteor is. An error of the calibration moves all picks of the meteor together, so you can't see it in the scatter of the picks, and more picks don't make it smaller. The trajectory solver (WMPL) uses these numbers for the uncertainties of the trajectory. All values are in arc seconds, one standard deviation, along one direction on the sky (the error is the same along and across the meteor):
+
+ - `calib_error_offset_arcsec` - The error which is common to all picks, at the middle of the meteor.
+ - `calib_error_tilt_arcsec` - The change of the error from the middle of the meteor to either end.
+ - `calib_star_rms_arcsec` - The RMS residual of the calibration stars. This is mostly the noise of single stars, so it is usually larger than the error of the meteor.
+
+The error comes from the residuals of the calibration stars which are saved in the plate. It is the sum (in quadrature) of the mean residual of the 12 stars nearest to the meteor with its uncertainty, and the uncertainty of the fitted plate at the meteor. More stars around the meteor make it smaller, and it becomes large if the meteor is outside of the area with stars. Typical offsets are 20 to 90 arc seconds for a 4 mm lens on a 720p camera, and 5 to 20 arc seconds for a 6 mm or 8 mm lens. If you picked several fragments, the values are the ones at the main fragment.
+
+The values are not written if the plate has fewer than 10 stars, or if you moved the plate after the last fit, because the residuals of the stars then don't belong to it. This is also the case for plates which were fitted before June 2024: RMS did not take the precession into account then, so the current version reads their pointing wrong by a few tenths of a degree. **Never save the picks again with such a plate, or apply it to an ECSV file, without fitting it first.** You will see a warning that the pointing does not match the calibration stars. Fit the plate again (**CTRL + Z**) on the stars of the night, and then save the picks. The same numbers are written by `RMS.Astrometry.ApplyAstrometryECSV`, and for every meteor of the automated reduction into the recalibrated plate of its FF file in `platepars_all_recalibrated.json`.
+
+**Not included** are a move of the camera between the image with the stars and the meteor, a wrong time, the difference between the refraction of the stars and of the meteor, and an error in the coordinates of the station.
