@@ -22,14 +22,16 @@ from Tests.test_SkyFit2StateBeginningTime import openTool, qapp, quietMessages, 
 
 CTRL, NO_KEY = QtCore.Qt.KeyboardModifier.ControlModifier, QtCore.Qt.KeyboardModifier.NoModifier
 
-# Position of the clicks, aperture radius (px) and level of the background
+# Position of the clicks, aperture radius (px), level of the background and its noise outside the aperture
 X, Y = 200, 100
 RADIUS = 5
 BACKGROUND = 100
+NOISE = 15
 
 
 def openWithSource(openTool, mode, source):
-    """ Open SkyFit2 on an image with a flat background and the given pixels at the position of the clicks.
+    """ Open SkyFit2 on an image with a noisy background and the given pixels at the position of the clicks. The
+        aperture itself has no noise.
 
     Arguments:
         openTool: [function] Fixture which opens SkyFit2.
@@ -45,9 +47,13 @@ def openWithSource(openTool, mode, source):
     pt.changeMode(mode)
     pt.star_aperture_radius = RADIUS
 
+    # The noise is a pattern of three levels, so its median is the level of the background
+    x_ind, y_ind = np.indices((60, 60)) - 30
+    noise = NOISE*((x_ind + y_ind)%3 - 1)*(np.hypot(x_ind, y_ind) > RADIUS)
+
     # Stars are measured on the average pixel image, and picks on the shown frame
     for image in (pt.img.data, pt.img_handle.ff.avepixel.T):
-        image[X - 30:X + 30, Y - 30:Y + 30] = BACKGROUND
+        image[X - 30:X + 30, Y - 30:Y + 30] = BACKGROUND + noise
         for x, y, level in source:
             image[X + x, Y + y] = BACKGROUND + level
 
@@ -111,3 +117,25 @@ def test_faint_star_is_not_selected(openTool, capsys):
     click(pt, X, Y)
     assert pt.cursor.mode == 1
     assert (pt.x_centroid, pt.y_centroid) == pytest.approx((X + 1, Y + 2), abs=0.1)
+
+
+# The end of a fireball on a sharpened video: a small bright source with a dark ring, which is not the same on all sides.
+#   Its pixels nearly cancel those of the source
+RING = [(x, y, 150 if max(abs(x), abs(y)) <= 1 else -90 if y < 0 else -70)
+        for x in range(-2, 3) for y in range(-2, 3)]
+
+
+@pytest.mark.parametrize("dx, dy", [(0, 0), (1, 0), (0, 2), (-1, -1)])
+def test_dark_ring_around_the_source(openTool, capsys, dx, dy):
+    """ The pick is on the source, and not pushed away from it by the dark ring. The ring still counts for the
+        intensity. """
+
+    pt = openWithSource(openTool, 'manualreduction', RING)
+    click(pt, X + dx, Y + dy)
+
+    pick = pt.pick_list[pt.img.getFrame()]
+    assert (pick['x_centroid'], pick['y_centroid']) == pytest.approx((X, Y), abs=0.5)
+    assert "Skipping" not in capsys.readouterr().out
+
+    intensity = pt.centroid(prev_x_cent=X, prev_y_cent=Y)[3]
+    assert intensity == pytest.approx(sum(level for _, _, level in RING))

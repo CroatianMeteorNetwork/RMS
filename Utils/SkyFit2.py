@@ -18519,6 +18519,9 @@ class PlateTool(QtWidgets.QMainWindow):
         # Compute the standard deviation of the pixels in the aperture mask
         bg_std = np.std(img_crop[annulus_mask == 1])
 
+        # Robust noise of the background, at least one level (it can be zero on a compressed video)
+        bg_noise = max(1.4826*np.median(np.abs(img_crop[annulus_mask == 1] - bg_median)), 1.0)
+
 
         ######################################################################################################
 
@@ -18545,8 +18548,13 @@ class PlateTool(QtWidgets.QMainWindow):
 
         ### Calculate the centroid using a center of mass method ###
         ######################################################################################################
+
+        # The sharpening of a camera and the video compression can leave a dark ring around a bright source. The
+        #   negative weights of its pixels would push the centre of mass away from the source, so the pixels which
+        #   are darker than the noise of the background are left out of it. They still count for the intensity
         x_acc = 0
         y_acc = 0
+        weight_sum = 0
         source_intens = 0
         source_px_count = 0
 
@@ -18560,14 +18568,18 @@ class PlateTool(QtWidgets.QMainWindow):
 
                 # Take only those pixels between the inner and the outer circle
                 if pix_dist <= self.star_aperture_radius:
-                    x_acc += i*(img_crop[i, j] - bg_median)
-                    y_acc += j*(img_crop[i, j] - bg_median)
-                    source_intens += img_crop[i, j] - bg_median
+                    net_intens = img_crop[i, j] - bg_median
+                    source_intens += net_intens
                     source_px_count += 1
 
-        if source_intens > 0:
-            x_centroid = x_acc/source_intens + x_min
-            y_centroid = y_acc/source_intens + y_min
+                    if net_intens >= -3*bg_noise:
+                        x_acc += i*net_intens
+                        y_acc += j*net_intens
+                        weight_sum += net_intens
+
+        if weight_sum > 0:
+            x_centroid = x_acc/weight_sum + x_min
+            y_centroid = y_acc/weight_sum + y_min
         else:
             x_centroid = mouse_x
             y_centroid = mouse_y
