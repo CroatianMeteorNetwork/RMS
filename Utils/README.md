@@ -23,6 +23,7 @@ Scripts for interacting directly with the IP cameras, manipulating their setting
 Tools for sky fitting, making flat fields, calibrating night data, and astrometric calculations.
 
 - **`SkyFit2.py`**: A comprehensive GUI application for sky fitting, meteor detection, and manual astrometric reduction.
+- **`SendPlatepar.py`**: Sends a platepar from this computer to a station over SSH, after checking it against the station's `.config` and showing a comparison with the platepar the station has. Keeps the old platepar on the station. `--fetch` gets the platepar of a station instead.
 - **`Astra.py`**: Astrometric Streak Tracking and Refinement Algorithm.
 - **`MakeFlat.py`**: Generates a flat field image from frames accumulated throughout the night to estimate the background and correct vignetting.
 - **`CalibrationReport.py`**: Generates a calibration report with the quality of astrometric and photometric calibration given the folder of a night.
