@@ -1230,7 +1230,8 @@ def applyPlateparToCentroids(ff_name, fps, meteor_meas, platepar, add_calstatus=
 
     Return:
         meteor_picks: [ndarray] A numpy 2D array of: [frames, X_data, Y_data, RA_data, dec_data, az_data,
-        alt_data, level_data, magnitudes]
+        alt_data, level_data, magnitudes, background_data, snr_data, saturated_data]. The rows without a
+        positive intensity are left out (unless all are zero), so there may be none.
     """
 
 
@@ -1245,6 +1246,10 @@ def applyPlateparToCentroids(ff_name, fps, meteor_meas, platepar, add_calstatus=
     level_data = meteor_meas[:, 8]
     if np.any(level_data):
         meteor_meas = meteor_meas[level_data > 0, :]
+
+    # A magnitude needs a positive intensity, so nothing is left if all of them are negative
+    if len(meteor_meas) == 0:
+        return np.empty((0, 12))
 
     # Extract frame number, x, y, intensity, background, SNR, and saturated count
     frames = meteor_meas[:, 1]
@@ -1325,7 +1330,8 @@ def applyPlateparToRaDecCentroids(ff_name, fps, meteor_meas, platepar, add_calst
 
     Return:
         meteor_picks: [ndarray] A numpy 2D array of: [frames, X_data, Y_data, RA_data, dec_data, az_data,
-            alt_data, level_data, magnitudes]
+            alt_data, level_data, magnitudes, background_data, snr_data, saturated_data]. The rows without a
+            positive intensity are left out (unless all are zero), so there may be none.
 
     """
 
@@ -1341,6 +1347,10 @@ def applyPlateparToRaDecCentroids(ff_name, fps, meteor_meas, platepar, add_calst
     level_data = meteor_meas[:, 8]
     if np.any(level_data):
         meteor_meas = meteor_meas[level_data > 0, :]
+
+    # A magnitude needs a positive intensity, so nothing is left if all of them are negative
+    if len(meteor_meas) == 0:
+        return np.empty((0, 12))
 
     # Extract frame number, x, y, intensity, background, SNR, and saturated count
     frames = meteor_meas[:, 1]
@@ -2630,6 +2640,12 @@ def applyAstrometryFTPdetectinfo(dir_path, ftp_detectinfo_file, platepar_file,
             # Use X, Y coordinates as input to compute spherical coordinates and photometry
             meteor_picks = applyPlateparToCentroids(ff_name, fps, meteor_meas, platepar, 
                                                     exp_mag_corr=exp_mag_corr)
+
+        # Leave out a detection without a single positive intensity, it can't be calibrated
+        if len(meteor_picks) == 0:
+            log.info('No positive intensities in detection {:d} on {:s}, leaving it out'.format(
+                int(meteor_No), ff_name))
+            continue
 
         # Add the calculated values to the final list
         meteor_list.append([ff_name, meteor_No, rho, phi, meteor_picks])

@@ -12,6 +12,8 @@ positions, detections of them, and detections of fainter stars with no catalog c
 The neighbourhood averaging must leave out the degenerate photometric fits (the initial guess 10.0 with a zero
 standard deviation) but give them the average, include the first image of the night, and give the same offsets
 whatever the order of the meteors.
+
+A detection whose intensities are all negative must not stop the calibration of the others.
 """
 
 import copy
@@ -23,7 +25,7 @@ import pytest
 
 import RMS.ConfigReader as cr
 from RMS.Astrometry import ApplyRecalibrate
-from RMS.Astrometry.ApplyAstrometry import xyToRaDecPP
+from RMS.Astrometry.ApplyAstrometry import applyAstrometryFTPdetectinfo, xyToRaDecPP
 from RMS.Astrometry.Conversions import JD2HourAngle
 from RMS.Formats.Platepar import Platepar
 
@@ -521,3 +523,72 @@ def test_meteor_on_the_first_image_with_a_degenerate_fit(tmp_path, monkeypatch):
 
     # The meteor is measured with the offset of the second image, the only usable fit of its neighbourhood
     assert applied[ff_names[0]] == pytest.approx(11.2)
+
+
+def detectionRows(intensities):
+    """ Rows of a detection as they are written to a FTPdetectinfo file before the calibration.
+
+    Arguments:
+        intensities: [list] Intensity of every row.
+
+    Return:
+        [ndarray] Rows of [frame, x, y, intensity, background, SNR, saturated count].
+    """
+
+    n = len(intensities)
+
+    return np.c_[10.0 + np.arange(n), 300.0 + 4*np.arange(n), 200.0 + 3*np.arange(n), intensities, np.full(n, 40),
+                 np.full(n, 3.0), np.zeros(n)]
+
+
+@pytest.mark.parametrize('single_platepar', [False, True])
+@pytest.mark.parametrize('with_signal', [True, False])
+def test_detection_without_positive_intensities(tmp_path, monkeypatch, single_platepar, with_signal):
+    """ A detection which is so faint that all of its intensities are negative can't be calibrated. It is left out of
+        the calibrated FTPdetectinfo file, and the other detections of the file are calibrated as usual. This also
+        works if there are no other detections. Both the recalibration of every image (the star matching is replaced)
+        and the calibration with one platepar are tested. """
+
+    config = makeConfig()
+    platepar = makePlatepar()
+    ff_name = ffName(0)
+
+    # The first detection has a signal, the second one has none, and the third one has some negative intensities
+    detection_list = [[ff_name, 2, 0.0, 0.0, detectionRows([-621, -87, -250, -3])]]
+    if with_signal:
+        detection_list = [[ff_name, 1, 0.0, 0.0, detectionRows([500, 800, 700])]] + detection_list \
+                         + [[ff_name, 3, 0.0, 0.0, detectionRows([-20, 300, 400, -5])]]
+
+    # The file of the detections before the calibration
+    ftp_name = 'FTPdetectinfo_XX0001_20230228_180000_000000.txt'
+    ApplyRecalibrate.FTPdetectinfo.writeFTPdetectinfo(detection_list, str(tmp_path), ftp_name, str(tmp_path), 'XX0001',
+                                                      config.fps)
+
+    if single_platepar:
+        applyAstrometryFTPdetectinfo(str(tmp_path), ftp_name, None, platepar=platepar)
+
+    else:
+
+        # The image is recalibrated, but without stars
+        def recalibrate(platepar, ff_processing_list, *args, **kwargs):
+            recalibrated = {name: copy.deepcopy(platepar) for name in ff_processing_list}
+            for pp in recalibrated.values():
+                pp.auto_recalibrated = True
+            return recalibrated
+
+        monkeypatch.setattr(ApplyRecalibrate.StarCatalog, 'readStarCatalog',
+                            lambda *args, **kwargs: (np.zeros((0, 3)), None, config.star_catalog_band_ratios))
+        monkeypatch.setattr(ApplyRecalibrate, 'recalibratePlateparsForFF', recalibrate)
+
+        ApplyRecalibrate.recalibrateIndividualFFsAndApplyAstrometry(str(tmp_path), str(tmp_path/ftp_name),
+                                                                    ([[ff_name, np.zeros((0, 8))]], 256), config,
+                                                                    platepar, generate_plot=False)
+
+    # Every other detection keeps its number and its rows with a positive intensity, with the magnitudes
+    calibrated = ApplyRecalibrate.FTPdetectinfo.readFTPdetectinfo(str(tmp_path), ftp_name)
+    rows = {int(entry[2]): np.array(entry[11], dtype=float) for entry in calibrated}
+    assert sorted(rows) == ([1, 3] if with_signal else [])
+    if with_signal:
+        assert rows[1][:, 8].tolist() == [500, 800, 700]
+        assert rows[3][:, 8].tolist() == [300, 400]
+        assert np.allclose(rows[1][:, 9], rows[1][0, 9] - 2.5*np.log10(rows[1][:, 8]/500), atol=0.05)
