@@ -10,7 +10,24 @@ import pytest
 from RMS.ConfigReader import Config
 from Utils import Flux, FluxBatch
 from Utils.FluxFitActivityCurve import loadFluxCSV
-from Utils.FluxMass import loadMassRelation
+from Utils.FluxMass import loadMassRelation, referenceMass, trailLuminousEfficiency
+
+
+@pytest.mark.parametrize('speed, efficiency', [(15, 0.60), (20, 1.02), (31, 1.40), (40, 1.25), (67, 0.45)])
+def test_luminous_efficiency(speed, efficiency):
+    """ The efficiency of the whole trail is the highest at about 31 km/s. """
+
+    assert 100*trailLuminousEfficiency(1e3*speed) == pytest.approx(efficiency, abs=0.006)
+    assert trailLuminousEfficiency(31e3) >= trailLuminousEfficiency(1e3*speed)
+
+
+def test_reference_mass():
+    """ The kinetic energy of the meteoroid multiplied by the efficiency is the energy of the light. """
+
+    # The cameras which recorded the light curves would measure this meteor at +1.7 mag
+    mass = referenceMass(40e3, 0.2)
+    radiated_energy = 945*10**(-0.4*1.7)*0.2
+    assert 0.5*mass*40e3**2*0.0125 == pytest.approx(radiated_energy, rel=0.005)
 
 
 def test_table():
@@ -23,11 +40,8 @@ def test_table():
 
     for code, _, speed, _, slope, _, duration, mass, _ in entries:
 
-        # Power of a meteor with a magnitude of 0 in the light of the stars and a luminous efficiency of 0.7%. The GMN
-        #   cameras measure the peaks 0.2 mag brighter than the cameras which recorded the light curves.
-        power = 945*10**(-0.4*(1.5 + 0.2))
-        expected = 2*power*float(duration)/(0.007*(1e3*float(speed))**2)
-        assert float(mass) == pytest.approx(1e6*expected, rel=0.01)
+        # The table has the speeds and durations with three digits
+        assert float(mass) == pytest.approx(1e6*referenceMass(1e3*float(speed), float(duration)), rel=0.01)
 
         # The mean relation describes all showers, but the light curves of the Taurids are longer
         relation, mean = [loadMassRelation(config, name, 1e3*float(speed)) for name in (code, 'XXX')]
@@ -36,8 +50,8 @@ def test_table():
         assert float(slope) == pytest.approx(mean.slope, abs=0.45)
 
 
-@pytest.mark.parametrize('code, slope, mass', [('GEM', 2.73, 9.30e-6), ('gem', 2.73, 9.30e-6),
-    ('oAND2021', 2.42, 47.3e-6)])
+@pytest.mark.parametrize('code, slope, mass', [('GEM', 2.73, 4.80e-6), ('gem', 2.73, 4.80e-6),
+    ('oAND2021', 2.42, 32.8e-6)])
 def test_measured_shower(code, slope, mass):
     """ Outbursts have the values of the annual shower, and the slope belongs to both the mass and the mass index. """
 
@@ -55,7 +69,7 @@ def test_other_shower(code):
 
     relation = loadMassRelation(Config(), code, 66.5e3)
     assert not relation.measured
-    assert relation.mass(1.5) == pytest.approx(1.54e-6, rel=0.01)
+    assert relation.mass(1.5) == pytest.approx(2.32e-6, rel=0.01)
     assert loadMassRelation(Config(), code).massIndex(2.) == pytest.approx(1 + 2.47*np.log10(2))
 
 
@@ -81,7 +95,7 @@ def test_batch(monkeypatch, tmp_path, block_geometry):
     assert meta['r'] == 2.
     if block_geometry:
         assert meta['s'] == pytest.approx(1 + 2.73*np.log10(2), abs=0.005)
-        assert meta['m_lim @ +6.5M'] == pytest.approx(9.30e-6*10**(-5/2.73), rel=0.01)
+        assert meta['m_lim @ +6.5M'] == pytest.approx(4.80e-6*10**(-5/2.73), rel=0.01)
         assert meta['Mass slope'] == 2.73
     else:
         assert meta['s'] == pytest.approx(1 + 2.5*np.log10(2), abs=0.005)

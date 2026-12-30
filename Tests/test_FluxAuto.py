@@ -244,7 +244,7 @@ def test_website_zhr_equation(tmp_path, block_geometry):
     assert ("Koschack" in page) == block_geometry
 
     # The masses come from the light curves of the showers, or from the relation of photographic meteors
-    assert ("Subasinghe" in page) == block_geometry
+    assert ("First holistic modelling" in page) == block_geometry
     assert ("Verniani" in page) != block_geometry
     for placeholder in ("PLOT_DESCRIPTION", "REFERENCE_ZHR", "REFERENCE_MASS", "MEASURED_POINTS"):
         assert placeholder not in page

@@ -574,11 +574,25 @@ m = \frac{2 P_0 T}{\tau v^2}~10^{-0.4 M} ,
 $$
 
 where $M$ is the peak magnitude, $v$ the speed, $P_0 = 945$ W the power radiated by a meteor of magnitude 0 (Brown et
-al. 2017) and $\tau = 0.7$% the luminous efficiency (Subasinghe & Campbell-Brown 2018). $T$ is the duration of the
-light, which is the whole radiated energy divided by the power at the peak. It depends on the structure of the
-meteoroids, so it was measured for every shower. The GMN cameras measure the peaks 0.20 ± 0.02 mag brighter than the
-cameras which recorded the light curves. 0.2 mag are therefore added to the GMN magnitudes in this formula. All other
-magnitudes in this section are those of the GMN.
+al. 2017) and $\tau$ the luminous efficiency of the whole trail. $T$ is the duration of the light, which is the whole
+radiated energy divided by the power at the peak. It depends on the structure of the meteoroids, so it was measured for
+every shower. The GMN cameras measure the peaks 0.20 ± 0.02 mag brighter than the cameras which recorded the light
+curves. 0.2 mag are therefore added to the GMN magnitudes in this formula. All other magnitudes in this section are
+those of the GMN.
+
+The luminous efficiency is the share of the kinetic energy which becomes light. For a single fragment it depends on the
+speed and the mass (Vida et al. 2024, Icarus 408, 115842, Eq. 3). Meteoroids of this size break up into small grains,
+which make most of the light and are more efficient than a body with the mass of the whole meteoroid. The equation for
+fragments would therefore give masses which are three times too high. The efficiency of the whole trail comes from 196
+meteors for which every fragment and every grain was modelled with that equation (Vida et al. 2024; Buccongello et al.
+2024, Icarus 410, 115907; Vovk et al. 2026, Icarus 449, 116963; Vovk et al., submitted):
+
+$$
+\ln \tau = -13.38 + 6.00 \ln v - 0.17~(\ln v)^3 ,
+$$
+
+with $\tau$ in % and $v$ in km/s. It's 0.6% at 15 km/s, 1.4% at 31 km/s and 0.45% at 67 km/s. The models scatter by 28%
+around it. At the same speed it doesn't depend on the brightness, so it doesn't change the slopes below.
 
 The light curves of the GMN cameras can't be used for this. They only contain about half of the path, because the faint
 beginning and end are missing, and bright meteors are saturated. The durations come from 2543 light curves of 29
@@ -591,20 +605,21 @@ $$
 
 | Shower | Speed (km/s) | Light curves | $c$ | $T$ at +1.5 (s) | Mass at +1.5, $m_0$ (mg) | Mass at +6.5 (mg) |
 |---|---|---|---|---|---|---|
-| Quadrantids | 42 | 9 | 2.45 ± 0.15 | 0.18 | 5.6 ± 0.7 | 0.052 |
-| Lyrids | 48 | 28 | 2.35 ± 0.12 | 0.17 | 4.2 ± 0.4 | 0.031 |
-| eta Aquariids | 67 | 36 | 2.61 ± 0.19 | 0.11 | 1.4 ± 0.2 | 0.017 |
-| Southern delta Aquariids | 42 | 206 | 2.87 ± 0.14 | 0.17 | 5.6 ± 0.4 | 0.100 |
-| Perseids | 60 | 641 | 2.54 ± 0.04 | 0.12 | 1.9 ± 0.1 | 0.020 |
-| Orionids | 66 | 316 | 2.61 ± 0.07 | 0.15 | 1.9 ± 0.1 | 0.023 |
-| Leonids | 71 | 23 | 2.36 ± 0.13 | 0.15 | 1.7 ± 0.2 | 0.013 |
-| Geminids | 36 | 325 | 2.73 ± 0.06 | 0.21 | 9.3 ± 0.4 | 0.137 |
-| Ursids | 35 | 31 | 2.46 ± 0.11 | 0.20 | 9.3 ± 0.8 | 0.086 |
-| Southern Taurids | 30 | 351 | 2.20 ± 0.04 | 0.37 | 23.8 ± 1.3 | 0.127 |
+| Quadrantids | 42 | 9 | 2.45 ± 0.15 | 0.18 | 3.3 ± 0.4 | 0.031 |
+| Lyrids | 48 | 28 | 2.35 ± 0.12 | 0.17 | 3.0 ± 0.3 | 0.022 |
+| eta Aquariids | 67 | 36 | 2.61 ± 0.19 | 0.11 | 2.1 ± 0.2 | 0.026 |
+| Southern delta Aquariids | 42 | 206 | 2.87 ± 0.14 | 0.17 | 3.3 ± 0.2 | 0.059 |
+| Perseids | 60 | 641 | 2.54 ± 0.04 | 0.12 | 2.1 ± 0.1 | 0.023 |
+| Orionids | 66 | 316 | 2.61 ± 0.07 | 0.15 | 2.8 ± 0.1 | 0.034 |
+| Leonids | 71 | 23 | 2.36 ± 0.13 | 0.15 | 3.2 ± 0.4 | 0.024 |
+| Geminids | 36 | 325 | 2.73 ± 0.06 | 0.21 | 4.8 ± 0.2 | 0.071 |
+| Ursids | 35 | 31 | 2.46 ± 0.11 | 0.20 | 4.8 ± 0.4 | 0.044 |
+| Southern Taurids | 30 | 351 | 2.20 ± 0.04 | 0.37 | 11.9 ± 0.7 | 0.064 |
 
 The values of all 29 showers are in `share/flux_masses.csv`. FluxBatch and FluxAuto use them for the limiting masses and
 the mass indices on the graphs and in the tables (`Utils/FluxMass.py`). Showers without light curves get the mean
-values, $c = 2.47 \pm 0.21$ and $m_0 = 6.7$ mg $(v / 40~\mathrm{km/s})^{-2.89}$, with an error of 18%.
+values, $c = 2.47 \pm 0.21$ and $T = 0.19$ s $(v / 40~\mathrm{km/s})^{-0.89}$ at +1.5, with an error of the mass of
+18%.
 
 - **Slope.** It would be 2.5 if all light curves of a shower had the same shape, and this is right on average. Bright
   Taurids shine for longer than faint ones, which makes their slope smaller. The Southern delta Aquariids and the
@@ -615,10 +630,13 @@ values, $c = 2.47 \pm 0.21$ and $m_0 = 6.7$ mg $(v / 40~\mathrm{km/s})^{-2.89}$,
 - **Range.** The slopes were measured for peaks between +1.5 and +5.5. They are an extrapolation for brighter meteors
   and shouldn't be used for fireballs.
 - **Radiant.** Like the magnitudes of the fluxes, the masses are for a radiant at the zenith.
-- **Uncertainty.** The largest one is the luminous efficiency. The published values differ by more than a factor of 10,
-  and the masses are inversely proportional to it. The errors in the table don't include this.
+- **Check.** The masses of the modelled shower meteors were computed only from their peak magnitudes and speeds. They
+  agree with the masses of the models to 8% on average, with a scatter of 28%.
+- **Uncertainty.** The largest one is the luminous efficiency. The published values of single meteors differ by more
+  than a factor of 10, and the masses are inversely proportional to it. It should be right within 30% for most showers,
+  and within a factor of 2 below 20 km/s. The errors in the table don't include this.
 - **Earlier masses.** The usual calculation uses the relation of bright photographic meteors for all showers (Jacchia et
-  al. 1967). At +1.5, the new masses are 0.2 (Andromedids) to 0.9 (Leonids) times those, and about half of them on
+  al. 1967). At +1.5, the new masses are 0.1 (kappa Cygnids) to 1.7 (Leonids) times those, and a third of them on
   average.
 - **Mass index as an option.** `--massindex` and a mass index in a batch file refer to these masses, so the graph shows
   the index which was given. Inside the code and in the names of the folders with the station tables, the mass index is

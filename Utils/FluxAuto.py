@@ -450,9 +450,9 @@ Information about the data is provided in a section below: <a href="#about">Abou
         When a plot on the front page is clicked, a full plot including additional metadata will open. It also shows the
         flux extrapolated to a limiting meteor magnitude of +6.5, where the equivalent meteoroid mass follows from the
         brightness and from how long the meteors of the same shower shine (or those of other showers at the same speed),
-        for a luminous efficiency of 0.7% (Subasinghe and Campbell-Brown, 2018), the number of meteors and cameras, the
-        time-area product (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the
-        radiant, the phase of the Moon and the limiting magnitude of the cameras.
+        and from the luminous efficiency (Vida et al., 2024), the number of meteors and cameras, the time-area product
+        (TAP) of coverage in the atmosphere (in units of 1000 km<sup>2</sup> hr), the position of the radiant, the phase
+        of the Moon and the limiting magnitude of the cameras.
     </p>""".format(VISUAL_MAG_OFFSET, VISUAL_REFERENCE_SPEED)
 
     # Define the website footer
@@ -511,9 +511,9 @@ PLOT_DESCRIPTION
         "<i>Journal of Geophysical Research</i>, 78(35), pp.8429-8462.</li>\n"
     reference_zhr = ""
     if block_geometry:
-        reference_mass = "<li>Subasinghe, D. and Campbell-Brown, M., 2018. Luminous efficiency estimates of meteors. " \
-            "II. Application to Canadian Automated Meteor Observatory meteor events. <i>The Astronomical Journal</i>, " \
-            "155(2), 88.</li>\n"
+        reference_mass = "<li>Vida, D., Brown, P.G., Campbell-Brown, M. and Egal, A., 2024. First holistic " \
+            "modelling of meteoroid ablation and fragmentation: A case study of the Orionids recorded by the " \
+            "Canadian Automated Meteor Observatory. <i>Icarus</i>, 408, 115842.</li>\n"
         reference_zhr = "<li>Koschack, R. and Rendtel, J., 1990. Determination of spatial number density and mass " \
             "index from visual meteor observations (I, II). <i>WGN, Journal of the International Meteor " \
             "Organization</i>, 18, pp.44-58 and 119-140.</li>\n"
