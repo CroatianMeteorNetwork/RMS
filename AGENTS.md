@@ -218,6 +218,8 @@ Follow the code around your change. In particular:
   solving and automatic platepars for new cameras.
 - `NightCalibration.py`, `AutoCalibration.py`, `JointDistortionFit.py`: the automatic calibration at the end of
   the night (joint fit of the distortion over the night).
+- `OccamLens.py`: the Occam-Bayes lens, an optional fit of SkyFit2 for a single image or a few stars, which
+  takes only as much distortion as the stars ask for and is saved as a radial7-odd platepar.
 - `MatchStars.py`, `StarFilters.py`, `StarClasses.py`, `AtmosphericExtinction.py`: star matching, filtering and
   photometry helpers.
 
