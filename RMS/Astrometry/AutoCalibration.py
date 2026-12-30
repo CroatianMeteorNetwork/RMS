@@ -1263,8 +1263,10 @@ def refitPhotometry(platepar, chunks, catalog_stars, config, ff_frames=256, mask
         trial, info['vignetting'] = refitVignetting(trial, chunks, catalog_stars, config, ff_frames=ff_frames,
                                                     mask=mask)
 
-    # The photometric offset with that coefficient
-    fitPhotometry(trial, chunks, catalog_stars, config, ff_frames=ff_frames)
+    # The photometric offset with that coefficient. It is the median over the chunks, so a sample spread over them
+    #   is enough. Every chunk is recalibrated first: all of them (hundreds in a window of short chunks, thousands
+    #   in a night) would take minutes to hours, during which the processing waits
+    fitPhotometry(trial, spreadChunks(chunks, 2*MAX_HELD_OUT), catalog_stars, config, ff_frames=ff_frames)
 
     # Only the photometry is taken from the fit, the astrometry of the platepar stays exactly as it was
     refitted = withPhotometry(platepar, trial)
