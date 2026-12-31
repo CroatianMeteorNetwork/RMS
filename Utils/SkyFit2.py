@@ -18520,7 +18520,7 @@ class PlateTool(QtWidgets.QMainWindow):
         bg_std = np.std(img_crop[annulus_mask == 1])
 
         # Robust noise of the background, at least one level (it can be zero on a compressed video)
-        bg_noise = max(1.4826*np.median(np.abs(img_crop[annulus_mask == 1] - bg_median)), 1.0)
+        bg_noise = max(robustStd(img_crop[annulus_mask == 1]), 1.0)
 
 
         ######################################################################################################
