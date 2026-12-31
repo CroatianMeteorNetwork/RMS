@@ -1861,8 +1861,8 @@ def obfuscatePassword(url):
     """
     Obfuscate the password in a given URL string if it's not empty or the default.
 
-    This function attempts to find the password in RTSP URLs or in URL parameters. 
-    If a non-empty and non-default password is found, it is replaced with '****'.
+    This function attempts to find the password in RTSP URLs, in URL parameters or in the properties of a
+    GStreamer pipeline. If a non-empty and non-default password is found, it is replaced with '****'.
 
     Arguments:
         url: [str] The URL string that may contain a password.
@@ -1873,13 +1873,30 @@ def obfuscatePassword(url):
              If an error occurs during obfuscation, returns "[URL_REDACTED_DUE_TO_ERROR]".
     """
     try:
-        pattern = r'(rtsp://.*?:.*?@|user=.*?&password=)(.*?)(&|$)'
-        match = re.search(pattern, url)
-        if match:
-            password = match.group(2)
-            if password and password != 'password':
-                return re.sub(pattern, r'\1****\3', url)
+
+        # The password can be in front of the address (rtsp://user:password@address), a parameter of the address
+        #   (user=admin&password=...), or a property of the video source (user-pw=..., also in quotes)
+        patterns = [
+            r'([a-z]+://[^\s/:@]*:)([^\s/]*)(?=@)',
+            r'(password=)([^\s&"]*)',
+            r'(\buser-pw\s*=\s*)("[^"]*"|\'[^\']*\'|\S+)'
+        ]
+
+        def hidePassword(match):
+
+            password = match.group(2).strip('"\'')
+
+            # Leave an empty and the default password as they are
+            if password in ('', 'password'):
+                return match.group(0)
+
+            return match.group(1) + match.group(2).replace(password, '****')
+
+        for pattern in patterns:
+            url = re.sub(pattern, hidePassword, url, flags=re.IGNORECASE)
+
         return url
+
     except Exception as e:
         log.error("Error in obfuscate_password: %s", str(e))
         return "[URL_REDACTED_DUE_TO_ERROR]"
