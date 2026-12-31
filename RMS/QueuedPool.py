@@ -6,14 +6,17 @@ import sys
 import traceback
 import time
 import functools
+import hashlib
 import multiprocessing
 import multiprocessing.dummy
+import pickle
 import queue as queue_module
+import re
 import signal
 
 from RMS.Pickling import savePickle, loadPickle
 from RMS.Logger import getLogger, getLoggingQueue, initChildProcess
-from RMS.Misc import randomCharacters, isListKeyInDict, listToTupleRecursive, AtomicFlag
+from RMS.Misc import AtomicFlag
 
 
 from errno import EPIPE
@@ -35,6 +38,9 @@ log = getLogger("rmslogger")
 # How long to wait for a SafeValue lock before proceeding without it. A process that dies while
 # holding the lock (OOM kill, terminate()) would otherwise wedge every other user forever
 SAFE_VALUE_LOCK_TIMEOUT = 5.0
+
+# How long all workers have to be idle (s) until the pool is closed although some results are missing
+IDLE_WORKERS_TIMEOUT = 100
 
 
 class SafeValue(object):
@@ -134,9 +140,7 @@ class BackupContainer(object):
             saved to disk when the worker function finishes, and can be later restored. 
         """
 
-        # Take the input list a tuple, as it has to be immutable to be a dictionary key
-        self.inputs = listToTupleRecursive(inputs)
-
+        self.inputs = inputs
         self.outputs = outputs
 
 
@@ -144,7 +148,7 @@ class BackupContainer(object):
 class QueuedPool(object):
     def __init__(self, func, cores=None, log=None, delay_start=0, worker_timeout=2000, backup_dir='.', \
         input_queue_maxsize=None, low_priority=False, func_extra_args=None, func_kwargs=None, 
-        worker_wait_inbetween_jobs=0.1, print_state=True, config=None):
+        worker_wait_inbetween_jobs=0.1, print_state=True, config=None, backup_tag=None):
         """ Provides capability of creating a pool of workers which will process jobs in a given queue, and 
         the input queue can be updated in another thread. 
 
@@ -178,6 +182,9 @@ class QueuedPool(object):
             worker_wait_inbetween_jobs: [float] Wait this number of seconds after finished a job and putting
                 the result in the output queue. 0.1 s by default.
             print_state: [bool] Print state of workers during execution, True by default.
+            config: [Config] Configuration for the log filter of the workers. None by default.
+            backup_tag: [str] What the results depend on besides the job itself, e.g. a fingerprint of the settings.
+                Results backed up with another tag are not used. None by default.
         """
 
 
@@ -241,7 +248,10 @@ class QueuedPool(object):
         self.pool = None
 
         self.total_jobs = SafeValue(minval=0)
-        self.results_counter = SafeValue(minval=0)
+
+        # Number of jobs the workers took from the input queue, in the order in which they were added
+        self.started_jobs = SafeValue(minval=0)
+
         self.active_workers = SafeValue(minval=0, maxval=multiprocessing.cpu_count())
         self.available_workers = SafeValue(self.cores.value(), minval=0, maxval=multiprocessing.cpu_count())
         # Lock-free flag: workers are OOM-killable and terminated when stuck, and a killed
@@ -252,13 +262,14 @@ class QueuedPool(object):
         ### Backing up results
 
         self.bkup_dir = backup_dir
-        self.bkup_file_prefix = 'rms_queue_bkup_'
+        self.bkup_tag = backup_tag
+        self.bkup_file_prefix = 'rms_queue_bkup_{:s}_'.format(getattr(func, '__name__', 'job'))
         self.bkup_file_extension = '.pickle'
-        self.bkup_dict = {}
 
-        # Load all previous backup files in the given directory, if any
+        # The backed up results of a previous run stay on the disk, and a worker reads one only when its job comes
+        #   up. All results of a long night would fill the memory of a small computer
         if self.bkup_dir is not None:
-            self.loadBackupFiles()
+            self.printAndLog("Found {:d} backed up results...".format(len(self._listBackupFiles())))
 
         ### ###
 
@@ -273,8 +284,8 @@ class QueuedPool(object):
         self._workerFunc) is pickled and sent to each worker process. The SyncManager
         (self.manager) and the Pool handle (self.pool) are neither picklable nor needed in
         workers; the Manager queue/value proxies ARE picklable and transparently reconnect
-        on the worker side. Everything else (SafeValue Value/Lock counters, the kill Event,
-        bkup_dict) reduces correctly during a real spawn and is needed by the workers.
+        on the worker side. Everything else (SafeValue Value/Lock counters, the kill Event)
+        reduces correctly during a real spawn and is needed by the workers.
         A logging.Logger is not picklable before Python 3.7, so it is reduced to its name
         and re-fetched in the worker (handlers are not inherited across processes anyway).
 
@@ -307,83 +318,125 @@ class QueuedPool(object):
             self.log.info(message)
 
 
+    def _backupFileName(self, inputs):
+        """ Get the name of the backup file of a job. It has a fingerprint of the job and of the backup tag, so the
+            result of a job is found without reading any other backup.
+
+        Arguments:
+            inputs: [list] Arguments of the worker function, as given to addJob.
+
+        Return:
+            [str] Name of the backup file.
+        """
+
+        fingerprint = hashlib.sha256()
+
+        # Every argument is pickled on its own, as the pickle of a whole list also depends on which of its elements
+        #   are the same object
+        for value in [self.bkup_tag] + list(inputs):
+
+            # The path of the backup directory may be written in another way in the next run
+            if isinstance(value, str) and (value == self.bkup_dir):
+                continue
+
+            fingerprint.update(pickle.dumps(value, protocol=2))
+
+        return self.bkup_file_prefix + fingerprint.hexdigest()[:16] + self.bkup_file_extension
+
+
     def saveBackupFile(self, inputs, outputs):
         """ Save the pair of inputs and outputs to disk, so if the script breaks, previous results can be
             loaded in and processing can continue from that point.
+
+        A result which can't be saved (e.g. on a full disk) only has to be computed again in such a case, so this
+        never raises an error.
+
+        Arguments:
+            inputs: [list] Arguments of the worker function, as given to addJob.
+            outputs: [object] What the worker function returned.
         """
 
-        # Create a backup object
-        bkup_obj = BackupContainer(inputs, outputs)
+        if self.bkup_dir is None:
+            return
 
-        # Create a name for the backup file
-        bkup_file_name = self.bkup_file_prefix + str(self.results_counter.value()) + "_" + randomCharacters(9) \
-            + self.bkup_file_extension
+        try:
 
-        # Save the backup to disk
-        savePickle(bkup_obj, self.bkup_dir, bkup_file_name)
+            # Write the file under another name first, so nobody ever reads a half-written backup. Every worker has
+            #   its own such file
+            tmp_file_name = '{:s}{:d}.tmp'.format(self.bkup_file_prefix, os.getpid())
+            savePickle(BackupContainer(inputs, outputs), self.bkup_dir, tmp_file_name)
 
+            os.replace(os.path.join(self.bkup_dir, tmp_file_name),
+                os.path.join(self.bkup_dir, self._backupFileName(inputs)))
 
-
-    def _listBackupFiles(self):
-        """ Returns a list of all backup files in the backup folder. """
-
-        bkup_file_list = []
-
-        for file_name in os.listdir(self.bkup_dir):
-
-            # Check if this is the backup file
-            if file_name.startswith(self.bkup_file_prefix) and file_name.endswith(self.bkup_file_extension):
-
-                bkup_file_list.append(file_name)
-
-        return bkup_file_list
+        except Exception as e:
+            self.printAndLog('Failed saving the backup of a result:', repr(e))
 
 
+    def loadBackupFile(self, inputs):
+        """ Load the result of a job which was backed up by a previous run.
 
-    def loadBackupFiles(self):
-        """ Load previous backup files. """
+        Arguments:
+            inputs: [list] Arguments of the worker function, as given to addJob.
 
-        # Load all backup files in a dictionary
-        for file_name in self._listBackupFiles():
+        Return:
+            [object] What the worker function returned, None if there is no backup or it can't be read.
+        """
 
-            # Load the backup file
-            try:
-                bkup_obj = loadPickle(self.bkup_dir, file_name)
-            except Exception as e:
-                self.printAndLog('Failed loading backup file:', file_name)
-                self.printAndLog(repr(e))
-                continue
+        if self.bkup_dir is None:
+            return None
 
-            if bkup_obj is None:
-                continue
+        try:
+            file_name = self._backupFileName(inputs)
 
-            # Get the inputs
-            bkup_inputs = listToTupleRecursive(bkup_obj.inputs)
+            if not os.path.isfile(os.path.join(self.bkup_dir, file_name)):
+                return None
 
-            # Make sure the value-key pair does not exist
-            key_status, _ = isListKeyInDict(bkup_inputs, self.bkup_dict)
-            if not key_status:
+            bkup_obj = loadPickle(self.bkup_dir, file_name)
 
-                # Add the pair of inputs vs. outputs to the lookup dictionary
-                self.bkup_dict[bkup_inputs] = bkup_obj.outputs
+            # A damaged file gives None
+            return bkup_obj.outputs if (bkup_obj is not None) else None
+
+        except Exception as e:
+            self.printAndLog('Failed loading the backup of a result:', repr(e))
+            return None
 
 
-        # Print and log how many previous files have been loaded
-        print_str = "Loaded {:d} backed up results...".format(len(self.bkup_dict))
-        self.printAndLog(print_str)
+    def _listBackupFiles(self, leftovers=False):
+        """ List the backup files of the worker function in the backup directory. The backups of other functions are
+            left out, e.g. those of the running detection if the stars are extracted in the same directory.
 
+        Keyword arguments:
+            leftovers: [bool] Also list the files which were not finished and those of older RMS versions, which are
+                not used any more. False by default.
+
+        Return:
+            [list] Names of the files.
+        """
+
+        patterns = [re.escape(self.bkup_file_prefix) + r'[0-9a-f]{16}\.pickle']
+
+        # The unfinished files have the number of the worker, the older versions had a counter and random characters
+        if leftovers:
+            patterns += [re.escape(self.bkup_file_prefix) + r'[0-9]+\.tmp', r'rms_queue_bkup_[0-9]+_[0-9a-z]+\.pickle']
+
+        return [file_name for file_name in os.listdir(self.bkup_dir)
+            if any(re.fullmatch(pattern, file_name) for pattern in patterns)]
 
 
     def deleteBackupFiles(self):
-        """ Delete all backup files in the backup folder. """
+        """ Delete all backup files of the worker function in the backup folder. """
 
         if self.bkup_dir is not None:
 
             # Go though all backup files
-            for file_name in self._listBackupFiles():
+            for file_name in self._listBackupFiles(leftovers=True):
 
-                # Remove the backup file
-                os.remove(os.path.join(self.bkup_dir, file_name))
+                # Remove the backup file, another process may have removed it already
+                try:
+                    os.remove(os.path.join(self.bkup_dir, file_name))
+                except FileNotFoundError:
+                    pass
 
 
 
@@ -445,6 +498,10 @@ class QueuedPool(object):
                 self.printAndLog('Failed retrieving inputs...')
                 self.printAndLog(tb)
 
+                # The pool is being closed, e.g. because the process which holds the queue is gone
+                if self.kill_workers.is_set():
+                    break
+
                 if input_ret_failures > 5:
                     self.printAndLog("Too many failures to get inputs for QueuedPool, assuming all inputs were processed...")
                     break
@@ -459,21 +516,12 @@ class QueuedPool(object):
                 break
 
             self.available_workers.decrement()
+            self.started_jobs.increment()
 
-            # First do a lookup in the dictionary if this set of inputs have already been processed
-            read_from_backup = False
-            args_tpl = listToTupleRecursive(args)
+            # Take the result from the backup if this job was done by a previous run
+            result = self.loadBackupFile(args)
 
-            # Check if the key exists. Return the found key as object instances might differ
-            key_status, key = isListKeyInDict(args_tpl, self.bkup_dict)
-
-            if key_status:
-
-                # Load the results from backup
-                result = self.bkup_dict[key]
-
-                read_from_backup = True
-
+            if result is not None:
                 self.printAndLog('Result loaded from backup for input: {:s}'.format(str(args)))
 
 
@@ -495,15 +543,17 @@ class QueuedPool(object):
                     result = None
 
 
-            # Save the results to an output queue
-            self.output_queue.put(result)
-            self.results_counter.increment()
+                # Back up the result to disk before it counts as done, so it can't get lost if the program is ended in
+                #   between. A failed job has no backup, so the next run tries it again
+                if result is not None:
+                    self.saveBackupFile(args, result)
+
+
+            # Save the results to an output queue. They are pickled, as the process which holds the queue would
+            #   otherwise keep them as Python objects, which take several times more memory
+            self.output_queue.put(pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL))
             self.available_workers.increment()
             time.sleep(self.worker_wait_inbetween_jobs)
-
-            # Back up the result to disk, if it was not already in the backup
-            if (not read_from_backup) and (self.bkup_dir is not None):
-                self.saveBackupFile(args, result)
 
             # Exit if exit is requested
             if self.kill_workers.is_set():
@@ -667,8 +717,20 @@ class QueuedPool(object):
 
     def closePool(self):
         """ Wait until all jobs are done and close the pool. If the start delay is not over yet, the jobs are done
-            after it.
+            after it. If the waiting fails (e.g. the system ended the process which holds the queues, as there was
+            no memory left), the workers are ended before the error is raised.
         """
+
+        try:
+            self._finishJobs()
+
+        except Exception:
+            self._shutdownPool(graceful_timeout=10)
+            raise
+
+
+    def _finishJobs(self):
+        """ Wait until all jobs are done and close the pool (see closePool). """
 
         if self.pool is not None:
 
@@ -738,11 +800,22 @@ class QueuedPool(object):
                         all_workers_idle_time = None
 
 
-                # If all workers have been idle for more than 100 seconds, terminate the queue
+                # If all workers have been idle for a while, terminate the queue
                 if all_workers_idle_time is not None:
-                    if (time.time() - all_workers_idle_time) > 100:
+                    if (time.time() - all_workers_idle_time) > IDLE_WORKERS_TIMEOUT:
 
-                        self.printAndLog('All workers were idle for more than 100 seconds, shutting down the pool...')
+                        # While there are jobs left, the workers only look idle. On a computer which is out of memory
+                        #   it can take them minutes to get the next job. If they never get it, the pool is closed
+                        #   after the worker timeout above
+                        jobs_left = self.input_queue.qsize()
+                        if jobs_left > 0:
+                            self.printAndLog('All workers were idle for more than {:d} seconds, but there are still {:d} '
+                                'jobs to do, waiting for the workers...'.format(IDLE_WORKERS_TIMEOUT, jobs_left))
+                            all_workers_idle_time = time.time()
+                            continue
+
+                        self.printAndLog('All workers were idle for more than {:d} seconds, shutting down the '
+                            'pool...'.format(IDLE_WORKERS_TIMEOUT))
 
                         # Wake the idle workers with poison pills so they exit cleanly instead of
                         # being terminated mid-run. Count pills from the real
@@ -923,14 +996,17 @@ class QueuedPool(object):
 
         results = []
 
-        # Get all elements in the output queue
-        if not self.output_queue.empty():
-            while True:
-                try:
-                    results.append(self.output_queue.get_nowait())
-                except Exception:
-                    break
-            
+        # Get all elements in the output queue. Any other error than its end is raised, so results are never missing
+        #   without the caller knowing it
+        while True:
+            try:
+                result = self.output_queue.get_nowait()
+            except queue_module.Empty:
+                break
+
+            # The workers pickled the results
+            results.append(pickle.loads(result))
+
         return results
 
 

@@ -16,6 +16,7 @@
 
 from __future__ import absolute_import, division, print_function
 
+import hashlib
 import logging
 import math
 import os
@@ -166,6 +167,9 @@ class Config:
         # default config file absolute path
         self.config_file_name = os.path.join(self.rms_root_dir, '.config')
         self.config_file_path = os.path.dirname(self.config_file_name)
+
+        # Fingerprint of the settings as they were read from the config file (see settingsDigest)
+        self.settings_digest = None
 
         ##### System
         self.stationID = "XX0001"
@@ -904,9 +908,34 @@ def parse(path, strict=True):
     if config.stationID == "XX0001":
         log.warning("Disabled upload because the default station code is used!")
         config.upload_enabled = False
-    
+
+
+    # Note the fingerprint now, as some settings are changed later while the program runs (e.g. the capture takes the
+    #   field of view from the platepar)
+    config.settings_digest = settingsDigest(config)
+
 
     return config
+
+
+
+def settingsDigest(config):
+    """ Compute a fingerprint of the settings, by which stored results are recognized as made with the same settings.
+        The location of the config file doesn't matter, so the copy of the file in a night directory has the
+        fingerprint of the original.
+
+    Arguments:
+        config: [Config] Configuration object.
+
+    Return:
+        [str] Fingerprint of all settings, 16 hexadecimal digits.
+    """
+
+    # The names of the config file, and the path of the camera settings which are taken from the same directory
+    location = ('config_file_name', 'config_file_path', 'camera_settings_path', 'settings_digest')
+    settings = sorted((name, value) for name, value in vars(config).items() if name not in location)
+
+    return hashlib.sha256(repr(settings).encode('utf-8')).hexdigest()[:16]
 
 
 

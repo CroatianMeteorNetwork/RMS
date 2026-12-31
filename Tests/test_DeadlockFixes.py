@@ -309,10 +309,10 @@ def _double(x):
 
 
 @posix_only
-def testQueuedPoolJobsAndClose():
+def testQueuedPoolJobsAndClose(tmp_path):
     from RMS.QueuedPool import QueuedPool
 
-    qp = QueuedPool(_double, cores=2, log=None, print_state=False)
+    qp = QueuedPool(_double, cores=2, log=None, print_state=False, backup_dir=str(tmp_path))
     qp.startPool()
     for i in range(10):
         qp.addJob([i])

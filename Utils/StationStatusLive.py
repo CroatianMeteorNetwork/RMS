@@ -854,18 +854,17 @@ class NightFiles(object):
 
         self.backups_present = backups_present
 
-        # The newest backups first (the counter in the name grows), so the sky is current from the first refresh
-        def _counter(entry):
-            """ The counter in the name of a backup file (rms_queue_bkup_<counter>_<random>.pickle). """
+        # The newest backups first, so the sky is current from the first refresh
+        def _writeTime(entry):
+            """ The time when a backup file was written. """
 
-            parts = entry.name.split("_")
-            # A name without a counter goes last
+            # A file which was removed in the meantime goes last
             try:
-                return int(parts[3])
-            except (IndexError, ValueError):
-                return -1
+                return entry.stat().st_mtime
+            except OSError:
+                return 0
 
-        pending.sort(key=_counter, reverse=True)
+        pending.sort(key=_writeTime, reverse=True)
 
         # Read the new backups which are complete
         for entry in pending[:max_backups]:

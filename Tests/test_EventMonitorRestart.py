@@ -29,7 +29,7 @@ TEST_CHECK_INTERVAL_S = 0.1
 TEST_BACKOFF_S = 0.2
 
 # Heartbeat age (s) after which a stand-in is taken for hung. The heartbeat counts whole seconds
-TEST_STALE_AFTER_S = 3.0
+TEST_STALE_AFTER_S = 6.0
 
 # Longest wait for a process to start, die, hang or be restarted in the tests (s)
 TEST_WAIT_S = 30.0
@@ -315,7 +315,8 @@ def testRestartAfterHang(em, start_method):
 
         # A heartbeat younger than the limit is left alone
         time.sleep(TEST_STALE_AFTER_S + 0.5)
-        assert len(sup.restart_times) == 0
+        n_restarts = len(sup.restart_times)
+        assert n_restarts == 0
 
         # The monitor hangs: it stops beating and ignores the exit request
         hung_monitor = sup.monitor
@@ -323,7 +324,7 @@ def testRestartAfterHang(em, start_method):
         hung_monitor.hang.set()
 
         assert waitForRestart(sup, hung_pid)
-        assert len(sup.restart_times) == 1
+        assert len(sup.restart_times) == n_restarts + 1
 
         # The hung process was ended
         assert waitFor(lambda: not hung_monitor.is_alive())

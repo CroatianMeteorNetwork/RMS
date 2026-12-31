@@ -461,7 +461,7 @@ def testDetectorAndCompressorAreStartedAgain(start_capture, monkeypatch, tmp_pat
     monkeypatch.setattr(sc, "startNightCalibration", lambda *args: None)
 
     config = SimpleNamespace(data_dir=str(tmp_path), capture_resume_flag_file=".resume", postprocess_delay=0,
-        continuous_capture=False)
+        continuous_capture=False, settings_digest=None)
 
     sc.startNightCompression(config, str(tmp_path), (None, None, None, None), 3600, video_file="test.mp4")
 

@@ -11,7 +11,6 @@ import subprocess
 import random
 import re
 import string
-import inspect
 import datetime
 import tarfile
 import threading
@@ -1422,130 +1421,6 @@ def randomCharacters(length):
 
     return ''.join(random.choice(letters) for i in range(length))
 
-
-
-
-def checkListEquality(t1, t2):
-    """ Given two lists or tuples, compare every element and make sure they are the same. This function takes care
-        of comparing two objects attribute-wise.
-    
-    Arguments:
-        t1: [tuple] First list or tuple.
-        t2: [tuple] Second list or tuple.
-
-    Return:
-        [bool] True if equal, False otherwise.
-    """
-
-    # Check if they are tuples or lists
-    if not (type(t1) is list) and not (type(t1) is tuple):
-        return False
-
-    if not (type(t2) is list) and not (type(t2) is tuple):
-        return False
-
-
-    # Check if they have the same length
-    if len(t1) != len(t2):
-        return False
-
-
-    # Check them element-wise
-    for e1, e2 in zip(t1, t2):
-
-        # If they are tuples or lists, recursively check equality
-        if (type(e1) is list) or (type(e1) is tuple):
-            if not checkListEquality(e1, e2):
-                return False
-
-
-        # If the elements are instances of objects, compare their attributes
-        elif hasattr(e1, '__dict__') and hasattr(e2, '__dict__'):
-
-            # Check if they are functions or classes, compare them directly
-            if (inspect.isroutine(e1) and inspect.isroutine(e2)) or \
-                (inspect.isclass(e1) and inspect.isclass(e2)):
-
-                if e1 == e2: 
-                    return True
-                else: 
-                    return False
-
-
-            # Check the dictionaries
-            else:
-
-                # If they are instances of objects, compare their attributes
-                for key1 in e1.__dict__:
-
-                    # If the other dictionary doesn't have the same keys, it's obviously not the same dict
-                    if key1 not in e2.__dict__:
-                        return False
-
-                    val1 = e1.__dict__[key1]
-                    val2 = e2.__dict__[key1]
-
-                    # Check if the value is a numpy array, and check if they are the same
-                    if isinstance(val1, np.ndarray):
-                        if not np.array_equal(val1, val2):
-                            return False
-
-                    else:
-                        # Check if the values are the same
-                        if val1 != val2:
-                            return False
-
-        else:
-
-            # If the elements are something else, compare them directly
-            if e1 != e2:
-                return False
-
-
-    # If all checks have passes, return True
-    return True
-
-
-
-def isListKeyInDict(lst, dct):
-    """ Given the list or a tuple, check if it is a key in the dictionary. Difference instances of same 
-        classes are handled as well.
-
-    Arguments:
-        lst: [list or tuple] Input list.
-        dct: [dict] Dictionary to be checked.
-
-    Return:
-        (status, key): [bool, obj] True if list/tuple in dictionary, False otherwise. The key for value
-            retrieval will be returned as well.
-    """
-
-    # Go though the sict
-    for key in dct:
-
-        # If the list was found, return True
-        if checkListEquality(lst, key):
-            return True, key
-
-
-    # If list was not found in the dictionary, return False
-    return False, None
-
-
-
-def listToTupleRecursive(lst):
-    """ Given the list, convert it to tuples, and convert all sublists to tuples. """
-
-    out = []
-
-    for elem in lst:
-
-        if (type(elem) is list) or (type(elem) is tuple):
-            elem = listToTupleRecursive(elem)
-
-        out.append(elem)
-
-    return tuple(out)
 
 
 

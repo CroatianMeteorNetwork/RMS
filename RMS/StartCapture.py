@@ -789,10 +789,11 @@ def startNightDetector(config, night_data_dir, duration, nodetect=False, detect_
 
         # Initialize the detector. Giving the config gives the workers the same RMS-only log filter
         #   as the other children, so third-party DEBUG records stay out of the bounded queue. Creating the
-        #   detector starts the process which holds its queues, and startPool() starts the worker
+        #   detector starts the process which holds its queues, and startPool() starts the worker. The workers
+        #   get the config for the detection once, and not with the job of every file
         detector = startWithRetry(lambda: QueuedPool(detectStarsAndMeteors, cores=1, log=log,
-            delay_start=delay_detection, backup_dir=night_data_dir, input_queue_maxsize=None, config=config),
-            'detector')
+            delay_start=delay_detection, backup_dir=night_data_dir, input_queue_maxsize=None,
+            func_kwargs={'config': config}, config=config, backup_tag=config.settings_digest), 'detector')
         startWithRetry(detector.startPool, 'detection worker')
 
 
@@ -813,7 +814,7 @@ def startNightDetector(config, night_data_dir, duration, nodetect=False, detect_
                 if os.path.isfile(ff_path) and (str(config.stationID) in ff_name) and validFFName(ff_name):
 
                     # Add the FF file to the detector
-                    detector.addJob([night_data_dir, ff_name, config], wait_time=0.005)
+                    detector.addJob([night_data_dir, ff_name], wait_time=0.005)
                     log.info("Added existing FF files for detection: {:s}".format(ff_name))
 
 
@@ -1752,8 +1753,13 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
                 log.info('Collecting results...')
 
-                # Get the detection results from the queue
-                detection_results = detector.getResults()
+                # Get the detection results from the queue. If they are lost (e.g. the process which holds them was
+                #   ended because there was no memory left), processNight takes them from the backup files
+                try:
+                    detection_results = detector.getResults()
+                except Exception:
+                    log.exception('Collecting the detection results failed, using the backup files')
+                    detection_results = []
 
                 # Shut down the Manager server process now that results are collected
                 detector.shutdownManager()
