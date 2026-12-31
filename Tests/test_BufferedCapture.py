@@ -190,8 +190,19 @@ def testUnreadableFileWithGStreamerStopsCapture(tmp_path):
     assert "RESULT False True True" in out, out
 
 
-def _writeGstTestVideo(dir_path, n_frames):
-    """ Encode a short noise video to H.264 in a Matroska file, as the capture saves raw video. """
+def _writeGstTestVideo(dir_path, n_frames, framerate="25/1"):
+    """ Encode a short noise video to H.264 in a Matroska file, as the capture saves raw video.
+
+    Arguments:
+        dir_path: [str] Directory where the video is saved.
+        n_frames: [int] Number of frames.
+
+    Keyword arguments:
+        framerate: [str] Frame rate as a fraction. 25/1 by default.
+
+    Return:
+        path: [str] Path to the video.
+    """
 
     from gi.repository import Gst
     Gst.init(None)
@@ -199,8 +210,8 @@ def _writeGstTestVideo(dir_path, n_frames):
     path = os.path.join(str(dir_path), "XX0001_20240713_052714_473898.mkv")
     try:
         pipeline = Gst.parse_launch("videotestsrc num-buffers={} pattern=snow ! "
-            "video/x-raw,width=64,height=48,framerate=25/1 ! x264enc ! h264parse ! matroskamux ! "
-            "filesink location=\"{}\"".format(n_frames, path))
+            "video/x-raw,width=64,height=48,framerate={} ! x264enc ! h264parse ! matroskamux ! "
+            "filesink location=\"{}\"".format(n_frames, framerate, path))
     except Exception as e:
         pytest.skip("GStreamer can't encode the test video: {}".format(e))
 
@@ -289,6 +300,61 @@ def testVideoFileOpensWithGStreamer(tmp_path):
     assert "RESULT True gst (48, 64) 300 300 False" in out, out
 
 
+def _seekGstVideoFile(path, n_frames):
+    """ Jump to several frames of a video read with GStreamer, and print which frames were returned (run in a
+        subprocess by testVideoFileSeek).
+    """
+
+    from RMS.Routines.GstreamerCapture import GstVideoFile
+
+    video = GstVideoFile(path, video_format='BGR')
+
+    # Every noise frame is different, so the frames are recognized by their content
+    numbers = {video.read()[1].tobytes(): i for i in range(n_frames)}
+
+    # Read two frames after every jump, forwards and backwards
+    returned = []
+    for frame_no in [0, 1, 32, 33, 64, 97, 150, 10, n_frames - 2]:
+
+        video.set(1, frame_no)
+
+        for i in range(2):
+            ret, frame = video.read()
+            returned.append(numbers.get(frame.tobytes()) if ret else None)
+
+    video.release()
+
+    print("RESULT", len(numbers), returned)
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+@pytest.mark.parametrize('framerate', ["25/1", "30000/1001"])
+def testVideoFileSeek(tmp_path, framerate):
+    """ After a jump to a frame of a video, that frame and the following ones are returned. The file is read in a
+        subprocess, so a decoder deadlock fails the test instead of hanging the test run.
+    """
+
+    if not _gstH264DecoderAvailable():
+        pytest.skip("GStreamer has no H.264 decoder")
+
+    n_frames = 200
+    path = _writeGstTestVideo(tmp_path, n_frames, framerate=framerate)
+
+    # Run from the repository root, so the subprocess imports the same RMS and Tests packages
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = "import Tests.test_BufferedCapture as t; t._seekGstVideoFile({!r}, {:d})".format(path, n_frames)
+
+    try:
+        out = subprocess.run([sys.executable, "-c", code], cwd=repo_root, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120, universal_newlines=True).stdout
+
+    except subprocess.TimeoutExpired:
+        pytest.fail("Jumping in the video file with GStreamer blocked")
+
+    expected = [0, 1, 1, 2, 32, 33, 33, 34, 64, 65, 97, 98, 150, 151, 10, 11, n_frames - 2, n_frames - 1]
+    assert "RESULT {:d} {}".format(n_frames, expected) in out, out
+
+
 ### Reading a live GStreamer pipeline ###
 
 def _makeGstCapture(protocol='tcp'):
@@ -309,6 +375,8 @@ def _makeGstCapture(protocol='tcp'):
     bc._bus_thread = None
     bc.start_timestamp = 0
     bc.last_raw_pts = None
+    bc.clock_drift = None
+    bc.arrival_times = {}
     bc.frame_shape = (48, 64, 3)
     bc.config = types.SimpleNamespace(media_backend='gst', protocol=protocol, fps=25.0, camera_buffer=1,
         camera_latency=0.05, deviceID='rtsp://127.0.0.1/test', udp_buffer_size=524288, gst_queue_size=100,
@@ -440,6 +508,45 @@ def testFrameTimeWithoutStartDelay(monkeypatch):
 
     # Only the configured camera delay is subtracted: 1 frame at 25 fps and 0.05 s
     assert abs(np.median(errors) + 0.09) < 0.1, errors
+
+
+@pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
+def testRawVideoSegmentHasTheTimeOfItsFirstFrame(tmp_path):
+    """ A raw video segment is named by the time of its first frame, also if the frames are read late. """
+
+    from gi.repository import Gst
+    Gst.init(None)
+
+    bc = _makeGstCapture()
+    bc.config.stationID, bc.config.data_dir, bc.config.video_dir = 'XX0001', str(tmp_path), 'VideoFiles'
+    bc.start_timestamp = 1.8e9
+
+    # The smoothing moves the frames by 3 ms
+    bc.smoothPTS = lambda pts: pts + 3000000
+
+    bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
+        "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
+    bc.device = bc.pipeline.get_by_name("appsink")
+    bc.pipeline.set_state(Gst.State.PLAYING)
+
+    try:
+        buf = Gst.Buffer.new_wrapped(b"\x10"*(64*48*3))
+        buf.pts = Gst.SECOND//100
+        bc.pipeline.get_by_name("src").emit("push-buffer", buf)
+
+        # The frame waits before it is read
+        time.sleep(0.5)
+        ret, _, timestamp = bc.read()
+        assert ret
+
+    finally:
+        bc.pipeline.set_state(Gst.State.NULL)
+
+    first_sample = types.SimpleNamespace(get_buffer=lambda: buf, get_segment=lambda: None)
+    bc.moveSegment(None, 0, first_sample)
+
+    assert timestamp == pytest.approx(1.8e9 + 0.013, abs=1e-5)
+    assert bc.last_segment_savetime == pytest.approx(timestamp, abs=1e-5)
 
 
 ### GStreamer messages in the log ###
@@ -774,3 +881,136 @@ def testPasswordIsNotLogged(monkeypatch, caplog):
 
     assert "admin:****@192.0.2.1" in caplog.text
     assert "SECRET" not in caplog.text
+
+
+class _SlowCompressor(threading.Thread):
+    def __init__(self, bc, duration):
+        """ Compression which takes a given time for a block, and notes the frames which it saw at the end.
+
+        Arguments:
+            bc: [BufferedCapture] The capture which fills the frame buffers.
+            duration: [float] Time for a block (s).
+        """
+
+        super(_SlowCompressor, self).__init__(daemon=True)
+
+        self.bc = bc
+        self.duration = duration
+        self.blocks = []
+
+
+    def run(self):
+
+        while not self.bc.exit.is_set():
+
+            # Take the block which is ready for the longest time, as the Compressor does
+            ready = [(start_time.value, start_time, frames) for start_time, frames in
+                ((self.bc.start_time1, self.bc.array1), (self.bc.start_time2, self.bc.array2)) if start_time.value > 0]
+            if not ready:
+                time.sleep(0.001)
+                continue
+
+            _, start_time, frames = min(ready, key=lambda block: block[0])
+            start_time.value = -1
+            time.sleep(self.duration)
+            self.blocks.append(frames[:, 0, 0].copy())
+            start_time.value = 0
+
+
+def _captureWithSlowCompressor(monkeypatch, duration, run_time):
+    """ Run the capture loop on numbered frames with a compression which takes a given time.
+
+    Arguments:
+        monkeypatch: [fixture]
+        duration: [float] Time for the compression of a block (s). A block has about 0.25 s of video.
+        run_time: [float] Time until the capture is stopped (s).
+
+    Return:
+        blocks: [list of ndarrays] Numbers of the frames in every compressed block.
+    """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    bc.config = ConfigReader.parse(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.config'))
+    bc.config.save_frames = False
+    bc.config.save_frame_times = False
+    bc.config.continuous_capture = False
+    bc.config.roi_up, bc.config.roi_down, bc.config.roi_left, bc.config.roi_right = 0, 2, 0, 2
+
+    bc.video_file = None
+    bc.video_device_type = 'gst'
+    bc.media_backend_override = False
+    bc.exit = threading.Event()
+    bc.array1, bc.array2 = np.zeros((2, 256, 2, 2), dtype=np.int64)
+    for name in ('start_time1', 'start_time2', 'heartbeat', 'dropped_frames', 'late_frames', 'daytime_mode'):
+        setattr(bc, name, types.SimpleNamespace(value=0))
+    bc.dropped_frames_timestamps = []
+    bc.last_daytime_mode = False
+    bc.reset_count = -1
+    bc.time_for_drop = 1.5/bc.config.fps
+
+    # A camera with 1000 frames per second, whose frames are numbered
+    start = time.time()
+
+    def read():
+        number = read.number
+        read.number += 1
+        time.sleep(max(0, start + number/1000 - time.time()))
+        return True, np.full((2, 2), number, dtype=np.int64), start + number/1000
+
+    read.number = 1
+    monkeypatch.setattr(bc, 'read', read)
+    monkeypatch.setattr(bc, 'handleGrayscaleConversion', lambda frame: frame)
+    monkeypatch.setattr(bc, 'releaseResources', lambda: None)
+
+    compressor = _SlowCompressor(bc, duration)
+    compressor.start()
+    stop = threading.Timer(run_time, bc.exit.set)
+    stop.start()
+    bc.captureFrames()
+    compressor.join(2)
+
+    return compressor.blocks
+
+
+@pytest.mark.parametrize('duration', [0.02, 0.2, 0.35])
+def testBlockIsNotOverwrittenDuringCompression(monkeypatch, duration):
+    """ A block with frames of the next one in it would show meteors of both blocks in the same FF file. """
+
+    blocks = _captureWithSlowCompressor(monkeypatch, duration, 4)
+
+    # Every block has 256 frames which follow each other
+    assert len(blocks) > 5
+    assert all(np.all(np.diff(block) == 1) for block in blocks)
+
+    # A computer which is fast enough doesn't lose a frame
+    if duration < 0.25:
+        assert all(second[0] == first[-1] + 1 for first, second in zip(blocks[:-1], blocks[1:]))
+
+
+def testWaitForCompression(monkeypatch):
+    """ The wait ends if the camera is lost, the capture is stopped, or the compression is stuck. """
+
+    bc = BufferedCapture.__new__(BufferedCapture)
+    bc.exit = threading.Event()
+    bc.heartbeat = types.SimpleNamespace(value=0)
+    bc.read = lambda: (True, None, None)
+    monkeypatch.setattr(BufferedCaptureModule, 'MAX_COMPRESSION_WAIT', 0.2)
+
+    # No frame is read if the buffer is free, or if its block was not compressed yet
+    bc.read = lambda: pytest.fail("a frame was dropped")
+    assert bc.waitForCompression(types.SimpleNamespace(value=0))
+    assert bc.waitForCompression(types.SimpleNamespace(value=1.8e9))
+
+    # The compression is stuck
+    bc.read = lambda: (time.sleep(0.001) or True, None, None)
+    assert bc.waitForCompression(types.SimpleNamespace(value=-1))
+    assert time.time() - bc.heartbeat.value < 1
+
+    # The camera is lost
+    bc.read = lambda: (False, None, None)
+    assert not bc.waitForCompression(types.SimpleNamespace(value=-1))
+
+    # The capture is stopped
+    bc.exit.set()
+    bc.read = lambda: pytest.fail("a frame was read after the stop")
+    assert bc.waitForCompression(types.SimpleNamespace(value=-1))

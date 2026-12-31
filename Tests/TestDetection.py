@@ -171,19 +171,41 @@ def test_merge3DLines_keeps_crossing_meteors_apart():
         assert len(Detection.merge3DLines(line_list, 20)) == 2
 
 
-def test_mergeLines_gives_the_image_size_in_the_right_order():
-    """ Two lines of one meteor merge on a non-square image at the default distance.
+def test_merge3DLines_keeps_parallel_objects_apart():
+    """ Two objects moving in similar directions at the same time, far apart in the image, must not merge.
 
-    compareLines(rho1, theta1, rho2, theta2, img_h, img_w) samples each line over the image height and puts
-    the samples in the middle of the image, so the height and the width must not be exchanged. mergeLines
-    called it with the width first, which sampled the lines over the width of the image instead of its
-    height and measured a larger distance between them.
+    The vector from the start of one to the end of the other is within the angle threshold of both lines, but
+    the merged line has at most one of them in its stripe.
     """
 
-    # Two KHT lines 4 deg apart, overlapping in frames 10-20
-    lines = [(35.0, 45.0, 0, 20), (40.0, 49.0, 10, 30)]
+    # Two objects in FF_PL000P_20260625_004317: one along the top of the image, one 150 px below it
+    top = _segment((945, 6, 204), (813, 13, 218), 199, 224)
+    lower = _segment((562, 156, 225), (491, 189, 231), 221, 237)
 
-    # Sampled over the 720 px height the ends of the lines are about 30 px apart, over the 1280 px width
-    # about 50 px apart, so the default line_min_dist of 40 px merges them when the two image sizes reach
-    # compareLines in its own order and keeps them apart when they are swapped.
-    assert len(Detection.mergeLines(lines, 40, 1280, 720)) == 1
+    # Merged by the angles alone, kept apart when both have to lie within 15 px of the line through their ends
+    assert len(Detection.merge3DLines([top, lower], 20)) == 1
+    assert len(Detection.merge3DLines([top, lower], 20, max_distance=15)) == 2
+
+    # The segments of one meteor still merge
+    early = _segment((0, 0, 0), (40, 30, 10), 0, 20)
+    late = _segment((80, 60, 20), (160, 120, 40), 15, 40)
+    assert len(Detection.merge3DLines([early, late], 20, max_distance=15)) == 1
+
+
+def test_mergeLines_compares_lines_over_the_longer_side():
+    """ Two lines at a small angle merge and two at a larger angle don't, on an image of any orientation.
+
+    The ends of the lines are compared, so the angle at which they are still merged depends on the length on which they
+    are sampled. Over the shorter side of the image (after #1313), lines up to 7.6 deg apart were merged at the default
+    distance, and the averaged line missed the meteor.
+    """
+
+    # KHT lines through the middle of the image, overlapping in frames 10-20
+    line = (5.0, 45.0, 0, 20)
+    close_line = (5.0, 48.0, 10, 30)
+    other_line = (5.0, 51.0, 10, 30)
+
+    # The ends of the lines are about 33 and 67 px apart over 1280 px
+    for img_w, img_h in [(1280, 720), (720, 1280)]:
+        assert len(Detection.mergeLines([line, close_line], 50, img_w, img_h)) == 1
+        assert len(Detection.mergeLines([line, other_line], 50, img_w, img_h)) == 2

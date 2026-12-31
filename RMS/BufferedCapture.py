@@ -49,6 +49,7 @@ from RMS.Misc import RmsDateTime, mkdirP, UTCFromTimestamp, frameBufferShape, ru
 from RMS.Formats import FTfile, FTStruct
 from RMS.Logger import LoggingManager, getLogger, gstDebugLogger, getLoggingQueue, initChildProcess
 from RMS.CaptureModeSwitcher import switchCameraMode
+from RMS.ClockDrift import ClockDrift
 import Utils.CameraControl as cc
 
 # Get the logger from the main module
@@ -74,6 +75,14 @@ GST_READ_TIMEOUT_UDP = 3000
 #   (s) for a frame whose PTS is far (ns) after the last one, and is taken as a disconnection
 GST_STALL_WAIT = 0.5
 GST_STALL_PTS_JUMP = 1e9
+
+# Number of arrival times kept for frames which were not read yet. Frames which are dropped before they are read leave
+#   theirs behind
+MAX_ARRIVAL_TIMES = 1000
+
+# Longest time (s) for which frames are dropped to wait for the compression of the last block in the same buffer. A
+#   compression which takes longer is stuck
+MAX_COMPRESSION_WAIT = 30
 
 if sys.version_info[0] < 3:
     # py2
@@ -296,12 +305,17 @@ class BufferedCapture(Process):
         self.last_sync_tick = -1
         self.sync_tick_reference = 0  # reference epoch for sync ticks
 
-        # Timestamp correction between smoothed PTS and pipeline running time
+        # Difference between the smoothed and the raw PTS, and the raw PTS, of the last frame read
         self.last_pts_correction_ns = 0
         self.last_running_time_ns = None
 
         # PTS of the last frame read from the running pipeline
         self.last_raw_pts = None
+        self.last_smoothing_pts = 0
+
+        # Correction for the drift of the camera clock, and the arrival times of the frames by their PTS
+        self.clock_drift = None
+        self.arrival_times = {}
 
         # handle for the Gst bus-poller thread
         self._bus_should_exit = False
@@ -597,6 +611,8 @@ class BufferedCapture(Process):
                 self.reset_count += 1
             return new_pts
 
+        last_pts, self.last_smoothing_pts = self.last_smoothing_pts, new_pts
+
         # Calculate linear regression params
         m, b = self.calculatePTSRegressionParams(new_pts)
 
@@ -613,8 +629,10 @@ class BufferedCapture(Process):
         else:
             smoothed_pts = m*self.n + b
 
-            # Reset regression on dropped frame (raw pts is more than 1 frame late)
-            if new_pts - smoothed_pts > self.expected_m:
+            # Reset regression on dropped frame (raw pts is more than 1 frame late), or if the camera has set its clock
+            #   back (raw pts doesn't increase, and is more than 1 frame early)
+            clock_set_back = (new_pts <= last_pts) and (smoothed_pts - new_pts > self.expected_m)
+            if (new_pts - smoothed_pts > self.expected_m) or clock_set_back:
 
                 self.reset_count += 1
                 self.n = 0
@@ -702,29 +720,15 @@ class BufferedCapture(Process):
 
                     # Smooth raw pts and calculate actual timestamp
                     smoothed_pts = self.smoothPTS(gst_timestamp_ns)
-                    running_time_ns = None
+                    timestamp = self.start_timestamp + (smoothed_pts/1e9)
 
-                    if self.pipeline is not None:
-                        try:
-                            clock = self.pipeline.get_clock()
-                            base_time = self.pipeline.get_base_time()
+                    # The raw video segments are named by the raw PTS of their first frame. Keep what the smoothing
+                    #   changes, so the names have the same time as the frames
+                    self.last_running_time_ns = gst_timestamp_ns
+                    self.last_pts_correction_ns = smoothed_pts - gst_timestamp_ns
 
-                            if clock is not None and base_time != Gst.CLOCK_TIME_NONE:
-                                clock_time = clock.get_time()
-                                if clock_time != Gst.CLOCK_TIME_NONE and clock_time >= base_time:
-                                    running_time_ns = clock_time - base_time
-                        except Exception as clock_exc:
-                            log.debug("Failed to query pipeline clock/base time: %s", clock_exc)
-
-                    if running_time_ns is not None:
-                        self.last_running_time_ns = running_time_ns
-                        self.last_pts_correction_ns = smoothed_pts - running_time_ns
-                        corrected_running_time_ns = running_time_ns + self.last_pts_correction_ns
-                        timestamp = self.start_timestamp + (corrected_running_time_ns/1e9)
-                    else:
-                        self.last_running_time_ns = None
-                        self.last_pts_correction_ns = 0
-                        timestamp = self.start_timestamp + (smoothed_pts/1e9)
+                    # Correct the time for the drift of the camera clock
+                    timestamp += self.clockDriftCorrection(gst_timestamp_ns, timestamp - self.start_timestamp)
 
                 finally:
                     # Always unmap buffer to prevent memory leaks
@@ -737,6 +741,71 @@ class BufferedCapture(Process):
                     timestamp = time.time()
 
         return ret, frame, timestamp
+
+
+    def noteArrivalTime(self, pad, info):
+        """ Pad probe which notes the arrival time of a frame. It is called before the frame is decoded, so the
+            time does not depend on the load of the computer as much as the time when the frame is read.
+
+        Arguments:
+            pad: [Gst.Pad] The pad.
+            info: [Gst.PadProbeInfo] Information of the probe, with the buffer of the frame.
+
+        Return:
+            [Gst.PadProbeReturn] Always OK, the frame goes on.
+        """
+
+        arrival_time = time.time()
+
+        # An error in a probe would drop the frame, and the correction is not worth a frame
+        try:
+            buffer = info.get_buffer()
+            if (buffer is not None) and (buffer.pts != Gst.CLOCK_TIME_NONE):
+
+                self.arrival_times[buffer.pts] = arrival_time
+
+                # Remove the oldest times, of the frames which were dropped
+                if len(self.arrival_times) > MAX_ARRIVAL_TIMES:
+                    for pts in list(self.arrival_times)[:MAX_ARRIVAL_TIMES//2]:
+                        self.arrival_times.pop(pts, None)
+
+        except Exception as e:
+            log.debug("The arrival of a frame was not timed: {}".format(e))
+
+        return Gst.PadProbeReturn.OK
+
+
+    def startClockDrift(self):
+        """ Start to measure the drift of the camera clock on a new pipeline, before it runs. Without the arrival
+            times the frame times are not corrected.
+        """
+
+        self.arrival_times = {}
+        self.clock_drift = ClockDrift(self.config.fps)
+
+        tee = self.pipeline.get_by_name("t")
+        if tee is None:
+            log.warning("The arrival of the frames can't be timed, the drift of the camera clock is not corrected")
+            return None
+
+        tee.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self.noteArrivalTime)
+
+
+    def clockDriftCorrection(self, raw_pts, stream_time):
+        """ Get the correction of the time of a frame for the drift of the camera clock.
+
+        Arguments:
+            raw_pts: [int] PTS of the frame (ns).
+            stream_time: [float] Time of the frame from the start of the pipeline, by the camera clock (s).
+
+        Return:
+            [float] Correction to be added to the time of the frame (s).
+        """
+
+        if self.clock_drift is None:
+            return 0.0
+
+        return self.clock_drift.update(stream_time, self.arrival_times.pop(raw_pts, None))
 
 
     def extractRtspUrl(self, input_string):
@@ -1029,6 +1098,10 @@ class BufferedCapture(Process):
         if segment_timestamp is None and corrected_running_time_ns is None and self.last_running_time_ns is not None:
             corrected_running_time_ns = self.last_running_time_ns + self.last_pts_correction_ns
             segment_timestamp = self.start_timestamp + (corrected_running_time_ns / 1e9)
+
+        # Correct the time for the drift of the camera clock, as the times of the frames are
+        if (segment_timestamp is not None) and (self.clock_drift is not None):
+            segment_timestamp += self.clock_drift.frame_correction
 
         if segment_timestamp is not None:
             segment_time = UTCFromTimestamp.utcfromtimestamp(segment_timestamp)
@@ -1390,6 +1463,9 @@ class BufferedCapture(Process):
 
                 if not self.pipeline:
                     raise ValueError("Could not create pipeline")
+
+                # Time the arrival of the frames, to correct the frame times for the drift of the camera clock
+                self.startClockDrift()
                 
                 # Start a daemon thread that drains the GstBus so it never fills
                 self._bus_thread = threading.Thread(target=self._busPoller, daemon=True)
@@ -1626,6 +1702,7 @@ class BufferedCapture(Process):
                 self.last_pts_correction_ns = 0
                 self.last_running_time_ns = None
                 self.last_raw_pts = None
+                self.last_smoothing_pts = 0
 
 
                 try:
@@ -2105,6 +2182,9 @@ class BufferedCapture(Process):
             self.last_pts_correction_ns = 0
             self.last_running_time_ns = None
             self.last_raw_pts = None
+            self.last_smoothing_pts = 0
+            self.clock_drift = None
+            self.arrival_times = {}
 
             # Initialize smoothing variables
             self.startup_flag = True
@@ -2179,6 +2259,43 @@ class BufferedCapture(Process):
 
 
 
+    def waitForCompression(self, start_time):
+        """ Drop the frames of the camera until the last block in a frame buffer is compressed. On a slow computer the
+            next block would otherwise be written over it, and the FF file would show meteors of both blocks.
+
+        Arguments:
+            start_time: [multiprocessing.Value] Start time of the block in the buffer, -1 while it is compressed.
+
+        Return:
+            [bool] False if the camera was disconnected in the meantime, True otherwise.
+        """
+
+        if start_time.value != -1:
+            return True
+
+        wait_start = time.monotonic()
+        frames_dropped = 0
+
+        while (start_time.value == -1) and (not self.exit.is_set()):
+
+            if time.monotonic() - wait_start > MAX_COMPRESSION_WAIT:
+                log.warning("The compression of the last block is stuck, its buffer is used again")
+                break
+
+            # Update heartbeat to show we're still alive
+            self.heartbeat.value = time.time()
+
+            if not self.read()[0]:
+                return False
+
+            frames_dropped += 1
+
+        log.warning("The computer is too slow: {:d} frames were dropped until the last block was compressed".format(
+            frames_dropped))
+
+        return True
+
+
     def captureFrames(self):
         """ Main frame capture loop - moved from run() for clarity """
 
@@ -2251,12 +2368,6 @@ class BufferedCapture(Process):
                     time.sleep(0.1)
                     continue
 
-            
-            if buffer_one:
-                self.start_time1.value = 0
-            else:
-                self.start_time2.value = 0
-            
 
             # If the video device was disconnected, wait 5s for reconnection
             if wait_for_reconnect:
@@ -2301,6 +2412,19 @@ class BufferedCapture(Process):
 
 
                 wait_for_reconnect = False
+
+
+            # Don't write over a block which is still being compressed
+            start_time = self.start_time1 if buffer_one else self.start_time2
+            if (self.video_file is None) and (not self.daytime_mode.value):
+
+                if not self.waitForCompression(start_time):
+                    log.info('Frame grabbing failed, video device is probably disconnected!')
+                    self.releaseResources()
+                    wait_for_reconnect = True
+                    continue
+
+            start_time.value = 0
 
 
             t_frame = 0

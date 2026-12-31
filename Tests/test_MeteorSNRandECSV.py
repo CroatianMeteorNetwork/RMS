@@ -1,7 +1,7 @@
 """
 Tests of background-limited meteor/pick S/N and flux-floor magnitude errors in SkyFit2 and ASTRA.
 
-Manual star/meteor picks (SkyFit2.centroid), meteor photometry (SkyFit2.computeIntensitySum and
+Manual star/meteor picks (SkyFit2.centroid), meteor photometry (SkyFit2.measurePick and
 ASTRA.computeIntensitySum), and ECSV magnitude errors (SkyFit2.saveECSV and ASTRA.saveECSV) now use
 background-limited S/N (never counting the sky background level as Poisson noise) and compute magnitude
 errors from S/N_tot (SkyNoise.snrMagnitudeError with FLUX_FLOOR_FRAME and zero-point scatter in quadrature).
@@ -209,7 +209,7 @@ def testSkyFit2CentroidBackgroundLimitedSNR(skyfit2):
 
 
 def testSkyFit2ComputeIntensitySumModes(skyfit2):
-    """ SkyFit2.computeIntensitySum computes background-limited S/N across real-frame avepixel subtraction,
+    """ SkyFit2.measurePick computes background-limited S/N across real-frame avepixel subtraction,
         FF-mode stdpixel/correlation estimation, and peripheral background subtraction. """
 
     H, W = 240, 320
@@ -242,8 +242,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
         pt.no_background_subtraction = False
         pt.peripheral_background_subtraction = False
         pt.saturation_threshold = 250.0
-        pt.getCurrentPick = lambda p=pick: p
-        pt.computeIntensitySum()
+        pt.measurePick(pick)
         snrs_video.append(pick['snr'])
 
     assert abs(snrs_video[0]/target_snr - 1.0) < 0.25
@@ -268,8 +267,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
     pt_ff.no_background_subtraction = False
     pt_ff.peripheral_background_subtraction = False
     pt_ff.saturation_threshold = 250.0
-    pt_ff.getCurrentPick = lambda: pick_ff
-    pt_ff.computeIntensitySum()
+    pt_ff.measurePick(pick_ff)
 
     # True single-frame S/N is ~250 / (5*sqrt(25)) = 10 (not inflated by avepixel's 1 ADU scatter)
     assert 6.0 < pick_ff['snr'] < 13.0
@@ -278,8 +276,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
     pick_ff_periph = {'photometry_pixels': list(photom_coords), 'intensity_sum': 0, 'snr': 0.0,
                       'background_intensity': 0, 'saturated': False}
     pt_ff.peripheral_background_subtraction = True
-    pt_ff.getCurrentPick = lambda: pick_ff_periph
-    pt_ff.computeIntensitySum()
+    pt_ff.measurePick(pick_ff_periph)
     assert 4.0 < pick_ff_periph['snr'] < pick_ff['snr']
 
     # 3) Peripheral background mode: invariant to sky pedestal
@@ -301,8 +298,7 @@ def testSkyFit2ComputeIntensitySumModes(skyfit2):
         pt_p.no_background_subtraction = False
         pt_p.peripheral_background_subtraction = True
         pt_p.saturation_threshold = 250.0
-        pt_p.getCurrentPick = lambda p=pick_p: p
-        pt_p.computeIntensitySum()
+        pt_p.measurePick(pick_p)
         snrs_periph.append(pick_p['snr'])
 
     assert snrs_periph[0] > 10.0
@@ -339,6 +335,7 @@ def testSkyFit2SaveECSVMetadataAndErrors(skyfit2, tmp_path):
 
     # The photometry of the shown frame is measured before saving, here the picks have it already
     pt.computeIntensitySum = lambda: None
+    pt.fragment_picks = {}
     pt.pick_list = {
         0: {'x_centroid': 160.0, 'y_centroid': 120.0, 'mode': 1, 'intensity_sum': 4000,
             'background_intensity': 25, 'saturated': False, 'snr': 6.0},
@@ -429,8 +426,7 @@ def testSpatiallyVaryingNoiseScalesToLocalCorner(skyfit2):
         pt.no_background_subtraction = False
         pt.peripheral_background_subtraction = False
         pt.saturation_threshold = 250.0
-        pt.getCurrentPick = lambda p=pick: p
-        pt.computeIntensitySum()
+        pt.measurePick(pick)
         skyfit_snrs.append(pick['snr'])
 
     # In the 4x noisier corner, S/N must drop by ~4x (not stay near the quiet-frame value)

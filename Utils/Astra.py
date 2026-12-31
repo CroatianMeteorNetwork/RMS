@@ -2831,8 +2831,8 @@ class ASTRA:
             out_str += f"# - {{{key}: {value_str}}}\n"
 
         out_str += "# schema: astropy-2.0\n"
-        out_str += "datetime,ra,dec,azimuth,altitude,x_image,y_image,integrated_pixel_value,' \
-            'background_pixel_value,saturated_pixels,mag_data,err_minus_mag,err_plus_mag,snr\n"
+        out_str += "datetime,ra,dec,azimuth,altitude,x_image,y_image,integrated_pixel_value," \
+            "background_pixel_value,saturated_pixels,mag_data,err_minus_mag,err_plus_mag,snr\n"
 
         # Add the data (sort by frame)
         for frame, pick in sorted(self.pick_list.items(), key=lambda x: x[0]):
@@ -3138,8 +3138,8 @@ def loadECSV(ECSV_file_path, dir_path, img_obj):
         # Process the contents
         for line in contents:
 
-            # Clean the line
-            line = [part.strip() for part in line.split(',') if part]
+            # Clean the line (keeping the empty values of the fragments not picked on a frame)
+            line = [part.strip() for part in line.split(',')]
 
             # Skip header lines
             if line[0].startswith('#'):
@@ -3160,6 +3160,10 @@ def loadECSV(ECSV_file_path, dir_path, img_obj):
                 continue
 
             else:
+                # Skip the frames without a main fragment pick
+                if not line[x_ind]:
+                    continue
+
                 # Unpack line
 
                 # Populate arrays

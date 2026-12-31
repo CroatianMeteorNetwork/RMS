@@ -10,6 +10,8 @@
 from __future__ import print_function, division, absolute_import
 
 import os
+import time
+import errno
 import types
 import ctypes
 import multiprocessing
@@ -468,6 +470,10 @@ class CaptureHarness(object):
         self.events = []
         self.delete_results = []
 
+        # The last steps after a night was processed: the external script ('script'), and the files which were
+        #   queued for the upload when the automatic calibration was refitted
+        self.last_steps = []
+
         # Paths each disk cleanup was told to keep, and whether the night processing fails
         self.delete_keeps = []
         self.processing_fails = False
@@ -497,7 +503,9 @@ class CaptureHarness(object):
                 harness.events.append('stop')
                 return self.detector
 
-        def fakeProcessNight(night_data_dir, config, detection_results=None, nodetect=False):
+        def fakeProcessNight(night_data_dir, config, detection_results=None, nodetect=False,
+                recording_follows=False, stopped=None):
+            assert recording_follows and callable(stopped)
             harness.processed_nights.append(night_data_dir)
             harness.events.append('process')
             if harness.on_process is not None:
@@ -558,7 +566,8 @@ class CaptureHarness(object):
                 ('BufferedCapture', FakeProcess), ('Compressor', FakeCompressor), ('QueuedPool', HarnessDetector),
                 ('processNight', fakeProcessNight), ('processFramesFiles', fakeProcessFramesFiles),
                 ('deleteOldObservations', fakeDelete), ('wait', fakeWait),
-                ('runExternalScript', lambda *a, **k: None),
+                ('runExternalScript', lambda *a, **k: harness.last_steps.append('script')),
+                ('refitCalibration', lambda config: harness.last_steps.append(list(harness.upload_manager.files))),
                 ('startObservationSummaryReport', lambda *a, **k: ''),
                 ('getObservationSummaryDict', lambda *a, **k: {}),
                 ('addObsParam', lambda *a, **k: None),
@@ -770,6 +779,29 @@ def test_runcapture_keeps_new_night_outside_polar_night(monkeypatch, tmp_path):
     assert h.delete_keeps == [None, [h.processed_nights[1]]]
 
 
+def test_runcapture_refit_of_the_calibration_comes_last(monkeypatch, tmp_path):
+    """ The refit of the automatic calibration can take hours on a small computer, so it comes after everything else
+        of the night, when the night is already queued for the upload. There is none while the next night is recorded
+        (a polar night split), when the capture is stopping, or after a night which couldn't be processed. """
+
+    # A night which ends in the morning, then the capture is stopped during the day
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.run(['day', 'stop'])
+    night = os.path.basename(h.processed_nights[0]) + '_detected.tar.bz2'
+    assert h.last_steps == ['script', [night, 'timelapse_1.tar']]
+
+    # Two nights without a day between them, the second one is stopped
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.run(['cut', 'stop'])
+    assert h.last_steps == ['script', 'script']
+
+    # A night which couldn't be processed
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.processing_fails = True
+    h.run(['day', 'stop'])
+    assert h.last_steps == []
+
+
 def test_runcapture_split_low_disk(monkeypatch, tmp_path):
     """ If there is not enough disk space at a split, the cleanup is repeated after the timelapses are made
         (they delete the source frames). Capture stops only if there is still not enough space. """
@@ -819,6 +851,91 @@ def test_runcapture_normal_and_transitions(monkeypatch, tmp_path):
     assert len(h.processed_nights) == 2
     assert h.timelapse_cutoffs == [None, cutTime(h, 1), cutTime(h, 2), None]
     assert h.compressors == 2
+
+
+def refuseCaptureStarts(monkeypatch, refused_calls):
+    """ Let the starts of the capture process fail with "Cannot allocate memory".
+
+    Arguments:
+        monkeypatch: [MonkeyPatch] The fixture of the test.
+        refused_calls: [set] Numbers of the start calls which fail, the first one is 1.
+
+    Return:
+        [list] Times of the start calls on a stand-in clock (s), filled during the capture. The clock is moved only
+            by the waits.
+    """
+
+    calls = []
+    clock = {'t': 0.0}
+
+    def startCapture(self):
+        calls.append(clock['t'])
+        if len(calls) in refused_calls:
+            raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    def sleep(seconds):
+        clock['t'] += seconds
+
+    monkeypatch.setattr(FakeProcess, 'startCapture', startCapture)
+    monkeypatch.setattr(sc, 'time', types.SimpleNamespace(sleep=sleep, time=lambda: clock['t'],
+        monotonic=lambda: clock['t'], strftime=time.strftime, gmtime=time.gmtime))
+
+    return calls
+
+
+def test_runcapture_refused_capture_start(monkeypatch, tmp_path):
+    """ The system refuses to start the capture process twice: the night is captured and processed anyway. """
+
+    harness = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    calls = refuseCaptureStarts(monkeypatch, {1, 2})
+
+    harness.run(['stop'])
+
+    assert calls == [0, 5, 15]
+    assert len(harness.processed_nights) == 1
+
+
+@pytest.mark.parametrize('start_daytime', [False, True])
+def test_runcapture_refused_watchdog_restart(monkeypatch, tmp_path, start_daytime):
+    """ The capture process died and the system refuses to start a new one at first: the capture goes on. """
+
+    harness = CaptureHarness(monkeypatch, tmp_path, start_daytime=start_daytime)
+    calls = refuseCaptureStarts(monkeypatch, {2})
+
+    # The first wait ends with a dead capture process, the next one with Ctrl+C
+    wait = sc.wait
+    results = ['capture_died']
+    monkeypatch.setattr(sc, 'wait', lambda *args, **kwargs: results.pop() if results else wait(*args, **kwargs))
+
+    harness.run(['stop'])
+
+    # The first start, the refused one 5 s after the death, and the next try
+    assert calls == [0, 5, 10]
+
+
+def test_runcapture_late_start_ends_on_time(monkeypatch, tmp_path):
+    """ A capture which started late must still end at the planned time. """
+
+    harness = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    refuseCaptureStarts(monkeypatch, {1, 2})
+
+    durations = []
+    wait = sc.wait
+
+    def recordDuration(duration, *args, **kwargs):
+        durations.append(duration)
+        return wait(duration, *args, **kwargs)
+
+    monkeypatch.setattr(sc, 'wait', recordDuration)
+
+    harness.script = ['stop']
+    with pytest.raises(SystemExit):
+        sc.runCapture(harness.config, duration=3600, upload_manager=harness.upload_manager,
+            daytime_mode=harness.daytime_mode, camera_mode_switch_trigger=harness.trigger,
+            session_cut=harness.session_cut, session_cut_time=harness.session_cut_time)
+
+    # 15 s were lost
+    assert durations == [3585]
 
 
 def test_runcapture_missed_and_stale_splits(monkeypatch, tmp_path):

@@ -174,6 +174,8 @@ def testLoadOldStateFile(plateTool, stationDir, qapp):
         state.pop(key, None)
     for option in NEW_CONFIG_OPTIONS:
         delattr(state['config'], option)
+    del state['config'].catalog_mag_limit_configured
+    state['config'].catalog_mag_limit = 8.5
     savePickle(state, stationDir, 'old.state')
 
     # Load it the way SkyFit2 does it for a state file given on the command line (without __init__)
@@ -188,6 +190,9 @@ def testLoadOldStateFile(plateTool, stationDir, qapp):
     default_config = cr.Config()
     for option in NEW_CONFIG_OPTIONS:
         assert getattr(pt.config, option) == getattr(default_config, option)
+
+    # The limiting magnitude of the config file is the one of the state
+    assert pt.config.catalog_mag_limit_configured == 8.5
 
     # The parts which read them work
     pt.updateFileManagerButton()

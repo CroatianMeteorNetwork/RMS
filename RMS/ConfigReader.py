@@ -494,6 +494,10 @@ class Config:
         self.event_monitor_keep_days = 0
 
 
+        ##### Compression
+
+        # Lossless compression of the images in the FF files (fits format only)
+        self.hdu_compress = False
 
 
         ##### Weave compilation arguments
@@ -649,9 +653,9 @@ class Config:
 
         # Automatic calibration (see RMS.Astrometry.AutoCalibration): fit and install a platepar from the stars,
         #   minutes between the checks whether a clearly better platepar can be fitted, fit the vignetting also when
-        #   a platepar exists, and only save the fitted platepars as candidates without installing them. The
-        #   default config file turns it on; a config file without the option keeps it off
-        self.auto_calibration = False
+        #   a platepar exists, and only save the fitted platepars as candidates without installing them. It is
+        #   also on if the option is missing from the config file, so existing stations use it after an update
+        self.auto_calibration = True
         self.auto_calibration_interval = 30.0
         self.auto_calibration_fit_vignetting = False
         self.auto_calibration_dry_run = False
@@ -689,6 +693,11 @@ class Config:
 
 
         self.catalog_mag_limit = 5.5
+
+        # The catalog_mag_limit as set in the config file. SkyFit2 changes catalog_mag_limit when it tunes the
+        #   limit, this one keeps the value of the operator. It decides whether the tuning may use the full GMN
+        #   catalog, which has to be downloaded
+        self.catalog_mag_limit_configured = self.catalog_mag_limit
 
         self.calstars_files_N = 400 # How many calstars FF files to evaluate
 
@@ -1566,7 +1575,12 @@ def parseBuildArgs(config, parser):
 
 def parseCompression(config, parser):
     section = "Compression"
-    pass
+    if not parser.has_section(section):
+        return
+
+    # Lossless compression of the images in the FF files
+    if parser.has_option(section, "hdu_compress"):
+        config.hdu_compress = parser.getboolean(section, "hdu_compress")
 
 
 
@@ -1808,9 +1822,10 @@ def parseMeteorDetection(config, parser):
         else:
             config.ml_filter = parser.getfloat(section, "ml_filter")
 
-        # Disable the min_patch_intensity filter if the ML filter is used and the ML library is available
-        if TFLITE_AVAILABLE and (config.ml_filter > 0):
-            config.min_patch_intensity_multiplier = 0
+    # Disable the min_patch_intensity filter if the ML filter is used and the ML library is available. Config files
+    #   which are older than the ML filter don't have the ml_filter option, but the ML filter is on by default
+    if TFLITE_AVAILABLE and (config.ml_filter > 0):
+        config.min_patch_intensity_multiplier = 0
 
     if parser.has_option(section, "detection_border"):
         config.detection_border = parser.getint(section, "detection_border")
@@ -1953,6 +1968,7 @@ def parseCalibration(config, parser):
 
     if parser.has_option(section, "catalog_mag_limit"):
         config.catalog_mag_limit = parser.getfloat(section, "catalog_mag_limit")
+        config.catalog_mag_limit_configured = config.catalog_mag_limit
 
     if parser.has_option(section, "calstars_files_N"):
         config.calstars_files_N = parser.getint(section, "calstars_files_N")

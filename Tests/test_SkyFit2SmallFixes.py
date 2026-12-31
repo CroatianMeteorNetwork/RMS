@@ -14,6 +14,8 @@
   zoom, so Qt could keep stale bounds in its scene index.
 - Turning the auto levels off raised if no manual levels were saved before they were turned on.
 - Bare except clauses (which also catch KeyboardInterrupt and SystemExit) in SkyFit2 and its GUI classes.
+- The info buttons and the Help tab used a circled i character which most UI fonts lack. Qt5 searches the other
+  installed fonts for it, which crashed SkyFit2 on startup (segmentation fault) with an incomplete font cache.
 
 The mask editor and the pairs tests run on stand-ins with the methods of PlateTool under test and no GUI. The keyboard tests run
 offscreen on a SkyFit2 PlateTool on a copy of the example station AU000A.
@@ -731,6 +733,44 @@ def testPointingIndicatorBoundsChangeOnlyOnRefresh(qapp):
     widget.close()
     widget.deleteLater()
     qapp.processEvents()
+
+
+###################################################################################################
+# BUTTON LABELS
+###################################################################################################
+
+def testButtonAndTabLabelsNeedNoFallbackFont(plateTool):
+    """ The labels of the buttons and of the right side tabs only have Latin-1 characters, which every UI font
+        has, so Qt does not have to search the other installed fonts to show the window. """
+
+    QtWidgets = pytest.importorskip("pyqtgraph").Qt.QtWidgets
+
+    pt = plateTool
+
+    labels = [button.text() for button in pt.findChildren(QtWidgets.QAbstractButton)]
+    labels += [pt.tab.tabText(i) for i in range(pt.tab.count())]
+
+    assert "Help" in labels
+    assert [label for label in labels if any(ord(char) > 255 for char in label)] == []
+
+
+def testVignettingInfoButtonsOpenTheirMessages(plateTool, monkeypatch):
+    """ A click on each vignetting info button opens its own message. """
+
+    QtWidgets = pytest.importorskip("pyqtgraph").Qt.QtWidgets
+
+    # Note the titles of the opened messages instead of waiting for the user to close them
+    titles = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "setWindowTitle", lambda self, title: titles.append(title))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "exec", lambda self: 0)
+
+    param_manager = plateTool.tab.param_manager
+    param_manager.vignetting_info_button.click()
+    param_manager.vignetting_fixed_info_button.click()
+
+    assert len(titles) == 2
+    assert titles[0] != titles[1]
+    assert titles[1] == "Measuring Vignetting Coefficient"
 
 
 ###################################################################################################

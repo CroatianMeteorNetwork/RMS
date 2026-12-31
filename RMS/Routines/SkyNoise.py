@@ -1047,6 +1047,123 @@ def footprintSkyNoise(img, footprint, bg_footprint=None, mask=None, local_bg_std
 
 
 
+# Results of ffNoiseMaps for the last image as (inputs, maps, {hp_sigma: filtered image and its scatter}), under the key
+#   'last'. An entry is never changed for another image but replaced as a whole, so that threads don't mix them up
+FF_NOISE_CACHE = {}
+
+# Number of filtered images which are kept
+MAX_FILTERED_IMAGES = 4
+
+
+def ffNoiseMaps(avepixel, stdpixel, hp_sigma, gamma=1.0, bit_depth=8, mask=None, dark=None, flat_struct=None):
+    """ The part of ffFootprintSkyNoise which is the same for all footprints of a size on an FF file. It takes most of
+        the time, and the picks of a meteor are measured one by one on the same FF file, so the results of the last
+        image are kept.
+
+    Arguments:
+        avepixel: [ndarray] 2D FF avepixel image (raw ADU, before dark/flat/gamma).
+        stdpixel: [ndarray] 2D FF stdpixel image (same shape as avepixel, raw ADU per-pixel single-frame std).
+        hp_sigma: [float] Standard deviation of the Gaussian smoothing which removes the sky gradients (px).
+
+    Keyword arguments:
+        gamma, bit_depth, mask, dark, flat_struct: See ffFootprintSkyNoise.
+
+    Return:
+        sigma_1_map, valid, ave_hp, s_ave: [ndarray, ndarray, ndarray, float] Per-pixel single-frame noise, the pixels
+            which can be used, the high-pass filtered avepixel, and its scatter (NaN if there is none). The arrays are
+            kept, so they are read-only.
+    """
+
+    import scipy.ndimage
+
+    mask_img = getattr(mask, 'img', mask)
+
+    # Everything the results depend on. The values are compared, so an image which was changed in place is noticed too
+    inputs = [avepixel, stdpixel, mask_img, dark, getattr(flat_struct, 'flat_img', None),
+              getattr(flat_struct, 'flat_avg', None), gamma, bit_depth]
+    entry = FF_NOISE_CACHE.get('last')
+
+    if (entry is None) or (not all(np.array_equal(new, old) for new, old in zip(inputs, entry[0]))):
+
+        ave_f = np.asarray(avepixel, dtype=np.float32)
+        std_f = np.asarray(stdpixel, dtype=np.float32)
+        wp = float(2**bit_depth - 1)
+
+        # Apply dark to avepixel (a constant dark offset does not change temporal stdpixel)
+        if dark is not None:
+            from RMS.Routines.Image import applyDark
+            ave_d = applyDark(ave_f, dark).astype(np.float32)
+        else:
+            ave_d = ave_f
+
+        # Propagate stdpixel through any flat field and gamma correction around the sky level ave_d. Do not
+        #   upper-clip floating-point values at wp so flat-corrected skies above wp preserve their real noise,
+        #   matching gammaCorrectionImage on floating-point frames.
+        hi_raw = np.clip(ave_d + std_f, 0.0, None)
+        lo_raw = np.clip(ave_d - std_f, 0.0, None)
+        mid_raw = np.clip(ave_d, 0.0, None)
+
+        if flat_struct is not None:
+            from RMS.Routines.Image import applyFlat
+            ave_proc = applyFlat(mid_raw, flat_struct).astype(np.float32)
+            hi_proc = applyFlat(hi_raw, flat_struct).astype(np.float32)
+            lo_proc = applyFlat(lo_raw, flat_struct).astype(np.float32)
+        else:
+            ave_proc = mid_raw
+            hi_proc = hi_raw
+            lo_proc = lo_raw
+
+        ave_g = gammaCorrectionImage(np.clip(ave_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+        hi_g = gammaCorrectionImage(np.clip(hi_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+        lo_g = gammaCorrectionImage(np.clip(lo_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
+
+        # Centered difference where ave - std stays non-negative, one-sided upward near 0
+        near_low = (ave_d - std_f) < 0.0
+        sigma_1_map = np.where(near_low, hi_g - ave_g, 0.5*(hi_g - lo_g))
+
+        if (mask_img is not None) and (np.shape(mask_img) == ave_f.shape):
+            valid = np.asarray(mask_img) != 0
+        else:
+            valid = np.ones(ave_f.shape, dtype=bool)
+
+        for image in (sigma_1_map, valid, ave_g):
+            image.flags.writeable = False
+
+        entry = ([None if value is None else np.array(value) for value in inputs], (sigma_1_map, valid, ave_g), {})
+        FF_NOISE_CACHE['last'] = entry
+
+    _, (sigma_1_map, valid, ave_g), filtered = entry
+
+    # Remove the large-scale sky gradients without affecting the pixel-to-pixel correlation, once for every size
+    results = filtered.get(hp_sigma)
+    if results is None:
+
+        ave_hp = ave_g - scipy.ndimage.gaussian_filter(ave_g, sigma=hp_sigma)
+        ave_hp.flags.writeable = False
+
+        hp_vals = ave_hp[valid]
+        hp_vals = hp_vals[np.isfinite(hp_vals)]
+        s_ave = np.nan
+        if hp_vals.size >= 2:
+            med = float(np.median(hp_vals))
+            mad_s = 1.4826*float(np.median(np.abs(hp_vals - med)))
+            if mad_s > 0:
+                clipped = hp_vals[np.abs(hp_vals - med) <= 3.0*mad_s]
+                if clipped.size >= 2:
+                    s_ave = float(np.std(clipped))
+            if not np.isfinite(s_ave):
+                s_ave = float(np.std(hp_vals))
+
+        if len(filtered) >= MAX_FILTERED_IMAGES:
+            filtered.clear()
+
+        results = (ave_hp, s_ave)
+        filtered[hp_sigma] = results
+
+    return (sigma_1_map, valid) + results
+
+
+
 def ffFootprintSkyNoise(avepixel, stdpixel, footprint, gamma=1.0, bit_depth=8, mask=None, local_slice=None,
         dark=None, flat_struct=None, n_positions=200, min_samples=20, seed=0):
     """ Single-frame empty-sky noise of summing pixels over an arbitrary 2D footprint on an FF file, where a
@@ -1080,11 +1197,7 @@ def ffFootprintSkyNoise(avepixel, stdpixel, footprint, gamma=1.0, bit_depth=8, m
             not be estimated.
     """
 
-    import scipy.ndimage
-
-    ave_f = np.asarray(avepixel, dtype=np.float32)
-    std_f = np.asarray(stdpixel, dtype=np.float32)
-    if (ave_f.ndim != 2) or (std_f.shape != ave_f.shape):
+    if (np.ndim(avepixel) != 2) or (np.shape(stdpixel) != np.shape(avepixel)):
         return np.nan
 
     fp = np.asarray(footprint, dtype=bool)
@@ -1092,45 +1205,10 @@ def ffFootprintSkyNoise(avepixel, stdpixel, footprint, gamma=1.0, bit_depth=8, m
     if (fp.ndim != 2) or (n_fp == 0):
         return np.nan
 
-    wp = float(2**bit_depth - 1)
-
-    # Apply dark to avepixel (a constant dark offset does not change temporal stdpixel)
-    if dark is not None:
-        from RMS.Routines.Image import applyDark
-        ave_d = applyDark(ave_f, dark).astype(np.float32)
-    else:
-        ave_d = ave_f
-
-    # Propagate stdpixel through any flat field and gamma correction around the sky level ave_d. Do not
-    #   upper-clip floating-point values at wp so flat-corrected skies above wp preserve their real noise,
-    #   matching gammaCorrectionImage on floating-point frames.
-    hi_raw = np.clip(ave_d + std_f, 0.0, None)
-    lo_raw = np.clip(ave_d - std_f, 0.0, None)
-    mid_raw = np.clip(ave_d, 0.0, None)
-
-    if flat_struct is not None:
-        from RMS.Routines.Image import applyFlat
-        ave_proc = applyFlat(mid_raw, flat_struct).astype(np.float32)
-        hi_proc = applyFlat(hi_raw, flat_struct).astype(np.float32)
-        lo_proc = applyFlat(lo_raw, flat_struct).astype(np.float32)
-    else:
-        ave_proc = mid_raw
-        hi_proc = hi_raw
-        lo_proc = lo_raw
-
-    ave_g = gammaCorrectionImage(np.clip(ave_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
-    hi_g = gammaCorrectionImage(np.clip(hi_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
-    lo_g = gammaCorrectionImage(np.clip(lo_proc, 0.0, None), gamma, bp=0, wp=wp, out_type=np.float32)
-
-    # Centered difference where ave - std stays non-negative, one-sided upward near 0
-    near_low = (ave_d - std_f) < 0.0
-    sigma_1_map = np.where(near_low, hi_g - ave_g, 0.5*(hi_g - lo_g))
-
-    mask_img = getattr(mask, 'img', mask)
-    if (mask_img is not None) and (np.shape(mask_img) == ave_f.shape):
-        valid = np.asarray(mask_img) != 0
-    else:
-        valid = np.ones(ave_f.shape, dtype=bool)
+    # Noise of the whole image, which is the same for all footprints of this size
+    hp_sigma = max(15.0, float(max(fp.shape)))
+    sigma_1_map, valid, ave_hp, s_ave = ffNoiseMaps(avepixel, stdpixel, hp_sigma, gamma=gamma, bit_depth=bit_depth,
+        mask=mask, dark=dark, flat_struct=flat_struct)
 
     # Local per-pixel single-frame noise if a local crop slice is given, else global median over valid pixels
     sigma_1 = np.nan
@@ -1147,25 +1225,9 @@ def ffFootprintSkyNoise(avepixel, stdpixel, footprint, gamma=1.0, bit_depth=8, m
             return np.nan
         sigma_1 = float(np.median(global_finite))
 
-    # Spatial correlation factor of the exact footprint on high-pass filtered avepixel (removes large-scale
-    #   sky gradients without affecting pixel-to-pixel correlation)
-    hp_sigma = max(15.0, float(max(fp.shape)))
-    ave_hp = ave_g - scipy.ndimage.gaussian_filter(ave_g, sigma=hp_sigma)
+    # Spatial correlation factor of the exact footprint on high-pass filtered avepixel
     nf_ave, _ = footprintSkyNoise(ave_hp, fp, mask=valid, n_positions=n_positions, min_samples=min_samples,
         seed=seed)
-
-    hp_vals = ave_hp[valid]
-    hp_vals = hp_vals[np.isfinite(hp_vals)]
-    s_ave = np.nan
-    if hp_vals.size >= 2:
-        med = float(np.median(hp_vals))
-        mad_s = 1.4826*float(np.median(np.abs(hp_vals - med)))
-        if mad_s > 0:
-            clipped = hp_vals[np.abs(hp_vals - med) <= 3.0*mad_s]
-            if clipped.size >= 2:
-                s_ave = float(np.std(clipped))
-        if not np.isfinite(s_ave):
-            s_ave = float(np.std(hp_vals))
 
     if np.isfinite(nf_ave) and np.isfinite(s_ave) and (s_ave > 0):
         corr = max(1.0, nf_ave/(s_ave*math.sqrt(n_fp)))
