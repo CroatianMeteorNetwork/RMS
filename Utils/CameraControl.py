@@ -642,7 +642,7 @@ def upgradeFirmware(cam, firmware_path, skip_confirm=False):
         skip_confirm: If True, skip the confirmation prompt
 
     Returns:
-        True on success, False on failure
+        True if the camera confirmed the upgrade, False if it failed or was not confirmed
     """
     # Validate firmware file exists
     if not os.path.isfile(firmware_path):
@@ -720,14 +720,21 @@ def upgradeFirmware(cam, firmware_path, skip_confirm=False):
     log.info("Starting firmware upgrade...")
     log.info("Uploading firmware to camera...")
 
+    # Stop the keep-alive messages of the login: their timer thread writes to and reads from the same connection
+    #   every 20 s, in the middle of the firmware data, and can take the reply which confirms the upgrade
+    if getattr(cam, 'alive', None) is not None:
+        cam.alive.cancel()
+
     try:
         result = cam.upgrade(firmware_path, packetsize=0x8000, vprint=progress_callback)
 
+        # The connection ended without an answer: the camera restarted before it confirmed the upgrade, or the
+        #   transfer broke off
         if result is None:
-            log.info("Firmware upload completed.")
-            log.info("Camera is now applying the update and will reboot automatically.")
-            log.info("Please wait for the camera to come back online (this may take several minutes).")
-            return True
+            log.warning("The camera did not confirm the upgrade, it can still be writing the firmware.")
+            log.warning("Do NOT disconnect the power. Wait several minutes until the camera is back online, then")
+            log.warning("compare its version with the one above: python -m Utils.CameraControl GetDeviceInformation")
+            return False
         elif isinstance(result, dict):
             ret_code = result.get('Ret', -1)
             if ret_code == 515:
