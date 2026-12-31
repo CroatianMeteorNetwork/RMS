@@ -105,9 +105,20 @@ USUAL_ERROR_WEIGHT = 4
 #   suits most wide-angle lenses, and with a handful of stars both forms are about as probable
 SKY_SIDE_PREFERENCE = 2.0
 
-# Largest error of the stars (fraction of the half diagonal of the image). With a larger one they are not
-#   paired with the right catalog stars
+# Largest error of the stars (fraction of the half diagonal of the image, 7 px at 1280x720). With a larger one
+#   they are not paired with the right catalog stars
 MAX_STAR_ERROR = 0.01
+
+# The same if the stars leave the lens uncertain (2.2 px at 1280x720). Many stars may all be measured badly,
+#   but if a few have large errors, one of them is probably paired wrongly
+MAX_STAR_ERROR_UNCERTAIN = 0.003
+
+# The lens is uncertain if the median of its uncertainty over the image is larger than this (fraction of the
+#   half diagonal, 0.7 px at 1280x720)
+MAX_UNCERTAINTY = 0.001
+
+# Stars which are enough also for a camera with its optical centre far from the middle of the image
+ENOUGH_STARS = 20
 
 # The fit of the widths stops when the logarithm of the evidence changes by less than this, or after this many
 #   iterations
@@ -312,11 +323,15 @@ class OccamLens(object):
             [str] Number of stars and uncertainty of the lens, as the platepar has it.
         """
 
-        uncertainty = np.hypot(self.uncertainty(self.imageGrid()[1]), self.platepar_error)
-
-        return "Occam-Bayes lens fitted to {:d} stars. Its 1-sigma uncertainty is {:.2f} px (median over " \
+        uncertainty = self.plateparUncertainty()
+        text = "Occam-Bayes lens fitted to {:d} stars. Its 1-sigma uncertainty is {:.2f} px (median over " \
             "the image) and {:.2f} px at the worst point".format(self.n_stars, np.median(uncertainty),
                                                                  np.max(uncertainty))
+
+        if self.needsMoreStars():
+            text += ": too few stars for this camera, pair more"
+
+        return text
 
     def _nonradial(self, x, y, coeffs):
         """ The shift of the non-radial terms.
@@ -479,6 +494,26 @@ class OccamLens(object):
         variance = np.einsum('ijk,kl,ijl->i', jac, self.covariance, jac)/2.0
 
         return np.sqrt(np.maximum(variance, 0.0))
+
+    def plateparUncertainty(self):
+        """ How uncertain the lens is over the image, as the platepar has it.
+
+        Return:
+            [ndarray] The standard deviation along an axis of the image (px) at the points of imageGrid.
+        """
+
+        return np.hypot(self.uncertainty(self.imageGrid()[1]), self.platepar_error)
+
+    def needsMoreStars(self):
+        """ Whether the stars are too few for this camera, although the lens passes near them. A handful is
+            enough for the usual lenses, but not if the optical centre is far from the middle of the image.
+            Then the fit keeps the centre near the middle, and only the uncertainty shows it.
+
+        Return:
+            [bool] True if they are.
+        """
+
+        return bool(np.median(self.plateparUncertainty()) > MAX_UNCERTAINTY*self.half_diagonal)
 
     def folds(self):
         """ Whether the radius stops growing with the angle inside the image, which it does in no lens: two
@@ -1027,12 +1062,16 @@ def fitAstrometryOccam(pp, jd, img_stars, catalog_stars, fit_by='fitAstrometryOc
 
             # Both the lens and the platepar have to pass near the stars
             errors = [lens.sigma, plateparError(pp_fit, jd, img_stars, catalog_stars)]
-            solved = np.max(errors) < MAX_STAR_ERROR*lens.half_diagonal
+            max_error = MAX_STAR_ERROR_UNCERTAIN if lens.needsMoreStars() else MAX_STAR_ERROR
+            solved = np.max(errors) < max_error*lens.half_diagonal
     except (ValueError, np.linalg.LinAlgError):
         solved = False
     if not solved:
-        raise OccamLensError("The {:d} stars do not give a lens, check that they are spread over the image "
-            "and paired with the right catalog stars".format(len(img_stars)))
+        message = "The {:d} stars do not give a lens, check that they are spread over the image and paired " \
+            "with the right catalog stars".format(len(img_stars))
+        if len(img_stars) < ENOUGH_STARS:
+            message += ". If they are, pair about {:d}".format(ENOUGH_STARS)
+        raise OccamLensError(message)
 
     # Record the stars and the fit as Platepar.fitAstrometry does
     pp_fit.star_list = [[jd] + star.tolist() for star in np.column_stack([img_stars, catalog_stars])]

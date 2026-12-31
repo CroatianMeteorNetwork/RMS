@@ -7,7 +7,9 @@ distortion as the stars ask for.
   whatever the platepar was before. A simple lens takes fewer parameters than a complicated one.
 - What a handful of stars cannot tell, their error and the form of the radius, is taken as usual. With enough
   stars it is theirs.
-- Stars paired with the wrong catalog star do not spoil the fit.
+- Stars paired with the wrong catalog star do not spoil the fit. If they are too few to tell which one is
+  wrong, there is no lens.
+- A camera with its optical centre far from the middle of the image needs more stars, and the lens says it.
 - The platepar of the fit is an ordinary radial7-odd one: it is written and read, its two directions agree and
   it keeps the settings which the fit does not decide.
 - The platepar follows the lens, also in an upright image. When it cannot, the lens says it.
@@ -347,6 +349,45 @@ def testWrongPairsDoNotSpoilTheFit(n_stars, n_wrong):
     assert np.median(lensErrors(pp, pp_true)) < 0.4
 
 
+# With the limit of the other lenses, MAX_STAR_ERROR, both give a lens which is some pixels off
+@pytest.mark.parametrize("seed", [0, 45])
+def testWrongPairOfAHandfulOfStarsGivesNoLens(seed):
+    """ With six stars the fit cannot tell which one is paired with the wrong catalog star, but their errors
+        show that something is wrong. """
+
+    pp = makeCamera()
+    img_stars, catalog_stars = makeStars(pp, 7, seed=seed)
+    catalog_stars[0] = catalog_stars[6]
+
+    with pytest.raises(OccamLens.OccamLensError):
+        OccamLens.fitAstrometryOccam(pp, JD, img_stars[:6], catalog_stars[:6])
+
+
+def testLensSaysWhenItNeedsMoreStars():
+    """ Eight stars are enough for an ordinary camera, but not if its optical centre is far from the middle of
+        the image. Then there is no lens, or it says that it needs more. """
+
+    # The centre at half of the half diagonal
+    pp_far = makeCamera([0.45, 0.6] + DISTORTION[2:])
+
+    for seed in range(3):
+        lens = OccamLens.fitAstrometryOccam(makeCamera(), JD, *makeStars(makeCamera(), 8, seed=seed))
+        assert not lens.needsMoreStars()
+        assert "pair more" not in str(lens)
+
+        try:
+            lens = OccamLens.fitAstrometryOccam(copy.deepcopy(pp_far), JD, *makeStars(pp_far, 8, seed=seed))
+            assert lens.needsMoreStars()
+            assert "too few stars for this camera, pair more" in str(lens)
+        except OccamLens.OccamLensError as e:
+            assert "pair about 20" in str(e)
+
+        # Twenty are enough
+        pp = copy.deepcopy(pp_far)
+        assert not OccamLens.fitAstrometryOccam(pp, JD, *makeStars(pp_far, 20, seed=seed)).needsMoreStars()
+        assert np.median(lensErrors(pp, pp_far)) < 0.3
+
+
 @pytest.mark.parametrize("refraction, exact_reverse", [(True, False), (False, True)])
 def testPlateparIsAnOrdinaryOne(tmp_path, refraction, exact_reverse):
     """ The platepar of the fit is a radial7-odd one like those of other fits, with the settings it had. """
@@ -452,8 +493,11 @@ def testStarsWhichGiveNoLens(monkeypatch, problem):
         monkeypatch.setattr(OccamLens, "lensToPlatepar", lambda lens, pp, jd: setattr(pp, "F_scale", 20.0))
 
     before = copy.deepcopy(pp)
-    with pytest.raises(OccamLens.OccamLensError):
+    with pytest.raises(OccamLens.OccamLensError) as e:
         OccamLens.fitAstrometryOccam(pp, JD, img_stars, catalog_stars)
+
+    # There are enough stars, so it does not ask for more
+    assert "pair about" not in str(e.value)
 
     assert set(vars(pp)) == set(vars(before))
     assert all(np.array_equal(value, getattr(pp, name)) for name, value in vars(before).items())
