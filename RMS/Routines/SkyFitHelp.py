@@ -437,6 +437,8 @@ def _topic_occam_lens(gui):
         "<li>Read in the status bar how uncertain your stars leave the lens, which the residuals do not "
         "show. With few stars the edges of the image may be a few times worse than that. If it is too much, "
         "pair more stars where there are none.</li>"
+        "<li>If the RMSD turns red with <b>FEW STARS</b>, pair more. A camera with its optical centre "
+        "far from the middle of the image needs about 20.</li>"
         "</ol>"
 
         "<h3>How it works</h3>"

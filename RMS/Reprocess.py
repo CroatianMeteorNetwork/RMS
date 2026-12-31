@@ -165,7 +165,7 @@ def getPlatepar(config, night_data_dir):
 
 
 def processNight(night_data_dir, config, detection_results=None, nodetect=False, recording_follows=False,
-        stopped=None):
+        stopped=None, keep_station_platepar=False):
     """ Given the directory with FF files, run detection and archiving.  
     
     Arguments:  
@@ -180,6 +180,8 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
             calibration makes no long fit if that starts soon. False by default.  
         stopped: [function] Tells whether the program is asked to stop, then a long fit of the automatic calibration
             is given up. None by default.  
+        keep_station_platepar: [bool] A newer night was processed already, so the calibration of this one is only saved
+            in the night directory, and the platepar of the station doesn't change. False by default.  
 
     Return:  
         night_archive_dir: [str] Path to the night directory in ArchivedFiles.  
@@ -247,10 +249,17 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
         # Get the platepar file
         platepar, platepar_path, platepar_fmt = getPlatepar(config, night_data_dir)
 
+        # The camera may have moved since an older night, so its pointing is only used for the night itself. It also gets
+        #   no joint fit, as that would count as the weekly one of the station
+        if keep_station_platepar and (platepar is not None):
+            log.info("A newer night was processed already, the platepar of the station is kept")
+            platepar_path = os.path.join(night_data_dir, config.platepar_name)
+            platepar.write(platepar_path, fmt=platepar_fmt)
+
         # Automatic calibration: the joint fit of the lens distortion on the whole night (see
         #   RMS.Astrometry.NightCalibration), so the night is reduced with the best platepar. It never stops the
         #   processing of the night
-        if config.auto_calibration and (calstars_name is not None):
+        elif config.auto_calibration and (calstars_name is not None):
             try:
                 from RMS.Astrometry.NightCalibration import endOfNightCalibration
                 platepar, platepar_path, platepar_fmt = endOfNightCalibration(config, night_data_dir, calstars_name,

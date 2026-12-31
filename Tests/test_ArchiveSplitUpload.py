@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 
 import RMS.ArchiveDetections as ad
+import RMS.Astrometry.NightCalibration as NightCalibration
 import RMS.ConfigReader as cr
 import RMS.Reprocess as rp
 
@@ -202,6 +203,31 @@ def members(archive_path):
 
     with tarfile.open(archive_path) as tar:
         return set(os.path.basename(m.name) for m in tar.getmembers() if m.isfile())
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_older_night_keeps_the_station_platepar(tmp_path, stubs, monkeypatch, keep):
+    """ The refined platepar of a night becomes the one of the station, but not if a newer night was processed already.
+        It is saved in the night directory and archived in both cases. """
+
+    config, night_dir = makeNight(tmp_path, upload_split=False)
+    station_path = os.path.join(config.config_file_path, config.platepar_name)
+    with open(station_path, 'w') as f:
+        f.write('newest night')
+
+    # An older night must not start the joint fit of the automatic calibration either
+    config.auto_calibration = True
+    fits = []
+    monkeypatch.setattr(NightCalibration, 'endOfNightCalibration',
+        lambda config, night_dir, calstars_name, *platepar, **kwargs: fits.append(night_dir) or platepar)
+
+    _, archive_name, _, _, _ = rp.processNight(night_dir, config, detection_results=[], keep_station_platepar=keep)
+
+    with open(station_path) as f:
+        assert (f.read() == 'newest night') == keep
+    assert fits == ([] if keep else [night_dir])
+    assert os.path.isfile(os.path.join(night_dir, config.platepar_name))
+    assert config.platepar_name in members(archive_name)
 
 
 def test_split_archives(tmp_path, stubs):
