@@ -287,6 +287,9 @@ def makeUploadMonitor(em, tmp_path, event, more_events=()):
             self.check_number = 0
             self.uploads_matched = {}
             self.previews_done = set()
+            self.event_tries = {}
+            self.tries_counted = set()
+            self.events_given_up = set()
             self.processed = set()
             self.uploaded = set()
 
@@ -313,6 +316,17 @@ def makeUploadMonitor(em, tmp_path, event, more_events=()):
 
         def searchByTime(self, ev):
             return []
+
+        def serverReachable(self):
+            return True
+
+        def eventTries(self, ev):
+            return self.event_tries.get(ev.uuid, 0)
+
+        def countEventTry(self, ev):
+            if ev.uuid not in self.tries_counted:
+                self.tries_counted.add(ev.uuid)
+                self.event_tries[ev.uuid] = self.eventTries(ev) + 1
 
     return _Monitor()
 
@@ -688,9 +702,10 @@ def testNoUploadSettingSkipsUpload(em, tmp_path, monkeypatch, requested_event, n
 
 
 
-def testNoUploadAssemblyRetriedAfterFailure(em, tmp_path, monkeypatch, requested_event, no_products):
-    """ A run without uploads (-n) whose assembly of an event's files fails assembles them again at the next
-        check, and only once it succeeded counts them as assembled.
+@pytest.mark.parametrize("no_upload", [False, True])
+def testFailedAssemblyIsTriedOnce(em, tmp_path, monkeypatch, requested_event, no_products, no_upload):
+    """ Files which can not be assembled (e.g. on a full disk) are tried once, with and without uploads (-n):
+        the partial files are removed and no later check tries the event again.
     """
 
     monkeypatch.setattr(em, 'time', _FastTime())
@@ -698,29 +713,241 @@ def testNoUploadAssemblyRetriedAfterFailure(em, tmp_path, monkeypatch, requested
     monkeypatch.setattr(em, 'uploadSFTP', uploader)
 
     monitor = makeUploadMonitor(em, tmp_path, requested_event)
-    monitor.no_upload = True
-    monitor.keep_files = True
+    monitor.no_upload = no_upload
     ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+    (tmp_path/"FF_XX0001_20261201_030000_000_000000.fits").write_bytes(b"0"*100)
 
-    # The image products fail in the first check
-    def failingStack(*args, **kwargs):
+    # The files are copied, then the disk is full
+    made = []
+    def failingStack(directory, *args, **kwargs):
+        made.append(os.listdir(directory))
         raise OSError("disk full")
 
     monkeypatch.setattr(em, 'stackFFs', failingStack)
-    with pytest.raises(OSError):
-        em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
-    assert requested_event.uuid not in monitor.previews_done
 
-    # The next check assembles the files, and the one after it doesn't assemble them again
+    for _ in range(5):
+        em.EventMonitor.checkEvents(monitor, ev_con)
+
+    assert len(made) == 1
+    assert len(made[0]) == 1, 'the test did not copy the file'
+    assert uploader.calls == 0
+    assert requested_event.uuid in monitor.events_given_up
+
+    # Nothing is left on the disk
+    assert not os.path.exists(str(tmp_path/"EventMonitor"))
+    assert not os.path.exists(str(tmp_path/"EventMonitorNoUpload"))
+
+
+
+def testFailedAssemblySkipsOtherTrajectories(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ An event with many versions of its trajectory is not assembled again for every one of them after the
+        assembly failed.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    monkeypatch.setattr(em, 'uploadSFTP', _Uploader(failures=0))
+
+    made = []
+    def failingStack(*args, **kwargs):
+        made.append(True)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(em, 'stackFFs', failingStack)
+
+    # Every version is within the close radius, and the event is still unprocessed in the database (as after a
+    #   failed write), so only the monitor's own record can end the loop
+    monkeypatch.setattr(em, 'calculateClosestPoint', lambda *args: (0.0, 0.0, 0.0))
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    monitor.markEventAsProcessed = lambda ev: None
+    monitor.trajectoryThroughFOV = lambda ev: (1, 0, 0, 0, 0, 0, 0)
+    requested_event.stations_required = ""
+    requested_event.close_radius = requested_event.far_radius = 100
+    requested_event.hasCartSD = lambda: False
+    requested_event.hasPolarSD = lambda: False
+    requested_event.elev_is_max = False
+    requested_event.appendPopulation = lambda population, n: [requested_event]*20
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None, latitude=45.0,
+        longitude=-80.0, elevation=100.0)
+
+    em.EventMonitor.checkEvents(monitor, ev_con)
+
+    assert len(made) == 1
+
+
+
+def testFailingUploadIsGivenUp(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ An upload which always fails is tried in a limited number of checks, then the event is given up. """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    uploader = _Uploader(failures=10**6)
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
+
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    for _ in range(em.EVENT_MONITOR_MAX_TRIES - 1):
+        em.EventMonitor.checkEvents(monitor, ev_con)
+    assert requested_event.uuid not in monitor.processed
+
+    for _ in range(10):
+        em.EventMonitor.checkEvents(monitor, ev_con)
+    assert requested_event.uuid in monitor.processed
+    assert requested_event.uuid not in monitor.uploaded
+    assert uploader.calls == em.EVENT_MONITOR_MAX_TRIES*UPLOAD_ATTEMPTS_PER_CHECK
+
+
+
+def testNothingAssembledWithoutServer(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ The files are not assembled while the upload server can not be reached. The event is uploaded once the
+        server is back, and given up if it stays away.
+    """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    uploader = _Uploader(failures=0)
+    monkeypatch.setattr(em, 'uploadSFTP', uploader)
     made = []
     monkeypatch.setattr(em, 'stackFFs', lambda *args, **kwargs: made.append(True))
-    assert not em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
-    assert len(made) == 1
-    assert requested_event.uuid in monitor.previews_done
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
 
-    assert not em.EventMonitor.doUpload(monitor, requested_event, ev_con, [])
+    # Every failed connection takes an upload attempt of the check
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    connections = []
+    monitor.serverReachable = lambda: connections.append(True)
+    em.EventMonitor.checkEvents(monitor, ev_con)
+    assert len(connections) == UPLOAD_ATTEMPTS_PER_CHECK
+    assert requested_event.uuid not in monitor.processed
+    assert not made
+    assert not os.path.exists(str(tmp_path/"EventMonitor"))
+
+    # The server is back
+    monitor.serverReachable = lambda: True
+    em.EventMonitor.checkEvents(monitor, ev_con)
     assert len(made) == 1
-    assert uploader.calls == 0
+    assert requested_event.uuid in monitor.uploaded
+
+    # A server which stays away
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    monitor.serverReachable = lambda: False
+    for _ in range(em.EVENT_MONITOR_MAX_TRIES + 5):
+        em.EventMonitor.checkEvents(monitor, ev_con)
+    assert requested_event.uuid in monitor.events_given_up
+    assert len(made) == 1
+    assert uploader.calls == 1
+
+
+
+def testServerReachable(em):
+    """ A listening server is reachable, a closed port is not. """
+
+    import socket
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    stand_in = SimpleNamespace(syscon=SimpleNamespace(hostname="127.0.0.1"), config=SimpleNamespace(host_port=port))
+
+    assert em.EventMonitor.serverReachable(stand_in)
+    server.close()
+    assert not em.EventMonitor.serverReachable(stand_in)
+
+
+
+def testFailingCheckIsGivenUp(em, tmp_path, monkeypatch, requested_event, no_products):
+    """ An event whose check always fails before its upload is tried in a limited number of checks. """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    monitor = makeUploadMonitor(em, tmp_path, requested_event)
+    ev_con = SimpleNamespace(stationID="XX0001", network_name=None, camera_group_name=None)
+
+    calls = []
+    def capturedFiles(ev):
+        calls.append(True)
+        raise RuntimeError("broken night")
+
+    monitor.getCapturedFileList = capturedFiles
+
+    for _ in range(2*em.EVENT_MONITOR_MAX_TRIES):
+        em.EventMonitor.checkEvents(monitor, ev_con)
+
+    assert len(calls) == em.EVENT_MONITOR_MAX_TRIES
+    assert requested_event.uuid in monitor.processed
+
+
+
+def makeDatabaseMonitor(em, tmp_path):
+    """ An event monitor with a real database in a temporary directory, which is never started. """
+
+    config = SimpleNamespace(data_dir=str(tmp_path), event_monitor_db_name="event_monitor.db",
+        event_monitor_check_interval=30, event_monitor_webpage="http://example.invalid", hostname="example.invalid",
+        event_monitor_remote_dir="files", stationID="XX0001")
+
+    return em.EventMonitor(config)
+
+
+def testTriesSurviveRestart(em, tmp_path):
+    """ The number of tries is kept in the database, so a restarted monitor goes on with the count, and an event
+        given up on is not tried by it.
+    """
+
+    monitor = makeDatabaseMonitor(em, tmp_path)
+    assert monitor.addEvent(em.EventContainer("20261201_030000", 45.0, -80.0, 100.0))
+    event, = monitor.getUnprocessedEventsfromDB()
+
+    # A check counts an event once
+    assert monitor.eventTries(event) == 0
+    monitor.countEventTry(event)
+    monitor.countEventTry(event)
+    assert monitor.eventTries(event) == 1
+
+    # The count goes on after a restart
+    restarted = makeDatabaseMonitor(em, tmp_path)
+    assert restarted.eventTries(event) == 1
+    restarted.countEventTry(event)
+    assert restarted.eventTries(event) == 2
+
+    restarted.giveUpOnEvent(event, "test")
+    assert makeDatabaseMonitor(em, tmp_path).getUnprocessedEventsfromDB() == []
+
+
+
+def testTriesCountedWithoutDatabase(em, tmp_path):
+    """ The tries are counted and an event can be given up on also when the database can not be written, and the
+        database with the waiting events is not deleted.
+    """
+
+    monitor = makeDatabaseMonitor(em, tmp_path)
+    assert monitor.addEvent(em.EventContainer("20261201_030000", 45.0, -80.0, 100.0))
+    event, = monitor.getUnprocessedEventsfromDB()
+
+    class _FullDisk(object):
+        def cursor(self):
+            raise em.sqlite3.OperationalError("database or disk is full")
+
+    monitor.db_conn = _FullDisk()
+    for expected in (1, 2):
+        monitor.tries_counted = set()
+        monitor.countEventTry(event)
+        assert monitor.eventTries(event) == expected
+
+    monitor.giveUpOnEvent(event, "test")
+    assert event.uuid in monitor.events_given_up
+
+    # The event is still in the database
+    assert len(makeDatabaseMonitor(em, tmp_path).getUnprocessedEventsfromDB()) == 1
+
+
+
+def testRecreatedDatabaseTakesEvents(em, tmp_path, monkeypatch):
+    """ A database created again after an error has all the columns, so events can be added to it. """
+
+    monkeypatch.setattr(em, 'time', _FastTime())
+    monitor = makeDatabaseMonitor(em, tmp_path)
+    monitor.recoverFromDatabaseError()
+
+    assert monitor.addEvent(em.EventContainer("20261201_030000", 45.0, -80.0, 100.0))
+    assert len(monitor.getUnprocessedEventsfromDB()) == 1
+
 
 
 def testNoUploadRunLeavesEventsUnprocessed(em):
