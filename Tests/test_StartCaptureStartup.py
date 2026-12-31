@@ -76,7 +76,7 @@ def testArchiveMissingNightReprocessedOnce(tmp_path, monkeypatch):
 
     calls = []
 
-    def _fakeProcessNight(captured_dir_path, cfg, recording_follows=False, stopped=None):
+    def _fakeProcessNight(captured_dir_path, cfg, recording_follows=False, stopped=None, **kwargs):
         calls.append(captured_dir_path)
         return (None, None, None, None, None)
 
@@ -100,7 +100,7 @@ def testArchiveMissingNightRetriesFailuresUpToMaxAttempts(tmp_path, monkeypatch)
 
     calls = []
 
-    def _failingProcessNight(captured_dir_path, cfg, recording_follows=False, stopped=None):
+    def _failingProcessNight(captured_dir_path, cfg, recording_follows=False, stopped=None, **kwargs):
         calls.append(captured_dir_path)
         raise RuntimeError("transient error")
 
@@ -240,14 +240,14 @@ def testResumedNightIsNotReprocessed(tmp_path, monkeypatch):
 
     calls = []
 
-    def _fakeProcessNight(captured_dir_path, cfg, recording_follows=False, stopped=None):
+    def _fakeProcessNight(captured_dir_path, cfg, recording_follows=False, stopped=None, **kwargs):
         calls.append(captured_dir_path)
         return (None, None, None, None, None)
 
     monkeypatch.setattr(sc, "log", logging.getLogger("test_startcapture"), raising=False)
     monkeypatch.setattr(sc, "processNight", _fakeProcessNight)
 
-    sc.processIncompleteCaptures(config, upload_manager=None, skip_dir=resume_dir)
+    sc.processIncompleteCaptures(config, upload_manager=None, skip_dirs=[resume_dir])
 
     assert calls == [old_dir]
 
