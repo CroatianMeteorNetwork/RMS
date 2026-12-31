@@ -4662,6 +4662,7 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
     sigClearBrushStrokes = QtCore.pyqtSignal()
     sigBrushSizeChanged = QtCore.pyqtSignal(int)
     sigUndoBrushStroke = QtCore.pyqtSignal()
+    sigAutoMask = QtCore.pyqtSignal()
 
     def __init__(self, gui):
         QtWidgets.QWidget.__init__(self)
@@ -4756,6 +4757,22 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.invert_button.clicked.connect(self.sigInvertMask.emit)
         layout.addWidget(self.invert_button)
 
+        # Auto Mask replaces the whole mask with a draft made from the flat (RMS.Routines.AutoMask). The "i" button
+        #   next to it explains how that works and what has to be checked.
+        auto_mask_layout = QtWidgets.QHBoxLayout()
+        auto_mask_layout.setSpacing(self.scaledSpacing(0.25))
+
+        self.auto_mask_button = QtWidgets.QPushButton('Auto Mask')
+        self.auto_mask_button.setToolTip('Make a draft of the mask from flat.bmp, to be checked and corrected.\n'
+            'It replaces the current mask.')
+        self.auto_mask_button.clicked.connect(self.sigAutoMask.emit)
+        auto_mask_layout.addWidget(self.auto_mask_button)
+
+        self.auto_mask_help_button = self.makeHelpButton('auto_mask', "Help: how Auto Mask works")
+        auto_mask_layout.addWidget(self.auto_mask_help_button)
+
+        layout.addLayout(auto_mask_layout)
+
         clear_layout = QtWidgets.QHBoxLayout()
         clear_layout.setSpacing(self.scaledSpacing(0.25))
 
@@ -4849,7 +4866,7 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
     def onDrawToggled(self):
         """Handle draw button toggle."""
         if self.draw_button.isChecked():
-            self.draw_button.setText('Drawing... (Space to close)')
+            self.draw_button.setText('Drawing...')
             self.draw_button.setStyleSheet("background-color: #FFA500;")
             if self.brush_button.isChecked():
                 self.brush_button.setChecked(False)
@@ -4867,7 +4884,7 @@ class MaskWidget(QtWidgets.QWidget, ScaledSizeHelper):
         """Set draw mode from external call."""
         self.draw_button.setChecked(enabled)
         if enabled:
-            self.draw_button.setText('Drawing... (Space to close)')
+            self.draw_button.setText('Drawing...')
             self.draw_button.setStyleSheet("background-color: #FFA500;")
         else:
             self.draw_button.setText('Draw Polygon')

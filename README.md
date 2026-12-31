@@ -106,7 +106,7 @@ To see a list of the most commonly used tools with short descriptions, run:
 python -m RMS
 ```
 
-Any of the listed commands can then be run as e.g. `python -m RMS skyfit .` or `python -m RMS status`. A full catalog of the utility scripts is in [Utils/README.md](Utils/README.md).
+Any of the listed commands can then be run as e.g. `python -m RMS skyfit .` or `python -m RMS status`. A full catalog of the utility scripts is in [Utils/README.md](Utils/README.md). There are guides for calibrating a camera with [SkyFit](Guides/SkyFit.md) and for drawing its mask with [Auto Mask](Guides/AutoMask.md).
 
 To watch a running station, e.g. over SSH, run `python -m RMS status --live`: a full-screen view refreshed every few seconds with what the station is doing, the sky conditions from the stars of the last images (clear, hazy or partly cloudy, cloudy), the capture, detection and upload progress, the disk, and the last log lines. Press `q` to quit. On a multi-camera station it shows one row per camera; a camera's number shows its details. It only reads files, so it can't disturb the capture.
 

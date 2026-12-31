@@ -685,6 +685,7 @@ from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo, timesToFrames, written
 from RMS.Formats import StarCatalog
 from RMS.Pickling import loadPickle, savePickle
 from RMS.Math import angularSeparation, angularSeparationDeg, RMSD, vectNorm
+from RMS.MLFilter import TFLITE_AVAILABLE
 from RMS.Misc import decimalDegreesToSexHours
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
@@ -699,7 +700,7 @@ from RMS.Routines.SkyNoise import backgroundLimitedSNR, extractorNoise, emptySky
     snrTotal, magnitudeError, snrMagnitudeError, footprintSkyNoise, ffFootprintSkyNoise, \
     regionBackgroundSNR, robustStd, FLUX_FLOOR_FF, FLUX_FLOOR_FRAME
 from RMS.Routines.MaskImage import getMaskFile, MaskStructure
-from RMS.Routines import RollingShutterCorrection
+from RMS.Routines import AutoMask, RollingShutterCorrection
 from RMS.Misc import maxDistBetweenPoints, getRmsRootDir
 from Utils.KalmanFilter import KalmanFilter
 
@@ -2873,6 +2874,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                 pt.updateStars(only_update_catalog=True)
             if hasattr(pt, 'tab') and hasattr(pt.tab, 'mask'):
                 pt.tab.mask.setUnsaved(False)
+                pt._updateMaskStatus()
 
         if results:
             msg = "\n".join(results)
@@ -4605,6 +4607,7 @@ class PlateTool(QtWidgets.QMainWindow):
         self.tab.mask.sigUseFlatToggled.connect(self.toggleMaskFlatBackground)
         self.tab.mask.sigUnsavedChanged.connect(self.updateFileManagerButton)
         self.tab.mask.sigInvertMask.connect(self.invertMaskPolygons)
+        self.tab.mask.sigAutoMask.connect(self.autoMaskFromFlat)
         self.tab.mask.sigBrushModeToggled.connect(self.toggleMaskBrushMode)
         self.tab.mask.sigClearBrushStrokes.connect(self.clearBrushStrokes)
         self.tab.mask.sigBrushSizeChanged.connect(self.setBrushSize)
@@ -4612,6 +4615,11 @@ class PlateTool(QtWidgets.QMainWindow):
 
         # Check for flat.bmp and setup mask tab
         self.checkAndSetupFlatForMask()
+
+        # Auto Mask needs the TFLite runtime, which is not available on all systems
+        if not TFLITE_AVAILABLE:
+            self.tab.mask.auto_mask_button.setEnabled(False)
+            self.tab.mask.auto_mask_button.setToolTip("Not available, as no TensorFlow Lite runtime is installed")
 
         # Handle tab changes (for restoring image when leaving mask tab)
         self.tab.sigTabChanged.connect(self.onTabChanged)
@@ -8940,6 +8948,42 @@ class PlateTool(QtWidgets.QMainWindow):
 
     ###################################################################################################
 
+    def autoMaskFromFlat(self):
+        """ Make a draft of the mask from flat.bmp with a trained network, and load it as the edited mask. """
+
+        if self.flat_image_data is None:
+            qmessagebox(title="Auto Mask",
+                message="Auto Mask needs flat.bmp, and there is none in the data folder.\n"
+                    "RMS makes it at the end of a clear night. Open the folder of such a night, or make the flat with "
+                    "Utils.MakeFlat.", message_type="info")
+            return
+
+        # The draft replaces the current mask and this can't be undone, so ask before any changes are lost, also a
+        #   polygon which is still being drawn. "No" is preselected, so a stray Enter keeps the mask
+        if self.tab.mask.unsaved or (len(self.mask_current_polygon) > 0):
+            reply = QtWidgets.QMessageBox.question(self, "Auto Mask",
+                "The changes of the current mask are not saved and will be lost.\nReplace it with the automatic one?",
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No)
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+
+        # Keep the current mask if the network can't be used, e.g. if the installed TFLite runtime is too old for it
+        try:
+            mask_img = AutoMask.predictMask(self.flat_image_data)
+        except Exception as e:
+            qmessagebox(title="Auto Mask", message="The mask could not be made:\n{}".format(e))
+            return
+
+        # Load the draft. It exists only in the editor until the user saves it
+        self.loadMaskImage(mask_img)
+        self.tab.mask.setUnsaved(True)
+        self._updateMaskStatus()
+
+        # Hide the catalog stars behind the new mask
+        self.updateStars(only_update_catalog=True)
+
+    ###################################################################################################
 
     def pickPen(self, color, width=1, dotted=False):
         """ The pen of the markers of the picks. Every pen is only made once: the markers keep an image of every pen

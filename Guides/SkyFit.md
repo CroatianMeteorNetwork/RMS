@@ -160,3 +160,8 @@ The error comes from the residuals of the calibration stars which are saved in t
 The values are not written if the plate has fewer than 10 stars, or if you moved the plate after the last fit, because the residuals of the stars then don't belong to it. This is also the case for plates which were fitted before June 2024: RMS did not take the precession into account then, so the current version reads their pointing wrong by a few tenths of a degree. **Never save the picks again with such a plate, or apply it to an ECSV file, without fitting it first.** You will see a warning that the pointing does not match the calibration stars. Fit the plate again (**CTRL + Z**) on the stars of the night, and then save the picks. The same numbers are written by `RMS.Astrometry.ApplyAstrometryECSV`, and for every meteor of the automated reduction into the recalibrated plate of its FF file in `platepars_all_recalibrated.json`.
 
 **Not included** are a move of the camera between the image with the stars and the meteor, a wrong time, the difference between the refraction of the stars and of the meteor, and an error in the coordinates of the station.
+
+
+#### 9. Drawing the mask
+
+If trees, buildings, wires or anything else is in the field of view, the camera needs a mask, so that they are not mistaken for stars and meteors. Open the *Mask* tab of SkyFit2 and click **Auto Mask**: it makes a draft of the mask from the flat of the night, which you check, correct and save. See the [guide for Auto Mask](AutoMask.md).
