@@ -1002,6 +1002,27 @@ def stopStartedNight(next_night):
 
 
 
+def stopRemainingCapture(bc, frame_worker):
+    """ Stop the capture before the program exits, if it is still running. In the continuous mode it goes on while
+        the data of a session is processed, and the program would wait for the end of its process forever.
+
+    Arguments:
+        bc: [BufferedCapture] The capture, which may be stopped already.
+        frame_worker: [FrameRequestWorker] Worker which packs the requested frames, or None.
+    """
+
+    if not bc.is_alive():
+        return
+
+    log.info('Ending capture...')
+    dropped_frames = bc.stopCapture()
+    log.info('Total number of dropped frames: ' + str(dropped_frames))
+
+    # The last frames were written before the capture ended
+    captureStoppedFrameRequests(frame_worker)
+
+
+
 def addCaptureFrameCounts(obs_dict, bc, dropped_frames):
     """ Record the frame counts of the stopped capture in the observation summary: the dropped frames, and the
         late frames if the capture measured them (OpenCV backend only, whose frame times are the read times).
@@ -1692,7 +1713,8 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
 
                     log.info('Ctrl + C pressed, exiting...')
 
-                    # Stop the frame requests
+                    # Stop the capture and the frame requests
+                    stopRemainingCapture(bc, frame_worker)
                     stopFrameRequests(frame_worker)
 
                     if upload_manager is not None:
@@ -1855,7 +1877,8 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
         # If capture is terminated manually, or the disk is full, exit program
         if STOP_CAPTURE or (disk_full):
 
-            # Stop the frame requests
+            # Stop the capture and the frame requests
+            stopRemainingCapture(bc, frame_worker)
             stopFrameRequests(frame_worker)
             frame_worker = None
 

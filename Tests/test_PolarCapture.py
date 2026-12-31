@@ -366,15 +366,17 @@ class FakeProcess(object):
         self.exit = multiprocessing.Event()
         self.pid = 0
         self.late_frames = multiprocessing.Value('i', -1, lock=False)
+        self.running = True
 
     def startCapture(self):
         pass
 
     def stopCapture(self):
+        self.running = False
         return 0
 
     def is_alive(self):
-        return True
+        return self.running
 
     def start(self):
         pass
@@ -455,6 +457,10 @@ class CaptureHarness(object):
 
         self.processed_nights = []
         self.compressor_stops = 0
+        self.capture = None
+
+        # Ctrl+C while the detection of the night finishes
+        self.interrupt_detection = False
 
         # Longest waits the detectors were given at the ends of the nights
         self.detector_waits = []
@@ -483,10 +489,19 @@ class CaptureHarness(object):
 
         harness = self
 
+        class HarnessCapture(FakeProcess):
+            def __init__(self, *args, **kwargs):
+                FakeProcess.__init__(self)
+                harness.capture = self
+
         class HarnessDetector(FakeDetector):
             def __init__(self, *args, **kwargs):
                 FakeDetector.__init__(self)
                 harness.events.append('detect')
+
+            def closePool(self):
+                if harness.interrupt_detection:
+                    raise KeyboardInterrupt
 
             def limitStartDelay(self, max_wait):
                 harness.detector_waits.append(max_wait)
@@ -563,7 +578,7 @@ class CaptureHarness(object):
             raise AssertionError("Scripted action {} did not end the wait".format(action))
 
         for name, value in [
-                ('BufferedCapture', FakeProcess), ('Compressor', FakeCompressor), ('QueuedPool', HarnessDetector),
+                ('BufferedCapture', HarnessCapture), ('Compressor', FakeCompressor), ('QueuedPool', HarnessDetector),
                 ('processNight', fakeProcessNight), ('processFramesFiles', fakeProcessFramesFiles),
                 ('deleteOldObservations', fakeDelete), ('wait', fakeWait),
                 ('runExternalScript', lambda *a, **k: harness.last_steps.append('script')),
@@ -600,6 +615,9 @@ class CaptureHarness(object):
                 session_cut_time=self.session_cut_time, detect_end=detect_end)
 
         assert self.script == [], "Not all scripted actions were used: {}".format(self.script)
+
+        # The program waits for its processes when it exits, so it would hang if the capture was still running
+        assert not self.capture.is_alive()
 
 
 def cutTime(harness, n):
@@ -750,6 +768,17 @@ def test_runcapture_stop_during_split_processing(monkeypatch, tmp_path):
     assert h.compressors == 2
     assert h.compressor_stops == 2
     assert len(h.processed_nights) == 1
+
+
+def test_runcapture_stop_during_detection(monkeypatch, tmp_path):
+    """ Ctrl+C by day, while the detection of the night finishes and the daytime capture is running: the program
+        exits without processing the night, and the capture is stopped. """
+
+    h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    h.interrupt_detection = True
+    h.run(['day'])
+
+    assert h.processed_nights == []
 
 
 def test_runcapture_reboot_after_split(monkeypatch, tmp_path):
@@ -1014,7 +1043,7 @@ class UnfinishedNights(object):
 
         def stopCapture(process):
             self.order.append('end')
-            return 0
+            return harness_stop(process)
 
         def modeAt(config, when_utc):
             next_change = None if self.time_left is None else when_utc + timedelta(seconds=self.time_left)
@@ -1023,6 +1052,7 @@ class UnfinishedNights(object):
         monkeypatch.setattr(sc, 'processNight', processNight)
         monkeypatch.setattr(sc, 'wait', wait)
         monkeypatch.setattr(sc, 'captureModeAt', modeAt)
+        harness_stop = sc.BufferedCapture.stopCapture
         monkeypatch.setattr(sc.BufferedCapture, 'stopCapture', stopCapture)
 
     def addFFs(self):
@@ -1195,8 +1225,8 @@ def test_reprocess_reboot(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('stopped_at', [0, 1])
 def test_reprocess_stop(monkeypatch, tmp_path, stopped_at):
-    """ Capture stopped (Ctrl+C) while the night, or the first unfinished one, is processed: no other one is begun, and
-        they are found at the next start. """
+    """ Capture stopped (Ctrl+C) while the night, or the first unfinished one, is processed: no other one is begun, the
+        daytime capture ends, and the nights are found at the next start. """
 
     h = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
     nights = UnfinishedNights(monkeypatch, h, NIGHTS)
@@ -1208,7 +1238,7 @@ def test_reprocess_stop(monkeypatch, tmp_path, stopped_at):
     nights.on_process = stop
     h.run(['day'])
 
-    assert nights.order == ['new'] + nights.names[:stopped_at]
+    assert nights.order == ['new'] + nights.names[:stopped_at] + ['end']
     assert nights.unfinished() == nights.names[stopped_at:]
 
 
