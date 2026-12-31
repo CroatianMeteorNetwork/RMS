@@ -8954,8 +8954,9 @@ class PlateTool(QtWidgets.QMainWindow):
             qmessagebox(title="ML Mask", message="There is no flat.bmp in the data folder.", message_type="info")
             return
 
-        # The draft replaces the current mask and this can't be undone, so ask before any changes are lost
-        if self.tab.mask.unsaved:
+        # The draft replaces the current mask and this can't be undone, so ask before any changes are lost, also a
+        #   polygon which is still being drawn
+        if self.tab.mask.unsaved or (len(self.mask_current_polygon) > 0):
             reply = QtWidgets.QMessageBox.question(self, "ML Mask",
                 "The changes of the current mask are not saved and will be lost.\nReplace it with the ML mask?")
             if reply != QtWidgets.QMessageBox.StandardButton.Yes:

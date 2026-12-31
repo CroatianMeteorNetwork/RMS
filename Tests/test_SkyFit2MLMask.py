@@ -84,6 +84,25 @@ def testUnsavedChangesAreNotLostWithoutAQuestion(tool, monkeypatch, answer, expe
     np.testing.assert_array_equal(pt.generateMaskImage(), expected_mask)
 
 
+@pytest.mark.parametrize("answer", ["Yes", "No"])
+def testUnfinishedPolygonIsNotLostWithoutAQuestion(tool, monkeypatch, answer):
+    """ The points of a polygon which is still being drawn are dropped only if the user agrees. """
+
+    pt, _ = tool
+    pt.loadMaskImage(HAND_MASK)
+    points = [(20, 90), (60, 90)]
+    for x, y in points:
+        pt.addMaskPoint(x, y)
+    assert not pt.tab.mask.unsaved
+
+    button = getattr(SF.QtWidgets.QMessageBox.StandardButton, answer)
+    monkeypatch.setattr(SF.QtWidgets.QMessageBox, "question", staticmethod(lambda *a, **k: button))
+    pt.tab.mask.auto_mask_button.click()
+
+    assert pt.mask_current_polygon == ([] if answer == "Yes" else points)
+    np.testing.assert_array_equal(pt.mask.img, ML_MASK if answer == "Yes" else HAND_MASK)
+
+
 def testSavedMaskIsReplacedWithoutAQuestion(tool, monkeypatch):
     """ There is no question if the current mask has no changes. """
 
