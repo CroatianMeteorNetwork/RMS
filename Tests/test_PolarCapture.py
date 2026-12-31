@@ -10,6 +10,8 @@
 from __future__ import print_function, division, absolute_import
 
 import os
+import time
+import errno
 import types
 import ctypes
 import multiprocessing
@@ -849,6 +851,91 @@ def test_runcapture_normal_and_transitions(monkeypatch, tmp_path):
     assert len(h.processed_nights) == 2
     assert h.timelapse_cutoffs == [None, cutTime(h, 1), cutTime(h, 2), None]
     assert h.compressors == 2
+
+
+def refuseCaptureStarts(monkeypatch, refused_calls):
+    """ Let the starts of the capture process fail with "Cannot allocate memory".
+
+    Arguments:
+        monkeypatch: [MonkeyPatch] The fixture of the test.
+        refused_calls: [set] Numbers of the start calls which fail, the first one is 1.
+
+    Return:
+        [list] Times of the start calls on a stand-in clock (s), filled during the capture. The clock is moved only
+            by the waits.
+    """
+
+    calls = []
+    clock = {'t': 0.0}
+
+    def startCapture(self):
+        calls.append(clock['t'])
+        if len(calls) in refused_calls:
+            raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    def sleep(seconds):
+        clock['t'] += seconds
+
+    monkeypatch.setattr(FakeProcess, 'startCapture', startCapture)
+    monkeypatch.setattr(sc, 'time', types.SimpleNamespace(sleep=sleep, time=lambda: clock['t'],
+        monotonic=lambda: clock['t'], strftime=time.strftime, gmtime=time.gmtime))
+
+    return calls
+
+
+def test_runcapture_refused_capture_start(monkeypatch, tmp_path):
+    """ The system refuses to start the capture process twice: the night is captured and processed anyway. """
+
+    harness = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    calls = refuseCaptureStarts(monkeypatch, {1, 2})
+
+    harness.run(['stop'])
+
+    assert calls == [0, 5, 15]
+    assert len(harness.processed_nights) == 1
+
+
+@pytest.mark.parametrize('start_daytime', [False, True])
+def test_runcapture_refused_watchdog_restart(monkeypatch, tmp_path, start_daytime):
+    """ The capture process died and the system refuses to start a new one at first: the capture goes on. """
+
+    harness = CaptureHarness(monkeypatch, tmp_path, start_daytime=start_daytime)
+    calls = refuseCaptureStarts(monkeypatch, {2})
+
+    # The first wait ends with a dead capture process, the next one with Ctrl+C
+    wait = sc.wait
+    results = ['capture_died']
+    monkeypatch.setattr(sc, 'wait', lambda *args, **kwargs: results.pop() if results else wait(*args, **kwargs))
+
+    harness.run(['stop'])
+
+    # The first start, the refused one 5 s after the death, and the next try
+    assert calls == [0, 5, 10]
+
+
+def test_runcapture_late_start_ends_on_time(monkeypatch, tmp_path):
+    """ A capture which started late must still end at the planned time. """
+
+    harness = CaptureHarness(monkeypatch, tmp_path, start_daytime=False)
+    refuseCaptureStarts(monkeypatch, {1, 2})
+
+    durations = []
+    wait = sc.wait
+
+    def recordDuration(duration, *args, **kwargs):
+        durations.append(duration)
+        return wait(duration, *args, **kwargs)
+
+    monkeypatch.setattr(sc, 'wait', recordDuration)
+
+    harness.script = ['stop']
+    with pytest.raises(SystemExit):
+        sc.runCapture(harness.config, duration=3600, upload_manager=harness.upload_manager,
+            daytime_mode=harness.daytime_mode, camera_mode_switch_trigger=harness.trigger,
+            session_cut=harness.session_cut, session_cut_time=harness.session_cut_time)
+
+    # 15 s were lost
+    assert durations == [3585]
 
 
 def test_runcapture_missed_and_stale_splits(monkeypatch, tmp_path):

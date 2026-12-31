@@ -258,6 +258,13 @@ def resetSIGINT():
 HEARTBEAT_TIMEOUT = 180  # 3 minutes
 
 
+# Starting the processes of the capture: first and longest wait before the next try, and the time after which it is
+#   given up (s)
+PROCESS_START_WAIT = 5
+PROCESS_START_MAX_WAIT = 60
+PROCESS_START_TIMEOUT = 1800  # 30 minutes
+
+
 def acquireStationLock(config):
     """ Ensure only one StartCapture instance runs per station.
 
@@ -661,6 +668,61 @@ def makeNightDataDir(config):
 
 
 
+def startWithRetry(start_func, name):
+    """ Start a process of the capture, and try again if the system refuses to start it, e.g. when a computer
+        with little memory is short of it for a moment ("Cannot allocate memory"). Nobody restarts an unattended
+        station, so without this one refused start would cost the whole night.
+
+        The waits between the tries get longer. After PROCESS_START_TIMEOUT, or once the capture is stopped
+        with Ctrl+C, the error is raised.
+
+    Arguments:
+        start_func: [function] Function without arguments which starts the process. It is called again after a
+            failure.
+        name: [str] Name of the process for the log.
+
+    Return:
+        [object] What start_func returned.
+    """
+
+    first_try = time.monotonic()
+    wait_time = PROCESS_START_WAIT
+    failures = 0
+
+    while True:
+
+        # A refused start raises an OSError, or an EOFError if the helper process which starts the others
+        #   (forkserver) or holds the queues (multiprocessing manager) died while it was starting
+        try:
+            result = start_func()
+
+        except (OSError, EOFError) as e:
+
+            failures += 1
+            elapsed = time.monotonic() - first_try
+
+            if STOP_CAPTURE or (elapsed >= PROCESS_START_TIMEOUT):
+                log.error('Starting the {:s} failed, giving up after {:.0f} s: {:s}'.format(
+                    name, elapsed, repr(e)))
+                raise
+
+            log.warning('Starting the {:s} failed, trying again in {:.0f} s: {:s}'.format(
+                name, wait_time, repr(e)))
+
+            sleepUnlessStopped(wait_time)
+            wait_time = min(2*wait_time, PROCESS_START_MAX_WAIT)
+
+        else:
+
+            # Leave the lost time in the log
+            if failures > 0:
+                log.warning('The {:s} was started after {:d} failed tries, {:.0f} s late'.format(
+                    name, failures, time.monotonic() - first_try))
+
+            return result
+
+
+
 def startNightDetector(config, night_data_dir, duration, nodetect=False, detect_end=False,
     resume_capture=False):
     """ Start the detection of a night capture into the given directory.
@@ -726,10 +788,12 @@ def startNightDetector(config, night_data_dir, duration, nodetect=False, detect_
             pass
 
         # Initialize the detector. Giving the config gives the workers the same RMS-only log filter
-        #   as the other children, so third-party DEBUG records stay out of the bounded queue
-        detector = QueuedPool(detectStarsAndMeteors, cores=1, log=log, delay_start=delay_detection, \
-            backup_dir=night_data_dir, input_queue_maxsize=None, config=config)
-        detector.startPool()
+        #   as the other children, so third-party DEBUG records stay out of the bounded queue. Creating the
+        #   detector starts the process which holds its queues, and startPool() starts the worker
+        detector = startWithRetry(lambda: QueuedPool(detectStarsAndMeteors, cores=1, log=log,
+            delay_start=delay_detection, backup_dir=night_data_dir, input_queue_maxsize=None, config=config),
+            'detector')
+        startWithRetry(detector.startPool, 'detection worker')
 
 
         # If the capture is being resumed into the directory, load all previously saved FF files
@@ -875,7 +939,7 @@ def startNightCompressor(config, night_data_dir, frame_buffers, detector, durati
         detector=detector)
 
     # Start the compressor first, the observation summary report can take a while (it queries the camera)
-    compressor.start()
+    startWithRetry(compressor.start, 'compressor')
 
     # Open the observation summary report
     if video_file is None:
@@ -1200,7 +1264,13 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
     bc = BufferedCapture(sharedArray, startTime, sharedArray2, start_time2, config, video_file=video_file,
                          night_data_dir=night_data_dir, saved_frames_dir=saved_frames_dir, 
                          daytime_mode=daytime_mode, camera_mode_switch_trigger=camera_mode_switch_trigger)
-    bc.startCapture()
+
+    capture_start_try = time.monotonic()
+    startWithRetry(bc.startCapture, 'capture')
+
+    # If the capture started late, it still ends at the planned time
+    if duration is not None:
+        duration = max(0.0, duration - (time.monotonic() - capture_start_try))
 
     # To track and make new directories every iteration
     ran_once = False
@@ -1327,7 +1397,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                                          video_file=video_file, night_data_dir=night_data_dir,
                                          saved_frames_dir=saved_frames_dir, daytime_mode=daytime_mode,
                                          camera_mode_switch_trigger=camera_mode_switch_trigger)
-                    bc.startCapture()
+                    startWithRetry(bc.startCapture, 'capture')
 
                     log.info('WATCHDOG: BufferedCapture restarted successfully')
                     continue
@@ -1429,7 +1499,7 @@ def runCapture(config, duration=None, video_file=None, nodetect=False, detect_en
                                          video_file=video_file, night_data_dir=night_data_dir,
                                          saved_frames_dir=saved_frames_dir, daytime_mode=daytime_mode,
                                          camera_mode_switch_trigger=camera_mode_switch_trigger)
-                    bc.startCapture()
+                    startWithRetry(bc.startCapture, 'capture')
 
                     log.info('WATCHDOG: BufferedCapture restarted successfully, capture continuing')
 
