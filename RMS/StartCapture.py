@@ -2050,6 +2050,29 @@ def reprocessDuringCapture(config, upload_manager, skip_dirs, next_night_started
 
 
 
+def newerNightProcessed(config, captured_dir_name):
+    """ Check if a night which began after the given one was processed already. The station then has the calibration of
+        that night.
+
+    Arguments:
+        config: [Config] Configuration object.
+        captured_dir_name: [str] Name of the directory of the night in CapturedFiles.
+
+    Return:
+        [bool] True if there is a newer processed night.
+    """
+
+    captured_data_path = os.path.join(config.data_dir, config.captured_dir)
+
+    # The names of the night directories of a station are in the order of time
+    newer = [name for name in os.listdir(captured_data_path)
+        if name.startswith(config.stationID) and (name > captured_dir_name)]
+
+    return any(nightProcessingState(config, os.path.join(captured_data_path, name)).state
+        in (NIGHT_PROCESSED, NIGHT_LEGACY_PROCESSED) for name in newer)
+
+
+
 def processIncompleteCaptures(config, upload_manager, skip_dirs=None, may_continue=None, max_dirs=None):
     """ Reprocess broken capture folders.
     Arguments:
@@ -2172,7 +2195,9 @@ def processIncompleteCaptures(config, upload_manager, skip_dirs=None, may_contin
             # Reprocess the night
             night_archive_dir, archive_name, imgdata_archive_name, metadata_archive_name, detector = \
                                                         processNight(captured_dir_path, config,
-                                                            recording_follows=True, stopped=lambda: STOP_CAPTURE)
+                                                            recording_follows=True, stopped=lambda: STOP_CAPTURE,
+                                                            keep_station_platepar=newerNightProcessed(config,
+                                                                captured_subdir))
 
             # Record at once that the missing archive was recreated, so a failure in the steps
             #   below cannot trigger another full reprocess

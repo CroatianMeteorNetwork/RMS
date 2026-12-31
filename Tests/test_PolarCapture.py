@@ -992,11 +992,16 @@ class UnfinishedNights(object):
         # Names of the processed nights, 'new' for the ones captured by the harness, 'end' when the capture is stopped
         self.order = []
 
+        # Names of the nights which were processed without changing the platepar of the station
+        self.platepar_kept = []
+
         harness_process, harness_wait = sc.processNight, sc.wait
 
         def processNight(night_data_dir, config, **kwargs):
             name = os.path.basename(night_data_dir)
             self.order.append(name if name in self.names else 'new')
+            if kwargs.pop('keep_station_platepar', False):
+                self.platepar_kept.append(name)
             if self.on_process is not None:
                 self.on_process(name)
             result = harness_process(night_data_dir, config, **kwargs)
@@ -1056,6 +1061,9 @@ def test_reprocess_restart_at_night(monkeypatch, tmp_path):
     assert nights.order == ['new'] + nights.names + ['end']
     assert nights.unfinished() == []
 
+    # They don't replace the calibration of the night which just ended
+    assert nights.platepar_kept == nights.names
+
     # Their archives are uploaded
     for name in nights.names:
         assert name + '_detected.tar.bz2' in h.upload_manager.files
@@ -1079,6 +1087,9 @@ def test_reprocess_start_by_day(monkeypatch, tmp_path):
     sc.reprocessBeforeCapture(h.config, h.upload_manager, True)
     assert nights.order == nights.names[:1]
     assert nights.unfinished() == nights.names[1:]
+
+    # No newer night was processed yet, so its calibration is the one of the station
+    assert nights.platepar_kept == []
 
     nights.on_process = None
     h.run(['day', 'stop'])
