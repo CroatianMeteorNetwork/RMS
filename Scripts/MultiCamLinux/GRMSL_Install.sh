@@ -35,6 +35,12 @@ cd ~/source
 sudo apt-get install -y git
 git clone https://github.com/CroatianMeteorNetwork/RMS.git
 source ~/source/RMS/Scripts/RMS_Installer.sh
+
+# Don't configure stations if RMS could not be built, the installer has already printed the reason
+if [ "$RMS_BUILD_FAILED" = true ]; then
+    exit 1
+fi
+
 ln -s ~/source/RMS/Scripts/MultiCamLinux/icon.png ~/source/cmn_binviewer
 echo -e "\n\n\nDo you wish to configure some stations?\n"
 read -p  "Y/N: " Ans

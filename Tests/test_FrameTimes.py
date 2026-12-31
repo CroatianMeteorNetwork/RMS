@@ -710,13 +710,13 @@ def makePlateTool(skyfit2, handle, config, deinterlace_order):
                             'background_intensity': 10, 'saturated': False, 'snr': 10.0}
 
     pt = types.SimpleNamespace(img_handle=handle, config=config, platepar=pp, pick_list=pick_list,
-                               meas_ground_points=False, mag_band_string="V", exposure_ratio=1.0,
+                               fragment_picks={}, meas_ground_points=False, mag_band_string="V", exposure_ratio=1.0,
                                dir_path=str(handle.dir_path), img=types.SimpleNamespace(data=np.zeros((64, 48))),
                                computeIntensitySum=lambda: None)
 
     # The methods of PlateTool which the savers call
     for name in ['computeExposureRatioCorrection', 'getRollingShutterCorrectedFrameNo', 'perFrameTimes',
-                 'pickTime']:
+                 'pickTime', 'allPicks', 'goodPicks', 'ecsvPoint', 'ecsvTime']:
         if hasattr(skyfit2.PlateTool, name):
             setattr(pt, name, types.MethodType(getattr(skyfit2.PlateTool, name), pt))
 

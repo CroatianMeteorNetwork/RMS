@@ -138,11 +138,48 @@ def find3DLines(point_list, start_time, config, fireball_detection=True):
 
 
 
-def findCoefficients(line_list):
+def maxFireballVelocity(config=None):
+    """ Get the upper limit of the fireball velocity in subsampled pixels per frame, the units of the 3D point
+        cloud. It is the largest angular velocity of a meteor (ang_vel_max), so it is also right for narrow
+        lenses, on which meteors cross more pixels per frame.
+
+    Keyword arguments:
+        config: [Config object] Configuration with the field of view and ang_vel_max. If None, the smallest
+            limit is used.
+
+    Return:
+        [float] Maximum velocity in subsampled pixels per frame.
+    """
+
+    # Never use less than 2 subsampled pixels per frame, which is about 50 deg/s for a field of 90x45 deg
+    min_limit = 2.0
+
+    if config is None:
+        return min_limit
+
+    # Image scale in deg/px, computed in the same way as in the meteor detection
+    scale = (config.fov_h/float(config.height) + config.fov_w/float(config.width))/2.0
+
+    # Without a field of view the velocity can't be converted
+    if scale <= 0:
+        return min_limit
+
+    # Convert deg/s to px/frame, and then to subsampled px/frame
+    max_velocity = config.ang_vel_max/scale/float(config.fps)/config.f
+
+    return max(max_velocity, min_limit)
+
+
+
+
+def findCoefficients(line_list, config=None):
     """ Extract coefficients from list of lines that can be consumed by RMS.VideoExtraction.
     
     Arguments:
         line_list: [list] list of detected lines
+
+    Keyword arguments:
+        config: [Config object] Used for the limit on the velocity, see maxFireballVelocity. None by default.
     
     Return:
         coeff: [list] coefficients for each detected line in format: [first point, slope of XZ, slope of YZ, 
@@ -150,6 +187,8 @@ def findCoefficients(line_list):
     """
     
     coeff = []
+
+    max_velocity = maxFireballVelocity(config)
     
     for detected_line in line_list:
         
@@ -177,9 +216,7 @@ def findCoefficients(line_list):
         #print('Fireball slope:', total)
 
         # ignore line if too fast
-        # TODO: this limit should be read from config file and calculated for FOV
-        # 1.6 is better estimate on upper speed limit, set to 2 for safety
-        if total > 2:
+        if total > max_velocity:
             continue
         
         coeff.append([point1, slopeXZ, slopeYZ, detected_line[4], detected_line[5]]) #first point, slope of XZ, slope of YZ, first frame, last frame

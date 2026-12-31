@@ -72,8 +72,11 @@ def testCatalogLMTuningIgnoresStarsBeyondTheField(skyfit2, monkeypatch):
 
     # The plate tool reads only the platepar, the mask and the catalog of the probed LM
     # The tuning reads its probe catalogs with readCatalogStars (it leaves the loaded catalog as it is); the
-    #   stand-in gives the same catalog through both methods
-    plate_tool = SimpleNamespace(platepar=pp, mask=None, loadCatalogStars=lambda lim_mag: far_catalog.copy(),
+    #   stand-in gives the same catalog through both methods. The config and the depth of the detections
+    #   decide whether the tuning may go into the full GMN catalog
+    config = SimpleNamespace(star_catalog_file='GMN_StarCatalog', catalog_mag_limit_configured=5.2)
+    plate_tool = SimpleNamespace(platepar=pp, mask=None, config=config, detectedStarsLimMag=lambda: None,
+                                 loadCatalogStars=lambda lim_mag: far_catalog.copy(),
                                  readCatalogStars=lambda lim_mag: far_catalog.copy())
 
     # Tune the catalog LM for the ten detections

@@ -2,6 +2,8 @@
 
 from __future__ import print_function, division, absolute_import
 
+import json
+
 from types import SimpleNamespace
 
 import numpy as np
@@ -235,3 +237,31 @@ def testPositionHintUploadFields(monkeypatch, position_hint, fields):
 
     assert result is None
     assert {key: uploads[0][key] for key in ('center_ra', 'center_dec', 'radius') if key in uploads[0]} == fields
+
+
+def testServerWhichDoesNotAnswerIsGivenUp(monkeypatch):
+    """ Every request to a plate solving server has a time limit, so a server which doesn't answer can't stop a
+        station. """
+
+    timeouts = []
+
+    def _urlopen(request, timeout=None):
+        """ Answers of a server which solves the field, up to the download of the solution. """
+
+        timeouts.append(timeout)
+        url = request if isinstance(request, str) else request.get_full_url()
+        if url.endswith('wcs_file'):
+            raise IOError("no answer")
+
+        answer = {'status': 'success', 'session': 'x', 'subid': 1, 'jobs': ['a']}
+        return SimpleNamespace(read=lambda: json.dumps(answer).encode())
+
+    monkeypatch.setattr(AstrometryNetNova, 'urlopen', _urlopen)
+    monkeypatch.setattr(AstrometryNetNova.time, 'sleep', lambda seconds: None)
+    with pytest.raises(IOError):
+        AstrometryNetNova.novaAstrometryNetSolve(x_data=np.arange(20.0), y_data=np.arange(20.0),
+                                                 api_url='http://127.0.0.1/api/')
+
+    # The login, the upload, the status of the field, that of the job, the calibration and the solution
+    assert len(timeouts) >= 5
+    assert all(timeout == AstrometryNetNova.URL_TIMEOUT for timeout in timeouts)

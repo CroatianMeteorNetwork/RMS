@@ -330,6 +330,11 @@ def _topic_tabs(gui):
                  "constellations, coordinate grids, distortion), image gamma, magnitude limits, "
                  "invert colours and more."))
 
+    if mode == 'manualreduction':
+        rows.append(("Annotations",
+                     "Pick the fragments of a fireball, and mark flares or picks which should not be used in the "
+                     "trajectory."))
+
     if mode == 'manualreduction' and _is_dfn(gui):
         rows.append(("Debruijn",
                      "Recover the time of a DFN fireball from its shutter-break sequence."))
@@ -340,7 +345,7 @@ def _topic_tabs(gui):
     tab_topics = {
         "Levels": "levels", "Fit Parameters": "astrometry", "Station": "station",
         "Star Detection": "stardetect", "Mask": "mask", "Settings": "settings",
-        "Debruijn": "debruijn",
+        "Debruijn": "debruijn", "Annotations": "mr_annotations",
     }
     linked_rows = []
     for name, desc in rows:
@@ -375,9 +380,12 @@ def _topic_astrometry(gui):
         "</ol>"
         "<h3>Fitting</h3>"
         "<p>Press " + _key(c + " + Z") + " to fit, several times until it stops changing. Minimum "
-        "stars: <b>5</b> for pointing, <b>~12</b> to also fit distortion.</p>"
+        "stars: <b>5</b> for pointing, <b>~12</b> to also fit distortion (with the Occam-Bayes lens "
+        "<b>5</b>, better 8 or more).</p>"
         "<h3>Fit options (Fit Parameters tab)</h3>"
         "<ul>"
+        "<li><b>Occam-Bayes lens</b>: fit the lens without choosing a distortion model, for a single image "
+        "or when there are few stars. See <a href=\"topic:occam_lens\">its page</a>.</li>"
         "<li><b>Refraction</b>: keep on for all cameras.</li>"
         "<li><b>Equal aspect</b>: turn off for non-square pixels (radial models only).</li>"
         "<li><b>Asymmetry correction</b>: enable if the lens is not flat against the sensor.</li>"
@@ -390,7 +398,8 @@ def _topic_astrometry(gui):
         "<p><b>Note on the auto buttons:</b> <b>Auto Fit</b> and <b>Auto Pointing</b> work from "
         "automatically detected stars (and astrometry.net), <i>not</i> from your manual picks, and "
         "they do not honour \"Only fit pointing\". For a picked-star pointing-only fit, use the "
-        "<b>Fit</b> button.</p>"
+        "<b>Fit</b> button. With the Occam-Bayes lens ticked, <b>Auto Fit</b> ends with it, and <b>Auto "
+        "Pointing</b> keeps the distortion of the platepar.</p>"
         "<p>Press " + _key("L") + " for the astrometry residual plot.</p>"
         + "<h3>Relevant shortcuts</h3>"
         + _shortcut_table([
@@ -408,6 +417,37 @@ def _topic_astrometry(gui):
                      related=[('residuals', 'Checking the fit')])
     )
     return _page("Astrometric calibration", body)
+
+
+def _topic_occam_lens(gui):
+    body = (
+        "<p class=\"lead\">A lens model which takes only as much distortion as your stars ask for, so there "
+        "is no distortion model to choose.</p>"
+
+        "<h3>When to use it</h3>"
+        "<p>For a single image, or when there are few stars. With many stars over the whole image the "
+        "distortion models are about as good.</p>"
+
+        "<h3>How to fit it</h3>"
+        "<ol>"
+        "<li>Tick <b>Occam-Bayes lens</b> in the Fit Parameters tab. The options which it does not use are "
+        "frozen in grey until you untick it.</li>"
+        "<li>Pair at least <b>5</b> stars, better 8 or more, also near the edges of the image.</li>"
+        "<li>Press " + _btn("Fit") + " once.</li>"
+        "<li>Read in the status bar how uncertain your stars leave the lens, which the residuals do not "
+        "show. With few stars the edges of the image may be a few times worse than that. If it is too much, "
+        "pair more stars where there are none.</li>"
+        "</ol>"
+
+        "<h3>How it works</h3>"
+        "<p>The model has all the terms that a lens may need, and pulls them towards zero as strongly as "
+        "makes your stars the most probable (the Bayesian evidence). So a term only grows if the stars ask "
+        "for it, which is Occam's razor. What a handful of stars cannot tell starts from what is usual for "
+        "the field of view.</p>"
+        "<p>The platepar is saved as an ordinary radial7-odd one.</p>"
+        + _nav_links(related=[('astrometry', 'Calibrate astrometry'), ('residuals', 'Checking the fit')])
+    )
+    return _page("The Occam-Bayes lens", body)
 
 
 def _topic_photometry(gui):
@@ -1059,8 +1099,10 @@ def _topic_fireballs(gui):
 
         + "<p>Wake and fragmentation also pull a centroid backwards or sideways, so prefer manual "
         "leading-edge picks there as well. <a href=\"topic:mr_astra\">ASTRA</a> can help refine "
-        "difficult picks.</p>"
-        + _nav_links(related=[('mr_picking', 'Pick meteor positions'), ('mr_astra', 'ASTRA')])
+        "difficult picks. If you see separate fragments, you can pick each of them, see "
+        "<a href=\"topic:mr_annotations\">fragments and flares</a>.</p>"
+        + _nav_links(related=[('mr_annotations', 'Fragments and flares'),
+                              ('mr_picking', 'Pick meteor positions'), ('mr_astra', 'ASTRA')])
     )
     return _page("Measuring fireballs", body)
 
@@ -1077,6 +1119,70 @@ def _topic_mr_lightcurve(gui):
         "the current frame image with " + _key(c + " + W") + ".</p>"
     )
     return _page("Light curve &amp; saving", body)
+
+
+def _topic_mr_annotations(gui):
+    body = (
+        "<p class=\"lead\">Use the <b>Annotations</b> tab for fireballs which fragment or flare. If you don't need it, "
+        "leave it alone: the picks and the saved files are then the same as without it.</p>"
+        "<h3>Picking the fragments</h3>"
+        "<p>Your normal picks are the <b>main fragment</b>, number 0. Pick it first, along the whole meteor.</p>"
+        "<ol>"
+        "<li>Press " + _key("N") + " to go to the next fragment. After the last one comes a new one, and then the main "
+        "one again. If you hold " + _key("N") + ", a wheel with all numbers opens around the mouse: move to a number "
+        "or turn the scroll wheel, and release the key. You can also select the fragment in the tab. The cursor gets "
+        "the colour of the fragment, and the info panel (" + _key("F1") + ") shows its number.</li>"
+        "<li>Step through the frames and pick the fragment as usual: left click adds or moves the pick, right click "
+        "removes it. The picks of the other fragments don't change. Start where the fragment is clearly apart: while "
+        "two of them touch, the centroid is pulled towards the other one.</li>"
+        "<li>Go back to the main fragment, which is at the top of the wheel.</li>"
+        "</ol>"
+        "<p>You can pick as many fragments as you need. Every fragment has its own colour, and its number is shown "
+        "next to its pick on the current frame. After 8 fragments the colours are used again with another symbol. From "
+        "the second pick on, a fragment has its own great circle. The tab shows how many picks every fragment has.</p>"
+        + _callout("<b>Use the same number for the same fragment at every station.</b> The trajectory solver only knows "
+                   "from the number which picks belong together. To correct a number, select the fragment and click "
+                   "<i>Change its number</i>.", kind="note")
+        + "<h3>Photometry of the fragments</h3>"
+        "<p>" + _key("SHIFT") + " + click colours the pixels of the selected fragment, with "
+        "<i>Single Click Photometry</i> they are coloured with the pick. The pixels of the selected fragment are "
+        "brighter than those of the others. A pixel belongs to one fragment only: pixels which another fragment has "
+        "are not taken from it, remove them there first (" + _key("SHIFT") + " + right click). A fragment which you "
+        "did not colour has no magnitude in the file.</p>"
+        "<h3>Flares and saturated picks of the main fragment</h3>"
+        "<ul>"
+        "<li><b>Flare</b> (" + _key("B") + ") marks the pick on this frame as a flare, drawn with thick lines. Mark "
+        "every frame of the flare. Consecutive marked picks are one flare; to separate two flares, leave a pick "
+        "between them unmarked.</li>"
+        "<li><b>Use in main trajectory</b> (" + _key("X") + "): untick it for a pick with a poor position, e.g. in a "
+        "saturated flare. The pick stays in the file for the light curve, but the trajectory solver and the great "
+        "circle leave it out. It is drawn with dotted lines.</li>"
+        "</ul>"
+        "<h3>Notes</h3>"
+        "<p>In the field <b>Note on this pick</b> you can write why a pick is not used, or where a fragment splits. "
+        "The note belongs to the pick of the selected fragment on this frame. Press " + _key("ENTER") + " or "
+        + _key("ESC") + " to return to the keyboard shortcuts. A note has at most 140 characters, and no accents, "
+        "commas, # or double quotes, as other programs could not read the file with them.</p>"
+        "<h3>What is saved</h3>"
+        "<p>The ECSV file has one row per frame, following the GFE (GDEF) standard. If there are additional fragments, "
+        "flares or picks left out, it has more columns:</p>"
+        + _defn_table([
+            ("frame_number", "Frame of the row in the video or FF file."),
+            ("flare, trajectory_use", "The two marks of the main fragment, True or False."),
+            ("ra1, dec1, ..., snr1",
+             "Fragment 1, with the same columns as the main fragment, and so on for the others. The values are empty on "
+             "the frames where the fragment was not picked, only its time is always there."),
+            ("note, note1, note2, ...",
+             "The notes, only for the fragments which have any. With notes alone, this is the only additional column."),
+        ])
+        + "<p>In the FTPdetectinfo file every fragment is a separate meteor: the main fragment is meteor 1, fragment 1 "
+        "is meteor 2, and so on. The picks which are not used in the main trajectory are left out, as they can't be "
+        "marked in that file, and the flares are not marked either.</p>"
+        + _callout("The coloured pixels are only kept in the state file.", kind="note")
+        + _nav_links(related=[('mr_picking', 'Pick meteor positions'),
+                              ('mr_fireballs', 'Measuring fireballs')])
+    )
+    return _page("Fragments and flares", body)
 
 
 def _topic_mr_astra(gui):
@@ -1155,6 +1261,10 @@ def _topic_shortcuts_mr(gui):
         (c + " + W", "Save current frame"),
         (c + " + S", "Save FTPdetectinfo and ECSV"),
         (c + " + K", "Open ASTRA GUI"),
+        ("N", "Go to the next fragment to pick"),
+        ("Hold N", "Choose the fragment to pick on a wheel, with the mouse or the scroll wheel"),
+        ("B", "Toggle Flare of the main fragment pick"),
+        ("X", "Toggle Use in main trajectory of the main fragment pick"),
     ])
     body = "<h3>Navigation</h3>" + nav + "<h3>Picking &amp; files</h3>" + actions
     return _page("Keyboard reference - Manual Reduction", body)
@@ -1177,6 +1287,8 @@ HELP_TOPICS = [
                                desc="What data SkyFit can load and what each needs.")),
     ('astrometry',        dict(title="Calibrate astrometry (pick stars)", modes=('skyfit',),          enabled=_always,        build=_topic_astrometry,      section="Calibration",
                                desc="Pick stars and fit the plate by hand.")),
+    ('occam_lens',        dict(title="The Occam-Bayes lens",              modes=('skyfit',),          enabled=_always,        build=_topic_occam_lens,      section="Calibration",
+                               desc="Fit the lens with a few stars, with no distortion model to choose.")),
     ('photometry',        dict(title="Photometry",                        modes=('skyfit',),          enabled=_always,        build=_topic_photometry,      section="Calibration",
                                desc="Calibrate brightness: extinction, vignetting, gamma.")),
     ('residuals',         dict(title="Checking the fit (residual plots)",  modes=('skyfit',),          enabled=_always,        build=_topic_residuals,       section="Calibration",
@@ -1213,6 +1325,8 @@ HELP_TOPICS = [
                                desc="Mark the meteor position on each frame.")),
     ('mr_fireballs',      dict(title="Measuring fireballs",                modes=('manualreduction',), enabled=_always,        build=_topic_fireballs,       section="Meteor measurement",
                                desc="Saturation, wake, fragmentation: how to pick them.")),
+    ('mr_annotations',    dict(title="Fragments and flares", modes=('manualreduction',), enabled=_always,      build=_topic_mr_annotations,  section="Meteor measurement",
+                               desc="Pick the fragments of a fireball and mark its flares.")),
     ('mr_lightcurve',     dict(title="Light curve &amp; saving",          modes=('manualreduction',), enabled=_always,        build=_topic_mr_lightcurve,   section="Meteor measurement",
                                desc="View the light curve and export results.")),
     ('debruijn',          dict(title="DFN / Debruijn timing",             modes=('manualreduction',), enabled=_is_dfn,        build=_topic_debruijn,        section="Meteor measurement",

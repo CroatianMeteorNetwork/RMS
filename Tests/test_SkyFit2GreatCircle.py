@@ -23,6 +23,9 @@ TEMPLATE = os.path.join(getRmsRootDir(), 'share', 'platepar_templates', 'templat
 class LineItem(object):
     """ Stand-in for the line on the image, which keeps its data. """
 
+    def setPen(self, pen):
+        pass
+
     def clear(self):
         self.x, self.y, self.connect = [], [], []
 
@@ -39,6 +42,8 @@ def testGreatCircleHasNoFoldedParts(angle):
     pt.platepar.read(TEMPLATE)
     pt.meas_ground_points = False
     pt.great_circle_line = LineItem()
+    pt.fragment_picks = {}
+    pt.fragment_great_circle_lines = {}
 
     # All frames at the same time
     dt = datetime.datetime(2026, 1, 2, 3, 4, 5)
