@@ -51,7 +51,8 @@ from RMS.Astrometry.Conversions import date2JD
 from RMS.Logger import getLogger
 from RMS.Routines.MaskImage import getMaskFile
 from RMS.SensitivityMap import (SensitivityMap, configFingerprint, frameDepth, mapStaleness,
-                                nightPhotometry, sensitivityMapQualityIssues, ZP_EPOCH_TOL)
+                                nightPhotometry, sensitivityMapQualityIssues, unitsChange, HAZE_TOL,
+                                ZP_EPOCH_TOL)
 from Utils.FitLightDome import sunAltitude, moonAltPhase, SUN_ALT_MAX, MOON_PHASE_MAX
 from Utils.Flux import projectCatalogStarsInFOV
 from RMS.DetectionTools import loadImageCalibration
@@ -214,7 +215,7 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
         mag_band_ratios=config.star_catalog_band_ratios)
 
     mags, blocks, hits = [], [], []
-    zero_points, vig_coeffs, depths = [], [], []
+    zero_points, vig_coeffs, depths, units = [], [], [], []
     gates_lin = []
     nights_used = []
     w = h = None
@@ -274,6 +275,7 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
             depth = frameDepth(getattr(pp, "star_list", None))
             if depth is not None:
                 depths.append(depth)
+                units.append(zero_points[-1] - depth)
 
             # Star gate in linear light at the block centres (flux noise term, RMS.MeteorNoise).
             # Saved with the night, or measured if the FF is still there
@@ -332,9 +334,11 @@ def fitSensitivityMap(config, night_dirs, nbx=4, nby=3, lim_mag=TRIAL_LIM_MAG):
         # through their zero point, after moving it to the then-current vignetting coefficient
         mag_lev_ref=round(float(np.median(zero_points)), 3),
         vignetting_coeff_ref=float(np.median(vig_coeffs)),
-        # Matched-star depth of the fitted frames (max over frames, the cloud-immune statistic
+        # Matched-star depth of the fitted frames (max over frames, the statistic
         # nightPhotometry measures), so a camera that later reaches clearly deeper is noticed
         depth_ref=(round(float(max(depths)), 3) if depths else None),
+        # Zero point minus star depth: tells a change of the intensity units from cloud (unitsChange)
+        units_ref=(round(float(np.median(units)), 3) if units else None),
         # The configuration the map describes; a change in its units or geometry retires the map
         fingerprint=configFingerprint(config, pp_last),
         # Star gate in linear light per block on the fitted frames: what the stellar LM above
@@ -360,21 +364,23 @@ AUTO_MAX_NIGHTS = 3         # nights pooled into one fit
 AUTO_MIN_NIGHTS = 1         # one clear dark night already gives tens of thousands of trials
 AUTO_REL_CLARITY = 0.5      # keep nights at least this clear (median matched stars) relative
                             # to the clearest selected one
-AUTO_DEPTH_TOL = 0.4        # mag - nights this much shallower than the deepest candidate are a
+AUTO_DEPTH_TOL = 0.4        # mag - nights this much shallower than the deepest clear one are a
                             # different extraction regime (or haze) and are left out
 AUTO_MIN_FRAMES = 10        # recalibrated frames a night needs to be a candidate
 AUTO_ATTEMPT_MARKER = "sensitivity_map_fit_attempt.json"
 
 
 def selectMapNights(config, window=AUTO_SELECT_WINDOW, max_nights=AUTO_MAX_NIGHTS,
-                    min_rel_clarity=AUTO_REL_CLARITY, reference_zp=None, with_gate=False):
+                    min_rel_clarity=AUTO_REL_CLARITY, reference=None, with_gate=False):
     """ The clearest recent archived nights that belong to the camera's current intensity epoch.
 
     A firmware, gain or gamma change moves the recalibrated zero point by magnitudes; nights from
-    before such a change must not train a map for after it. The epoch is defined by the reference
-    zero point (tonight's, when given) or else by the most recent candidate night, and only nights
-    within ZP_EPOCH_TOL of it qualify. Nights clearly shallower than the deepest candidate are also
-    left out: they are either hazy or from before an extraction-gate improvement.
+    before such a change must not train a map for after it. The epoch is that of the reference night
+    (tonight, when given) or else of the most recent candidate night. The reference may be cloudy: the
+    nights are told apart by RMS.SensitivityMap.unitsChange, which cloud does not move, so a cloudy
+    night does not select other cloudy nights. Then only nights nearly as clear as the clearest are
+    kept, and of these, nights clearly shallower than the deepest are left out: they are from before
+    an extraction-gate improvement.
 
     Arguments:
         config: [Config] Station config (data_dir locates ArchivedFiles).
@@ -383,7 +389,7 @@ def selectMapNights(config, window=AUTO_SELECT_WINDOW, max_nights=AUTO_MAX_NIGHT
         window: [int] Trailing night directories to consider.
         max_nights: [int] Nights to select.
         min_rel_clarity: [float] Keep only nights at least this clear relative to the best one.
-        reference_zp: [float] Zero point defining the current intensity epoch (tonight's).
+        reference: [dict] Photometry (nightPhotometry) of a night of the current intensity epoch.
         with_gate: [bool] Only nights that can give the star gate of the flux noise term, as clear as
             the others would have to be; empty if they have fewer than MIN_GATE_FRAMES frames for it.
 
@@ -410,20 +416,26 @@ def selectMapNights(config, window=AUTO_SELECT_WINDOW, max_nights=AUTO_MAX_NIGHT
     if not candidates:
         return []
 
-    epoch_zp = reference_zp if reference_zp is not None else candidates[-1][1]["zp"]
-    epoch = [c for c in candidates if abs(c[1]["zp"] - epoch_zp) <= ZP_EPOCH_TOL]
+    # A night with too few starry frames says nothing about the units
+    if (reference is None) or (reference["units"] is None):
+        known = [c[1] for c in candidates if c[1]["units"] is not None]
+        reference = known[-1] if known else candidates[-1][1]
+
+    epoch = [c for c in candidates
+             if abs(unitsChange(c[1]["zp"], c[1]["units"], reference["zp"], reference["units"])) <= ZP_EPOCH_TOL]
+
+    epoch.sort(key=lambda c: c[1]["matched"], reverse=True)
+
+    # Clarity comes first: the few stars matched through cloud can fake the deepest night
+    if epoch and (min_rel_clarity is not None):
+        best = epoch[0][1]["matched"]
+        epoch = [c for c in epoch if c[1]["matched"] >= min_rel_clarity*best]
 
     depths = [c[1]["depth"] for c in epoch if c[1]["depth"] is not None]
     if depths:
         best_depth = max(depths)
         epoch = [c for c in epoch
                  if (c[1]["depth"] is None) or (c[1]["depth"] >= best_depth - AUTO_DEPTH_TOL)]
-
-    epoch.sort(key=lambda c: c[1]["matched"], reverse=True)
-
-    if epoch and (min_rel_clarity is not None):
-        best = epoch[0][1]["matched"]
-        epoch = [c for c in epoch if c[1]["matched"] >= min_rel_clarity*best]
 
     if with_gate:
         counts = {c[0]: nightGateFrames(config, c[0]) for c in epoch}
@@ -509,14 +521,13 @@ def _refitIfStale(config, platepar, night_dir, noise_term):
     current = _readMap(path)
 
     tonight = nightPhotometry(night_dir) if night_dir is not None else None
-    reference_zp = tonight["zp"] if tonight is not None else None
     gate_dirs = None
 
     hard, soft = [], []
     if current is not None:
         hard, soft = mapStaleness(current, config, platepar=platepar, night_dir=night_dir)
         if noise_term and (not hard) and (not soft) and (not _hasGate(current)):
-            gate_dirs = selectMapNights(config, reference_zp=reference_zp, with_gate=True)
+            gate_dirs = selectMapNights(config, reference=tonight, with_gate=True)
             if gate_dirs:
                 soft.append("no star gate for the flux noise term, and there are nights with one now")
         if not hard and not soft:
@@ -546,8 +557,8 @@ def _refitIfStale(config, platepar, night_dir, noise_term):
         pass
 
     if noise_term and (gate_dirs is None):
-        gate_dirs = selectMapNights(config, reference_zp=reference_zp, with_gate=True)
-    night_dirs = gate_dirs or selectMapNights(config, reference_zp=reference_zp)
+        gate_dirs = selectMapNights(config, reference=tonight, with_gate=True)
+    night_dirs = gate_dirs or selectMapNights(config, reference=tonight)
     if len(night_dirs) < AUTO_MIN_NIGHTS:
         log.info("Sensitivity map: no clear archived night of the current intensity epoch yet - "
                  "retrying tomorrow")
@@ -574,6 +585,15 @@ def _refitIfStale(config, platepar, night_dir, noise_term):
         log.info("Sensitivity map fit does not match the current camera - not installed: "
                  + "; ".join(fresh_hard))
         return usable
+
+    # A dimmer zero point in the same units is haze: keep a usable map from clearer nights
+    if usable and (current.get("mag_lev_ref") is not None) and (map_dict["mag_lev_ref"] is not None):
+        k_old, k_new = current.get("vignetting_coeff_ref"), map_dict.get("vignetting_coeff_ref")
+        same_k = (k_old is None) or (k_new is None) or (abs(float(k_old) - float(k_new)) < 1e-9)
+        if same_k and (map_dict["mag_lev_ref"] < float(current["mag_lev_ref"]) - HAZE_TOL):
+            log.info("Sensitivity map fit is from hazier nights than the installed map - not installed, "
+                     "retrying tomorrow")
+            return usable
 
     # Losing the star gate would switch the flux noise term off: keep a usable map that has one
     if noise_term and usable and _hasGate(current) and (not _hasGate(map_dict)):

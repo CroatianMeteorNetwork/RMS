@@ -266,6 +266,27 @@ def testNightPhotometryAndStaleness(tmp_path):
     _writeRecalibrated(night, zp=9.8, depth=4.9)
     hard, soft = mapStaleness(base, cfg, platepar=pp, night_dir=night)
     assert any("units" in h for h in hard) and soft == []
+
+    # Cloud: the zero point falls and the star depth with it. Not a units change, down to any depth, and
+    # neither is a deep frame faked by the few stars left. The same fall without the stars is one
+    _writeRecalibrated(night, zp=4.5, depth=2.8)
+    assert mapStaleness(base, cfg, platepar=pp, night_dir=night) == ([], [])
+    _writeRecalibrated(night, zp=5.4, depth=5.6)
+    assert mapStaleness(base, cfg, platepar=pp, night_dir=night)[1] == []
+    _writeRecalibrated(night, zp=4.5, depth=4.7)
+    hard, soft = mapStaleness(base, cfg, platepar=pp, night_dir=night)
+    assert any("units" in h for h in hard)
+
+    # Moonlight: shallower at the same zero point
+    _writeRecalibrated(night, zp=6.5, depth=3.5)
+    assert mapStaleness(base, cfg, platepar=pp, night_dir=night) == ([], [])
+
+    # A map fitted in haze wants a refit after a clear night, but stays usable
+    hazy_map = dict(base, mag_lev_ref=5.2, depth_ref=3.7, units_ref=1.6)
+    _writeRecalibrated(night, zp=6.6, depth=4.9)
+    hard, soft = mapStaleness(hazy_map, cfg, platepar=pp, night_dir=night)
+    assert hard == [] and any("haze" in s for s in soft)
+
     _writeRecalibrated(night, zp=6.6, depth=5.6)
     hard, soft = mapStaleness(base, cfg, platepar=pp, night_dir=night)
     assert hard == [] and any("deeper" in s for s in soft)

@@ -55,14 +55,17 @@ LOGISTIC_WIDTH_RANGE = (0.05, 1.5)
 MAX_BLOCK_LM_SPREAD = 4.0
 
 # Largest zero-point LM shift applied relative to the map's reference (mag). Transparency moves a
-# photometric night's zero point by tenths; a shift beyond this means the camera's intensity units
-# changed (firmware, gain, gamma) and the map must be refitted. It is clipped so a units change
+# photometric night's zero point by tenths; a shift beyond this is thick cloud, or the camera's
+# intensity units changed (firmware, gain, gamma) and the map must be refitted. It is clipped so a units change
 # cannot silently add magnitudes of depth to the collection area
 MAX_ZERO_POINT_SHIFT = 1.5
 
 # Staleness thresholds (mapStaleness)
 REFIT_AGE_DAYS = 30          # dead-man backstop: refit at least monthly (a refit is cheap)
-ZP_EPOCH_TOL = 1.0           # mag - a night's zero point this far from the reference is a units change
+ZP_EPOCH_TOL = 1.0           # mag - a units change moves the zero point and its height above the
+                             # star depth together by at least this much (see unitsChange)
+UNITS_MIN_FRAMES = 5         # frames with a depth a night needs to say anything about the units
+HAZE_TOL = 0.5               # mag - a zero point this much below another one of the same units is haze
 DEPTH_GAIN_TOL = 0.5         # mag - the camera reaching this much deeper than at fit time
 POINTING_TOL_DEG = 3.0       # deg - the map's light-pollution structure is tied to the sky it saw
 
@@ -280,9 +283,10 @@ def nightPhotometry(night_dir):
         night_dir: [str] Night directory.
 
     Return:
-        [dict] zp (median mag_lev), depth (max frame depth, cloud-immune), k (median vignetting
-            coefficient), n_frames, matched (median matched stars per frame, a clarity measure) -
-            or None if the night has no usable recalibrations.
+        [dict] zp (median mag_lev), depth (max frame depth), units (median over frames of the zero
+            point minus the frame's depth, see unitsChange; None with too few starry frames), k (median
+            vignetting coefficient), n_frames, matched (median matched stars per frame, a clarity
+            measure) - or None if the night has no usable recalibrations.
     """
 
     for name in ("platepars_flux_recalibrated.json", "platepars_all_recalibrated.json"):
@@ -297,7 +301,7 @@ def nightPhotometry(night_dir):
         except Exception:
             continue
 
-        zps, depths, ks, matched = [], [], [], []
+        zps, depths, units, ks, matched = [], [], [], [], []
         for key, pp in ppr.items():
             if (not isinstance(pp, dict)) or (not pp.get("auto_recalibrated")):
                 continue
@@ -312,12 +316,65 @@ def nightPhotometry(night_dir):
             depth = frameDepth(star_list)
             if depth is not None:
                 depths.append(depth)
+                units.append(zps[-1] - depth)
 
         if zps:
             return dict(zp=float(np.median(zps)), depth=(float(max(depths)) if depths else None),
+                        units=(float(np.median(units)) if len(units) >= UNITS_MIN_FRAMES else None),
                         k=float(np.median(ks)), n_frames=len(zps), matched=float(np.median(matched)))
 
     return None
+
+
+
+def unitsChange(zp, units, zp_ref, units_ref):
+    """ How far the camera's intensity units moved between two nights.
+
+    The zero point alone cannot tell: thin cloud lowers it by magnitudes on an unchanged camera. But
+    cloud takes the faintest stars away with it, so the zero point minus the star depth ("units")
+    stays. Moonlight and twilight do the opposite, they move the depth and not the zero point. Only a
+    change of the units (firmware, gain, gamma) moves both, by the same amount and the same way.
+
+    Arguments:
+        zp, units: [float] Zero point, and zero point minus star depth (nightPhotometry).
+        zp_ref, units_ref: [float] The same of the reference.
+
+    Return:
+        [float] Change supported by both (mag), 0 if they disagree or one is not known.
+    """
+
+    if any(v is None for v in (zp, units, zp_ref, units_ref)):
+        return 0.0
+
+    d_zp, d_units = zp - zp_ref, units - units_ref
+    if d_zp*d_units <= 0:
+        return 0.0
+
+    return float(np.sign(d_zp)*min(abs(d_zp), abs(d_units)))
+
+
+
+def mapUnits(map_dict, config):
+    """ Zero point minus star depth of the frames a map was fitted on. Maps fitted before it was
+        stored take it from their nights, if these are still archived, or else from the references.
+
+    Return:
+        [float] or None if not known.
+    """
+
+    if map_dict.get("units_ref") is not None:
+        return float(map_dict["units_ref"])
+
+    archive_dir = os.path.join(os.path.expanduser(config.data_dir), "ArchivedFiles")
+    nights = [nightPhotometry(os.path.join(archive_dir, str(name))) for name in map_dict.get("nights", [])]
+    units = [night["units"] for night in nights if (night is not None) and (night["units"] is not None)]
+    if units:
+        return float(np.median(units))
+
+    if (map_dict.get("mag_lev_ref") is None) or (map_dict.get("depth_ref") is None):
+        return None
+
+    return float(map_dict["mag_lev_ref"]) - float(map_dict["depth_ref"])
 
 
 
@@ -331,8 +388,8 @@ def mapStaleness(map_dict, config, platepar=None, night_dir=None):
     Keyword arguments:
         platepar: [Platepar] Current platepar (image size, pointing, vignetting coefficient).
         night_dir: [str] A night directory whose own photometry is compared with the map's
-            references: a zero point an intensity epoch away is a units change (hard), a camera
-            reaching clearly deeper than at fit time wants a refit (soft).
+            references: other intensity units (unitsChange) are hard. A map fitted in haze, or a camera
+            reaching clearly deeper than at fit time, wants a refit (soft).
 
     Return:
         (hard, soft): [list of str] Hard reasons make the map unusable; soft ones ask for a refit.
@@ -370,18 +427,37 @@ def mapStaleness(map_dict, config, platepar=None, night_dir=None):
         if (night is not None) and (zp_ref is not None):
 
             zp_ref = float(zp_ref)
+            zp_shift = 0.0
             k_ref = map_dict.get("vignetting_coeff_ref")
             x_res, y_res = map_dict.get("X_res"), map_dict.get("Y_res")
             if (k_ref is not None) and (x_res is not None) and (y_res is not None) \
                     and (abs(float(k_ref) - night["k"]) > 1e-9):
-                zp_ref += _areaMeanVignettingShift(int(x_res), int(y_res), float(k_ref), night["k"])
+                zp_shift = _areaMeanVignettingShift(int(x_res), int(y_res), float(k_ref), night["k"])
+                zp_ref += zp_shift
 
+            # The map's units may have to be read from its archived nights: only when it matters
+            change = 0.0
             if abs(night["zp"] - zp_ref) > ZP_EPOCH_TOL:
-                hard.append("zero point {:.2f} is {:+.2f} mag from the map's reference: intensity units "
-                            "changed".format(night["zp"], night["zp"] - zp_ref))
+                units_ref = mapUnits(map_dict, config)
+                if units_ref is not None:
+                    change = unitsChange(night["zp"], night["units"], zp_ref, units_ref + zp_shift)
+                # A map which cannot tell its units is judged on the zero point alone
+                elif night["units"] is not None:
+                    change = night["zp"] - zp_ref
+
+            if abs(change) > ZP_EPOCH_TOL:
+                hard.append("zero point {:.2f} is {:+.2f} mag from the map's reference and the star depth "
+                            "did not follow: intensity units changed".format(night["zp"], night["zp"] - zp_ref))
+
+            # Nothing in the sky raises the zero point, so the map's own nights were hazy
+            elif night["zp"] > zp_ref + HAZE_TOL:
+                soft.append("fitted in haze: this night's zero point is {:.2f} mag better".format(
+                    night["zp"] - zp_ref))
 
             depth_ref = map_dict.get("depth_ref")
+            # (the few stars matched through cloud can fake a deep frame)
             if (depth_ref is not None) and (night["depth"] is not None) \
+                    and (night["zp"] > zp_ref - HAZE_TOL) \
                     and (night["depth"] > float(depth_ref) + DEPTH_GAIN_TOL):
                 soft.append("camera reaches {:.2f} mag deeper than at fit time".format(
                     night["depth"] - float(depth_ref)))
@@ -674,8 +750,8 @@ class SensitivityMap(object):
 
             if not self.shift_clipped:
                 print("Sensitivity map: zero point {:.2f} is {:+.2f} mag of LM away from the map's reference "
-                      "{:.2f} - clipping to {:+.1f}. The camera's intensity units have probably changed "
-                      "(firmware, gain or gamma); refit the map.".format(mag_lev_bin, shift, ref,
+                      "{:.2f} - clipping to {:+.1f}. Thick cloud, or the camera's intensity units "
+                      "changed (firmware, gain or gamma) and the map needs a refit.".format(mag_lev_bin, shift, ref,
                       np.sign(shift)*MAX_ZERO_POINT_SHIFT))
                 self.shift_clipped = True
 

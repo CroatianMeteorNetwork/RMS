@@ -93,12 +93,50 @@ def testSelectMapNightsKeepsCurrentEpochAndClearest(tmp_path):
     # Only the new epoch, only nights within the depth tolerance of the deepest, clearest first
     assert names == ["20261002", "20261003"]
 
-    # An explicit reference zero point selects the old epoch instead
-    nights_old = fcs.selectMapNights(cfg, reference_zp=9.8)
+    # An explicit reference night selects the old epoch instead
+    old = fcs.nightPhotometry(os.path.join(archive, "US005X_20260919_010000_000000"))
+    nights_old = fcs.selectMapNights(cfg, reference=old)
     assert sorted(os.path.basename(n)[7:15] for n in nights_old) == ["20260919", "20260920"]
 
     # No archive: nothing
     assert fcs.selectMapNights(Cfg(os.path.join(str(tmp_path), "nowhere"))) == []
+
+
+def testCloudyNightNeitherRetiresTheMapNorPicksCloudyNights(tmp_path, monkeypatch):
+    """ CAWEC1, December 2026: a cloudy night 1.4 mag dimmer retired a good map as "units changed",
+        and the refit took the nights with a similar zero point, which were cloudy too. """
+
+    cfg, archive, pp = _setup(tmp_path)
+    monkeypatch.setattr(fcs, "fitSensitivityMap", lambda *a, **k: pytest.fail("refitted"))
+    _writeNight(archive, "US005X_20261202_010000_000000", zp=10.1, depth=4.7, matched=54)
+    _writeNight(archive, "US005X_20261207_010000_000000", zp=11.0, depth=5.6, matched=179)
+    _writeNight(archive, "US005X_20261211_010000_000000", zp=11.1, depth=5.7, matched=195)
+    cloudy = _writeNight(archive, "US005X_20261221_010000_000000", zp=9.4, depth=4.1, matched=28)
+
+    from RMS.SensitivityMap import configFingerprint
+    good = dict(_mapDict(zp=11.0, depth=5.65, fingerprint=configFingerprint(cfg, pp),
+                         fit_date=time.strftime("%Y-%m-%d", time.gmtime())),
+                star_gate_ref_factor=3.0, star_gate_lin_ref=GATE)
+    with open(SensitivityMap.stationMapPath(cfg), "w") as f:
+        json.dump(good, f)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp, night_dir=cloudy) is True
+    assert _installed(cfg) == good
+    assert SensitivityMap.load(cfg, platepar=pp, night_dir=cloudy) is not None
+
+    # A fit made on that night takes the clear ones, even if a false match makes the cloudy one deepest
+    ref = fcs.nightPhotometry(cloudy)
+    assert [os.path.basename(n)[7:15] for n in fcs.selectMapNights(cfg, reference=ref)] == ["20261211", "20261207"]
+    _writeNight(archive, "US005X_20261222_010000_000000", zp=10.5, depth=6.3, matched=39)
+    assert [os.path.basename(n)[7:15] for n in fcs.selectMapNights(cfg)] == ["20261211", "20261207"]
+
+    # A due refit from hazier nights does not replace the map
+    with open(SensitivityMap.stationMapPath(cfg), "w") as f:
+        json.dump(dict(good, fit_date="2026-01-01"), f)
+    hazy = dict(good, mag_lev_ref=10.2, depth_ref=5.0)
+    monkeypatch.setattr(fcs, "fitSensitivityMap", lambda *a, **k: hazy)
+    _resetMarker(tmp_path)
+    assert fcs.ensureSensitivityMap(cfg, platepar=pp) is True
+    assert _installed(cfg)["mag_lev_ref"] == 11.0
 
 
 def testEnsureFitsMissingMapAndRateLimits(tmp_path, monkeypatch):
