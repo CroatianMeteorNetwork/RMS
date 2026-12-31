@@ -71,6 +71,10 @@ GST_READ_TIMEOUT_TCP = 1000
 # UDP: the jitter buffer holds the stream for up to 2 s (the default latency of rtspsrc) to wait for a lost packet
 GST_READ_TIMEOUT_UDP = 3000
 
+# No jitter buffer, e.g. a USB camera: the frames have the times of the driver, which stay right after a stall of any
+#   length. A Raspberry Pi which compresses the last block can take up to 2 s to read the next frame
+GST_READ_TIMEOUT_LOCAL = 3000
+
 # If packets were held up instead of lost, the jitter buffer starts its clock anew with UDP too. This shows as a wait
 #   (s) for a frame whose PTS is far (ns) after the last one, and is taken as a disconnection
 GST_STALL_WAIT = 0.5
@@ -139,6 +143,24 @@ def isCustomPipeline(device):
     """
 
     return re.search(r"\bname\s*=\s*\"?appsink\b", str(device)) is not None
+
+
+def hasJitterBuffer(device):
+    """ Check if the frames go through a jitter buffer of GStreamer, as those of all video streams from the network do.
+        They have the times of the camera clock, and after a long stall this clock is started anew. The frames of a
+        camera which is connected to the computer have the times of the computer clock.
+
+    Arguments:
+        device: [str or int] The device option of the config file.
+
+    Return:
+        [bool] False for a complete pipeline given by the user which doesn't read a stream, otherwise True.
+    """
+
+    if not isCustomPipeline(device):
+        return True
+
+    return re.search(r"rtspsrc|rtpbin|rtpjitterbuffer|\buri\s*=\s*\"?rtsp", str(device)) is not None
 
 
 
@@ -676,8 +698,16 @@ class BufferedCapture(Process):
             # GStreamer
             if GST_IMPORTED and (self.config.media_backend == 'gst') and (not self.media_backend_override):
 
-                # Pull a frame from the GStreamer pipeline, waiting out the stalls which don't lose the stream
-                read_timeout = GST_READ_TIMEOUT_UDP if self.config.protocol == 'udp' else GST_READ_TIMEOUT_TCP
+                # The longest stall which doesn't lose the stream depends on where the frames come from
+                has_jitter_buffer = hasJitterBuffer(self.config.deviceID)
+                if not has_jitter_buffer:
+                    read_timeout = GST_READ_TIMEOUT_LOCAL
+                elif self.config.protocol == 'udp':
+                    read_timeout = GST_READ_TIMEOUT_UDP
+                else:
+                    read_timeout = GST_READ_TIMEOUT_TCP
+
+                # Pull a frame from the GStreamer pipeline, waiting out such stalls
                 read_start = time.monotonic()
                 sample = self.device.emit("try-pull-sample", read_timeout*Gst.MSECOND)
                 read_wait = time.monotonic() - read_start
@@ -702,7 +732,7 @@ class BufferedCapture(Process):
                 # After a long stall the clock of the stream was started anew, and all frame times would be late by the
                 #   length of the stall. A jump without a wait is not a stall: this process was slow to read the frames
                 last_raw_pts, self.last_raw_pts = self.last_raw_pts, gst_timestamp_ns
-                if (last_raw_pts is not None) and (read_wait > GST_STALL_WAIT) \
+                if has_jitter_buffer and (last_raw_pts is not None) and (read_wait > GST_STALL_WAIT) \
                     and (gst_timestamp_ns - last_raw_pts > GST_STALL_PTS_JUMP):
 
                     log.info("The video stalled for {:.1f} s, the frame times are not reliable any more.".format(
@@ -781,6 +811,12 @@ class BufferedCapture(Process):
         """
 
         self.arrival_times = {}
+
+        # The frames of a camera which is connected to the computer have the times of the computer clock already
+        if not hasJitterBuffer(self.config.deviceID):
+            self.clock_drift = None
+            return None
+
         self.clock_drift = ClockDrift(self.config.fps)
 
         tee = self.pipeline.get_by_name("t")

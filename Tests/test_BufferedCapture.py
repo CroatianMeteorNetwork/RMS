@@ -357,11 +357,16 @@ def testVideoFileSeek(tmp_path, framerate):
 
 ### Reading a live GStreamer pipeline ###
 
-def _makeGstCapture(protocol='tcp'):
+# A pipeline which reads a camera connected to the computer, without a jitter buffer
+LOCAL_PIPELINE = "v4l2src device=/dev/video0 ! videoconvert ! appsink sync=0 name=appsink"
+
+
+def _makeGstCapture(protocol='tcp', device='rtsp://127.0.0.1/test'):
     """ A capture object which reads frames of 64x48 px from a GStreamer pipeline, without starting a process.
 
     Keyword arguments:
         protocol: [str] Transport of the RTSP stream, tcp or udp.
+        device: [str] The device in the config.
 
     Return:
         bc: [BufferedCapture]
@@ -379,7 +384,7 @@ def _makeGstCapture(protocol='tcp'):
     bc.arrival_times = {}
     bc.frame_shape = (48, 64, 3)
     bc.config = types.SimpleNamespace(media_backend='gst', protocol=protocol, fps=25.0, camera_buffer=1,
-        camera_latency=0.05, deviceID='rtsp://127.0.0.1/test', udp_buffer_size=524288, gst_queue_size=100,
+        camera_latency=0.05, deviceID=device, udp_buffer_size=524288, gst_queue_size=100,
         video_scale_width=None, video_scale_height=None, video_crop=None)
 
     # The smoothing of the frame times has its own state and is not tested here
@@ -389,15 +394,19 @@ def _makeGstCapture(protocol='tcp'):
 
 
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
-@pytest.mark.parametrize('protocol, stall', [('tcp', 0.75), ('udp', 2.2)])
-def testReadBridgesShortStall(protocol, stall):
-    """ A stall which does not lose the stream is waited out: up to 1 s, and with UDP the 2 s for which the jitter
-        buffer holds the stream after a lost packet. A failed read builds the pipeline again and loses about 15 s. """
+@pytest.mark.parametrize('protocol, device, stall', [
+    ('tcp', 'rtsp://127.0.0.1/test', 0.75),
+    ('udp', 'rtsp://127.0.0.1/test', 2.2),
+    ('tcp', LOCAL_PIPELINE, 2.2)])
+def testReadBridgesShortStall(protocol, device, stall):
+    """ A stall which does not lose the stream is waited out: up to 1 s, with UDP the 2 s for which the jitter buffer
+        holds the stream after a lost packet, and the 2 s which a busy computer needs with a camera connected to it.
+        A failed read builds the pipeline again and loses about 15 s. """
 
     from gi.repository import Gst
     Gst.init(None)
 
-    bc = _makeGstCapture(protocol)
+    bc = _makeGstCapture(protocol, device=device)
     bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
         "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
     bc.device = bc.pipeline.get_by_name("appsink")
@@ -424,15 +433,20 @@ def testReadBridgesShortStall(protocol, stall):
 
 
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
-@pytest.mark.parametrize('wait, jump, expected', [(1.2, 1.24, False), (1.2, 0.08, True), (0, 1.24, True)])
-def testLongStallIsADisconnection(wait, jump, expected):
+@pytest.mark.parametrize('device, wait, jump, expected', [
+    ('rtsp://127.0.0.1/test', 1.2, 1.24, False),
+    ('rtsp://127.0.0.1/test', 1.2, 0.08, True),
+    ('rtsp://127.0.0.1/test', 0, 1.24, True),
+    (LOCAL_PIPELINE, 1.2, 1.24, True)])
+def testLongStallIsADisconnection(device, wait, jump, expected):
     """ With UDP, packets which were held up for more than 1 s start the clock of the stream anew: the frame comes after
-        a wait and its PTS has jumped. A lost packet has no jump, and a slow reader does not wait. """
+        a wait and its PTS has jumped. A lost packet has no jump, and a slow reader does not wait. The frames of a
+        camera connected to the computer have the right times after any stall. """
 
     from gi.repository import Gst
     Gst.init(None)
 
-    bc = _makeGstCapture('udp')
+    bc = _makeGstCapture('udp', device=device)
     bc.pipeline = Gst.parse_launch("appsrc name=src is-live=true format=time "
         "caps=video/x-raw,format=BGR,width=64,height=48,framerate=25/1 ! appsink name=appsink sync=0")
     bc.device = bc.pipeline.get_by_name("appsink")
@@ -626,6 +640,20 @@ def testIsCustomPipeline(device, expected):
     assert BufferedCaptureModule.isCustomPipeline(device) == expected
 
 
+@pytest.mark.parametrize("device, expected", [
+    ("rtsp://192.168.42.10:554/user=admin&password=&channel=1&stream=0.sdp", True),
+    (0, True),
+    ("rtspsrc location=rtsp://192.0.2.1/live ! decodebin ! appsink name=appsink", True),
+    ('uridecodebin uri="rtsp://192.0.2.1/live" ! videoconvert ! appsink name=appsink', True),
+    (LOCAL_PIPELINE, False),
+    ("libcamerasrc ! tee name=t ! appsink name=appsink t. ! x264enc ! rtspclientsink location=rtsp://127.0.0.1/a", False),
+])
+def testHasJitterBuffer(device, expected):
+    """ Only a pipeline which reads from the network has a jitter buffer, also if it sends its own stream. """
+
+    assert BufferedCaptureModule.hasJitterBuffer(device) == expected
+
+
 def _makeCustomPipelineCapture(pixel_format, gst_colorspace, extra=""):
     """ A capture object whose device is a complete pipeline with a live test source.
 
@@ -657,15 +685,20 @@ def _makeCustomPipelineCapture(pixel_format, gst_colorspace, extra=""):
 
 @pytest.mark.skipif(not BufferedCaptureModule.GST_IMPORTED, reason="GStreamer is not available")
 @pytest.mark.parametrize("pixel_format, shape", [("BGR", (48, 64, 3)), ("GRAY8", (48, 64))])
-def testCustomPipelineIsUsedAsGiven(pixel_format, shape):
+def testCustomPipelineIsUsedAsGiven(pixel_format, shape, caplog):
     """ The frames of a complete pipeline are read with the times of the GStreamer backend. """
 
     bc = _makeCustomPipelineCapture(pixel_format, pixel_format)
 
     try:
-        assert bc.initVideoDevice()
+        with caplog.at_level("WARNING"):
+            assert bc.initVideoDevice()
         assert bc.video_device_type == "gst"
         assert not bc.media_backend_override
+
+        # The test source uses the clock of the computer, so there is no drift to correct or to warn about
+        assert bc.clock_drift is None
+        assert not caplog.text
 
         errors, timestamps = [], []
         for _ in range(10):
