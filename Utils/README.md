@@ -22,7 +22,7 @@ Scripts for interacting directly with the IP cameras, manipulating their setting
 
 Tools for sky fitting, making flat fields, calibrating night data, and astrometric calculations.
 
-- **`SkyFit2.py`**: A comprehensive GUI application for sky fitting, meteor detection, and manual astrometric reduction.
+- **`SkyFit2.py`**: A comprehensive GUI application for sky fitting, meteor detection, drawing the mask ([guide](../Guides/AutoMask.md)), and manual astrometric reduction.
 - **`Astra.py`**: Astrometric Streak Tracking and Refinement Algorithm.
 - **`MakeFlat.py`**: Generates a flat field image from frames accumulated throughout the night to estimate the background and correct vignetting.
 - **`CalibrationReport.py`**: Generates a calibration report with the quality of astrometric and photometric calibration given the folder of a night.

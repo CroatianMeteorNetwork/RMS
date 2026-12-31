@@ -155,6 +155,7 @@ def testFileManagerMaskSaveUpdatesDetectionMaskAndChecksImwrite(skyfit2, monkeyp
     mask_arr[:10, :10] = 0
     unsaved_calls = []
     star_updates = []
+    status_updates = []
     errors = []
 
     pt = SimpleNamespace(
@@ -163,6 +164,7 @@ def testFileManagerMaskSaveUpdatesDetectionMaskAndChecksImwrite(skyfit2, monkeyp
         mask=None,
         updateStars=lambda only_update_catalog=False: star_updates.append(only_update_catalog),
         updateFileManagerButton=lambda: None,
+        _updateMaskStatus=lambda: status_updates.append(list(unsaved_calls)),
         tab=SimpleNamespace(mask=SimpleNamespace(setUnsaved=lambda v: unsaved_calls.append(v))),
     )
 
@@ -178,6 +180,7 @@ def testFileManagerMaskSaveUpdatesDetectionMaskAndChecksImwrite(skyfit2, monkeyp
     assert pt.mask is None
     assert unsaved_calls == []
     assert star_updates == []
+    assert status_updates == []
 
     # 2. Successful imwrite -> no error dialog, updates pt.mask, refilters catalog stars, clears unsaved
     monkeypatch.setattr(skyfit2.cv2, "imwrite", lambda p, img: True)
@@ -188,6 +191,9 @@ def testFileManagerMaskSaveUpdatesDetectionMaskAndChecksImwrite(skyfit2, monkeyp
     assert np.array_equal(pt.mask.img, mask_arr)
     assert star_updates == [True]
     assert unsaved_calls == [False]
+
+    # The status text is updated after the mask was marked as saved
+    assert status_updates == [[False]]
 
 
 def testFileManagerInstallQuestionDefaultsToCancel(skyfit2, monkeypatch):

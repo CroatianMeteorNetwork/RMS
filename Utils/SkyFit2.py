@@ -2874,6 +2874,7 @@ class CalibrationFilesDialog(QtWidgets.QDialog):
                 pt.updateStars(only_update_catalog=True)
             if hasattr(pt, 'tab') and hasattr(pt.tab, 'mask'):
                 pt.tab.mask.setUnsaved(False)
+                pt._updateMaskStatus()
 
         if results:
             msg = "\n".join(results)
@@ -4615,7 +4616,7 @@ class PlateTool(QtWidgets.QMainWindow):
         # Check for flat.bmp and setup mask tab
         self.checkAndSetupFlatForMask()
 
-        # The ML mask can't be made without the TFLite runtime, which is not available on all systems
+        # Auto Mask needs the TFLite runtime, which is not available on all systems
         if not TFLITE_AVAILABLE:
             self.tab.mask.auto_mask_button.setEnabled(False)
             self.tab.mask.auto_mask_button.setToolTip("Not available, as no TensorFlow Lite runtime is installed")
@@ -8951,14 +8952,19 @@ class PlateTool(QtWidgets.QMainWindow):
         """ Make a draft of the mask from flat.bmp with a trained network, and load it as the edited mask. """
 
         if self.flat_image_data is None:
-            qmessagebox(title="ML Mask", message="There is no flat.bmp in the data folder.", message_type="info")
+            qmessagebox(title="Auto Mask",
+                message="Auto Mask needs flat.bmp, and there is none in the data folder.\n"
+                    "RMS makes it at the end of a clear night. Open the folder of such a night, or make the flat with "
+                    "Utils.MakeFlat.", message_type="info")
             return
 
         # The draft replaces the current mask and this can't be undone, so ask before any changes are lost, also a
-        #   polygon which is still being drawn
+        #   polygon which is still being drawn. "No" is preselected, so a stray Enter keeps the mask
         if self.tab.mask.unsaved or (len(self.mask_current_polygon) > 0):
-            reply = QtWidgets.QMessageBox.question(self, "ML Mask",
-                "The changes of the current mask are not saved and will be lost.\nReplace it with the ML mask?")
+            reply = QtWidgets.QMessageBox.question(self, "Auto Mask",
+                "The changes of the current mask are not saved and will be lost.\nReplace it with the automatic one?",
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No)
             if reply != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
 
@@ -8966,7 +8972,7 @@ class PlateTool(QtWidgets.QMainWindow):
         try:
             mask_img = AutoMask.predictMask(self.flat_image_data)
         except Exception as e:
-            qmessagebox(title="ML Mask", message="The ML mask could not be made:\n{}".format(e))
+            qmessagebox(title="Auto Mask", message="The mask could not be made:\n{}".format(e))
             return
 
         # Load the draft. It exists only in the editor until the user saves it

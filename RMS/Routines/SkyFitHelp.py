@@ -695,14 +695,53 @@ def _topic_mask(gui):
         "<ul>"
         "<li><b>Draw mode</b>: click to lay down polygon vertices; the enclosed area is masked.</li>"
         "<li><b>Brush mode</b>: paint / erase the mask freehand; adjust the brush size.</li>"
-        "<li><b>ML Mask</b>: make a draft of the mask from the flat of the night. Use a clear night, and "
-        "check and correct the draft: small objects are often missed.</li>"
+        "<li><b>Auto Mask</b>: make a draft of the mask from the flat of the night, to be checked and "
+        "corrected. See <a href=\"topic:auto_mask\">its page</a>.</li>"
         "<li>Undo strokes (" + _key(_ctrl(gui) + " + Z") + ", redo with " + _key(_ctrl(gui) + " + SHIFT + Z")
         + "), clear polygons, invert, and toggle the overlay from the same tab.</li>"
         "</ul>"
         "<p>Launch with <b>-m / --mask PATH</b> to start from an existing mask.</p>"
     )
     return _page("Mask drawing", body)
+
+
+def _topic_auto_mask(gui):
+    body = (
+        "<p class=\"lead\">Auto Mask finds the trees, buildings, poles and everything else which hides the sky, "
+        "and draws a draft of the mask. You check it and correct it before it is used.</p>"
+
+        "<h3>How to use it</h3>"
+        "<ol>"
+        "<li>Open the folder of a <b>clear night</b>. It has to contain <b>flat.bmp</b>, which RMS makes at the "
+        "end of the night.</li>"
+        "<li>Press " + _btn("Auto Mask") + " in the Mask tab. The draft replaces the current mask in the editor. "
+        "Nothing is saved yet.</li>"
+        "<li>Check the red areas on the flat, and also on the image: untick <b>Use Flat as Background</b>.</li>"
+        "<li>Correct them: drag the points of the outlines, or paint and erase with the brush.</li>"
+        "<li>Press " + _btn("Save Mask...") + " and choose the folder of the station.</li>"
+        "</ol>"
+
+        "<h3>What to check</h3>"
+        "<ul>"
+        "<li><b>Objects which are not masked</b>: mostly thin or small ones such as wires and poles, bright walls, "
+        "and objects in dark corners of the image.</li>"
+        "<li><b>Sky which is masked</b>: this happens when the night was cloudy or the flat is noisy. If it is a "
+        "large area, use the flat of another night.</li>"
+        "<li><b>All-sky cameras</b>: it was not made for them, so draw their mask by hand.</li>"
+        "</ul>"
+
+        "<h3>How it works</h3>"
+        "<p>The flat is the median of many images of the night. Stars and clouds move and disappear from it, while "
+        "everything that stands in front of the sky stays. A small neural network looks at how bright every part "
+        "of the flat is, and at how much darker it is than its surroundings. It has learned from the flats and the "
+        "hand-drawn masks of about 1500 GMN cameras what such objects look like.</p>"
+        "<p>It gives every pixel a probability of belonging to an object, and masks it from 10% on. The limit is "
+        "low because an object which is not masked does more harm than a bit of masked sky.</p>"
+        "<p>The network is a part of RMS. It runs on this computer in about a second, and no data are sent "
+        "anywhere.</p>"
+        + _nav_links(related=[('mask', 'Mask drawing'), ('calibration_files', 'Calibration files')])
+    )
+    return _page("Auto Mask", body)
 
 
 def _topic_settings(gui):
@@ -1309,6 +1348,8 @@ HELP_TOPICS = [
                                desc="Re-detect stars with tunable parameters.")),
     ('mask',              dict(title="Mask drawing",                      modes=('skyfit',),          enabled=_always,        build=_topic_mask,            section="Tools & tabs",
                                desc="Ignore obstructions so detection isn't fooled.")),
+    ('auto_mask',         dict(title="Auto Mask",                         modes=('skyfit',),          enabled=_always,        build=_topic_auto_mask,       section="Tools & tabs",
+                               desc="Make a draft of the mask from the flat of the night.")),
     ('sattracks',         dict(title="Satellite tracks",                  modes=('skyfit',),          enabled=_always,        build=_topic_sattracks,       section="Tools & tabs",
                                desc="Overlay predicted satellite passes (toggle in Settings).")),
     ('frfiles',           dict(title="FR files",                          modes=('skyfit',),          enabled=_has_fr,        build=_topic_frfiles,         section="Tools & tabs",
