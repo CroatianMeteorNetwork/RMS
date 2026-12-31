@@ -106,6 +106,9 @@ DISC_RESET_S = 2.0               # |target - corr| beyond this = PTS/clock disco
 # if we keep pulling. Reconnecting instead re-mints the origin (a ~tens-of-ms legacy step, now
 # softened by the reconnect re-anchor) and loses the frames in the gap, so only a stall longer
 # than this is treated as a dead session. Well under the 180 s watchdog.
+# Only while the frames are on SEI time: after a stall > 1 s the jitterbuffer re-anchors the PTS on
+# the arrival of the late frames, and without SEI every later frame time is off by up to the whole
+# stall until the next reconnect. Those streams reconnect on the first 500 ms gap.
 RECONNECT_STALL_S = 4.0
 
 
@@ -832,9 +835,14 @@ class BufferedCapture(Process):
                 # Pull a frame from the GStreamer pipeline with a .5 sec timeout
                 sample = self.device.emit("try-pull-sample", 500 * Gst.MSECOND)
                 if not sample:
+                    # Without SEI timing the frame times may not survive a stall: reconnect now
+                    if not self._sei_ts_active:
+                        log.info("No sample for 0.5 s -- treating as disconnect (no SEI timing).")
+                        return False, None, None
+
                     # Tolerate a brief stall: keep pulling for up to RECONNECT_STALL_S before
                     # treating the stream as dead. This turns a recoverable hiccup into a short
-                    # gap (frames resume with correct PTS -- the anchor stays valid) instead of a
+                    # gap (frames resume with correct SEI times) instead of a
                     # full reconnect + origin re-mint + frame loss. exit is checked so a stop is
                     # not delayed by the wait.
                     _stall_t0 = time.time()
