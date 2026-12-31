@@ -88,7 +88,7 @@ if ! python -m pip install -e . --no-deps --no-build-isolation; then
     echo "station will not detect meteors."
     echo ""
     echo "The reason is in the messages above. If you can't solve the problem, send them"
-    echo "to the GMN mailing list: globalmeteornetwork@googlegroups.com"
+    echo "to the GMN mailing list: https://globalmeteornetwork.groups.io/g/main"
     echo ""
     echo "To try again after the problem is solved, run:"
     echo "    source ~/vRMS/bin/activate"
