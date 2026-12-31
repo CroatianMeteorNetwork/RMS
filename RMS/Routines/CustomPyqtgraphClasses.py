@@ -92,10 +92,20 @@ class ScaledSizeHelper:
         fm = QtGui.QFontMetrics(self.font())
         return int(fm.height() * fraction)
 
-    def makeHelpButton(self, topic, tooltip="Open the related help page"):
-        """ Create a small circular blue "i" info button that opens a Help topic.
+    def makeInfoButton(self, on_click, tooltip=""):
+        """ Create a small circular blue "i" info button.
 
-        The widget must have a ``self.gui`` attribute exposing ``openHelpTopic(topic_id)``.
+        The circle is drawn by the style sheet around a plain letter. A circled i character is missing from
+        most UI fonts, and Qt5 can crash in fontconfig while it searches the other fonts for it.
+
+        Arguments:
+            on_click: [callable] Called without arguments when the button is clicked.
+
+        Keyword arguments:
+            tooltip: [str] Tooltip of the button. Empty by default.
+
+        Return:
+            [QToolButton] The button.
         """
         btn = QtWidgets.QToolButton()
         btn.setText("i")
@@ -110,8 +120,15 @@ class ScaledSizeHelper:
             "font-size: %dpx; } "
             "QToolButton:hover { background-color: #1666c1; }" % (int(d/2), max(int(d*0.62), 8))
         )
-        btn.clicked.connect(lambda: self.gui.openHelpTopic(topic))
+        btn.clicked.connect(lambda: on_click())
         return btn
+
+    def makeHelpButton(self, topic, tooltip="Open the related help page"):
+        """ Create a small circular blue "i" info button that opens a Help topic.
+
+        The widget must have a ``self.gui`` attribute exposing ``openHelpTopic(topic_id)``.
+        """
+        return self.makeInfoButton(lambda: self.gui.openHelpTopic(topic), tooltip)
 
     def addCornerHelpButton(self, topic, tooltip="Open the help page for this tab"):
         """ Pin a small circular "i" help button to the widget's top-right corner.
@@ -1440,7 +1457,7 @@ class RightOptionsTab(QtWidgets.QTabWidget, ScaledSizeHelper):
         self.addTab(self.star_detection, 'Star Detection')
         self.addTab(self.mask, 'Mask')
         self.addTab(self.settings, 'Settings')
-        self.addTab(self.help, 'ⓘ Help')
+        self.addTab(self.help, 'Help')
 
         self.setCurrentIndex(self.index)  # redundant
         self.setTabPosition(QtWidgets.QTabWidget.TabPosition.East)
@@ -3272,16 +3289,9 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.vignetting_coeff.valueModified.connect(self.onVignettingChanged)
         hbox.addWidget(self.vignetting_coeff)
         hbox.addWidget(QtWidgets.QLabel('r/px'))
-        vignetting_info = QtWidgets.QToolButton()
-        vignetting_info.setText("ⓘ")
-        info_font = vignetting_info.font()
-        info_font.setPointSize(info_font.pointSize() + 2)
-        info_font.setBold(True)
-        vignetting_info.setFont(info_font)
-        vignetting_info.setStyleSheet("QToolButton { color: #0066cc; border: none; } QToolButton:hover { color: #0044aa; }")
-        vignetting_info.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        vignetting_info.clicked.connect(self.showVignettingInfo)
-        hbox.addWidget(vignetting_info)
+        self.vignetting_info_button = self.makeInfoButton(
+            self.showVignettingInfo, "About the vignetting coefficient")
+        hbox.addWidget(self.vignetting_info_button)
         form.addRow(QtWidgets.QLabel("Vignetting"), hbox)
 
         hbox_fixed = QtWidgets.QHBoxLayout()
@@ -3290,16 +3300,9 @@ class PlateparParameterManager(QtWidgets.QWidget, ScaledSizeHelper):
         self.vignetting_fixed.setChecked(True)
         self.vignetting_fixed.released.connect(self.onVignettingFixedToggled)
         hbox_fixed.addWidget(self.vignetting_fixed)
-        vignetting_fixed_info = QtWidgets.QToolButton()
-        vignetting_fixed_info.setText("ⓘ")
-        info_font = vignetting_fixed_info.font()
-        info_font.setPointSize(info_font.pointSize() + 2)
-        info_font.setBold(True)
-        vignetting_fixed_info.setFont(info_font)
-        vignetting_fixed_info.setStyleSheet("QToolButton { color: #0066cc; border: none; } QToolButton:hover { color: #0044aa; }")
-        vignetting_fixed_info.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        vignetting_fixed_info.clicked.connect(self.showVignettingFixedInfo)
-        hbox_fixed.addWidget(vignetting_fixed_info)
+        self.vignetting_fixed_info_button = self.makeInfoButton(
+            self.showVignettingFixedInfo, "How to measure the vignetting")
+        hbox_fixed.addWidget(self.vignetting_fixed_info_button)
         hbox_fixed.addStretch()
         form.addRow(hbox_fixed)
 
