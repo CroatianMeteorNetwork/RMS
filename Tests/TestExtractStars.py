@@ -54,40 +54,34 @@ def testCandidatesAreShownBeforePsfFit(monkeypatch):
     ]
 
 
-def testOverLimitCandidatesAreShownThenRejected(monkeypatch):
-    candidate_counts = []
+def testOnlyTheSelectedCandidatesAreShownAndFitted(monkeypatch):
+    """ Of too many candidates, only the most prominent ones are plotted and fitted. """
+
+    plotted, fitted = [], []
+
+    # Five candidates of different brightness, of which two are allowed
+    img = np.full((64, 64), 10, dtype=np.float32)
+    for i, level in enumerate([60, 200, 90, 250, 120]):
+        img[10 + 10*i, 10 + 10*i] = level
+
+    def recordFit(*args, **kwargs):
+        fitted.append(sorted(int(y) for y in args[3]))
+        return _successfulFit(*args, **kwargs)
+
+    monkeypatch.setattr(ExtractStars, 'plotStars', lambda img, x, y, **kwargs: plotted.append(len(x)))
+    monkeypatch.setattr(ExtractStars, 'fitPSF', recordFit)
+
     extra_info = {}
-
-    def recordCandidates(img, x_data, y_data, **kwargs):
-        candidate_counts.append(len(x_data))
-
-    def unexpectedFit(*args, **kwargs):
-        raise AssertionError('PSF fitting must not run for an over-limit candidate set')
-
-    monkeypatch.setattr(ExtractStars, 'plotStars', recordCandidates)
-    monkeypatch.setattr(ExtractStars, 'fitPSF', unexpectedFit)
-
     status = ExtractStars.extractStars(
-        _singleCandidateImage(), border=1, neighborhood_size=3,
-        max_star_candidates=0, extra_info=extra_info, show_candidates=True
+        img, border=1, neighborhood_size=5, intensity_threshold=5, max_star_candidates=2,
+        extra_info=extra_info, show_candidates=True
     )
 
-    assert status is False
-    assert candidate_counts == [extra_info['num_candidates']]
-
-
-def testDefaultOverLimitRejectionDoesNotPlot(monkeypatch):
-    def unexpectedCall(*args, **kwargs):
-        raise AssertionError('Plotting and fitting must not run after the default early rejection')
-
-    monkeypatch.setattr(ExtractStars, 'plotStars', unexpectedCall)
-    monkeypatch.setattr(ExtractStars, 'fitPSF', unexpectedCall)
-
-    status = ExtractStars.extractStars(
-        _singleCandidateImage(), border=1, neighborhood_size=3, max_star_candidates=0
-    )
-
-    assert status is False
+    # The raw number of candidates is still reported
+    assert extra_info['num_candidates'] == 5
+    assert plotted == [2, 2]
+    assert fitted == [[20, 40]]
+    assert len(status[0]) == 2
 
 
 def testCandidateDisplayProcessesFfFilesSequentially(monkeypatch, tmp_path):
