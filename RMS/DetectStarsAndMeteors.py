@@ -19,7 +19,6 @@ from __future__ import print_function, division, absolute_import
 import sys
 import gc
 import os
-import time
 import argparse
 
 import numpy as np
@@ -41,6 +40,11 @@ from RMS.Misc import RmsDateTime, setMultiprocessingStartMethod
 
 # Get the logger from the main module
 log = getLogger("rmslogger")
+
+
+# Largest number of times the detection is started on a directory. A run leaves images without a result if e.g. the
+#   system ended one of its processes because there was no memory left
+MAX_DETECTION_RUNS = 3
 
 
 
@@ -491,6 +495,133 @@ def saveDetections(detection_results, ff_dir, config, output_suffix=''):
 
 
 
+def runDetector(ff_list, ff_dir, config):
+    """ Run the detection on the given FF files with a pool of workers.
+
+    Arguments:
+        ff_list: [list] Names of the FF files.
+        ff_dir: [str] Path to the directory with the FF files.
+        config: [Config obj]
+
+    Return:
+        detection_results: [list] Outputs of detectStarsAndMeteors, None for a file on which it failed. They can be
+            incomplete if the detector failed.
+        detector: [QueuedPool instance] Handle to the detector, whose processes were already ended.
+    """
+
+    log.info('Starting detection...')
+
+    # Initialize the detector. The workers get the config once, and not with the job of every file
+    detector = QueuedPool(detectStarsAndMeteors, cores=config.num_cores, log=log, backup_dir=ff_dir, \
+        input_queue_maxsize=None, func_kwargs={'config': config}, config=config, \
+        backup_tag=config.settings_digest)
+
+    detection_results = []
+    try:
+
+        # Give detector jobs
+        for ff_name in ff_list:
+            detector.addJob([ff_dir, ff_name], wait_time=0)
+
+        # Start the detection
+        detector.startPool()
+
+        log.info('Waiting for the detection to finish...')
+
+        # Wait for the detector to finish and close it
+        detector.closePool()
+
+        log.info('Detection finished!')
+
+        log.info('Collecting results...')
+
+        # Get the detection results from the queue
+        detection_results = detector.getResults()
+
+    # What was done until now is not lost, the workers store every result in the directory
+    except Exception:
+        log.exception('The detector failed, the results are taken from the backup files')
+
+    finally:
+        detector.shutdownManager()
+
+    return detection_results, detector
+
+
+
+def completeDetections(ff_dir, config, detection_results=None):
+    """ Run the detection on all FF files in a directory which have no result yet. Files left without a result, e.g.
+        because the detector ran out of memory, are given to a new detector as long as this gets any further.
+
+    Files on which the detection itself fails are left out in the end. If there are files which the detector never got
+    to, an error is raised, so the night isn't taken for processed and is continued later from the backup files.
+
+    Arguments:
+        ff_dir: [str] Path to the directory with FF files.
+        config: [Config obj]
+
+    Keyword arguments:
+        detection_results: [list] Outputs of detectStarsAndMeteors from before. None by default.
+
+    Return:
+        detection_results: [list] Outputs of detectStarsAndMeteors, one per FF file.
+        detector: [QueuedPool instance] Handle to the last detector, None if every file had a result.
+    """
+
+    ff_dir = os.path.abspath(ff_dir)
+    ff_list = [ff_name for ff_name in sorted(os.listdir(ff_dir)) if validFFName(ff_name)]
+
+    # Keep one result per file. A failed detection gave None, so such a file has no result
+    results = {result[0]: result for result in (detection_results or []) if result is not None}
+
+    detector = None
+    tried = set()
+    for _ in range(MAX_DETECTION_RUNS):
+
+        # The files on which the detection already failed come last, so they can't hold up the others again
+        missing = [ff_name for ff_name in ff_list if ff_name not in results]
+        missing.sort(key=lambda ff_name: ff_name in tried)
+        if not missing:
+            break
+
+        if len(missing) < len(ff_list):
+            log.warning('{:d} of {:d} images have no detection results, running the detection on them...'.format(
+                len(missing), len(ff_list)))
+
+        new_results, detector = runDetector(missing, ff_dir, config)
+
+        # Results which got lost with the detector are still in the backup files
+        new_results = {result[0]: result for result in new_results if result is not None}
+        for ff_name in missing:
+            if ff_name not in new_results:
+                result = detector.loadBackupFile([ff_dir, ff_name])
+                if result is not None:
+                    new_results[ff_name] = result
+
+        # The workers take the files in the given order. Stop if no other file was reached and nothing new was found
+        newly_tried = set(missing[:detector.started_jobs.value()]) - tried
+        if (not new_results) and (not newly_tried):
+            break
+
+        results.update(new_results)
+        tried.update(newly_tried)
+
+
+    # Never take a night for processed while there are images which were not tried
+    missing = [ff_name for ff_name in ff_list if ff_name not in results]
+    not_tried = [ff_name for ff_name in missing if ff_name not in tried]
+    if not_tried:
+        raise RuntimeError('The detection did not get to {:d} of {:d} images in {:s}'.format(len(not_tried),
+            len(ff_list), ff_dir))
+
+    if missing:
+        log.error('The detection failed on {:d} of {:d} images, which are left out. The first ones: {:s}'.format(
+            len(missing), len(ff_list), ', '.join(missing[:10])))
+
+    return list(results.values()), detector
+
+
+
 def detectStarsAndMeteorsDirectory(dir_path, config, output_suffix=''):
     """ Extract stars and detect meteors on all FF files in the given folder. 
 
@@ -505,6 +636,7 @@ def detectStarsAndMeteorsDirectory(dir_path, config, output_suffix=''):
         calstars_name: [str] Name of the CALSTARS file.
         ftpdetectinfo_name: [str] Name of the FTPdetectinfo file.
         ff_detected: [list] A list of FF files with detections.
+        detector: [QueuedPool instance] Handle to the detector.
     """
 
     # Get paths to every FF bin file in a directory 
@@ -520,42 +652,8 @@ def detectStarsAndMeteorsDirectory(dir_path, config, output_suffix=''):
         return None, None, None, None
 
 
-    log.info('Starting detection...')
-
-    # Initialize the detector
-    detector = QueuedPool(detectStarsAndMeteors, cores=config.num_cores, log=log, backup_dir=ff_dir, \
-        input_queue_maxsize=None, config=config)
-
-    # Start the detection
-    detector.startPool()
-
-    # Give detector jobs
-    for ff_name in ff_list:
-
-        while True:
-            
-            # Add a job as long as there are available workers to receive it
-            if detector.available_workers.value() > 0:
-                log.info('Adding for detection: {}'.format(ff_name))
-                detector.addJob([ff_dir, ff_name, config], wait_time=0)
-                break
-            else:
-                time.sleep(0.1)
-
-
-
-    log.info('Waiting for the detection to finish...')
-
-    # Wait for the detector to finish and close it
-    detector.closePool()
-
-    log.info('Detection finished!')
-
-    log.info('Collecting results...')
-
-    # Get the detection results from the queue
-    detection_results = detector.getResults()
-    detector.shutdownManager()
+    # Run the detection on all files
+    detection_results, detector = completeDetections(ff_dir, config)
 
 
     # Save detection to disk

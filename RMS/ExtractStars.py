@@ -1265,7 +1265,7 @@ def extractStarsAndSave(config, ff_dir, show_candidates=False):
         # FF file at 720p, a flat adds ~15 MB, and all jobs are queued before the pool starts)
         workpool = QueuedPool(extractStarsFFSkySNR, cores=num_cores, backup_dir=ff_dir, input_queue_maxsize=None,
             func_kwargs={'flat_struct': flat_struct, 'dark': dark, 'mask': mask, 'config': config},
-            config=config)
+            config=config, backup_tag=cr.settingsDigest(config))
 
 
         # Add jobs for the pool

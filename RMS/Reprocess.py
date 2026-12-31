@@ -20,7 +20,7 @@ from RMS.Astrometry.ApplyRecalibrate import recalibrateIndividualFFsAndApplyAstr
 from RMS.Astrometry.CheckFit import autoCheckFit
 import RMS.ConfigReader as cr
 from RMS.DownloadPlatepar import downloadNewPlatepar
-from RMS.DetectStarsAndMeteors import detectStarsAndMeteorsDirectory, saveDetections
+from RMS.DetectStarsAndMeteors import completeDetections, detectStarsAndMeteorsDirectory, saveDetections
 from RMS.Formats.CAL import writeCAL
 from RMS.Formats.FFfile import validFFName
 from RMS.Formats.FTPdetectinfo import readFTPdetectinfo, writeFTPdetectinfo
@@ -174,7 +174,7 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
 
     Keyword arguments:  
         detection_results: [list] An optional list of detection. If None (default), detection will be done
-            on the the files in the folder.  
+            on the the files in the folder. Files without a result are detected in any case.  
         nodetect: [bool] True if detection should be skipped. False by default.  
         recording_follows: [bool] True if this computer records the next night after the processing, so the automatic
             calibration makes no long fit if that starts soon. False by default.  
@@ -223,12 +223,14 @@ def processNight(night_data_dir, config, detection_results=None, nodetect=False,
         # Otherwise, save detection results
         else:
 
+            # Run the detection on the files which have no result, e.g. because the detector of the capture ran out of
+            #   memory. If all files were previously detected, there is no detector
+            detection_results, detector = completeDetections(night_data_dir, config,
+                detection_results=detection_results)
+
             # Save CALSTARS and FTPdetectinfo to disk
             calstars_name, ftpdetectinfo_name, ff_detected = saveDetections(detection_results, 
                 night_data_dir, config)
-
-            # If the files were previously detected, there is no detector
-            detector = None
 
 
 

@@ -547,7 +547,7 @@ class Compressor(multiprocessing.Process):
             if self.detector is not None:
 
                 # Add the file to the detector queue
-                self.detector.addJob([self.data_dir, filename, self.config])
+                self.detector.addJob([self.data_dir, filename])
                 log.debug('Added file for detection: {:s}'.format(filename))
 
 
