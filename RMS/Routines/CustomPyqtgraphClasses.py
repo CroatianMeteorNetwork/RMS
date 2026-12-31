@@ -2166,6 +2166,221 @@ def drawFragmentSymbol(painter, fragment_id, x, y, size, width):
     painter.restore()
 
 
+class FlarePlot(pg.PlotWidget):
+    """ Uncalibrated light curve of the meteor in the Annotations tab, with the numbers of its flares. """
+
+    # Frame at which the plot was clicked
+    sigFrameClicked = QtCore.pyqtSignal(int)
+
+    def __init__(self):
+        pg.PlotWidget.__init__(self)
+
+        # Same colours as the rest of the tab
+        text_color = self.palette().color(QtGui.QPalette.ColorRole.Text)
+        self.setBackground(self.palette().color(QtGui.QPalette.ColorRole.Base))
+        for side in ('left', 'bottom'):
+            self.getAxis(side).setPen(text_color)
+            self.getAxis(side).setTextPen(text_color)
+            self.getAxis(side).enableAutoSIPrefix(False)
+        self.setLabel('bottom', 'Frame')
+        self.setLabel('left', 'Counts')
+
+        # Margins (left, top, right, bottom), so the axes don't touch the edge of the panel (px)
+        self.getPlotItem().setContentsMargins(4, 14, 12, 4)
+
+        # The flares are easier to see on a logarithmic scale. The wheel only zooms along the frames
+        self.setLogMode(y=True)
+        self.setMenuEnabled(False)
+        self.setMouseEnabled(x=True, y=False)
+
+        self.current = pg.InfiniteLine(angle=90, pen=pg.mkPen((128, 128, 128), width=1))
+        self.addItem(self.current)
+        self.curve = self.plot(pen=pg.mkPen(text_color, width=1))
+        self.peaks = self.plot(pen=None, symbol='o', symbolSize=8)
+
+        self.text_color = text_color
+        self.flares, self.numbers = [], []
+        self.light = {}
+
+        # Number of the flare of the current frame, None if there is none
+        self.current_flare = None
+
+        self.scene().sigMouseClicked.connect(self.onClicked)
+
+        # The numbers have other places when the plot is zoomed or its size changes
+        self.getPlotItem().getViewBox().sigTransformChanged.connect(self.placeNumbers)
+
+    def setLightCurve(self, light_curve):
+        """ Show a light curve.
+
+        Arguments:
+            light_curve: [LightCurve] Light curve from RMS.Routines.AutoFlare.
+        """
+
+        # The noise is the lowest level, as the logarithm needs positive counts
+        counts = np.maximum(light_curve.counts, max(light_curve.noise, 1.0))
+        self.light = dict(zip([int(frame) for frame in light_curve.frames], counts))
+
+        self.curve.setData(np.array(light_curve.frames, float), counts)
+
+        # Leave space for the numbers above the peaks
+        top, bottom = np.log10(counts.max()), np.log10(counts.min())
+        self.setYRange(bottom, top + 0.45*max(top - bottom, 0.1), padding=0.02)
+        self.setXRange(light_curve.frames[0], light_curve.frames[-1], padding=0.03)
+
+    def covers(self, frame):
+        """ Whether a frame is within the light curve.
+
+        Arguments:
+            frame: [int] Frame.
+
+        Return:
+            [bool]
+        """
+
+        return bool(self.light) and (min(self.light) <= frame <= max(self.light))
+
+    def lightAt(self, frame):
+        """ Light on a frame for drawing its flare. A frame without light gets the one of the closest frames.
+
+        Arguments:
+            frame: [int] Frame.
+
+        Return:
+            [float] Counts.
+        """
+
+        return float(np.interp(frame, list(self.light), list(self.light.values())))
+
+    def setFlares(self, flares):
+        """ Show the numbers of the flares at their peaks.
+
+        Arguments:
+            flares: [list] (number, frame, marked) of every flare. Those which are not marked are grey.
+        """
+
+        self.flares = flares if self.light else []
+
+        # The light is not known on all frames of an FR file, but the flares marked there by hand are shown
+        #   too
+        frames = [frame for _, frame, _ in self.flares]
+        if not all(self.covers(frame) for frame in frames):
+            frames += list(self.light)
+            self.setXRange(min(frames), max(frames), padding=0.03)
+
+        self.drawFlares()
+
+    def setCurrent(self, frame, number):
+        """ Show which frame is on the image, and highlight its flare.
+
+        Arguments:
+            frame: [int] Current frame.
+            number: [int] Number of the flare of this frame, None if there is none.
+        """
+
+        self.current.setValue(frame)
+
+        if number != self.current_flare:
+            self.current_flare = number
+            self.drawFlares()
+
+    def drawFlares(self):
+        """ Draw the peaks and the numbers of the flares. The current one is larger, with its number in a box.
+            """
+
+        for number in self.numbers:
+            self.removeItem(number)
+
+        flares = self.flares
+        colors = [(255, 0, 0) if marked else (150, 150, 150) for _, _, marked in flares]
+        self.peaks.setData([float(frame) for _, frame, _ in flares],
+                           [self.lightAt(frame) for _, frame, _ in flares],
+                           symbolBrush=[pg.mkBrush(color) for color in colors],
+                           symbolPen=[pg.mkPen(self.text_color, width=2) if (number == self.current_flare)
+                                      else pg.mkPen(color) for (number, _, _), color in zip(flares, colors)],
+                           symbolSize=[14 if (number == self.current_flare) else 8
+                                       for number, _, _ in flares])
+
+        self.numbers = []
+        for number, frame, marked in flares:
+
+            # The number of the current flare is white in a box of the colour of its peak, above the others
+            is_current = (number == self.current_flare)
+            color = (255, 255, 255) if is_current else (self.text_color if marked else (150, 150, 150))
+            fill = ((210, 0, 0) if marked else (110, 110, 110)) if is_current else None
+
+            label = pg.TextItem(str(number), color=color, fill=fill)
+            label.setZValue(1 if is_current else 0)
+            font = QtGui.QFont(self.font())
+            font.setBold(True)
+            font.setPointSizeF((1.6 if is_current else 1.3)*font.pointSizeF())
+            label.setFont(font)
+
+            label.setPos(frame, np.log10(self.lightAt(frame)))
+            self.addItem(label, ignoreBounds=True)
+            self.numbers.append(label)
+
+        self.placeNumbers()
+
+    def placeNumbers(self, _=None):
+        """ Put every number over its peak. If the flares are close, it goes higher until it does not cover
+            the other numbers and peaks. """
+
+        # Size of a pixel on the axes
+        view_box = self.getPlotItem().getViewBox()
+        pixel_x, pixel_y = view_box.viewPixelSize()
+        if not (pixel_x > 0 and pixel_y > 0):
+            return
+
+        def corner(label):
+            """ Position of the peak of a number, downwards from the top.
+
+            Arguments:
+                label: [pg.TextItem] The number.
+
+            Return:
+                [tuple] x, y: [floats] Position (px).
+            """
+
+            return label.pos().x()/pixel_x, (view_box.viewRange()[1][1] - label.pos().y())/pixel_y
+
+        taken = [QtCore.QRectF(x - 4, y - 4, 8, 8) for x, y in [corner(label) for label in self.numbers]]
+
+        # Parts of the number left of the peak and above it, the closest ones first. It always stays over its
+        #   peak, and goes below it if there is no space
+        places = [(left, above) for above in np.arange(1.15, 6, 0.25) for left in (0.5, 0.3, 0.7, 0.1, 0.9)] \
+            + [(left, below) for below in np.arange(-0.15, -3, -0.25) for left in (0.5, 0.3, 0.7, 0.1, 0.9)]
+
+        # The current flare is the first one to get its place
+        for label in sorted(self.numbers, key=lambda label: -label.zValue()):
+
+            x, y = corner(label)
+            width, height = label.boundingRect().width(), label.boundingRect().height()
+
+            # The empty margin of a number can be covered. It has to be within the plot
+            for left, above in places + [(0.5, 1.15)]:
+                rect = QtCore.QRectF(x - left*width, y - above*height, width, height).adjusted(3, 3, -3, -3)
+                if (rect.top() > 0) and not any(rect.intersects(other) for other in taken):
+                    break
+
+            label.setAnchor((left, above))
+            taken.append(rect)
+
+    def onClicked(self, event):
+        """ Tell which frame was clicked.
+
+        Arguments:
+            event: [MouseClickEvent] Click on the plot.
+        """
+
+        view_box = self.getPlotItem().getViewBox()
+        if self.light and view_box.sceneBoundingRect().contains(event.scenePos()):
+
+            clicked = view_box.mapSceneToView(event.scenePos()).x()
+            frames = list(self.light) + [frame for _, frame, _ in self.flares]
+            self.sigFrameClicked.emit(min(frames, key=lambda frame: abs(frame - clicked)))
+
+
 class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
     """ Manual reduction tab for picking the fragments of a fireball and marking its flares. The normal picks are the
         main fragment (0). While another fragment is selected, picking and colouring work on that fragment, and the
@@ -2205,7 +2420,7 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         self.flare = QtWidgets.QCheckBox('Flare (B)')
         self.flare.setToolTip("Mark this pick as part of a flare. Mark every frame of the flare: "
-            "consecutive marked picks are one flare. To separate two flares, leave a pick between them "
+            "marks on consecutive frames are one flare. To separate two flares, leave a frame between them "
             "unmarked.")
         self.flare.clicked.connect(self.onAnnotationChanged)
         layout.addWidget(self.flare)
@@ -2229,6 +2444,45 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         self.note.textEdited.connect(self.onNoteEdited)
         self.note.returnPressed.connect(self.note.clearFocus)
         layout.addWidget(self.note)
+
+        # The flares which were found, as dictionaries with the frame, the rise (mag), and the position of the
+        #   meteor (x, y), the text about them, and the input in which they were found
+        self.found_flares, self.found_info, self.found_input = [], '', None
+
+        # The rows of the list as they are shown, see flareRows
+        self.flare_rows = []
+
+        self.find_flares = QtWidgets.QPushButton('Find flares')
+        self.find_flares.setToolTip("Look for the flares of the main fragment in the light of its frames, "
+            "and mark them on the frame of their peak. On a video, pick the meteor on a few frames first. "
+            "For FF files the FR files are needed, and no picks. Your own picks and marks are not changed.")
+        self.find_flares.clicked.connect(self.onFindFlares)
+        layout.addWidget(self.find_flares)
+
+        self.flares_info = QtWidgets.QLabel()
+        self.flares_info.setWordWrap(True)
+        layout.addWidget(self.flares_info)
+
+        # The list takes the free space of the tab and scrolls to the rows which don't fit
+        self.flare_list = QtWidgets.QListWidget()
+        self.flare_list.setToolTip("All flares, also those marked by hand. The magnitudes tell how much "
+            "brighter a flare is than the light around it. Click on one to see its frame, and untick it if "
+            "it is not a flare. Those marked by hand are changed with B on their picks.")
+        self.flare_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.flare_list.setMinimumHeight(int(4.7*self.fontMetrics().lineSpacing()))
+        self.flare_list.itemChanged.connect(self.onFlareTicked)
+        self.flare_list.itemClicked.connect(self.onFlareClicked)
+        layout.addWidget(self.flare_list, 1)
+
+        # This space stays empty while there is no list
+        self.empty_space = QtWidgets.QWidget()
+        layout.addWidget(self.empty_space, 1)
+
+        for widget in (self.find_flares, self.flare_list):
+            widget.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+
+        # The light curve at the bottom of the tab, see showLightCurve
+        self.flare_plot = None
 
         self.updateAnnotations()
 
@@ -2385,6 +2639,239 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
         if self.note.text() != note:
             self.note.setText(note)
 
+        self.updateFlares()
+
+    def showLightCurve(self, light_curve):
+        """ Show the light curve in which the flares were found.
+
+        Arguments:
+            light_curve: [LightCurve] Light curve from RMS.Routines.AutoFlare.
+        """
+
+        # It is only made when it is needed
+        if self.flare_plot is None:
+
+            self.flare_plot = FlarePlot()
+            self.flare_plot.setToolTip("Light in which the flares were found, not calibrated: of a box "
+                "around the meteor, or of the whole frame if a video is saturated. Click on it to see a "
+                "frame, turn the wheel to zoom in. The numbers are those of the list, the vertical line is "
+                "this frame, and its flare is highlighted.")
+            self.flare_plot.setMinimumHeight(9*self.fontMetrics().lineSpacing())
+            self.flare_plot.setMaximumHeight(13*self.fontMetrics().lineSpacing())
+            self.flare_plot.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+            self.flare_plot.sigFrameClicked.connect(self.showFrame)
+            self.layout().addWidget(self.flare_plot)
+
+        self.flare_plot.setLightCurve(light_curve)
+        self.flare_plot.show()
+
+    def flareRows(self):
+        """ The flares of the main fragment for the list: those which were found, and those marked by hand.
+
+        Return:
+            [list] Dictionaries, sorted by frame: 'frame' (which is shown after a click), 'found' (the flare
+                which was found, None if it was only marked by hand), 'marked', and 'text'.
+        """
+
+        if not self.gui.hasData():
+            return []
+
+        picks = self.gui.goodPicks(0)
+
+        # Marks on consecutive frames are one flare
+        runs = []
+        for frame in [frame for frame, pick in picks.items() if pick.get('flare', False)]:
+            if runs and (frame == runs[-1][-1] + 1):
+                runs[-1].append(frame)
+            else:
+                runs.append([frame])
+
+        rows, found_rows = [], {}
+        for flare in self.found_flares:
+
+            frame = flare['frame']
+            run = next((run for run in runs if (frame in run) and ('auto_flare' in picks[frame])), None)
+
+            # A flare which was already marked by hand when it was found is shown as that one, while it is
+            #   marked
+            if (run is None) and flare['by_hand'] and self.gui.flareMarkedByHand(frame):
+                continue
+
+            row = {'frame': frame, 'found': flare, 'marked': run is not None, 'run': run or [frame],
+                   'text': ''}
+            found_rows[frame] = row
+            rows.append(row)
+
+        for run in runs:
+
+            if any(row['run'] is run for row in rows):
+                continue
+
+            # The rise, if the flare was found too
+            near = [flare for flare in self.found_flares
+                    if flare['by_hand'] and (flare['frame'] not in found_rows)
+                    and (run[0] - 1 <= flare['frame'] <= run[-1] + 1)]
+            frame = min(max(near[0]['frame'], run[0]), run[-1]) if near else run[0]
+            rows.append({'frame': frame, 'found': None, 'marked': True, 'run': run,
+                         'text': 'by hand' + (', +{:.2f} mag'.format(near[0]['rise']) if near else '')})
+
+        rows.sort(key=lambda row: row['frame'])
+
+        ### Text of the rows ###
+
+        numbers = {}
+        for number, row in enumerate(rows, 1):
+
+            run = row['run']
+            if row['found'] is not None:
+                row['text'] = '+{:.2f} mag'.format(row['found']['rise'])
+
+                # The user can mark all picks between two flares, which are one flare then
+                if id(run) in numbers:
+                    row['text'] += ', same flare as {:d}'.format(numbers[id(run)])
+
+            numbers.setdefault(id(run), number)
+            frames = 'frame {:d}'.format(run[0]) if (len(run) == 1) \
+                else 'frames {:d}-{:d}'.format(run[0], run[-1])
+            row['text'] = '{:d}: {:s}, {:s}'.format(number, frames, row['text'])
+
+        return rows
+
+    def updateFlares(self):
+        """ Show the flares in the list and in the light curve. Those which are marked on the picks are
+            ticked. """
+
+        # Forget the flares when another file is shown or when the picks with their marks are cleared
+        if (self.found_input is not None) and ((self.found_input != self.gui.flareInput())
+                                               or (self.found_flares and (not self.gui.pick_list))):
+            self.found_flares, self.found_info, self.found_input = [], '', None
+            if self.flare_plot is not None:
+                self.flare_plot.hide()
+
+        rows = self.flareRows()
+        if rows != self.flare_rows:
+
+            self.flare_rows = rows
+            self.flare_list.blockSignals(True)
+            self.flare_list.clear()
+
+            for row in rows:
+                item = QtWidgets.QListWidgetItem(row['text'])
+
+                # The marks made by hand have no checkbox
+                if row['found'] is not None:
+                    item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable
+                                  | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(QtCore.Qt.CheckState.Checked if row['marked']
+                                       else QtCore.Qt.CheckState.Unchecked)
+                else:
+                    item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable)
+
+                self.flare_list.addItem(item)
+
+            self.flare_list.blockSignals(False)
+
+            # The light curve is taken again when a flare is marked by hand outside of it. The found flares
+            #   stay
+            if (self.found_input is not None) and not all(self.flare_plot.covers(frame) for row in rows
+                                                          for frame in (row['run'][0], row['run'][-1])):
+                light_curve = self.gui.measureLight()
+                if light_curve is not None:
+                    self.showLightCurve(light_curve)
+
+            if self.flare_plot is not None:
+                self.flare_plot.setFlares([(i, row['frame'], row['marked']) for i, row in enumerate(rows, 1)])
+
+        self.flare_list.setVisible(bool(rows))
+        self.empty_space.setVisible(not rows)
+
+        # Highlight the flare of this frame in the list and in the light curve. Without a video there is no
+        #   frame
+        if self.gui.hasData():
+
+            frame = self.gui.img.getFrame()
+            current = [i for i, row in enumerate(rows) if row['frame'] == frame] \
+                + [i for i, row in enumerate(rows) if row['run'][0] <= frame <= row['run'][-1]]
+
+            if not current:
+                self.flare_list.setCurrentRow(-1)
+            elif self.flare_list.currentRow() != current[0]:
+                self.flare_list.setCurrentRow(current[0])
+
+            if self.flare_plot is not None:
+                self.flare_plot.setCurrent(frame, current[0] + 1 if current else None)
+
+        # The added picks are only there for the frame
+        info = self.found_info
+        if any(pick.get('auto_flare') for pick in self.gui.pick_list.values()):
+            info += " <b>Only the frame is good</b>: the position of the added picks (dotted) is a guess, " \
+                "so adjust it if you need it."
+
+        info = info.strip()
+        if self.flares_info.text() != info:
+            self.flares_info.setText(info)
+        self.flares_info.setVisible(bool(info))
+
+    def onFindFlares(self):
+        """ Find the flares, mark them and show them in the list and in the light curve. """
+
+        if not self.gui.hasData():
+            return
+
+        # The flares are those of the main fragment
+        self.selectFragment(0)
+
+        # The flares which the user has unticked before stay so
+        rejected = [row['frame'] for row in self.flare_rows if not row['marked']]
+
+        found = self.gui.findFlares()
+        if found is None:
+            return
+
+        self.found_flares, self.found_info, light_curve = found
+        self.found_input = self.gui.flareInput()
+
+        # Those which are already marked by hand get no other mark
+        for flare in self.found_flares:
+            found_before = 'auto_flare' in self.gui.pick_list.get(flare['frame'], {})
+            flare['by_hand'] = self.gui.flareMarkedByHand(flare['frame']) and (not found_before)
+
+        # The rows are made again, with the light curve
+        self.showLightCurve(light_curve)
+        self.flare_rows = None
+
+        self.gui.markFoundFlares(self.found_flares, [flare['frame'] for flare in self.found_flares
+            if (not flare['by_hand']) and all(abs(flare['frame'] - frame) > 1 for frame in rejected)])
+
+    def onFlareTicked(self, _):
+        """ A flare was ticked or unticked. The list can change with the marks, which is only possible after
+            this event. """
+
+        marked = [row['frame'] for i, row in enumerate(self.flare_rows) if (row['found'] is not None)
+                  and (self.flare_list.item(i).checkState() == QtCore.Qt.CheckState.Checked)]
+
+        QtCore.QTimer.singleShot(0, lambda: self.gui.markFoundFlares(self.found_flares, marked))
+
+    def onFlareClicked(self, item):
+        """ Show the frame of a flare, after the marks are changed if its checkbox was clicked.
+
+        Arguments:
+            item: [QListWidgetItem] Clicked row.
+        """
+
+        frame = self.flare_rows[self.flare_list.row(item)]['frame']
+        QtCore.QTimer.singleShot(0, lambda: self.showFrame(frame))
+
+    def showFrame(self, frame):
+        """ Show a frame on the image.
+
+        Arguments:
+            frame: [int] Frame.
+        """
+
+        if self.gui.hasData() and (frame != self.gui.img.getFrame()):
+            self.gui.nextImg(frame - self.gui.img.getFrame())
+
     def onNoteEdited(self, text):
         """ Store the note in the pick of the selected fragment on the current frame.
 
@@ -2427,6 +2914,10 @@ class AnnotationsWidget(QtWidgets.QWidget, ScaledSizeHelper):
 
         pick['flare'] = self.flare.isChecked()
         pick['trajectory_use'] = self.trajectory_use.isChecked()
+
+        # A pick which was added for a flare is the user's own when it is used in the trajectory
+        if pick.get('auto_flare') and pick['trajectory_use']:
+            pick['auto_flare'] = False
 
         # Redraw the pick marker with the new annotation and refit the great circle without the picks not
         #   used in the main trajectory

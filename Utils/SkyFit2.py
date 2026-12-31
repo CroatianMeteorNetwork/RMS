@@ -678,7 +678,8 @@ from RMS.Formats.WMPLReport import readWMPLReportPoints
 from RMS.Formats.Platepar import Platepar, getCatalogStarsImagePositions
 from RMS.Formats.FFfile import convertFRNameToFF, constructFFName, ffStructFromImage, filenameToDatetime, \
     validFFName
-from RMS.Formats.FRbin import validFRName
+from RMS.Formats.FFfile import read as readFF
+from RMS.Formats.FRbin import fullFRName, read as readFR, validFRName
 from RMS.Formats.FrameInterface import detectInputTypeFolder, detectInputTypeFile, messagebox
 from RMS.Formats.FrameTimes import findCaptureTimeSources, parseCaptureVideoName, readCaptureTimes
 from RMS.Formats.FTPdetectinfo import writeFTPdetectinfo, timesToFrames, writtenFPS
@@ -687,6 +688,7 @@ from RMS.Pickling import loadPickle, savePickle
 from RMS.Math import angularSeparation, angularSeparationDeg, RMSD, vectNorm
 from RMS.MLFilter import TFLITE_AVAILABLE
 from RMS.Misc import decimalDegreesToSexHours
+from RMS.Routines import AutoFlare
 from RMS.Routines.AddCelestialGrid import updateRaDecGrid, updateAzAltGrid
 from RMS.Routines.SkyFitHelp import shortcutsTopicId
 from RMS.Routines.CustomPyqtgraphClasses import ViewBox, TextItem, TextItemList, Crosshair, Plus, Cross, CursorItem, BrushCursorItem, ImageItem, RightOptionsTab, qmessagebox, PointingIndicator
@@ -18423,11 +18425,16 @@ class PlateTool(QtWidgets.QMainWindow):
         print('Added centroid{:s} at ({:.2f}, {:.2f}) on frame {:d}'.format(
             ' of fragment {:d}'.format(fragment_id) if fragment_id else '', x_centroid, y_centroid, frame))
 
-        pick = self.getCurrentPick(fragment_id)
+        pick = self.allPicks().get(fragment_id, {}).get(frame)
         if pick:
             pick['x_centroid'] = x_centroid
             pick['y_centroid'] = y_centroid
             pick['mode'] = mode
+
+            # A pick which was added for a flare is measured now, so it can be used in the trajectory
+            if pick.get('auto_flare'):
+                pick.pop('trajectory_use', None)
+                pick['auto_flare'] = False
 
             # Without photometry, the S/N and the saturation are those of the click. With it, they were measured on
             #   the coloured pixels, also if the pick was loaded from a file, which does not have the pixels. A
@@ -18470,18 +18477,18 @@ class PlateTool(QtWidgets.QMainWindow):
             fragment_id: [int] Number of the fragment. 0 by default (the main fragment).
 
         """
-        pick = self.getCurrentPick(fragment_id)
+        pick = self.allPicks().get(fragment_id, {}).get(frame)
         if pick and pick['x_centroid']:
             print('Removed centroid{:s} at ({:.2f}, {:.2f}) on frame {:d}'.format(
                 ' of fragment {:d}'.format(fragment_id) if fragment_id else '', pick['x_centroid'],
-                pick['y_centroid'], self.img.getFrame()))
+                pick['y_centroid'], frame))
 
             pick['x_centroid'] = None
             pick['y_centroid'] = None
             pick['mode'] = None
 
             # The annotations belong to the removed pick
-            for key in ('flare', 'trajectory_use', 'note'):
+            for key in ('flare', 'trajectory_use', 'note', 'auto_flare'):
                 pick.pop(key, None)
 
             if fragment_id == 0:
@@ -20544,6 +20551,295 @@ class PlateTool(QtWidgets.QMainWindow):
         """
 
         return self.allPicks().get(fragment_id, {}).get(self.img.getFrame())
+
+
+    ### Finding the flares ###
+
+    def flareInput(self):
+        """ Tell apart the inputs in which flares are found.
+
+        Return:
+            [tuple] The video, or the night and its current file.
+        """
+
+        return id(self.img_handle), getattr(self.img_handle, 'current_ff_index', None)
+
+
+    def flareMarkedByHand(self, frame):
+        """ Whether a flare was marked by hand on a frame or on the one before or after it.
+
+        Arguments:
+            frame: [int] Frame.
+
+        Return:
+            [bool]
+        """
+
+        return any(pick.get('flare', False) and ('auto_flare' not in pick)
+                   for pick_frame, pick in self.goodPicks(0).items() if abs(pick_frame - frame) <= 1)
+
+
+    def scanFrames(self, first, last):
+        """ Read a range of frames in order, without showing them.
+
+        Arguments:
+            first, last: [int] The first and the last frame.
+
+        Return:
+            [generator] (frame, image), with the image on the scale from 0 to 255.
+        """
+
+        handle = self.img_handle
+        current_frame = handle.current_frame
+
+        # A video is read in one go, as looking for every frame takes long
+        in_one_go = (handle.input_type == 'video') and (not handle.preload_video)
+
+        try:
+            for frame in range(first, last + 1):
+
+                if (frame == first) or (not in_one_go):
+                    handle.setFrame(frame)
+                    img = handle.loadFrame()
+                else:
+                    img = handle.loadVideoFrame()
+
+                # The video can be shorter than it says
+                if img is None:
+                    break
+
+                if img.dtype != np.uint8:
+                    img = img.astype(np.float32)*(255.0/(2**self.config.bit_depth - 1))
+
+                yield frame, img
+
+        finally:
+            handle.setFrame(current_frame)
+
+
+    def fileFR(self):
+        """ Read the FR file of the current FF or FR file.
+
+        Return:
+            [tuple] fr, avepixel: Contents of the FR file and the average image of the FF file, both None if
+                there is no such file.
+        """
+
+        dir_path = self.img_handle.dir_path
+        ff_name = convertFRNameToFF(self.img_handle.name())
+        fr_name = fullFRName(os.path.splitext(ff_name)[0].replace('FF_', '', 1))
+
+        if not os.path.isfile(os.path.join(dir_path, fr_name)):
+            return None, None
+
+        has_ff = os.path.isfile(os.path.join(dir_path, ff_name))
+        return readFR(dir_path, fr_name), (readFF(dir_path, ff_name).avepixel if has_ff else None)
+
+
+    def meteorLight(self):
+        """ Take the light of the main fragment out of its frames.
+
+        Return:
+            [tuple] boxes, frame_light, positions: The boxes with the meteor and the sums of the whole frames,
+                None if they are not known (see RMS.Routines.AutoFlare), and the positions of the meteor, as
+                {frame: (x, y)}. None if there are too few picks.
+        """
+
+        # The picks which were added for the flares found before don't tell where the meteor is
+        picks = {frame: pick for frame, pick in self.goodPicks(0).items() if not pick.get('auto_flare')}
+        positions = {frame: (pick['x_centroid'], pick['y_centroid']) for frame, pick in picks.items()}
+
+        # The picks left out of the trajectory have a poor position
+        good_positions = {frame: positions[frame] for frame, pick in picks.items()
+                          if pick.get('trajectory_use', True)}
+        if len(good_positions) >= AutoFlare.MIN_PICKS:
+            positions = good_positions
+
+        handle = self.img_handle
+        frame_light = None
+
+        # The boxes of the FR files follow the meteor, but in a video only the picks tell where it is
+        enough_picks = len(positions) >= AutoFlare.MIN_PICKS
+        if (not enough_picks) and (handle.input_type != 'ff'):
+            return None
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+
+            # The FF files only have the maximum of every pixel, so the light of the frames is taken from the
+            #   FR files
+            if handle.input_type == 'ff':
+                fr, avepixel = self.fileFR()
+                boxes = [] if (fr is None) else AutoFlare.boxesFromFR(fr, background=avepixel,
+                    picks=(positions if enough_picks else None),
+                    line=(handle.current_line if validFRName(handle.name()) else None))
+
+            # Single images are no video
+            elif (handle.input_type == 'dfn') \
+                    or ((handle.input_type == 'images') and handle.single_image_mode):
+                boxes = []
+
+            else:
+                fps, span = handle.fps, (min(picks), max(picks))
+                frames = self.scanFrames(*AutoFlare.frameRange(span[0], span[1], fps, handle.total_frames))
+                boxes, frame_light = AutoFlare.boxesFromFrames(frames, positions, fps, span=span)
+
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        # Without picks, the meteor is about in the middle of the boxes
+        if not enough_picks:
+            positions = {box.frame: (box.xc, box.yc) for box in boxes}
+
+        return boxes, frame_light, positions
+
+
+    def measureLight(self):
+        """ Take the light curve of the main fragment again, without changing its flares.
+
+        Return:
+            [LightCurve] See RMS.Routines.AutoFlare. None if it could not be taken.
+        """
+
+        light = self.meteorLight()
+        if light is None:
+            return None
+
+        boxes, frame_light, _ = light
+        return AutoFlare.findFlares(boxes, self.img_handle.fps, frame_light=frame_light)[1]
+
+
+    def findFlares(self):
+        """ Find the flares of the main fragment in the light of its frames (see RMS.Routines.AutoFlare).
+
+        Return:
+            [tuple] flares, info, light_curve: Dictionaries with the frame, the rise (mag) and the position
+                (x, y) of every flare, a text for the user, and the LightCurve in which they were found. None
+                if they could not be looked for.
+        """
+
+        light = self.meteorLight()
+        if light is None:
+            qmessagebox(title='Find flares', message="Pick the main fragment on at least {:d} frames first, "
+                "from the beginning to the end of the meteor.".format(AutoFlare.MIN_PICKS),
+                message_type="info")
+            return None
+
+        boxes, frame_light, positions = light
+        flares, light_curve = AutoFlare.findFlares(boxes, self.img_handle.fps, frame_light=frame_light)
+
+        if light_curve is None:
+            qmessagebox(title='Find flares', message="The light of the meteor is needed on at least {:d} "
+                "frames. It is taken from a video, or for FF files from the FR file of the same time in the "
+                "same folder, which has to follow the picks.".format(AutoFlare.MIN_FRAMES),
+                message_type="info")
+            return None
+
+        ### Put together what is shown ###
+
+        info = "{:s} found on frames {:d}-{:d}.".format("1 flare" if (len(flares) == 1)
+            else "{:s} flares".format(str(len(flares)) if flares else "No"), light_curve.frames[0],
+            light_curve.frames[-1])
+        if flares:
+            info += " Check all of them and untick those which are wrong."
+
+        pick_frames = np.array(sorted(positions))
+        x, y = np.array([positions[frame] for frame in pick_frames], float).T
+
+        return [{'frame': flare.frame, 'rise': flare.rise,
+                 'x': AutoFlare.pickPosition(flare.frame, pick_frames, x),
+                 'y': AutoFlare.pickPosition(flare.frame, pick_frames, y)}
+                for flare in flares], info, light_curve
+
+
+    def markFoundFlares(self, flares, marked):
+        """ Mark the flares which were found on the picks, and take back the marks of the others. If there is
+            no pick on the frame of a flare, one is added between its neighbours. As it was not measured, it
+            is not used in the trajectory. The picks and marks made by hand stay as they are.
+
+        Arguments:
+            flares: [list] Flares as given by findFlares.
+            marked: [list] Frames of the flares to mark.
+        """
+
+        # What was done here is kept in the picks as 'auto_flare': True for a pick which was added for a
+        #   flare, and False for a mark on a pick made by hand
+        for frame, pick in list(self.pick_list.items()):
+
+            if ('auto_flare' not in pick) or (frame in marked):
+                continue
+
+            if pick['auto_flare']:
+                self.removeAddedPick(frame)
+            else:
+                pick.pop('auto_flare')
+                pick['flare'] = False
+
+        for flare in flares:
+
+            if flare['frame'] not in marked:
+                continue
+
+            pick = self.goodPicks(0).get(flare['frame'])
+
+            # The position of an added pick follows the other picks, which can have changed
+            if (pick is None) or pick.get('auto_flare'):
+                pick = self.addUnmeasuredPick(flare['frame'], flare['x'], flare['y'])
+
+            # A mark made by hand stays one
+            elif pick.get('flare') and ('auto_flare' not in pick):
+                continue
+
+            pick['flare'] = True
+            pick.setdefault('auto_flare', False)
+
+        ### Show the marks ###
+
+        self.updateGreatCircle()
+        self.updatePicks()
+        self.updateLeftLabels()
+
+        # Update Kalman/ASTRA Ready status if instance exists
+        if hasattr(self, 'astra_dialog') and self.astra_dialog is not None:
+            self.checkASTRACanRun()
+            self.checkKalmanCanRun()
+
+
+    def addUnmeasuredPick(self, frame, x, y):
+        """ Add a pick of the main fragment for a flare which was found on a frame without one, or move it. It
+            is not used in the trajectory and has no photometry.
+
+        Arguments:
+            frame: [int] Frame.
+            x, y: [float] Position between the picks.
+
+        Return:
+            [dict] The pick.
+        """
+
+        self.addCentroid(frame, x, y, measured=False)
+
+        pick = self.pick_list[frame]
+        pick.update({'trajectory_use': False, 'auto_flare': True})
+
+        return pick
+
+
+    def removeAddedPick(self, frame):
+        """ Remove a pick which was added by addUnmeasuredPick. If something was done with it, only its mark
+            is taken back.
+
+        Arguments:
+            frame: [int] Frame.
+        """
+
+        pick = self.pick_list[frame]
+        pick.pop('auto_flare')
+
+        if self.pickPixels(pick) or pick.get('note'):
+            pick['flare'] = False
+        else:
+            self.removeCentroid(frame)
 
 
     def resetPickFrames(self, new_initial_frame, reverse=False):
