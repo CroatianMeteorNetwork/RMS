@@ -1,5 +1,6 @@
 import numpy as np
 import unittest
+import unittest.mock
 
 try:
     from RMS.Utils.Astra import ASTRA

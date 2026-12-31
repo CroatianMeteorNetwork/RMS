@@ -235,7 +235,10 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
         a = -np.tan(theta)
         b = rho/np.cos(theta)
          
-        for y in range(int(-hh), int(hh)):
+        # Go through all image rows; the centre is a half-integer for odd heights, so subtract it
+        #   from the integer row index to get the centred coordinate.
+        for yi in range(img_h):
+            y = yi - hh
 
             x0 = a*y + b
              
@@ -248,11 +251,9 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
             if x2 < 0 or x1 >= img_w:
                 continue
             
-            for x in range(x1, x2):
-                if x < 0 or x >= img_w:
-                    continue
-                 
-                indicesy.append(y + hh)
+            # Only go through the pixels inside the image. For lines at almost 90 deg the range is much longer
+            for x in range(max(x1, 0), min(x2, img_w)):
+                indicesy.append(yi)
                 indicesx.append(x)
                  
     else:
@@ -263,7 +264,10 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
         a = -1/np.tan(theta)
         b = rho/np.sin(theta)
          
-        for x in range(int(-hw), int(hw)):
+        # Go through all image columns; the centre is a half-integer for odd widths, so subtract
+        #   it from the integer column index to get the centred coordinate.
+        for xi in range(img_w):
+            x = xi - hw
             y0 = a*x + b
              
             y1 = int(y0 - half_limit + hh)
@@ -275,12 +279,11 @@ def getStripeIndices(rho, theta, stripe_width, img_h, img_w):
             if y2 < 0 or y1 >= img_h:
                 continue
                 
-            for y in range(y1, y2):
-                if y < 0 or y >= img_h:
-                    continue
-                 
+            # Only go through the pixels inside the image. For lines just below 180 or 360 deg the range has millions
+            #   of them, and the detection was stuck on such lines
+            for y in range(max(y1, 0), min(y2, img_h)):
                 indicesy.append(y)
-                indicesx.append(x + hw)
+                indicesx.append(xi)
 
     # Convert indices to integer
     indicesx = np.array(indicesx, dtype=np.uint16)

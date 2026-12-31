@@ -20,6 +20,9 @@
 # If you wish to run multiple stations on this host, after running this script execute:
 # ~/source/RMS/Scripts/MultiCamlinux/add_GStation.sh
 
+# Set to true if RMS can't be built, so a script which sources this one (GRMSL_Install.sh) can check it
+RMS_BUILD_FAILED=false
+
 # Create source directory
 mkdir -p ~/source
 cd ~/source
@@ -31,7 +34,7 @@ sudo apt-get -y upgrade
 # Install all required packages
 sudo apt-get install -y \
     git wget zip openssh-server \
-    python3 python3-dev python3-pip python3-tk python3-pil \
+    python3 python3-dev python3-pip python3-tk python3-pil python3-pil.imagetk python3-six \
     mplayer \
     socat chrony \
     imagemagick ffmpeg \
@@ -46,7 +49,8 @@ sudo apt-get install -y \
     gstreamer1.0-plugins-ugly \
     gstreamer1.0-libav \
     python3-opencv \
-    python3-pyqt5
+    python3-pyqt5 \
+    python3-pyqt5.qtsvg
 
 # Install gstreamer python plugin loader if available (not present on all platforms)
 sudo apt-get install -y gstreamer1.0-python3-plugin-loader 2>/dev/null || true
@@ -74,9 +78,30 @@ python -m pip install -r ~/source/RMS/requirements.txt
 
 # Install RMS
 cd ~/source/RMS
-python -m pip install -e . --no-deps --no-build-isolation
+if ! python -m pip install -e . --no-deps --no-build-isolation; then
 
-# Create desktop shortcuts if running in desktop environment
-if [ -d "$HOME/Desktop" ]; then
-    ~/source/RMS/Scripts/GenerateDesktopLinks.sh
+    RMS_BUILD_FAILED=true
+
+    echo ""
+    echo "=============================================================================="
+    echo "ERROR: RMS could not be built. The installation is NOT complete and this"
+    echo "station will not detect meteors."
+    echo ""
+    echo "The reason is in the messages above. If you can't solve the problem, send them"
+    echo "to the GMN mailing list: https://globalmeteornetwork.groups.io/g/main"
+    echo ""
+    echo "To try again after the problem is solved, run:"
+    echo "    source ~/vRMS/bin/activate"
+    echo "    cd ~/source/RMS"
+    echo "    git pull"
+    echo "    python -m pip install -r requirements.txt"
+    echo "    python -m pip install -e . --no-deps --no-build-isolation"
+    echo "=============================================================================="
+
+    # Stop here. "return" works only if this script is sourced, and then it doesn't close the calling script
+    # or the terminal. If the script was executed, "return" fails and "exit" is used
+    return 1 2>/dev/null || exit 1
 fi
+
+# Create desktop shortcuts if running in desktop environment (nothing is done if there is no Desktop)
+~/source/RMS/Scripts/GenerateDesktopLinks.sh

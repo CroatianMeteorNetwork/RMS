@@ -10,7 +10,7 @@ from RMS.DetectionTools import loadImageCalibration
 def extractStarsFrameInterface(img_handle, config, 
                                chunk_frames=128, 
                                flat_struct=None, dark=None, mask=None, 
-                               save_calstars=True):
+                               save_calstars=True, extra_info=None):
     """ Given an image handle, extract the stars from the image data.
 
     Arguments:
@@ -23,14 +23,18 @@ def extractStarsFrameInterface(img_handle, config,
         dark: [np.array] Dark field structure.
         mask: [np.array] Mask structure.
         save_calstars: [bool] Flag to indicate if the CALSTARS file should be saved.
+        extra_info: [dict] Optional dictionary populated with 'snr_noise' (for CALSTARS v2). None by default.
 
     Return:
         star_list: [list] List of stars detected in the image.
     """
 
+    snr_info = {} if (extra_info is None) else extra_info
+
     # Extract the stars on the image handle
     star_list = extractStarsImgHandle(img_handle, config=config, 
-                                      flat_struct=flat_struct, dark=dark, mask=mask)
+                                      flat_struct=flat_struct, dark=dark, mask=mask,
+                                      extra_info=snr_info)
     
     if save_calstars:
 
@@ -43,7 +47,8 @@ def extractStarsFrameInterface(img_handle, config,
 
         # Write detected stars to the CALSTARS file
         CALSTARS.writeCALSTARS(star_list, img_handle.dir_path, calstars_name, 
-                            config.stationID, config.height, config.width, chunk_frames=chunk_frames)
+                            config.stationID, config.height, config.width, chunk_frames=chunk_frames,
+                            snr_noise=snr_info.get('snr_noise'))
         
         print("Stars extracted and written to {:s}".format(calstars_name))
 
